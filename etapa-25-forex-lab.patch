@@ -1,0 +1,1006 @@
+From 32f6b8070b590a74c7e3e830e104c3718fb3aa8f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 09:24:52 +0000
+Subject: [PATCH] feat(25): Forex Lab (pagina /forex-lab): importacao
+ Dukascopy/HistData/MetaTrader, indice USD, walk-forward e super relatorio
+ generalizado
+
+---
+ src/app/forex-lab/page.tsx                    | 174 ++++++++++++++++++
+ src/components/layout/app-layout.tsx          |   6 +
+ src/features/trading/hooks/use-forex-lab.ts   | 130 +++++++++++++
+ .../trading/services/candle-csv-import.ts     |   8 +-
+ .../trading/services/deriv-candle-fetch.ts    |  26 +++
+ src/features/trading/services/forex-import.ts |  81 ++++++++
+ .../trading/services/forex-lab.test.ts        | 161 ++++++++++++++++
+ src/features/trading/services/super-report.ts | 146 ++++++++++-----
+ src/features/trading/services/usd-basket.ts   |  45 +++++
+ 9 files changed, 730 insertions(+), 47 deletions(-)
+ create mode 100644 src/app/forex-lab/page.tsx
+ create mode 100644 src/features/trading/hooks/use-forex-lab.ts
+ create mode 100644 src/features/trading/services/deriv-candle-fetch.ts
+ create mode 100644 src/features/trading/services/forex-import.ts
+ create mode 100644 src/features/trading/services/forex-lab.test.ts
+ create mode 100644 src/features/trading/services/usd-basket.ts
+
+diff --git a/src/app/forex-lab/page.tsx b/src/app/forex-lab/page.tsx
+new file mode 100644
+index 00000000..0649719d
+--- /dev/null
++++ b/src/app/forex-lab/page.tsx
+@@ -0,0 +1,174 @@
++'use client';
++
++/**
++ * @fileOverview FOREX LAB — laboratório de PESQUISA para pares de moedas (USD como referência). Não executa ordens.
++ * Mesmo método do Crypto Lab: dados importados (Dukascopy/HistData/MetaTrader, .csv ou .zip) ou baixados da Deriv, qualidade
++ * dos dados, 150 regras pré-registradas com Holm, walk-forward com holdout, simulação de Rise/Fall e Multiplier, e sondas
++ * de payout/custo (proposal, nunca compra) — tudo em UM relatório para copiar.
++ */
++import React, { useMemo, useState } from 'react';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++import { Button } from '@/components/ui/button';
++import { Input } from '@/components/ui/input';
++import { Label } from '@/components/ui/label';
++import { Badge } from '@/components/ui/badge';
++import { Checkbox } from '@/components/ui/checkbox';
++import { Copy, Loader2, ShieldCheck, Globe } from 'lucide-react';
++import { useToast } from '@/hooks/use-toast';
++import { DerivApiProviderV2 as DerivApiProvider } from '@/features/trading/hooks/use-deriv-api-v2';
++import { ApiStatusIndicatorV2 as ApiStatusIndicator } from '@/features/trading/components/deriv-trader/ApiStatusIndicatorV2';
++import { useForexLab, USD_INDEX } from '@/features/trading/hooks/use-forex-lab';
++
++const DEFAULT_PAIRS = 'EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF';
++
++function ForexLabContent() {
++    const { toast } = useToast();
++    const lab = useForexLab();
++    const [files, setFiles] = useState<File[]>([]);
++    const [tz, setTz] = useState('0');
++    const [fillGaps, setFillGaps] = useState(true);
++    const [pairsText, setPairsText] = useState(DEFAULT_PAIRS);
++    const [count, setCount] = useState('40000');
++    const [refKey, setRefKey] = useState(USD_INDEX);
++    const [target, setTarget] = useState('');
++    const [durationMin, setDurationMin] = useState('15');
++
++    const pairs = useMemo(() => Object.keys(lab.datasets).sort(), [lab.datasets]);
++    const effectiveTarget = target && lab.datasets[target] ? target : pairs[0] ?? '';
++    const d = (e: number) => new Date(e * 1000).toISOString().slice(0, 10);
++
++    return (
++        <div className="p-4 md:p-6 space-y-4 max-w-5xl mx-auto">
++            <div className="flex items-center justify-between gap-2 flex-wrap">
++                <div className="flex items-center gap-2">
++                    <Globe className="h-6 w-6 text-sky-600" />
++                    <h1 className="text-xl font-bold">Forex Lab (pesquisa)</h1>
++                    <Badge variant="outline" className="border-sky-300 text-sky-700">Sem execução de ordens</Badge>
++                </div>
++                <ApiStatusIndicator />
++            </div>
++
++            <Card className="border-sky-200">
++                <CardHeader className="pb-2">
++                    <CardTitle className="text-sm flex items-center gap-2"><ShieldCheck className="h-4 w-4" /> Como usar</CardTitle>
++                    <CardDescription className="text-xs">
++                        1) Carregue velas de 1 min (arquivos ou Deriv). 2) Escolha referência (índice do USD ou um par) e alvo. 3) Rode as sondas (payout e custo do Multiplier) e gere o relatório. Cole o relatório único no chat.
++                        O método é o mesmo do Crypto Lab: 150 regras fixas, Holm, walk-forward, simulação de contratos. O resultado mais provável é "nenhuma regra sobrevive": isso é informação válida.
++                    </CardDescription>
++                </CardHeader>
++            </Card>
++
++            <div className="grid md:grid-cols-2 gap-4">
++                <Card>
++                    <CardHeader className="pb-2"><CardTitle className="text-sm">1a) Arquivos (Dukascopy, HistData, MetaTrader; .csv ou .zip)</CardTitle></CardHeader>
++                    <CardContent className="space-y-2">
++                        <input type="file" multiple accept=".csv,.zip,.txt" className="text-xs w-full" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
++                        <p className="text-[11px] text-muted-foreground">O par é lido do nome do arquivo (ex.: EURUSD_2026-06.csv, DAT_ASCII_EURUSD_M1_2026.zip).</p>
++                        <div className="flex items-center gap-2">
++                            <Label className="text-xs shrink-0">Horas para somar e chegar em UTC</Label>
++                            <Input value={tz} onChange={e => setTz(e.target.value)} className="h-7 w-16 text-xs" />
++                            <span className="text-[11px] text-muted-foreground">Dukascopy 0 · HistData +5 · MetaTrader: fuso da corretora (negativo se adiantado)</span>
++                        </div>
++                        <label className="flex items-center gap-2 text-xs"><Checkbox checked={fillGaps} onCheckedChange={v => setFillGaps(v === true)} /> Preencher buracos de até 5 min (velas planas)</label>
++                        <Button size="sm" className="w-full" disabled={lab.busy || files.length === 0} onClick={() => lab.loadFiles(files, { tzOffsetHours: Number(tz) || 0, fillGaps })}>
++                            {lab.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Carregar arquivos'}
++                        </Button>
++                    </CardContent>
++                </Card>
++
++                <Card>
++                    <CardHeader className="pb-2"><CardTitle className="text-sm">1b) Baixar da Deriv (~28 dias de 1 min por par)</CardTitle></CardHeader>
++                    <CardContent className="space-y-2">
++                        <Input value={pairsText} onChange={e => setPairsText(e.target.value)} className="h-8 text-xs" />
++                        <div className="flex items-center gap-2">
++                            <Label className="text-xs">Velas por par</Label>
++                            <Input value={count} onChange={e => setCount(e.target.value)} className="h-7 w-24 text-xs" />
++                        </div>
++                        <Button size="sm" variant="outline" className="w-full" disabled={lab.busy || !lab.isConnected}
++                            onClick={() => lab.downloadFromDeriv(pairsText.split(/[,\s]+/).map(s => s.trim().toUpperCase().replace(/^FRX/, '')).filter(Boolean), Math.max(1000, Number(count) || 40000), fillGaps)}>
++                            {lab.isConnected ? 'Baixar da Deriv' : 'Conecte-se à Deriv para baixar'}
++                        </Button>
++                        {lab.busy && lab.progress && <p className="text-[11px] text-muted-foreground">{lab.progress}</p>}
++                    </CardContent>
++                </Card>
++            </div>
++
++            <Card>
++                <CardHeader className="pb-2"><CardTitle className="text-sm">Dados carregados</CardTitle></CardHeader>
++                <CardContent className="space-y-1">
++                    {pairs.length === 0 && <p className="text-xs text-muted-foreground">Nenhum par carregado.</p>}
++                    {pairs.map(p => {
++                        const x = lab.datasets[p], q = x.quality;
++                        return (
++                            <div key={p} className="text-xs flex flex-wrap gap-x-3 border-b py-1">
++                                <b>{p}</b>
++                                <span>{q.n} velas</span><span>{d(q.from)} a {d(q.to)}</span>
++                                <span>buracos: {q.gaps} (faltam {q.missingMinutes} min)</span>
++                                <span>planas: {(q.flatShare * 100).toFixed(1)}%</span>
++                                <span>{x.source}{x.filled ? ` · preenchidas ${x.filled}` : ''}</span>
++                            </div>
++                        );
++                    })}
++                    {lab.messages.length > 0 && <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap pt-1">{lab.messages.join('\n')}</pre>}
++                </CardContent>
++            </Card>
++
++            <Card className="border-sky-300">
++                <CardHeader className="pb-2"><CardTitle className="text-sm">2) Configurar e gerar</CardTitle></CardHeader>
++                <CardContent className="space-y-2">
++                    <div className="grid grid-cols-2 gap-2">
++                        <div>
++                            <Label className="text-xs">Referência</Label>
++                            <select className="w-full border rounded h-8 text-xs" value={refKey} onChange={e => setRefKey(e.target.value)}>
++                                <option value={USD_INDEX}>Índice do USD (cesta sem o alvo)</option>
++                                {pairs.map(p => <option key={p} value={p}>{p}</option>)}
++                            </select>
++                        </div>
++                        <div>
++                            <Label className="text-xs">Alvo</Label>
++                            <select className="w-full border rounded h-8 text-xs" value={effectiveTarget} onChange={e => setTarget(e.target.value)}>
++                                {pairs.map(p => <option key={p} value={p}>{p}</option>)}
++                            </select>
++                        </div>
++                    </div>
++                    <div className="flex items-center gap-2">
++                        <Label className="text-xs shrink-0">Duração do Rise/Fall a sondar (min)</Label>
++                        <Input value={durationMin} onChange={e => setDurationMin(e.target.value)} className="h-7 w-16 text-xs" />
++                        <Button size="sm" variant="outline" disabled={lab.busy || !lab.isConnected || !effectiveTarget} onClick={() => lab.runProbes(effectiveTarget, Number(durationMin) || 15)}>
++                            Sondar payout e custo do Multiplier (sem comprar)
++                        </Button>
++                    </div>
++                    <Button size="sm" className="w-full bg-sky-700 text-white font-bold" disabled={lab.busy || !effectiveTarget}
++                        onClick={() => lab.generateReport(refKey, effectiveTarget)}>
++                        {lab.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Gerar SUPER RELATÓRIO FOREX'}
++                    </Button>
++                    <p className="text-[11px] text-muted-foreground">Cada alvo testado é uma nova rodada de ~150 hipóteses: ao testar vários alvos, o risco de falso positivo acumula (conte as rodadas).</p>
++                    {lab.reportText && (
++                        <div className="space-y-1">
++                            <textarea readOnly value={lab.reportText} className="w-full h-56 text-[10px] font-mono border rounded p-1" />
++                            <div className="flex gap-2">
++                                <Button size="sm" variant="ghost" className="flex-1 border" onClick={() => { navigator.clipboard.writeText(lab.reportText); toast({ title: 'Relatório copiado!' }); }}>
++                                    <Copy className="h-3 w-3 mr-1.5" /> Copiar tudo
++                                </Button>
++                                <Button size="sm" variant="ghost" className="flex-1 border" onClick={() => {
++                                    const a = document.createElement('a');
++                                    a.href = URL.createObjectURL(new Blob([lab.reportText], { type: 'text/plain;charset=utf-8' }));
++                                    a.download = `super-relatorio-forex-${effectiveTarget}.txt`;
++                                    document.body.appendChild(a); a.click(); document.body.removeChild(a);
++                                }}>Baixar .txt</Button>
++                            </div>
++                        </div>
++                    )}
++                </CardContent>
++            </Card>
++        </div>
++    );
++}
++
++export default function ForexLabPage() {
++    return (
++        <DerivApiProvider>
++            <ForexLabContent />
++        </DerivApiProvider>
++    );
++}
+diff --git a/src/components/layout/app-layout.tsx b/src/components/layout/app-layout.tsx
+index daf3c3a9..eb4bc124 100644
+--- a/src/components/layout/app-layout.tsx
++++ b/src/components/layout/app-layout.tsx
+@@ -29,6 +29,7 @@ import {
+   Calculator,
+   Crosshair,
+   Zap,
++  Globe,
+   RefreshCw,
+   Terminal,
+   Radar,
+@@ -91,6 +92,11 @@ const navItems = [
+     icon: Zap,
+     label: "Crypto Lab (V4 - Concorrente)",
+   },
++  {
++    href: "/forex-lab",
++    icon: Globe,
++    label: "Forex Lab (Pesquisa)",
++  },
+   {
+     href: "/analysis",
+     icon: BarChart3,
+diff --git a/src/features/trading/hooks/use-forex-lab.ts b/src/features/trading/hooks/use-forex-lab.ts
+new file mode 100644
+index 00000000..2619c725
+--- /dev/null
++++ b/src/features/trading/hooks/use-forex-lab.ts
+@@ -0,0 +1,130 @@
++'use client';
++
++/**
++ * @fileOverview LABORATÓRIO FOREX — estado e ações: carregar arquivos (Dukascopy/HistData/MetaTrader/zip), baixar velas da Deriv,
++ * sondar payout/Multiplier de um par e gerar o super relatório (referência = par ou índice sintético do USD; alvo = um par).
++ * SOMENTE PESQUISA: este hook não executa ordens.
++ */
++import { useState, useCallback } from 'react';
++import type { CandleData } from '@/lib/types';
++import { useDerivApiV2 as useDerivApi } from './use-deriv-api-v2';
++import { readCandlesFromFile, mergeCandles, assessQuality, buildQualityText, type QualityReport } from '../services/candle-csv-import';
++import { parseForexCsv, detectPairFromFilename, derivForexSymbol, fillShortGaps } from '../services/forex-import';
++import { buildUsdBasket } from '../services/usd-basket';
++import { fetchDerivCandlesPaged } from '../services/deriv-candle-fetch';
++import { runSuperReport } from '../services/super-report';
++import { probePayout, probeMultiplier, buildPayoutProbeText, buildMultiplierProbeText, type PayoutProbeResult, type MultiplierProbeResult } from '../services/payout-probe';
++
++export interface FxDataset { pair: string; candles: CandleData[]; quality: QualityReport; source: string; files: number; filled: number; }
++export const USD_INDEX = 'USD_INDEX';
++
++export function useForexLab() {
++    const { isConnected, getHistoricalData, getContractsFor, getProposal } = useDerivApi();
++    const [datasets, setDatasets] = useState<Record<string, FxDataset>>({});
++    const [busy, setBusy] = useState(false);
++    const [progress, setProgress] = useState('');
++    const [messages, setMessages] = useState<string[]>([]);
++    const [reportText, setReportText] = useState('');
++    const [payoutProbe, setPayoutProbe] = useState<PayoutProbeResult | null>(null);
++    const [multiplierProbe, setMultiplierProbe] = useState<MultiplierProbeResult | null>(null);
++
++    const addMsg = useCallback((m: string) => setMessages(prev => [...prev.slice(-30), m]), []);
++
++    const ingest = useCallback((pair: string, incoming: CandleData[], source: string, files: number, skipped: number, fillGaps: boolean) => {
++        setDatasets(prev => {
++            const old = prev[pair];
++            const merged = mergeCandles([...(old?.candles ?? []), ...incoming]);
++            const f = fillGaps ? fillShortGaps(merged.candles, 5) : { candles: merged.candles, filled: 0 };
++            const q = assessQuality(pair, { ...merged, candles: f.candles }, skipped);
++            return { ...prev, [pair]: { pair, candles: f.candles, quality: q, source: old && old.source !== source ? `${old.source} + ${source}` : source, files: (old?.files ?? 0) + files, filled: f.filled } };
++        });
++    }, []);
++
++    const loadFiles = useCallback(async (files: File[], opts: { tzOffsetHours: number; fillGaps: boolean }) => {
++        if (busy || files.length === 0) return;
++        setBusy(true);
++        try {
++            const acc = new Map<string, { candles: CandleData[]; skipped: number; files: number }>();
++            for (let i = 0; i < files.length; i++) {
++                const f = files[i];
++                setProgress(`Lendo ${f.name} (${i + 1}/${files.length})...`);
++                const pair = detectPairFromFilename(f.name);
++                if (!pair) { addMsg(`Não reconheci o par no nome "${f.name}" (esperado algo como EURUSD, EUR_USD, frxEURUSD). Arquivo ignorado.`); continue; }
++                try {
++                    const r = await readCandlesFromFile(f, t => parseForexCsv(t, { tzOffsetHours: opts.tzOffsetHours }));
++                    if (r.candles.length === 0) { addMsg(`${f.name}: nenhuma vela válida (formato não reconhecido?).`); continue; }
++                    const g = acc.get(pair) ?? { candles: [], skipped: 0, files: 0 };
++                    for (const c of r.candles) g.candles.push(c);
++                    g.skipped += r.skipped; g.files += 1;
++                    acc.set(pair, g);
++                } catch (e) { addMsg(`${f.name}: ${(e as Error).message}`); }
++            }
++            acc.forEach((g, pair) => ingest(pair, g.candles, 'Arquivo', g.files, g.skipped, opts.fillGaps));
++            addMsg(`Carregados: ${Array.from(acc.keys()).join(', ') || 'nenhum par'}.`);
++        } finally { setBusy(false); setProgress(''); }
++    }, [busy, ingest, addMsg]);
++
++    const downloadFromDeriv = useCallback(async (pairs: string[], target: number, fillGaps: boolean) => {
++        if (busy) return;
++        if (!isConnected) { addMsg('Conecte-se à Deriv (indicador de status) para baixar velas.'); return; }
++        setBusy(true);
++        try {
++            for (const pair of pairs) {
++                const cs = await fetchDerivCandlesPaged(getHistoricalData as any, derivForexSymbol(pair), target, setProgress);
++                if (cs.length === 0) { addMsg(`${pair}: a Deriv não devolveu velas (símbolo indisponível?).`); continue; }
++                ingest(pair, cs, 'Deriv', 1, 0, fillGaps);
++                addMsg(`${pair}: ${cs.length} velas da Deriv.`);
++            }
++        } catch (e) { addMsg(`Erro no download: ${(e as Error).message}`); }
++        finally { setBusy(false); setProgress(''); }
++    }, [busy, isConnected, getHistoricalData, ingest, addMsg]);
++
++    const runProbes = useCallback(async (targetPair: string, durationMin: number) => {
++        if (!isConnected) { addMsg('Conecte-se à Deriv para sondar payout e custo do Multiplier.'); return; }
++        const sym = derivForexSymbol(targetPair);
++        setProgress(`Sondando ${sym}...`);
++        try {
++            setPayoutProbe(await probePayout(getContractsFor, getProposal, sym, Math.round(durationMin * 60), 1));
++            setMultiplierProbe(await probeMultiplier(getContractsFor, getProposal, sym, 10, 'MULTDOWN'));
++        } finally { setProgress(''); }
++    }, [isConnected, getContractsFor, getProposal, addMsg]);
++
++    const generateReport = useCallback(async (refKey: string, targetPair: string) => {
++        if (busy) return;
++        const target = datasets[targetPair];
++        if (!target) { setReportText('Carregue dados do par-alvo.'); return; }
++        setBusy(true); setProgress('Montando a referência...');
++        try {
++            await new Promise(r => setTimeout(r, 20));
++            let refCandles: CandleData[] | undefined, refName = refKey, basketNote = '';
++            if (refKey === USD_INDEX) {
++                const series: Record<string, CandleData[]> = {};
++                Object.values(datasets).forEach(d => { series[d.pair] = d.candles; });
++                const b = buildUsdBasket(series, targetPair);
++                if (!b) { setReportText(`Índice do USD indisponível: carregue pelo menos 3 pares com USD do DXY (EURUSD, USDJPY, GBPUSD, USDCAD, USDCHF) além do alvo (${targetPair} e seu espelho são excluídos da cesta).`); return; }
++                refCandles = b.candles; refName = 'USDX';
++                basketNote = `Cesta do USD (leave-one-out, alvo e espelho excluídos): ${Object.entries(b.weights).map(([p, w]) => `${p} ${(w * 100).toFixed(0)}%`).join(', ')}`;
++            } else {
++                if (refKey === targetPair) { setReportText('A referência não pode ser o próprio alvo.'); return; }
++                refCandles = datasets[refKey]?.candles;
++                if (!refCandles) { setReportText('Carregue dados do par de referência.'); return; }
++            }
++            setProgress('Calculando o super relatório...');
++            await new Promise(r => setTimeout(r, 20));
++            const measuredCost = multiplierProbe?.ok && multiplierProbe.quotes.length ? multiplierProbe.quotes.reduce((s, q) => s + q.costBps, 0) / multiplierProbe.quotes.length : null;
++            const payouts = payoutProbe?.ok && payoutProbe.put ? Array.from(new Set([Math.round(payoutProbe.put.payoutPct), 85, 90, 95])).sort((a, b) => a - b) : [85, 90, 95];
++            const quality = buildQualityText([datasets[targetPair].quality, ...(refKey === USD_INDEX ? [] : [datasets[refKey].quality])]);
++            const rep = runSuperReport(refCandles, target.candles, {
++                names: { ref: refName, target: targetPair }, title: '[SUPER RELATÓRIO FOREX V25]', includeWindows: false, holdoutFraction: 0.4,
++                payouts, multipliers: [100, 200, 500], costScenarios: measuredCost !== null ? [Number(measuredCost.toFixed(2)), 0.5, 1, 2] : [0.5, 1, 2],
++                assetNote: 'em Forex a Deriv oferece Rise/Fall: use a linha de payout MEDIDO pela sonda (se disponível); o Multiplier usa a comissão medida (bps do ativo).',
++                source: `${target.source} (alvo ${targetPair}${refKey === USD_INDEX ? ', ref. índice USD' : `, ref. ${refKey}`})`,
++                extraNotes: [basketNote, payoutProbe ? buildPayoutProbeText(payoutProbe) : '', multiplierProbe ? buildMultiplierProbeText(multiplierProbe) : '', quality].filter(Boolean),
++            });
++            setReportText(rep.text);
++        } catch (e) { setReportText(`Erro: ${(e as Error).message}`); }
++        finally { setBusy(false); setProgress(''); }
++    }, [busy, datasets, payoutProbe, multiplierProbe]);
++
++    return { isConnected, datasets, busy, progress, messages, reportText, payoutProbe, multiplierProbe, loadFiles, downloadFromDeriv, runProbes, generateReport, clear: () => { setDatasets({}); setReportText(''); setMessages([]); } };
++}
+diff --git a/src/features/trading/services/candle-csv-import.ts b/src/features/trading/services/candle-csv-import.ts
+index b8fe6237..2e01b41a 100644
+--- a/src/features/trading/services/candle-csv-import.ts
++++ b/src/features/trading/services/candle-csv-import.ts
+@@ -13,7 +13,7 @@ import { unzipEntries, isZipBytes } from './zip-reader';
+ 
+ export interface ParseResult { candles: CandleData[]; rows: number; skipped: number; }
+ 
+-function toEpochSeconds(raw: string): number | null {
++export function toEpochSeconds(raw: string): number | null {
+     const s = raw.trim().replace(/^"|"$/g, '');
+     if (/^\d+(\.\d+)?$/.test(s)) {
+         const t = Number(s);
+@@ -50,7 +50,7 @@ export interface FileLike { name: string; arrayBuffer(): Promise<ArrayBuffer>; }
+ export interface FileParseResult extends ParseResult { entries: number; fromZip: boolean; }
+ 
+ /** Lê um arquivo .csv OU .zip (com um ou mais .csv dentro, ex.: BTCUSDT-1m-2026-11-01.zip). Detecta zip pelo conteúdo, não só pelo nome. */
+-export async function readCandlesFromFile(file: FileLike): Promise<FileParseResult> {
++export async function readCandlesFromFile(file: FileLike, parse: (text: string) => ParseResult = parseKlinesCsv): Promise<FileParseResult> {
+     const buf = await file.arrayBuffer();
+     const bytes = new Uint8Array(buf);
+     const dec = new TextDecoder();
+@@ -60,13 +60,13 @@ export async function readCandlesFromFile(file: FileLike): Promise<FileParseResu
+         const candles: CandleData[] = [];
+         let rows = 0, skipped = 0;
+         for (const e of entries) {
+-            const r = parseKlinesCsv(dec.decode(e.data));
++            const r = parse(dec.decode(e.data));
+             for (const c of r.candles) candles.push(c);
+             rows += r.rows; skipped += r.skipped;
+         }
+         return { candles, rows, skipped, entries: entries.length, fromZip: true };
+     }
+-    const r = parseKlinesCsv(dec.decode(bytes));
++    const r = parse(dec.decode(bytes));
+     return { ...r, entries: 1, fromZip: false };
+ }
+ 
+diff --git a/src/features/trading/services/deriv-candle-fetch.ts b/src/features/trading/services/deriv-candle-fetch.ts
+new file mode 100644
+index 00000000..f17bf663
+--- /dev/null
++++ b/src/features/trading/services/deriv-candle-fetch.ts
+@@ -0,0 +1,26 @@
++// src/features/trading/services/deriv-candle-fetch.ts
++/** Baixa velas de 1 min da Deriv paginando para trás (a Deriv entrega só ~28 dias de 1 min, ~40k velas por símbolo). */
++import type { CandleData } from '@/lib/types';
++
++export type HistoricalFetcher = (symbol: string, style: 'candles', count: number, granularity?: string, endEpoch?: number) => Promise<any[]>;
++
++export async function fetchDerivCandlesPaged(fetchPage: HistoricalFetcher, symbol: string, target: number, onProgress?: (msg: string) => void, pauseMs = 150): Promise<CandleData[]> {
++    const byEpoch = new Map<number, CandleData>();
++    let endEpoch: number | undefined;
++    for (let page = 0; page < 40; page++) {
++        const count = Math.min(5000, target - byEpoch.size);
++        if (count <= 0) break;
++        const got = await fetchPage(symbol, 'candles', count, '1m', endEpoch);
++        const valid = (got ?? []).filter((h: any) => [h.open, h.high, h.low, h.close].every((x: any) => typeof x === 'number' && Number.isFinite(x))) as CandleData[];
++        if (valid.length === 0) break;
++        const minEpoch = Math.min(...valid.map(v => v.epoch));
++        const before = byEpoch.size;
++        valid.forEach(c => byEpoch.set(c.epoch, c));
++        onProgress?.(`Baixando ${symbol}: ${byEpoch.size}/${target}`);
++        if (byEpoch.size === before) break; // sem progresso
++        endEpoch = minEpoch - 1;
++        if (byEpoch.size >= target) break;
++        if (pauseMs > 0) await new Promise(r => setTimeout(r, pauseMs));
++    }
++    return Array.from(byEpoch.values()).sort((a, b) => a.epoch - b.epoch);
++}
+diff --git a/src/features/trading/services/forex-import.ts b/src/features/trading/services/forex-import.ts
+new file mode 100644
+index 00000000..0e77c238
+--- /dev/null
++++ b/src/features/trading/services/forex-import.ts
+@@ -0,0 +1,81 @@
++// src/features/trading/services/forex-import.ts
++/**
++ * @fileOverview LABORATÓRIO FOREX — importação de velas de 1 min de arquivos de Forex (Dukascopy, HistData, MetaTrader, genérico),
++ * detecção do par pelo nome do arquivo, ajuste de fuso e preenchimento de buracos curtos.
++ *
++ * Formatos (detectados por linha; separador , ; ou tab):
++ *  - HistData M1 ASCII:  "20260601 000000;1.08123;1.08130;1.08120;1.08125;0"  (horário EST fixo = UTC-5, SEM horário de verão => tzOffsetHours = +5)
++ *  - Dukascopy:          "01.06.2026 00:00:00.000,1.08123,1.08130,1.08120,1.08125,123.4" (GMT)
++ *  - MetaTrader (MT4/5): "2026.06.01,00:00,1.08123,1.08130,1.08120,1.08125,123"          (horário do servidor da corretora: informe o fuso)
++ *  - Genérico:           "epoch|YYYY-MM-DD HH:MM[:SS],O,H,L,C[,V]"  (mesmo parser do laboratório cripto)
++ * Velas sem O/H/L/C positivos são descartadas. O volume do Forex é volume de ticks (não é negócio real).
++ */
++import type { CandleData } from '@/lib/types';
++import { toEpochSeconds, type ParseResult } from './candle-csv-import';
++
++export type FxFormat = 'histdata' | 'dukascopy' | 'metatrader' | 'generico';
++
++export interface FxParseResult extends ParseResult { formats: Partial<Record<FxFormat, number>>; }
++
++export function parseForexCsv(text: string, opts: { tzOffsetHours?: number } = {}): FxParseResult {
++    const off = (opts.tzOffsetHours ?? 0) * 3600;
++    const candles: CandleData[] = [];
++    const formats: Partial<Record<FxFormat, number>> = {};
++    let rows = 0, skipped = 0;
++    for (const line of text.split(/\r?\n/)) {
++        const t = line.trim();
++        if (!t) continue;
++        const c = t.split(/[;,\t]/).map(x => x.trim().replace(/^"|"$/g, ''));
++        let epoch: number | null = null, ohlcAt = 1, fmt: FxFormat = 'generico';
++        let m: RegExpMatchArray | null;
++        if ((m = c[0].match(/^(\d{4})(\d{2})(\d{2}) (\d{2})(\d{2})(\d{2})$/))) { fmt = 'histdata'; epoch = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000; }
++        else if ((m = c[0].match(/^(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/))) { fmt = 'dukascopy'; epoch = Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5], +m[6]) / 1000; }
++        else if ((m = c[0].match(/^(\d{4})\.(\d{2})\.(\d{2})$/)) && /^\d{2}:\d{2}(:\d{2})?$/.test(c[1] ?? '')) {
++            fmt = 'metatrader'; ohlcAt = 2;
++            const hm = c[1].split(':').map(Number);
++            epoch = Date.UTC(+m[1], +m[2] - 1, +m[3], hm[0], hm[1], hm[2] ?? 0) / 1000;
++        } else if (c.length >= 5) epoch = toEpochSeconds(c[0]);
++        if (epoch === null || c.length < ohlcAt + 4) { skipped++; continue; }   // cabeçalho/linha inválida
++        rows++;
++        const [o, h, l, cl] = [c[ohlcAt], c[ohlcAt + 1], c[ohlcAt + 2], c[ohlcAt + 3]].map(Number);
++        if (![o, h, l, cl].every(x => Number.isFinite(x) && x > 0)) { skipped++; continue; }
++        const v = Number(c[ohlcAt + 4]);
++        const candle: CandleData = { epoch: Math.floor((epoch + off) / 60) * 60, open: o, high: h, low: l, close: cl };
++        if (Number.isFinite(v)) candle.volume = v;
++        candles.push(candle);
++        formats[fmt] = (formats[fmt] ?? 0) + 1;
++    }
++    return { candles, rows, skipped, formats };
++}
++
++const CCY = ['USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'NZD', 'SEK', 'NOK', 'DKK', 'PLN', 'MXN', 'ZAR', 'SGD', 'HKD', 'TRY', 'CNH', 'CNY'];
++
++/** Detecta o par pelo nome do arquivo: EURUSD, EUR_USD, EUR-USD, EUR/USD, DAT_ASCII_EURUSD_M1_2026..., frxEURUSD... */
++export function detectPairFromFilename(name: string): string | null {
++    const up = name.toUpperCase().replace(/^.*[\\/]/, '');
++    const re = /([A-Z]{3})[_\-/ ]?([A-Z]{3})/g;
++    let m: RegExpExecArray | null;
++    while ((m = re.exec(up))) {
++        if (CCY.includes(m[1]) && CCY.includes(m[2]) && m[1] !== m[2]) return m[1] + m[2];
++        re.lastIndex = m.index + 1; // permite achar "XEURUSD" dentro de palavras maiores
++    }
++    return null;
++}
++
++export const derivForexSymbol = (pair: string) => `frx${pair}`;
++
++/** Preenche buracos de até `maxFillMin` minutos com velas planas no último fechamento (volume 0). Buracos maiores (fim de semana, feriado) ficam. */
++export function fillShortGaps(candles: CandleData[], maxFillMin = 5): { candles: CandleData[]; filled: number } {
++    if (candles.length < 2) return { candles, filled: 0 };
++    const out: CandleData[] = [candles[0]];
++    let filled = 0;
++    for (let i = 1; i < candles.length; i++) {
++        const prev = candles[i - 1], cur = candles[i];
++        const d = Math.round((cur.epoch - prev.epoch) / 60);
++        if (d > 1 && d - 1 <= maxFillMin) {
++            for (let k = 1; k < d; k++) { out.push({ epoch: prev.epoch + k * 60, open: prev.close, high: prev.close, low: prev.close, close: prev.close, volume: 0 }); filled++; }
++        }
++        out.push(cur);
++    }
++    return { candles: out, filled };
++}
+diff --git a/src/features/trading/services/forex-lab.test.ts b/src/features/trading/services/forex-lab.test.ts
+new file mode 100644
+index 00000000..3f684991
+--- /dev/null
++++ b/src/features/trading/services/forex-lab.test.ts
+@@ -0,0 +1,161 @@
++import { describe, it, expect } from 'vitest';
++import { mulberry32 } from './leadlag-backtest';
++import { parseForexCsv, detectPairFromFilename, fillShortGaps, derivForexSymbol } from './forex-import';
++import { buildUsdBasket, usdLeg } from './usd-basket';
++import { fetchDerivCandlesPaged } from './deriv-candle-fetch';
++import { runSuperReport } from './super-report';
++import { readCandlesFromFile } from './candle-csv-import';
++
++describe('parseForexCsv', () => {
++    it('HistData (EST = UTC-5): soma 5 h para chegar em UTC', () => {
++        const r = parseForexCsv('20260601 000000;1.08123;1.08130;1.08120;1.08125;0\n20260601 000100;1.08125;1.08140;1.08125;1.08138;0', { tzOffsetHours: 5 });
++        expect(r.candles).toHaveLength(2);
++        expect(new Date(r.candles[0].epoch * 1000).toISOString()).toBe('2026-06-01T05:00:00.000Z');
++        expect(r.candles[1].epoch - r.candles[0].epoch).toBe(60);
++        expect(r.formats.histdata).toBe(2);
++    });
++    it('Dukascopy (DD.MM.YYYY, GMT, com cabeçalho e milissegundos)', () => {
++        const r = parseForexCsv('Gmt time,Open,High,Low,Close,Volume\n01.06.2026 00:00:00.000,1.08123,1.08130,1.08120,1.08125,123.4\n01.06.2026 00:01:00.000,1.08125,1.08140,1.08125,1.08138,99', {});
++        expect(r.candles).toHaveLength(2);
++        expect(new Date(r.candles[0].epoch * 1000).toISOString()).toBe('2026-06-01T00:00:00.000Z');
++        expect(r.candles[0].volume).toBeCloseTo(123.4, 6);
++        expect(r.skipped).toBe(1);
++        expect(r.formats.dukascopy).toBe(2);
++    });
++    it('MetaTrader (data e hora em colunas separadas) e fuso negativo', () => {
++        const r = parseForexCsv('2026.06.01,10:30,1.08,1.09,1.07,1.085,500', { tzOffsetHours: -2 });
++        expect(r.candles).toHaveLength(1);
++        expect(new Date(r.candles[0].epoch * 1000).toISOString()).toBe('2026-06-01T08:30:00.000Z');
++        expect(r.candles[0].high).toBe(1.09);
++        expect(r.formats.metatrader).toBe(1);
++    });
++    it('genérico (ISO e epoch) e linhas inválidas descartadas', () => {
++        const r = parseForexCsv('2026-06-01 00:00:00,150.1,150.2,150.0,150.15\n1780272060,150.15,150.3,150.1,150.2\n2026-06-01 00:02:00,0,0,0,0\nlixo');
++        expect(r.candles).toHaveLength(2);
++        expect(r.skipped).toBe(2);
++    });
++    it('abre .zip com o .csv dentro usando o parser de Forex', async () => {
++        const { deflateRawSync } = await import('node:zlib');
++        const csv = '20260601 000000;1.1;1.1;1.1;1.1;0';
++        const raw = new TextEncoder().encode(csv), comp = new Uint8Array(deflateRawSync(raw)), name = new TextEncoder().encode('x.csv');
++        const lh = new Uint8Array(30 + name.length), lv = new DataView(lh.buffer);
++        lv.setUint32(0, 0x04034b50, true); lv.setUint16(8, 8, true); lv.setUint32(18, comp.length, true); lv.setUint32(22, raw.length, true); lv.setUint16(26, name.length, true); lh.set(name, 30);
++        const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
++        cv.setUint32(0, 0x02014b50, true); cv.setUint16(10, 8, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true); cv.setUint16(28, name.length, true); ch.set(name, 46);
++        const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
++        ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, 1, true); ev.setUint16(10, 1, true); ev.setUint32(12, ch.length, true); ev.setUint32(16, lh.length + comp.length, true);
++        const all = new Uint8Array(lh.length + comp.length + ch.length + eocd.length); all.set(lh, 0); all.set(comp, lh.length); all.set(ch, lh.length + comp.length); all.set(eocd, lh.length + comp.length + ch.length);
++        const r = await readCandlesFromFile({ name: 'DAT_ASCII_EURUSD_M1_2026.zip', arrayBuffer: async () => all.buffer }, t => parseForexCsv(t, { tzOffsetHours: 5 }));
++        expect(r.fromZip).toBe(true);
++        expect(r.candles).toHaveLength(1);
++        expect(new Date(r.candles[0].epoch * 1000).toISOString()).toBe('2026-06-01T05:00:00.000Z');
++    });
++});
++
++describe('par pelo nome do arquivo', () => {
++    it('reconhece variações e rejeita o que não é par', () => {
++        expect(detectPairFromFilename('EURUSD_2026-06.csv')).toBe('EURUSD');
++        expect(detectPairFromFilename('DAT_ASCII_GBPUSD_M1_2026.zip')).toBe('GBPUSD');
++        expect(detectPairFromFilename('usd-jpy-1m.csv')).toBe('USDJPY');
++        expect(detectPairFromFilename('C:\\dados\\frxAUDUSD.csv')).toBe('AUDUSD');
++        expect(detectPairFromFilename('BTCUSDT-1m-2026-06.csv')).toBeNull();
++        expect(detectPairFromFilename('dados.csv')).toBeNull();
++        expect(derivForexSymbol('EURUSD')).toBe('frxEURUSD');
++    });
++});
++
++describe('fillShortGaps', () => {
++    const mk = (m: number, p: number) => ({ epoch: 1_000_000 + m * 60, open: p, high: p, low: p, close: p });
++    it('preenche até 5 min e deixa buracos maiores (fim de semana)', () => {
++        const r = fillShortGaps([mk(0, 1), mk(3, 2), mk(100, 3)], 5);
++        expect(r.filled).toBe(2);
++        expect(r.candles).toHaveLength(5);
++        expect(r.candles[1]).toMatchObject({ close: 1, volume: 0 });
++        expect(r.candles[2].epoch - r.candles[1].epoch).toBe(60);
++        expect(r.candles[4].epoch - r.candles[3].epoch).toBe(97 * 60); // não preencheu
++    });
++});
++
++describe('usd-basket', () => {
++    const series = (f: (i: number) => number) => Array.from({ length: 50 }, (_, i) => ({ epoch: 1_000_000 + i * 60, open: f(i), high: f(i), low: f(i), close: f(i) }));
++    it('sinais e pesos: EURUSD sobe => índice do USD cai; USDJPY sobe => sobe', () => {
++        expect(usdLeg('EURUSD')).toEqual({ ccy: 'EUR', sign: -1 });
++        expect(usdLeg('USDJPY')).toEqual({ ccy: 'JPY', sign: 1 });
++        expect(usdLeg('EURJPY')).toBeNull();
++        const s = { EURUSD: series(i => 1.1 * (1 + i * 1e-4)), GBPUSD: series(() => 1.3), USDJPY: series(() => 150), USDCAD: series(() => 1.35) };
++        const b = buildUsdBasket(s)!;
++        expect(b.pairs.sort()).toEqual(['EURUSD', 'GBPUSD', 'USDCAD', 'USDJPY']);
++        expect(Object.values(b.weights).reduce((a, c) => a + c, 0)).toBeCloseTo(1, 9);
++        expect(b.candles[49].close).toBeLessThan(b.candles[0].close);
++    });
++    it('exclui o alvo e o espelho; recusa cesta com menos de 3 pares', () => {
++        const s = { EURUSD: series(() => 1.1), GBPUSD: series(() => 1.3), USDJPY: series(() => 150), USDCAD: series(() => 1.35) };
++        const b = buildUsdBasket(s, 'USDJPY')!;
++        expect(b.pairs).not.toContain('USDJPY');
++        expect(buildUsdBasket(s, 'EURUSD', 4)).toBeNull();
++        expect(buildUsdBasket({ EURUSD: series(() => 1.1), GBPUSD: series(() => 1.3) })).toBeNull();
++    });
++});
++
++describe('fetchDerivCandlesPaged', () => {
++    it('pagina para trás sem duplicar e para quando o histórico acaba', async () => {
++        const all = Array.from({ length: 12_000 }, (_, i) => ({ epoch: 1_000_000 + i * 60, open: 1, high: 1, low: 1, close: 1 }));
++        const fetchPage = async (_s: string, _st: 'candles', count: number, _g?: string, end?: number) => all.filter(c => end === undefined || c.epoch <= end).slice(-count);
++        const out = await fetchDerivCandlesPaged(fetchPage, 'frxEURUSD', 20_000, undefined, 0);
++        expect(out).toHaveLength(12_000);
++        expect(new Set(out.map(c => c.epoch)).size).toBe(12_000);
++        expect(out[0].epoch).toBeLessThan(out[1].epoch);
++    });
++});
++
++// ---------- super relatório do Forex: nomes e walk-forward ----------
++function gauss(rng: () => number) { return Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng()); }
++function synth(days: number, plant: boolean, seed = 5) {
++    const n = days * 1440, rb = mulberry32(seed), re = mulberry32(seed + 7), START = Date.UTC(2026, 0, 5) / 1000;
++    let b = Math.log(100), e = Math.log(1.1);
++    const drift = new Float64Array(n + 40), btc: any[] = [], eth: any[] = [];
++    for (let i = 0; i < n; i++) {
++        const ob = b, oe = e, ep = START + i * 60;
++        b += gauss(rb) * 1e-4;
++        if (rb() < 1 / 200) { b += 1e-3; if (plant) for (let k = 1; k <= 15; k++) drift[i + k] -= 3e-4; }
++        e += gauss(re) * 1e-4 + drift[i];
++        const mk = (o: number, c: number) => ({ epoch: ep, open: Math.exp(o), close: Math.exp(c), high: Math.exp(Math.max(o, c) + 2e-5), low: Math.exp(Math.min(o, c) - 2e-5) });
++        btc.push(mk(ob, b)); eth.push(mk(oe, e));
++    }
++    return { btc, eth };
++}
++const fx = { names: { ref: 'USDX', target: 'EURUSD' }, title: '[SUPER RELATÓRIO FOREX V25]', includeWindows: false, holdoutFraction: 0.4, placeboReps: 49, payouts: [85, 90, 95], costScenarios: [0.5, 1, 2] };
++
++describe('super relatório FOREX', () => {
++    it('usa os nomes do par nos ids e no texto, sem regra congelada nem janelas', () => {
++        const { btc, eth } = synth(60, false);
++        const r = runSuperReport(btc, eth, fx);
++        expect(r.ok).toBe(true);
++        expect(r.frozenId).toBeNull();
++        expect(r.results.some(x => x.rule.id === 'A_USDX5_z2.5_ALTA_FADE_h15')).toBe(true);
++        expect(r.results.some(x => x.rule.id.includes('BTC'))).toBe(false);
++        expect(r.text).toContain('[SUPER RELATÓRIO FOREX V25]');
++        expect(r.text).toContain('referência: USDX | alvo: EURUSD');
++        expect(r.text).toContain('Rise/Fall payout 95%');
++        expect(r.text).toContain('não aplicável');
++    });
++    it('walk-forward: efeito real é selecionado no treino e confirmado no holdout', () => {
++        const { btc, eth } = synth(150, true);
++        const r = runSuperReport(btc, eth, fx);
++        const w = r.walkForward!;
++        expect(w).toBeDefined();
++        expect(w.selected).toBeGreaterThan(0);
++        expect(w.confirmed).toBeGreaterThan(0);
++        expect(w.rows.some(x => x.id === 'A_USDX5_z2.5_ALTA_FADE_h15' && x.confirmed)).toBe(true);
++        expect(w.trainTo).toBeLessThan(w.testFrom);
++        expect(r.text).toContain('WALK-FORWARD');
++        expect(r.text).toContain('CONFIRMADA');
++    });
++    it('walk-forward: sem efeito não confirma nada', () => {
++        const { btc, eth } = synth(150, false);
++        const r = runSuperReport(btc, eth, fx);
++        expect(r.walkForward!.confirmed).toBe(0);
++        expect(r.survivors).toBe(0);
++        expect(r.text).toContain('nenhuma regra da biblioteca');
++    });
++});
+diff --git a/src/features/trading/services/super-report.ts b/src/features/trading/services/super-report.ts
+index 599b0723..46d7f34a 100644
+--- a/src/features/trading/services/super-report.ts
++++ b/src/features/trading/services/super-report.ts
+@@ -71,7 +71,7 @@ export function computeFeatures(bars: Bars): Features {
+     return { n, zB5: winZ(lb, qb, 5), zE5: winZ(le, qe, 5), zB15: winZ(lb, qb, 15), zB3: winZ(lb, qb, 3), zS, hour, minuteOfHour };
+ }
+ 
+-export function buildRules(f: Features): RuleSpec[] {
++export function buildRules(f: Features, names: { ref: string; target: string } = { ref: 'BTC', target: 'ETH' }): RuleSpec[] {
+     const rules: RuleSpec[] = [];
+     const shock = (fam: Family, name: string, zArr: Float64Array, zs: number[], hs: number[]) => {
+         for (const z of zs) for (const side of ['ALTA', 'QUEDA'] as const) for (const act of ['FADE', 'FOLLOW'] as const) for (const h of hs) {
+@@ -83,8 +83,8 @@ export function buildRules(f: Features): RuleSpec[] {
+             });
+         }
+     };
+-    shock('A', 'BTC5', f.zB5, [2, 2.5, 3], [5, 15, 30, 60]);
+-    shock('B', 'ETH5', f.zE5, [2, 2.5, 3], [5, 15, 30, 60]);
++    shock('A', `${names.ref}5`, f.zB5, [2, 2.5, 3], [5, 15, 30, 60]);
++    shock('B', `${names.target}5`, f.zE5, [2, 2.5, 3], [5, 15, 30, 60]);
+     for (const thr of [1.5, 2, 2.5]) for (const quiet of [false, true]) for (const h of [15, 30, 60]) {
+         rules.push({
+             id: `C_SPREAD_z${thr}_${quiet ? 'QUIETO' : 'LIVRE'}_h${h}`, family: 'C', horizon: h, twoSided: false,
+@@ -92,7 +92,7 @@ export function buildRules(f: Features): RuleSpec[] {
+             dirAt: (i: number) => { const z = f.zS[i]; if (!(Math.abs(z) >= thr)) return 0; if (quiet && !(Math.abs(f.zB3[i]) < 0.5)) return 0; return z > 0 ? -1 : 1; },
+         });
+     }
+-    shock('D', 'BTC15', f.zB15, [2.5], [15, 30, 60]);
++    shock('D', `${names.ref}15`, f.zB15, [2.5], [15, 30, 60]);
+     for (let hr = 0; hr < 24; hr++) {
+         rules.push({ id: `E_HORA${String(hr).padStart(2, '0')}_h60`, family: 'E', horizon: 60, twoSided: true, label: `CALL ${String(hr).padStart(2, '0')}:00 UTC por 60m (bilateral)`, dirAt: (i: number) => (f.hour[i] === hr && f.minuteOfHour[i] === 0 ? 1 : 0) });
+     }
+@@ -149,34 +149,82 @@ export function summarizeEvents(evs: Ev[]): RuleStats {
+     };
+ }
+ 
+-export interface RuleResult { rule: RuleSpec; events: Ev[]; stats: RuleStats; pAdj: number; survivor: boolean; flipped: boolean; placebo?: number; }
++export interface RuleResult { rule: RuleSpec; events: Ev[]; rawEvents: Ev[]; stats: RuleStats; pAdj: number; survivor: boolean; flipped: boolean; placebo?: number; }
++
++export interface WalkForwardRow { id: string; label: string; flipped: boolean; trainN: number; trainMean: number; trainPAdj: number; testN: number; testMean: number; testZ: number; testPAdj: number; confirmed: boolean; }
++export interface WalkForward { k: number; trainFrom: number; trainTo: number; testFrom: number; testTo: number; selected: number; confirmed: number; rows: WalkForwardRow[]; }
+ 
+ export interface SuperReport {
+     ok: boolean; reason?: string; days: number; from: number; to: number; candles: number;
+     results: RuleResult[]; survivors: number; rawSignificant: number; expectedRawSignificant: number;
+-    frozenId: string; windowsText: string; multiplierText: string; text: string;
++    frozenId: string | null; windowsText: string; multiplierText: string; text: string; walkForward?: WalkForward;
+ }
+ 
+ export const FROZEN_LIB_ID = 'A_BTC5_z2.5_ALTA_FADE_h15';
+ 
+-export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: { includeWindows?: boolean; placeboReps?: number; seed?: number; extraNotes?: string[]; costs?: { multiplier: number; costBps: number | null }[]; source?: string } = {}): SuperReport {
++export interface ReportCfg {
++    title: string; names: { ref: string; target: string }; payouts: number[]; multipliers: number[]; costScenarios: number[]; frozenId: string | null; assetNote: string;
++}
++export const CRYPTO_REPORT_CFG: ReportCfg = {
++    title: '[SUPER RELATÓRIO V24]', names: { ref: 'BTC', target: 'ETH' }, payouts: [80, 85, 90], multipliers: [100, 200, 500], costScenarios: [2, 5, 10], frozenId: FROZEN_LIB_ID,
++    assetNote: 'o Rise/Fall NÃO é oferecido para cripto nesta conta; as linhas servem de referência (e para Forex).',
++};
++
++export interface SuperOpts {
++    includeWindows?: boolean; placeboReps?: number; seed?: number; extraNotes?: string[]; costs?: { multiplier: number; costBps: number | null }[]; source?: string;
++    names?: { ref: string; target: string }; frozenId?: string | null; title?: string; payouts?: number[]; multipliers?: number[]; costScenarios?: number[]; assetNote?: string;
++    holdoutFraction?: number; minCandles?: number;
++}
++
++function runWalkForward(results: RuleResult[], bars: Bars, holdout: number): WalkForward | undefined {
++    const n = bars.epochs.length, k = Math.floor(n * (1 - holdout));
++    if (!(holdout > 0 && holdout < 0.8) || k < SUPER_WARMUP * 4) return undefined;
++    const prep = results.map(r => {
++        const h = r.rule.horizon;
++        let tr = r.rawEvents.filter(e => e.i + h < k), te = r.rawEvents.filter(e => e.i >= k);
++        let trS = summarizeEvents(tr), flipped = false;
++        if (r.rule.twoSided && trS.mean < 0) { tr = tr.map(e => ({ ...e, dir: -e.dir })); te = te.map(e => ({ ...e, dir: -e.dir })); trS = summarizeEvents(tr); flipped = true; }
++        return { r, trS, te, flipped };
++    });
++    const pAdjTrain = holmAdjust(prep.map(x => x.trS.p));
++    const sel = prep.map((x, idx) => ({ ...x, pAdjTrain: pAdjTrain[idx] })).filter(x => x.pAdjTrain < 0.10 && x.trS.mean > 0 && x.trS.n >= 50);
++    const tests = sel.map(x => summarizeEvents(x.te));
++    const pOne = tests.map(t => (t.n >= 30 && t.se > 0 && Number.isFinite(t.se) ? 1 - normalCdf(t.z) : 1));
++    const pAdjTest = holmAdjust(pOne);
++    const rows: WalkForwardRow[] = sel.map((x, idx) => ({
++        id: x.r.rule.id, label: x.r.rule.label, flipped: x.flipped, trainN: x.trS.n, trainMean: x.trS.mean, trainPAdj: x.pAdjTrain,
++        testN: tests[idx].n, testMean: tests[idx].mean, testZ: tests[idx].z, testPAdj: pAdjTest[idx],
++        confirmed: pAdjTest[idx] < 0.05 && tests[idx].mean > 0 && tests[idx].n >= 30,
++    }));
++    return { k, trainFrom: bars.epochs[0], trainTo: bars.epochs[k - 1], testFrom: bars.epochs[k], testTo: bars.epochs[n - 1], selected: rows.length, confirmed: rows.filter(r => r.confirmed).length, rows };
++}
++
++export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: SuperOpts = {}): SuperReport {
++    const cfg: ReportCfg = {
++        ...CRYPTO_REPORT_CFG,
++        ...(opts.names ? { names: opts.names, frozenId: null } : {}),
++        ...(opts.frozenId !== undefined ? { frozenId: opts.frozenId } : {}),
++        ...(opts.title ? { title: opts.title } : {}), ...(opts.payouts ? { payouts: opts.payouts } : {}), ...(opts.multipliers ? { multipliers: opts.multipliers } : {}),
++        ...(opts.costScenarios ? { costScenarios: opts.costScenarios } : {}), ...(opts.assetNote ? { assetNote: opts.assetNote } : {}),
++    };
+     const bars = alignBars(btc, eth);
+     const n = bars.epochs.length;
+-    const empty = (reason: string): SuperReport => ({ ok: false, reason, days: 0, from: 0, to: 0, candles: n, results: [], survivors: 0, rawSignificant: 0, expectedRawSignificant: 0, frozenId: FROZEN_LIB_ID, windowsText: '', multiplierText: '', text: `[SUPER RELATÓRIO V24]\nDADOS INSUFICIENTES: ${reason}` });
+-    if (n < 20_000) return empty(`apenas ${n} velas alinhadas (mínimo 20000, ~14 dias)`);
++    const minC = opts.minCandles ?? 20_000;
++    const empty = (reason: string): SuperReport => ({ ok: false, reason, days: 0, from: 0, to: 0, candles: n, results: [], survivors: 0, rawSignificant: 0, expectedRawSignificant: 0, frozenId: cfg.frozenId, windowsText: '', multiplierText: '', text: `${cfg.title}\nDADOS INSUFICIENTES: ${reason}` });
++    if (n < minC) return empty(`apenas ${n} velas alinhadas (mínimo ${minC}, ~${Math.round(minC / 1440)} dias)`);
+ 
+     const features = computeFeatures(bars);
+-    const rules = buildRules(features);
++    const rules = buildRules(features, cfg.names);
+     const gc = new Int32Array(n);
+     for (let i = 1; i < n; i++) gc[i] = gc[i - 1] + (bars.epochs[i] - bars.epochs[i - 1] !== 60 ? 1 : 0);
+ 
+     const results: RuleResult[] = rules.map(rule => {
+-        let events = collectEvents(bars, rule, gc);
++        const rawEvents = collectEvents(bars, rule, gc);
++        let events = rawEvents;
+         let stats = summarizeEvents(events), flipped = false;
+         if (rule.twoSided && stats.mean < 0) { events = events.map(e => ({ ...e, dir: -e.dir })); stats = summarizeEvents(events); flipped = true; }
+-        return { rule, events, stats, pAdj: 1, survivor: false, flipped };
++        return { rule, events, rawEvents, stats, pAdj: 1, survivor: false, flipped };
+     });
+-    // bilateral: p do teste da direção original (para E, o p já é bilateral e não depende do lado)
+     const pAdj = holmAdjust(results.map(r => r.stats.p));
+     results.forEach((r, k) => {
+         r.pAdj = pAdj[k];
+@@ -186,7 +234,7 @@ export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: { inc
+     const rawSig = results.filter(r => r.stats.p < 0.05 && r.stats.n >= 30).length;
+     const survivors = results.filter(r => r.survivor).length;
+ 
+-    // placebo (deslocamento circular da ETH) nas 10 regras de maior |z|
++    // placebo (deslocamento circular) nas 10 regras de maior |z|. ATENÇÃO: otimista (ver notas do relatório).
+     const reps = opts.placeboReps ?? 2999, rng = mulberry32(opts.seed ?? 24);
+     const top = [...results].filter(r => r.stats.n >= 30).sort((a, b) => Math.abs(b.stats.z) - Math.abs(a.stats.z)).slice(0, 10);
+     const lE = Float64Array.from(bars.c.e, Math.log), minShift = Math.min(1440, Math.floor(n * 0.1));
+@@ -202,9 +250,8 @@ export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: { inc
+         r.placebo = used ? (ge + 1) / (used + 1) : 1;
+     }
+ 
+-    // janela de descoberta x pré (regra congelada) e Multiplier por janela
+     let windowsText = '', multiplierText = '';
+-    if (opts.includeWindows !== false) {
++    if (opts.includeWindows !== false && cfg.frozenId) {
+         try {
+             const cmp = compareWindows(btc, eth, { source: opts.source });
+             windowsText = buildWindowComparisonReport(cmp);
+@@ -215,12 +262,13 @@ export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: { inc
+             multiplierText = parts.join('\n\n');
+         } catch (e) { windowsText = `Falha na comparação de janelas: ${(e as Error).message}`; }
+     }
++    const walkForward = opts.holdoutFraction ? runWalkForward(results, bars, opts.holdoutFraction) : undefined;
+ 
+     const rep: SuperReport = {
+         ok: true, days: (bars.epochs[n - 1] - bars.epochs[0]) / 86400, from: bars.epochs[0], to: bars.epochs[n - 1], candles: n,
+-        results, survivors, rawSignificant: rawSig, expectedRawSignificant: 0.05 * results.length, frozenId: FROZEN_LIB_ID, windowsText, multiplierText, text: '',
++        results, survivors, rawSignificant: rawSig, expectedRawSignificant: 0.05 * results.length, frozenId: cfg.frozenId, windowsText, multiplierText, text: '', walkForward,
+     };
+-    rep.text = buildSuperReportText(rep, bars, opts.extraNotes ?? [], opts.source);
++    rep.text = buildSuperReportText(rep, opts.extraNotes ?? [], opts.source, cfg);
+     return rep;
+ }
+ 
+@@ -229,38 +277,41 @@ const f2 = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : 'n/d');
+ const pc = (x: number) => `${(x * 100).toFixed(1)}%`;
+ const fp = (p: number) => (p < 0.0001 ? '<0.0001' : p.toFixed(4));
+ 
+-function contractSim(r: RuleResult): string[] {
++function contractSim(r: RuleResult, cfg: ReportCfg): string[] {
+     const L: string[] = [], evs = r.events, n = evs.length, s = r.stats;
+     if (n === 0) return L;
+-    for (const pay of [80, 85, 90]) {
++    for (const pay of cfg.payouts) {
+         const be = 1 / (1 + pay / 100), ev = s.winRate * (pay / 100) - (1 - s.winRate);
+         L.push(`     Rise/Fall payout ${pay}%: breakeven ${pc(be)} | acerto ${pc(s.winRate)} (Wilson inf. ${pc(s.wilson[0])}) | EV/stake ${ev >= 0 ? '+' : ''}${(ev * 100).toFixed(1)}% | ${s.wilson[0] > be ? 'Wilson acima do breakeven' : 'Wilson NÃO supera o breakeven'}`);
+     }
+-    for (const m of [100, 200, 500]) {
++    for (const m of cfg.multipliers) {
+         const stop = 1e4 / m, eff = meanOf(evs.map(e => (adv(e) >= stop ? -stop : ret(e))));
+         const so = evs.filter(e => adv(e) >= stop).length / n;
+-        L.push(`     Multiplier x${m}: retorno efetivo ${f2(eff)} bps | stop-out ${pc(so)} | custo de equilíbrio ${f2(eff)} bps | líquido c/ custo 2/5/10 bps: ${f2(eff - 2)} / ${f2(eff - 5)} / ${f2(eff - 10)}`);
++        L.push(`     Multiplier x${m}: retorno efetivo ${f2(eff)} bps | stop-out ${pc(so)} | custo de equilíbrio ${f2(eff)} bps | líquido c/ custo ${cfg.costScenarios.join('/')} bps: ${cfg.costScenarios.map(c => f2(eff - c)).join(' / ')}`);
+     }
+     return L;
+ }
+ 
+-export function buildSuperReportText(r: SuperReport, bars: Bars, extraNotes: string[], source?: string): string {
+-    const L: string[] = ['[SUPER RELATÓRIO V24]', '='.repeat(60)];
++export function buildSuperReportText(r: SuperReport, extraNotes: string[], source: string | undefined, cfg: ReportCfg = CRYPTO_REPORT_CFG): string {
++    const L: string[] = [cfg.title, '='.repeat(60)];
+     const d = (e: number) => new Date(e * 1000).toISOString().slice(0, 10);
+     const res = r.results;
+-    const frozen = res.find(x => x.rule.id === r.frozenId);
+-    const best = [...res].filter(x => x.stats.n >= 30).sort((a, b) => Math.abs(b.stats.z) - Math.abs(a.stats.z))[0];
+-    L.push(`FONTE: ${source ?? 'n/d'} | ${d(r.from)} a ${d(r.to)} (${r.days.toFixed(0)} dias, ${r.candles} velas alinhadas de 1 min)`);
++    const frozen = r.frozenId ? res.find(x => x.rule.id === r.frozenId) : undefined;
++    const ranked = [...res].filter(x => x.stats.n >= 30).sort((a, b) => Math.abs(b.stats.z) - Math.abs(a.stats.z));
++    const best = ranked[0];
++    L.push(`FONTE: ${source ?? 'n/d'} | ${d(r.from)} a ${d(r.to)} (${r.days.toFixed(0)} dias, ${r.candles} velas alinhadas de 1 min) | referência: ${cfg.names.ref} | alvo: ${cfg.names.target}`);
+     L.push('', '1) RESUMO EXECUTIVO');
+     L.push(`- Regras testadas: ${res.length} (famílias A..E). Correção: Holm bilateral sobre ${res.length} testes (z agrupado por dia). Sobrevivente = Holm < 5% + N >= 100 + as duas metades com o mesmo sinal da média.`);
+-    L.push(`- SOBREVIVENTES: ${r.survivors}. Regras com p bruto < 5%: ${r.rawSignificant} (esperado só por acaso: ~${r.expectedRawSignificant.toFixed(1)}).`);
+-    if (best) L.push(`- Regra mais forte (|z|): ${best.rule.id} [${best.rule.label}] N=${best.stats.n}, retorno ${f2(best.stats.mean)} bps, z=${f2(best.stats.z)}, p ajustado ${fp(best.pAdj)}${best.placebo !== undefined ? `, placebo p=${fp(best.placebo)}` : ''}.`);
++    L.push(`- SOBREVIVENTES: ${r.survivors}. Regras com p bruto < 5%: ${r.rawSignificant} (esperado só por acaso: ~${r.expectedRawSignificant.toFixed(1)}). As regras "desfazer" e "seguir" são gêmeas (mesmo |z|), então o nº efetivo de testes é menor que ${res.length}.`);
++    if (best) L.push(`- Regra mais forte (|z|): ${best.rule.id} [${best.rule.label}] N=${best.stats.n}, retorno ${f2(best.stats.mean)} bps, z=${f2(best.stats.z)}, p ajustado ${fp(best.pAdj)}${best.placebo !== undefined ? `, placebo p=${fp(best.placebo)} (otimista)` : ''}.`);
+     if (frozen) L.push(`- Regra congelada H3_ALTA@15m (${r.frozenId}) na amostra inteira: N=${frozen.stats.n}, acerto ${pc(frozen.stats.winRate)}, retorno ${f2(frozen.stats.mean)} bps, z=${f2(frozen.stats.z)}, p ajustado ${fp(frozen.pAdj)}, metades ${f2(frozen.stats.halves[0])} / ${f2(frozen.stats.halves[1])} bps.`);
+-    L.push(`- CONCLUSÃO AUTOMÁTICA: ${r.survivors === 0 ? 'nenhuma regra da biblioteca tem retorno bruto distinguível de zero depois da correção para ' + res.length + ' testes. Não há base para executar.' : `${r.survivors} regra(s) passam na correção; são CANDIDATAS (precisam de dados novos à frente no tempo e de custo medido) e não estão confirmadas.`}`);
+-    L.push(`- Poder: com os eventos disponíveis, só efeitos grandes (retorno de poucas unidades de bps com N~1000, ou acerto bem acima do breakeven) passam por uma correção de ${res.length} testes. Efeitos pequenos reais podem ficar invisíveis.`);
++    if (r.walkForward) L.push(`- WALK-FORWARD (seleção no treino, confirmação no holdout): ${r.walkForward.selected} regra(s) selecionada(s) no treino; CONFIRMADAS no holdout: ${r.walkForward.confirmed}.`);
++    const wfOk = r.walkForward ? r.walkForward.confirmed > 0 : false;
++    L.push(`- CONCLUSÃO AUTOMÁTICA: ${r.survivors === 0 && !wfOk ? 'nenhuma regra da biblioteca tem retorno bruto distinguível de zero depois da correção para ' + res.length + ' testes' + (r.walkForward ? ' e nenhuma se confirma no holdout' : '') + '. Não há base para executar.' : `${r.survivors} regra(s) passam na correção${r.walkForward ? ` e ${r.walkForward.confirmed} se confirmam no holdout` : ''}; são CANDIDATAS (precisam de dados novos à frente no tempo e de custo medido) e não estão confirmadas.`}`);
++    L.push(`- Poder: com os eventos disponíveis, só efeitos grandes passam por uma correção de ${res.length} testes. Efeitos pequenos reais podem ficar invisíveis.`);
+ 
+     L.push('', `2) RANKING: 25 REGRAS DE MAIOR |z| (de ${res.length})`);
+-    [...res].filter(x => x.stats.n >= 30).sort((a, b) => Math.abs(b.stats.z) - Math.abs(a.stats.z)).slice(0, 25).forEach((x, k) => {
++    ranked.slice(0, 25).forEach((x, k) => {
+         const s = x.stats;
+         L.push(`${String(k + 1).padStart(2)}. ${x.rule.id}${x.flipped ? ' (PUT)' : ''} | N=${s.n} | acerto ${pc(s.winRate)} | ret ${f2(s.mean)} bps | z=${f2(s.z)} | p adj ${fp(x.pAdj)} | metades ${f2(s.halves[0])}/${f2(s.halves[1])}${x.placebo !== undefined ? ` | placebo ${fp(x.placebo)}` : ''}${x.survivor ? ' | SOBREVIVENTE' : ''}`);
+     });
+@@ -272,25 +323,34 @@ export function buildSuperReportText(r: SuperReport, bars: Bars, extraNotes: str
+         L.push(`- Família ${fam}: ${g.length} regras | p<5%: ${sig} (acaso: ~${(0.05 * g.length).toFixed(1)}) | média dos retornos: ${f2(meanOf(g.map(x => x.stats.mean)))} bps`);
+     }
+ 
+-    L.push('', '4) H3_ALTA @ 15m: JANELA DE DESCOBERTA x PRÉ-DESCOBERTA (mesma regra, mesma fonte)');
+-    L.push(r.windowsText || '(não calculada)');
++    L.push('', '4) REGRA CONGELADA: JANELA DE DESCOBERTA x PRÉ-DESCOBERTA');
++    L.push(r.windowsText || '(não aplicável: não há regra congelada neste laboratório)');
+ 
+-    L.push('', '5) SIMULAÇÃO DE CONTRATOS (regra congelada e 5 mais fortes, amostra inteira)');
+-    const picks = [frozen, ...[...res].filter(x => x.stats.n >= 30 && x.rule.id !== r.frozenId).sort((a, b) => Math.abs(b.stats.z) - Math.abs(a.stats.z)).slice(0, 5)].filter((x): x is RuleResult => !!x);
+-    for (const x of picks) { L.push(`- ${x.rule.id}${x.flipped ? ' (PUT)' : ''} [${x.rule.label}] N=${x.stats.n}`); contractSim(x).forEach(l => L.push(l)); }
+-    L.push('  Nota: o Rise/Fall NÃO é oferecido para cripto nesta conta; as linhas servem de referência (e para Forex). O custo de equilíbrio do Multiplier é o retorno bruto efetivo: a comissão real tem de ser MENOR que ele.');
++    L.push('', `5) SIMULAÇÃO DE CONTRATOS (${frozen ? 'regra congelada e ' : ''}5 mais fortes, amostra inteira)`);
++    const picks = [frozen, ...ranked.filter(x => x.rule.id !== r.frozenId).slice(0, 5)].filter((x): x is RuleResult => !!x);
++    for (const x of picks) { L.push(`- ${x.rule.id}${x.flipped ? ' (PUT)' : ''} [${x.rule.label}] N=${x.stats.n}`); contractSim(x, cfg).forEach(l => L.push(l)); }
++    L.push(`  Nota: ${cfg.assetNote} O custo de equilíbrio do Multiplier é o retorno bruto efetivo: a comissão real tem de ser MENOR que ele.`);
+ 
+     L.push('', '6) MULTIPLIER DA REGRA CONGELADA POR JANELA');
+-    L.push(r.multiplierText || '(não calculado)');
++    L.push(r.multiplierText || '(não aplicável)');
+ 
+-    L.push('', '7) ESTABILIDADE MENSAL (retorno médio em bps por mês: regra congelada e 5 mais fortes)');
++    L.push('', `7) ESTABILIDADE MENSAL (retorno médio em bps por mês: ${frozen ? 'regra congelada e ' : ''}5 mais fortes)`);
+     for (const x of picks) L.push(`- ${x.rule.id}: ` + x.stats.months.map(m => `${m.month} ${f2(m.mean)} (N=${m.n})`).join(' | '));
+ 
+-    if (extraNotes.length) { L.push('', '8) SONDAS DA DERIV E QUALIDADE DOS DADOS'); extraNotes.forEach(t => { L.push(t); L.push(''); }); }
++    if (r.walkForward) {
++        const w = r.walkForward;
++        L.push('', `8) WALK-FORWARD: treino ${d(w.trainFrom)} a ${d(w.trainTo)} | holdout ${d(w.testFrom)} a ${d(w.testTo)}`);
++        L.push(`- Seleção no treino: Holm(${res.length}) < 10%, retorno > 0, N >= 50. Confirmação no holdout: z unilateral agrupado por dia, Holm sobre as ${w.selected} selecionadas, retorno > 0, N >= 30.`);
++        if (w.rows.length === 0) L.push('- Nenhuma regra passou na seleção do treino.');
++        w.rows.slice(0, 20).forEach(x => L.push(`- ${x.id}${x.flipped ? ' (PUT)' : ''} | treino N=${x.trainN} ret ${f2(x.trainMean)} bps (p adj ${fp(x.trainPAdj)}) | holdout N=${x.testN} ret ${f2(x.testMean)} bps z=${f2(x.testZ)} p adj ${fp(x.testPAdj)}${x.confirmed ? ' | CONFIRMADA' : ''}`));
++    }
++
++    if (extraNotes.length) { L.push('', `${r.walkForward ? '9' : '8'}) SONDAS DA DERIV E QUALIDADE DOS DADOS`); extraNotes.forEach(t => { L.push(t); L.push(''); }); }
+ 
+     L.push('', 'NOTAS E LIMITAÇÕES:',
+-        `* ${res.length} regras fixas, avaliadas na MESMA amostra: o Holm controla o risco de falso positivo da lista, mas não o de ter escolhido a janela e a lista depois de ver resultados anteriores (H3_ALTA nasceu assim).`,
+-        '* Retornos em bps do ativo, na direção da regra, com entrada no fechamento da vela do sinal; eventos independentes (cooldown = horizonte).',
++        `* ${res.length} regras fixas avaliadas na MESMA amostra: o Holm controla o risco de falso positivo da lista, mas não o de ter escolhido a lista depois de ver resultados anteriores.`,
++        '* Retornos em bps do ativo, na direção da regra, entrada no fechamento da vela do sinal; eventos independentes (cooldown = horizonte).',
++        '* O placebo por deslocamento circular é OTIMISTA (instantes aleatórios têm menos volatilidade que os eventos): use o z agrupado e o Holm, não o placebo.',
+         '* Máx/mín de velas de 1 min para o stop-out; sem spread, slippage ou custos de saída. Sem LLM.',
+         '* Nada aqui autoriza execução; REAL continua bloqueado. Um candidato só avança com dados posteriores à amostra (shadow à frente no tempo) e custo medido.');
+     return L.join('\n');
+diff --git a/src/features/trading/services/usd-basket.ts b/src/features/trading/services/usd-basket.ts
+new file mode 100644
+index 00000000..51f0a2cc
+--- /dev/null
++++ b/src/features/trading/services/usd-basket.ts
+@@ -0,0 +1,45 @@
++// src/features/trading/services/usd-basket.ts
++/**
++ * @fileOverview LABORATÓRIO FOREX — índice sintético de força do dólar (USD) a partir dos pares carregados.
++ * Pares XXXUSD entram com sinal -1 (dólar forte = par cai); pares USDXXX entram com sinal +1. Pesos aproximados do DXY
++ * (EUR 57,6; JPY 13,6; GBP 11,9; CAD 9,1; SEK 4,2; CHF 3,6), renormalizados para os pares disponíveis; AUD e NZD não
++ * fazem parte do DXY e entram com peso 0 (use-os como alvo). Índice = média geométrica ponderada; só o FECHAMENTO é significativo
++ * (open/high/low = close), e as regras da biblioteca usam só o fechamento da referência.
++ * Para evitar correlação mecânica, o par-alvo (e seu espelho) é EXCLUÍDO da cesta ("leave-one-out").
++ */
++import type { CandleData } from '@/lib/types';
++
++export const DXY_WEIGHTS: Record<string, number> = { EUR: 0.576, JPY: 0.136, GBP: 0.119, CAD: 0.091, SEK: 0.042, CHF: 0.036 };
++
++export function usdLeg(pair: string): { ccy: string; sign: 1 | -1 } | null {
++    if (pair.length !== 6) return null;
++    if (pair.endsWith('USD')) return { ccy: pair.slice(0, 3), sign: -1 };
++    if (pair.startsWith('USD')) return { ccy: pair.slice(3), sign: 1 };
++    return null;
++}
++
++export function buildUsdBasket(series: Record<string, CandleData[]>, excludePair?: string, minPairs = 3): { candles: CandleData[]; pairs: string[]; weights: Record<string, number> } | null {
++    const usable: { pair: string; sign: number; w: number; map: Map<number, number> }[] = [];
++    for (const [pair, cs] of Object.entries(series)) {
++        if (excludePair && pair === excludePair) continue;
++        const leg = usdLeg(pair);
++        if (!leg || !(leg.ccy in DXY_WEIGHTS) || cs.length === 0) continue;
++        if (excludePair) { const ex = usdLeg(excludePair); if (ex && ex.ccy === leg.ccy) continue; } // mesma moeda: espelho do alvo
++        usable.push({ pair, sign: leg.sign, w: DXY_WEIGHTS[leg.ccy], map: new Map(cs.map(c => [c.epoch, c.close])) });
++    }
++    if (usable.length < minPairs) return null;
++    const totalW = usable.reduce((s, u) => s + u.w, 0);
++    const base = usable.reduce((a, b) => (a.map.size <= b.map.size ? a : b));
++    const out: CandleData[] = [];
++    for (const epoch of Array.from(base.map.keys()).sort((a, b) => a - b)) {
++        let acc = 0, ok = true;
++        for (const u of usable) { const px = u.map.get(epoch); if (!(px && px > 0)) { ok = false; break; } acc += (u.w / totalW) * u.sign * Math.log(px); }
++        if (!ok) continue;
++        const v = Math.exp(acc);
++        out.push({ epoch, open: v, high: v, low: v, close: v });
++    }
++    if (out.length === 0) return null;
++    const weights: Record<string, number> = {};
++    usable.forEach(u => { weights[u.pair] = u.w / totalW; });
++    return { candles: out, pairs: usable.map(u => u.pair), weights };
++}
+-- 
+2.43.0
+

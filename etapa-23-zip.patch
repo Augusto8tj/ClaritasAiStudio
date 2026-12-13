@@ -1,0 +1,359 @@
+From b3785af13f1330ac1f587b58d91117d65dd2eb5f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 12 Nov 2026 02:20:28 +0000
+Subject: [PATCH] feat(23): leitura de .zip do Binance Vision, guarda de
+ cobertura da janela PRE e seletor de janela no Multiplier
+
+---
+ src/app/ai-quant-terminal-v4/page.tsx         | 22 ++++--
+ .../trading/hooks/use-backtest-runner.ts      |  9 ++-
+ .../trading/services/candle-csv-import.ts     | 25 ++++++
+ .../services/window-comparison.test.ts        |  6 ++
+ .../trading/services/window-comparison.ts     |  4 +-
+ .../trading/services/zip-reader.test.ts       | 78 +++++++++++++++++++
+ src/features/trading/services/zip-reader.ts   | 53 +++++++++++++
+ 7 files changed, 184 insertions(+), 13 deletions(-)
+ create mode 100644 src/features/trading/services/zip-reader.test.ts
+ create mode 100644 src/features/trading/services/zip-reader.ts
+
+diff --git a/src/app/ai-quant-terminal-v4/page.tsx b/src/app/ai-quant-terminal-v4/page.tsx
+index b0acf9bb..e5b96c61 100644
+--- a/src/app/ai-quant-terminal-v4/page.tsx
++++ b/src/app/ai-quant-terminal-v4/page.tsx
+@@ -82,6 +82,7 @@ function CryptoLabContent() {
+ 
+     const [tickDays, setTickDays] = useState(3);
+     const [multiplierText, setMultiplierText] = useState('');
++    const [multWindow, setMultWindow] = useState<'oos' | 'pre' | 'desc'>('oos');
+     const [csvBtcFiles, setCsvBtcFiles] = useState<File[]>([]);
+     const [csvEthFiles, setCsvEthFiles] = useState<File[]>([]);
+     const [isSelectorOpen, setIsSelectorOpen] = useState(false);
+@@ -730,12 +731,12 @@ function CryptoLabContent() {
+                                 )}
+                                 <div className="space-y-1 pt-2 border-t border-amber-100">
+                                     <p className="text-[10px] font-bold text-amber-700">OOS com arquivos CSV (Etapa 20, sem Deriv)</p>
+-                                    <p className="text-[10px] text-muted-foreground">Binance Vision (.csv extraído) ou Kaggle. Selecione todos os meses de cada ativo.</p>
+-                                    <Label className="text-[10px]">BTC (.csv)</Label>
+-                                    <input type="file" multiple accept=".csv" className="text-[10px] w-full"
++                                    <p className="text-[10px] text-muted-foreground">Binance Vision (.zip ou .csv) ou Kaggle. Selecione todos os meses e dias de cada ativo.</p>
++                                    <Label className="text-[10px]">BTC (.zip ou .csv)</Label>
++                                    <input type="file" multiple accept=".csv,.zip" className="text-[10px] w-full"
+                                         onChange={e => setCsvBtcFiles(Array.from(e.target.files ?? []))} />
+-                                    <Label className="text-[10px]">ETH (.csv)</Label>
+-                                    <input type="file" multiple accept=".csv" className="text-[10px] w-full"
++                                    <Label className="text-[10px]">ETH (.zip ou .csv)</Label>
++                                    <input type="file" multiple accept=".csv,.zip" className="text-[10px] w-full"
+                                         onChange={e => setCsvEthFiles(Array.from(e.target.files ?? []))} />
+                                     <Button
+                                         onClick={() => runOosFromFiles(csvBtcFiles, csvEthFiles, 80)}
+@@ -804,19 +805,24 @@ function CryptoLabContent() {
+                                             <pre className="text-[10px] whitespace-pre-wrap">{buildMultiplierProbeText(multiplierProbe)}</pre>
+                                         </div>
+                                     )}
++                                    <select className="text-[10px] w-full border rounded h-7" value={multWindow} onChange={e => setMultWindow(e.target.value as 'oos' | 'pre' | 'desc')}>
++                                        <option value="oos">Janela: último OOS (CSV ou Deriv)</option>
++                                        <option value="pre">Janela: pré-descoberta (Etapa 22)</option>
++                                        <option value="desc">Janela: descoberta (Etapa 22)</option>
++                                    </select>
+                                     <Button
+                                         size="sm"
+                                         className="w-full h-8 bg-amber-800 text-white font-bold"
+-                                        disabled={!backtest.oosReport || !backtest.oosReport.ok}
++                                        disabled={!((multWindow === 'oos' ? backtest.oosReport : backtest.windowReports?.[multWindow])?.ok)}
+                                         onClick={() => {
+-                                            const rep = backtest.oosReport!;
++                                            const rep = (multWindow === 'oos' ? backtest.oosReport : backtest.windowReports?.[multWindow])!;
+                                             const opts = multiplierProbe && multiplierProbe.ok
+                                                 ? multiplierProbe.quotes.map(q => ({ multiplier: q.multiplier, costBps: q.costBps }))
+                                                 : [100, 200, 500].map(m => ({ multiplier: m, costBps: null }));
+                                             setMultiplierText(buildMultiplierReport(rep, evaluateMultiplier(rep, opts)));
+                                         }}
+                                     >
+-                                        Avaliar como Multiplier (usa o último OOS)
++                                        Avaliar como Multiplier (janela escolhida)
+                                     </Button>
+                                     {multiplierText && (
+                                         <div className="p-2 bg-white rounded border border-amber-200">
+diff --git a/src/features/trading/hooks/use-backtest-runner.ts b/src/features/trading/hooks/use-backtest-runner.ts
+index 751a1993..3f5b0de8 100644
+--- a/src/features/trading/hooks/use-backtest-runner.ts
++++ b/src/features/trading/hooks/use-backtest-runner.ts
+@@ -9,7 +9,7 @@ import { runLeadLagBacktest as runLLLogic } from '../services/leadlag-backtest';
+ import { fetchTicksPaged, runTickStudy, type TickStudyReport } from '../services/leadlag-tick-study';
+ import { runHorizonHypotheses, type HypReport } from '../services/horizon-hypotheses';
+ import { runOosConfirmation, type OosReport } from '../services/oos-confirmation';
+-import { parseKlinesCsv, mergeCandles, assessQuality, buildQualityText } from '../services/candle-csv-import';
++import { readCandlesFromFile, mergeCandles, assessQuality, buildQualityText } from '../services/candle-csv-import';
+ import { compareWindows, buildWindowComparisonReport } from '../services/window-comparison';
+ 
+ export function useBacktestRunner(getHistoricalData: any) {
+@@ -28,6 +28,7 @@ export function useBacktestRunner(getHistoricalData: any) {
+         oosReport?: OosReport;
+         importQuality?: string;
+         windowComparisonText?: string;
++        windowReports?: { pre: OosReport; desc: OosReport };
+     }>({ 
+         running: false, progress: '', ts: null, payoutPct: 85, 
+         merged: {}, perAsset: {}, assetCounts: {}, assetMeta: {} 
+@@ -239,7 +240,7 @@ export function useBacktestRunner(getHistoricalData: any) {
+                 let skipped = 0;
+                 for (let i = 0; i < files.length; i++) {
+                     setBacktest(prev => ({ ...prev, progress: `Lendo ${files[i].name} (${i + 1}/${files.length})...` }));
+-                    const r = parseKlinesCsv(await files[i].text());
++                    const r = await readCandlesFromFile(files[i]);
+                     for (const c of r.candles) all.push(c);
+                     skipped += r.skipped;
+                 }
+@@ -275,7 +276,7 @@ export function useBacktestRunner(getHistoricalData: any) {
+                 const all: any[] = [];
+                 for (let i = 0; i < files.length; i++) {
+                     setBacktest(prev => ({ ...prev, progress: `Lendo ${files[i].name} (${i + 1}/${files.length})...` }));
+-                    for (const c of parseKlinesCsv(await files[i].text()).candles) all.push(c);
++                    for (const c of (await readCandlesFromFile(files[i])).candles) all.push(c);
+                 }
+                 return mergeCandles(all);
+             };
+@@ -285,7 +286,7 @@ export function useBacktestRunner(getHistoricalData: any) {
+             setBacktest(prev => ({ ...prev, importQuality: quality, progress: 'Comparando janelas...' }));
+             await new Promise(r => setTimeout(r, 20));
+             const cmp = compareWindows(b.candles, e.candles, { payoutPct, source: `CSV importado (${btcFiles.length} arquivo(s) BTC, ${ethFiles.length} arquivo(s) ETH)` });
+-            setBacktest(prev => ({ ...prev, windowComparisonText: buildWindowComparisonReport(cmp) }));
++            setBacktest(prev => ({ ...prev, windowComparisonText: buildWindowComparisonReport(cmp), windowReports: { pre: cmp.pre, desc: cmp.desc } }));
+         } catch (err) {
+             console.error('Window comparison error:', err);
+             setBacktest(prev => ({ ...prev, windowComparisonText: `Erro: ${(err as Error)?.message ?? err}` }));
+diff --git a/src/features/trading/services/candle-csv-import.ts b/src/features/trading/services/candle-csv-import.ts
+index b40503e8..b8fe6237 100644
+--- a/src/features/trading/services/candle-csv-import.ts
++++ b/src/features/trading/services/candle-csv-import.ts
+@@ -9,6 +9,7 @@
+  * Cabeçalhos textuais e linhas inválidas são ignorados e contados.
+  */
+ import type { CandleData } from '@/lib/types';
++import { unzipEntries, isZipBytes } from './zip-reader';
+ 
+ export interface ParseResult { candles: CandleData[]; rows: number; skipped: number; }
+ 
+@@ -45,6 +46,30 @@ export function parseKlinesCsv(text: string): ParseResult {
+     return { candles, rows, skipped };
+ }
+ 
++export interface FileLike { name: string; arrayBuffer(): Promise<ArrayBuffer>; }
++export interface FileParseResult extends ParseResult { entries: number; fromZip: boolean; }
++
++/** Lê um arquivo .csv OU .zip (com um ou mais .csv dentro, ex.: BTCUSDT-1m-2026-11-01.zip). Detecta zip pelo conteúdo, não só pelo nome. */
++export async function readCandlesFromFile(file: FileLike): Promise<FileParseResult> {
++    const buf = await file.arrayBuffer();
++    const bytes = new Uint8Array(buf);
++    const dec = new TextDecoder();
++    if (isZipBytes(bytes) || /\.zip$/i.test(file.name)) {
++        const entries = (await unzipEntries(buf)).filter(e => /\.csv$/i.test(e.name));
++        if (entries.length === 0) throw new Error(`${file.name}: o .zip não contém nenhum .csv.`);
++        const candles: CandleData[] = [];
++        let rows = 0, skipped = 0;
++        for (const e of entries) {
++            const r = parseKlinesCsv(dec.decode(e.data));
++            for (const c of r.candles) candles.push(c);
++            rows += r.rows; skipped += r.skipped;
++        }
++        return { candles, rows, skipped, entries: entries.length, fromZip: true };
++    }
++    const r = parseKlinesCsv(dec.decode(bytes));
++    return { ...r, entries: 1, fromZip: false };
++}
++
+ export interface MergeResult { candles: CandleData[]; duplicates: number; conflicts: number; }
+ 
+ /** Ordena, remove duplicatas por epoch (mantém a primeira) e conta duplicatas com valores diferentes. */
+diff --git a/src/features/trading/services/window-comparison.test.ts b/src/features/trading/services/window-comparison.test.ts
+index 2b655d06..0d2d7edb 100644
+--- a/src/features/trading/services/window-comparison.test.ts
++++ b/src/features/trading/services/window-comparison.test.ts
+@@ -65,6 +65,12 @@ describe('compareWindows', () => {
+         expect(c.reproduces).toBe(false);
+         expect(c.interpretation).toContain('NÃO REPRODUZ');
+     });
++    it('PRÉ com poucos dias (só outubro) => não conclui', () => {
++        const { btc, eth } = synth(150, DESC_START_EPOCH);
++        const oct = Date.UTC(2026, 9, 1) / 1000;
++        const c = compareWindows(btc.filter((x: any) => x.epoch >= oct), eth.filter((x: any) => x.epoch >= oct), { placeboReps: 49 });
++        expect(c.interpretation).toContain('COBERTURA INSUFICIENTE da janela PRÉ');
++    });
+     it('cobertura curta da janela de descoberta => sem conclusão', () => {
+         const { btc, eth } = synth(138, null); // termina ~17/10: só ~4 dias da janela
+         const c = compareWindows(btc, eth, { placeboReps: 49 });
+diff --git a/src/features/trading/services/window-comparison.ts b/src/features/trading/services/window-comparison.ts
+index 4bfa0087..3b5ed6dc 100644
+--- a/src/features/trading/services/window-comparison.ts
++++ b/src/features/trading/services/window-comparison.ts
+@@ -9,7 +9,7 @@
+  * de regime (instável). Se não replica nem na DESC, foi seleção ou feed da Deriv (a fonte importada não distingue os dois).
+  *
+  * Regras de interpretação (definidas antes de rodar):
+- *   cobertura da DESC < 10 dias            -> "cobertura insuficiente" (sem conclusão)
++ *   cobertura da DESC < 10 dias ou da PRÉ < 60 dias -> "cobertura insuficiente" (sem conclusão: comparar com poucos dias engana)
+  *   DESC não significativamente abaixo de 62,2% (Wilson superior >= 62,2%) e DESC > PRÉ (z bilateral p < 0.05) -> "efeito só na janela de descoberta: instável"
+  *   DESC não abaixo de 62,2% e sem diferença para a PRÉ                 -> "compatível com a descoberta, mas a PRÉ também é compatível: ver retorno líquido"
+  *   Wilson superior da DESC < 62,2%                                     -> "a fonte não reproduz os 62,2%: seleção ou feed da Deriv"
+@@ -21,6 +21,7 @@ export const PRE_END_EPOCH = Date.UTC(2026, 9, 12, 0, 0, 0) / 1000;           //
+ export const DESC_START_EPOCH = Date.UTC(2026, 9, 13, 0, 0, 0) / 1000;        // 13/10/2026 00:00 UTC
+ export const DESC_END_EPOCH = Date.UTC(2026, 10, 10, 2, 0, 0) / 1000;         // ~10/11/2026 02:00 UTC (fim da coleta da descoberta, em BRT 09/11)
+ export const MIN_DESC_COVERAGE_DAYS = 10;
++export const MIN_PRE_COVERAGE_DAYS = 60;
+ 
+ /** CDF normal padrão (Abramowitz-Stegun 7.1.26). */
+ export function normalCdf(z: number): number {
+@@ -54,6 +55,7 @@ export function compareWindows(btc: CandleData[], eth: CandleData[], opts: { pay
+     let interpretation: string;
+     if (!pre.ok || !desc.ok) interpretation = `DADOS INSUFICIENTES: ${!pre.ok ? `PRÉ (${pre.reason})` : ''} ${!desc.ok ? `DESC (${desc.reason})` : ''}`.trim();
+     else if (desc.meta.window.days < MIN_DESC_COVERAGE_DAYS) interpretation = `COBERTURA INSUFICIENTE da janela de descoberta: ${desc.meta.window.days.toFixed(1)} dias de ~28 (mínimo ${MIN_DESC_COVERAGE_DAYS}). Baixe os arquivos de outubro e novembro e rode de novo.`;
++    else if (pre.meta.window.days < MIN_PRE_COVERAGE_DAYS) interpretation = `COBERTURA INSUFICIENTE da janela PRÉ: ${pre.meta.window.days.toFixed(1)} dias (mínimo ${MIN_PRE_COVERAGE_DAYS}). Selecione também os arquivos de meses anteriores (ex.: junho a setembro) para comparar com o período antes da descoberta.`;
+     else if (desc.n < 30) interpretation = `AMOSTRA INSUFICIENTE na janela de descoberta (N=${desc.n} < 30).`;
+     else if (reproduces && t.diff > 0 && t.p < 0.05) interpretation = 'EFEITO SÓ NA JANELA DE DESCOBERTA: a fonte replica ~62% naquelas semanas e NÃO antes (diferença significativa). É regime específico ou sorte: o efeito não é estável. Não executar.';
+     else if (reproduces) interpretation = 'COMPATÍVEL COM A DESCOBERTA, mas sem diferença significativa para o período anterior: a taxa verdadeira pode estar entre as duas janelas. Decide o retorno líquido (Etapa 21) e mais dados.';
+diff --git a/src/features/trading/services/zip-reader.test.ts b/src/features/trading/services/zip-reader.test.ts
+new file mode 100644
+index 00000000..03425ae0
+--- /dev/null
++++ b/src/features/trading/services/zip-reader.test.ts
+@@ -0,0 +1,78 @@
++import { describe, it, expect } from 'vitest';
++import { deflateRawSync } from 'node:zlib';
++import { unzipEntries, isZipBytes } from './zip-reader';
++import { readCandlesFromFile } from './candle-csv-import';
++
++function crc32(buf: Uint8Array): number {
++    let c, crc = 0xffffffff;
++    for (let n = 0; n < buf.length; n++) { c = (crc ^ buf[n]) & 0xff; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crc = (crc >>> 8) ^ c; }
++    return (crc ^ 0xffffffff) >>> 0;
++}
++/** Monta um .zip válido (stored ou deflate) para os testes. */
++function buildZip(files: { name: string; content: string; deflate?: boolean }[]): ArrayBuffer {
++    const parts: Uint8Array[] = [], central: Uint8Array[] = [];
++    let offset = 0;
++    const enc = new TextEncoder();
++    for (const f of files) {
++        const raw = enc.encode(f.content), name = enc.encode(f.name);
++        const comp = f.deflate ? new Uint8Array(deflateRawSync(raw)) : raw;
++        const method = f.deflate ? 8 : 0, crc = crc32(raw);
++        const lh = new Uint8Array(30 + name.length), lv = new DataView(lh.buffer);
++        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(8, method, true);
++        lv.setUint32(14, crc, true); lv.setUint32(18, comp.length, true); lv.setUint32(22, raw.length, true); lv.setUint16(26, name.length, true);
++        lh.set(name, 30);
++        const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
++        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(10, method, true);
++        cv.setUint32(16, crc, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true); cv.setUint16(28, name.length, true); cv.setUint32(42, offset, true);
++        ch.set(name, 46);
++        parts.push(lh, comp); central.push(ch);
++        offset += lh.length + comp.length;
++    }
++    const cdSize = central.reduce((s, c) => s + c.length, 0);
++    const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
++    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true); ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true);
++    const all = [...parts, ...central, eocd];
++    const out = new Uint8Array(all.reduce((s, a) => s + a.length, 0));
++    let o = 0; for (const a of all) { out.set(a, o); o += a.length; }
++    return out.buffer;
++}
++
++const CSV = [
++    '1780272000000000,73674.39,73685.50,73654.06,73684.43,3.76233,1780272059999999,277179.25,2892,2.24,165600.35,0',
++    '1780272060000000,73684.42,73684.43,73667.45,73667.46,10.59377,1780272119999999,780479.21,979,4.62,340411.23,0',
++].join('\n');
++
++describe('zip-reader', () => {
++    it('lê entradas stored e deflate', async () => {
++        const e = await unzipEntries(buildZip([{ name: 'a.csv', content: 'hello' }, { name: 'b.csv', content: CSV.repeat(50), deflate: true }]));
++        expect(e.map(x => x.name)).toEqual(['a.csv', 'b.csv']);
++        expect(new TextDecoder().decode(e[0].data)).toBe('hello');
++        expect(new TextDecoder().decode(e[1].data)).toBe(CSV.repeat(50));
++    });
++    it('rejeita lixo e detecta a assinatura PK', async () => {
++        await expect(unzipEntries(new TextEncoder().encode('isto não é um zip').buffer as ArrayBuffer)).rejects.toThrow('inválido');
++        expect(isZipBytes(new Uint8Array(buildZip([{ name: 'a', content: 'x' }])))).toBe(true);
++        expect(isZipBytes(new TextEncoder().encode('1780272000000000,1'))).toBe(false);
++    });
++});
++
++describe('readCandlesFromFile', () => {
++    it('abre BTCUSDT-1m-2026-11-01.zip com o .csv dentro (Binance, µs)', async () => {
++        const zip = buildZip([{ name: 'BTCUSDT-1m-2026-11-01.csv', content: CSV, deflate: true }]);
++        const r = await readCandlesFromFile({ name: 'BTCUSDT-1m-2026-11-01.zip', arrayBuffer: async () => zip });
++        expect(r.fromZip).toBe(true);
++        expect(r.entries).toBe(1);
++        expect(r.candles).toHaveLength(2);
++        expect(new Date(r.candles[0].epoch * 1000).toISOString()).toBe('2026-06-01T00:00:00.000Z');
++    });
++    it('continua lendo .csv puro', async () => {
++        const buf = new TextEncoder().encode(CSV).buffer as ArrayBuffer;
++        const r = await readCandlesFromFile({ name: 'BTCUSDT-1m-2026-06.csv', arrayBuffer: async () => buf });
++        expect(r.fromZip).toBe(false);
++        expect(r.candles).toHaveLength(2);
++    });
++    it('zip sem csv dá erro claro', async () => {
++        const zip = buildZip([{ name: 'leia-me.txt', content: 'x' }]);
++        await expect(readCandlesFromFile({ name: 'x.zip', arrayBuffer: async () => zip })).rejects.toThrow('nenhum .csv');
++    });
++});
+diff --git a/src/features/trading/services/zip-reader.ts b/src/features/trading/services/zip-reader.ts
+new file mode 100644
+index 00000000..0c1c30ef
+--- /dev/null
++++ b/src/features/trading/services/zip-reader.ts
+@@ -0,0 +1,53 @@
++// src/features/trading/services/zip-reader.ts
++/**
++ * @fileOverview ETAPA 23 — LEITOR MÍNIMO DE ZIP (sem dependências), para abrir os .zip do Binance Vision direto no navegador.
++ * Suporta entradas "stored" (0) e "deflate" (8) — as únicas que o Binance usa. Lê pelo diretório central (confiável mesmo
++ * com data descriptor). Não suporta ZIP64, criptografia nem arquivos multi-parte. Descompressão via DecompressionStream
++ * ('deflate-raw'), disponível nos navegadores atuais e no Node >= 18.
++ */
++
++export interface ZipEntry { name: string; data: Uint8Array; }
++
++const u16 = (v: DataView, o: number) => v.getUint16(o, true);
++const u32 = (v: DataView, o: number) => v.getUint32(o, true);
++
++async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
++    if (typeof DecompressionStream === 'undefined') throw new Error('Este navegador não suporta DecompressionStream: extraia o .zip e selecione o .csv.');
++    const stream = new Blob([data as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
++    return new Uint8Array(await new Response(stream).arrayBuffer());
++}
++
++export function isZipBytes(b: Uint8Array): boolean {
++    return b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
++}
++
++export async function unzipEntries(buf: ArrayBuffer): Promise<ZipEntry[]> {
++    const bytes = new Uint8Array(buf);
++    const view = new DataView(buf);
++    // End Of Central Directory: assinatura 0x06054b50, procurada de trás para frente
++    let eocd = -1;
++    for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 22 - 65535); i--) {
++        if (u32(view, i) === 0x06054b50) { eocd = i; break; }
++    }
++    if (eocd < 0) throw new Error('Arquivo .zip inválido (diretório central não encontrado).');
++    const count = u16(view, eocd + 10), cdOffset = u32(view, eocd + 16);
++    if (count === 0xffff || cdOffset === 0xffffffff) throw new Error('ZIP64 não suportado: extraia o .zip e selecione o .csv.');
++    const out: ZipEntry[] = [];
++    let p = cdOffset;
++    const dec = new TextDecoder();
++    for (let k = 0; k < count; k++) {
++        if (u32(view, p) !== 0x02014b50) throw new Error('Arquivo .zip corrompido (entrada do diretório central inválida).');
++        const method = u16(view, p + 10), compSize = u32(view, p + 20);
++        const nameLen = u16(view, p + 28), extraLen = u16(view, p + 30), commentLen = u16(view, p + 32), localOffset = u32(view, p + 42);
++        const name = dec.decode(bytes.subarray(p + 46, p + 46 + nameLen));
++        p += 46 + nameLen + extraLen + commentLen;
++        if (name.endsWith('/')) continue; // diretório
++        if (u32(view, localOffset) !== 0x04034b50) throw new Error(`Arquivo .zip corrompido (cabeçalho local de ${name}).`);
++        const start = localOffset + 30 + u16(view, localOffset + 26) + u16(view, localOffset + 28);
++        const raw = bytes.subarray(start, start + compSize);
++        if (method === 0) out.push({ name, data: raw.slice() });
++        else if (method === 8) out.push({ name, data: await inflateRaw(raw) });
++        else throw new Error(`Método de compressão ${method} não suportado em ${name}.`);
++    }
++    return out;
++}
+-- 
+2.43.0
+

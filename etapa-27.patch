@@ -1,0 +1,296 @@
+From a25ef3bcd4360b5e1c7ae9b7cf9e316d9200ddc6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 13 Nov 2026 13:45:05 +0000
+Subject: [PATCH] feat(27): filtro da virada 17h NY (DST-aware) no super
+ relatorio e na confirmacao, veredito Bonferroni nas replicacoes, checkbox na
+ UI
+
+---
+ src/app/forex-lab/page.tsx                    |  4 +-
+ src/features/trading/hooks/use-forex-lab.ts   |  4 +-
+ src/features/trading/services/etapa27.test.ts | 70 +++++++++++++++++++
+ .../trading/services/forex-confirmation.ts    | 10 +--
+ src/features/trading/services/fx-calendar.ts  | 32 +++++++++
+ src/features/trading/services/super-report.ts | 16 +++--
+ 6 files changed, 125 insertions(+), 11 deletions(-)
+ create mode 100644 src/features/trading/services/etapa27.test.ts
+ create mode 100644 src/features/trading/services/fx-calendar.ts
+
+diff --git a/src/app/forex-lab/page.tsx b/src/app/forex-lab/page.tsx
+index f789aa8c..2f18eabe 100644
+--- a/src/app/forex-lab/page.tsx
++++ b/src/app/forex-lab/page.tsx
+@@ -56,6 +56,7 @@ function ForexLabContent() {
+     const [durationMin, setDurationMin] = useState('15');
+     const [sweepPairs, setSweepPairs] = useState('EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF,NZDUSD');
+     const [sweepDurs, setSweepDurs] = useState('15,30,60,120,240');
++    const [exclRoll, setExclRoll] = useState(true);
+     const [bkP, setBkP] = useState('55');
+     const [bkPay, setBkPay] = useState('89');
+     const [bkBank, setBkBank] = useState('100');
+@@ -173,8 +174,9 @@ function ForexLabContent() {
+                             Sondar payout e custo do Multiplier (sem comprar)
+                         </Button>
+                     </div>
++                    <label className="flex items-center gap-2 text-xs"><Checkbox checked={exclRoll} onCheckedChange={v => setExclRoll(v === true)} /> Excluir a virada de 17h NY (spread explode; recomendado)</label>
+                     <Button size="sm" className="w-full bg-sky-700 text-white font-bold" disabled={lab.busy || !effectiveTarget}
+-                        onClick={() => lab.generateReport(refKey, effectiveTarget)}>
++                        onClick={() => lab.generateReport(refKey, effectiveTarget, exclRoll)}>
+                         {lab.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Gerar SUPER RELATÓRIO FOREX'}
+                     </Button>
+                     <p className="text-[11px] text-muted-foreground">Cada alvo testado é uma nova rodada de ~150 hipóteses: ao testar vários alvos, o risco de falso positivo acumula (conte as rodadas).</p>
+diff --git a/src/features/trading/hooks/use-forex-lab.ts b/src/features/trading/hooks/use-forex-lab.ts
+index f4bdf560..2cabe231 100644
+--- a/src/features/trading/hooks/use-forex-lab.ts
++++ b/src/features/trading/hooks/use-forex-lab.ts
+@@ -127,7 +127,7 @@ export function useForexLab() {
+         finally { setBusy(false); setProgress(''); }
+     }, [busy, datasets, sidePayouts, measuredCostBps]);
+ 
+-    const generateReport = useCallback(async (refKey: string, targetPair: string) => {
++    const generateReport = useCallback(async (refKey: string, targetPair: string, excludeRollover = true) => {
+         if (busy) return;
+         const target = datasets[targetPair];
+         if (!target) { setReportText('Carregue dados do par-alvo.'); return; }
+@@ -154,7 +154,7 @@ export function useForexLab() {
+             const payouts = payoutProbe?.ok && payoutProbe.put ? Array.from(new Set([Math.round(payoutProbe.put.payoutPct), 85, 90, 95])).sort((a, b) => a - b) : [85, 90, 95];
+             const quality = buildQualityText([datasets[targetPair].quality, ...(refKey === USD_INDEX ? [] : [datasets[refKey].quality])]);
+             const rep = runSuperReport(refCandles, target.candles, {
+-                names: { ref: refName, target: targetPair }, title: '[SUPER RELATÓRIO FOREX V26]', includeWindows: false, holdoutFraction: 0.4, extended: true, sidePayouts: sidePayouts(),
++                names: { ref: refName, target: targetPair }, title: '[SUPER RELATÓRIO FOREX V27]', includeWindows: false, holdoutFraction: 0.4, extended: true, excludeRollover, sidePayouts: sidePayouts(),
+                 payouts, multipliers: [100, 200, 500], costScenarios: measuredCost !== null ? [Number(measuredCost.toFixed(2)), 0.5, 1, 2] : [0.5, 1, 2],
+                 assetNote: 'em Forex a Deriv oferece Rise/Fall: use a linha de payout MEDIDO pela sonda (se disponível); o Multiplier usa a comissão medida (bps do ativo).',
+                 source: `${target.source} (alvo ${targetPair}${refKey === USD_INDEX ? ', ref. índice USD' : `, ref. ${refKey}`})`,
+diff --git a/src/features/trading/services/etapa27.test.ts b/src/features/trading/services/etapa27.test.ts
+new file mode 100644
+index 00000000..2eae8fd6
+--- /dev/null
++++ b/src/features/trading/services/etapa27.test.ts
+@@ -0,0 +1,70 @@
++import { describe, it, expect } from 'vitest';
++import type { CandleData } from '@/lib/types';
++import { mulberry32 } from './leadlag-backtest';
++import { isUsDst, rolloverUtcHour, rolloverMask } from './fx-calendar';
++import { runSuperReport } from './super-report';
++import { runConfirmation } from './forex-confirmation';
++
++const ep = (s: string) => Date.parse(s + 'Z') / 1000;
++
++describe('calendário FX', () => {
++    it('horário de verão dos EUA 2026 (8/3 07:00 UTC a 1/11 06:00 UTC)', () => {
++        expect(isUsDst(ep('2026-03-08T06:59:00'))).toBe(false); expect(isUsDst(ep('2026-03-08T07:00:00'))).toBe(true);
++        expect(isUsDst(ep('2026-10-31T23:00:00'))).toBe(true); expect(isUsDst(ep('2026-11-01T06:00:00'))).toBe(false);
++    });
++    it('hora da virada: 21 no verão, 22 no inverno, inclusive no dia da troca', () => {
++        expect(rolloverUtcHour(ep('2026-07-15T10:00:00'))).toBe(21); expect(rolloverUtcHour(ep('2026-11-13T10:00:00'))).toBe(22);
++        expect(rolloverUtcHour(ep('2026-11-01T21:30:00'))).toBe(22); expect(rolloverUtcHour(ep('2026-03-08T21:30:00'))).toBe(21);
++    });
++    it('máscara: 46 velas por dia ([-15, +30] min), nas horas certas', () => {
++        const eps: number[] = []; for (let m = 0; m < 1440; m++) eps.push(ep('2026-07-15T00:00:00') + m * 60);
++        const mk = rolloverMask(eps);
++        expect(mk.reduce((a, x) => a + x, 0)).toBe(46);
++        expect(mk[20 * 60 + 45]).toBe(1); expect(mk[20 * 60 + 44]).toBe(0); expect(mk[21 * 60 + 30]).toBe(1); expect(mk[21 * 60 + 31]).toBe(0);
++        const w: number[] = []; for (let m = 0; m < 1440; m++) w.push(ep('2026-11-10T00:00:00') + m * 60);
++        expect(rolloverMask(w)[21 * 60 + 45]).toBe(1); expect(rolloverMask(w)[20 * 60 + 45]).toBe(0);
++    });
++});
++
++function gauss(r: () => number) { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
++function series(days: number, plant: boolean) {
++    const r = mulberry32(31), t0 = ep('2026-06-01T00:00:00');
++    const a: CandleData[] = [], b: CandleData[] = []; let pa = 1.1, pb = 0.7;
++    for (let d = 0; d < days; d++) for (let m = 0; m < 1440; m++) {
++        const t = t0 + d * 86400 + m * 60, dow = new Date(t * 1000).getUTCDay();
++        if (dow === 6 || (dow === 5 && m >= 21 * 60) || (dow === 0 && m < 21 * 60)) continue;
++        // artefato de cotação: bid cai 12 bps entre 20:00 e 21:00 e volta entre 21:00 e 22:00 (verão: virada 21:00 UTC)
++        const h = Math.floor(m / 60), drift = plant ? (h === 20 ? -12 / 60 : h === 21 ? 12 / 60 : 0) : 0;
++        const oa = pa, ob = pb;
++        pa *= Math.exp(gauss(r) * 1e-4); pb *= Math.exp((gauss(r) * 1e-4) + drift * 1e-4);
++        a.push({ epoch: t, open: oa, high: Math.max(oa, pa), low: Math.min(oa, pa), close: pa, volume: 1 });
++        b.push({ epoch: t, open: ob, high: Math.max(ob, pb), low: Math.min(ob, pb), close: pb, volume: 1 });
++    }
++    return { a, b };
++}
++
++describe('filtro da virada no super relatório', () => {
++    it('artefato plantado: aparece como "padrão" sem o filtro e some com o filtro', () => {
++        const { a, b } = series(75, true);
++        const base = { names: { ref: 'USDX', target: 'AUDUSD' }, includeWindows: false, extended: true, placeboReps: 0, minCandles: 20000 };
++        const off = runSuperReport(a, b, { ...base, excludeRollover: false });
++        const on = runSuperReport(a, b, { ...base, excludeRollover: true });
++        const e20off = off.results.find(x => x.rule.id === 'E_HORA20_h60')!, e20on = on.results.find(x => x.rule.id === 'E_HORA20_h60')!;
++        expect(e20off.stats.n).toBeGreaterThan(40); expect(e20off.pAdj).toBeLessThan(0.05); expect(off.survivors).toBeGreaterThanOrEqual(1);
++        expect(e20on.stats.n).toBe(0);
++        expect(on.survivors).toBe(0);
++        expect(on.text).toContain('FILTRO DA VIRADA ATIVO'); expect(off.text).toContain('FILTRO DA VIRADA DESLIGADO');
++    }, 120000);
++});
++
++describe('replicação exploratória com Bonferroni no veredito', () => {
++    it('texto informa alfa = 5%/K', () => {
++        const r = mulberry32(5), N = 60000, t0 = ep('2026-06-01T00:00:00');
++        const base: number[] = []; let p = 0; for (let i = 0; i < N; i++) { p += gauss(r) * 1e-4; base.push(p); }
++        const mk = (seed: number, beta: number): CandleData[] => { const q = mulberry32(seed); let x = 0; return base.map((b, i) => { x += gauss(q) * 6e-5; const c = Math.exp(beta * b + x); return { epoch: t0 + i * 60, open: c, high: c, low: c, close: c, volume: 1 }; }); };
++        const s: Record<string, CandleData[]> = { EURUSD: mk(1, -1), GBPUSD: mk(2, -0.9), USDJPY: mk(3, 1), USDCAD: mk(4, 0.8), USDCHF: mk(5, 0.9), AUDUSD: mk(6, -0.7) };
++        const out = runConfirmation(s, { cutoffEpoch: t0 + 25 * 86400 });
++        expect(out.text).toContain('alfa = 5%/5');
++        expect(out.results.find(x => x.target === 'AUDUSD')!.ok).toBe(true);
++    }, 120000);
++});
+diff --git a/src/features/trading/services/forex-confirmation.ts b/src/features/trading/services/forex-confirmation.ts
+index 782532fb..e790b9f8 100644
+--- a/src/features/trading/services/forex-confirmation.ts
++++ b/src/features/trading/services/forex-confirmation.ts
+@@ -22,6 +22,7 @@ import { alignBars } from './horizon-hypotheses';
+ import { computeFeatures, buildRules, collectEvents, summarizeEvents, sideEv, type Ev, type SidePayouts, type RuleStats } from './super-report';
+ import { buildUsdBasket } from './usd-basket';
+ import { normalCdf } from './window-comparison';
++import { rolloverMask } from './fx-calendar';
+ 
+ export const PREREG_FX = {
+     id: 'PREREG-FX-C1',
+@@ -41,7 +42,7 @@ export interface ConfirmResult {
+     ok: boolean; reason?: string; target: string; ruleId: string; cutoffEpoch: number;
+     pre: WindowStats | null; disc: WindowStats | null; verdict: ConfirmVerdict; why: string; mdeBps: number; economic: string; sideText: string;
+ }
+-export interface ConfirmOpts { ruleId?: string; names?: { ref: string; target: string }; cutoffEpoch?: number; minN?: number; alpha?: number; sidePayouts?: SidePayouts; costBps?: number | null; }
++export interface ConfirmOpts { ruleId?: string; names?: { ref: string; target: string }; cutoffEpoch?: number; minN?: number; alpha?: number; sidePayouts?: SidePayouts; costBps?: number | null; excludeRollover?: boolean; }
+ 
+ const ret = (e: Ev) => e.dir * e.retLong;
+ 
+@@ -65,7 +66,7 @@ export function confirmRule(refCandles: CandleData[], targetCandles: CandleData[
+     if (!rule) return { ok: false, reason: `regra ${ruleId} não existe na biblioteca`, why: 'regra inexistente', ...base };
+     const gc = new Int32Array(n);
+     for (let i = 1; i < n; i++) gc[i] = gc[i - 1] + (bars.epochs[i] - bars.epochs[i - 1] !== 60 ? 1 : 0);
+-    const all = collectEvents(bars, rule, gc), h = rule.horizon;
++    const all = collectEvents(bars, rule, gc, 750, opts.excludeRollover === false ? undefined : rolloverMask(bars.epochs)), h = rule.horizon;
+     const preEv = all.filter(e => bars.epochs[e.i + h] < cutoff), discEv = all.filter(e => bars.epochs[e.i] >= cutoff);
+     const pre = toWindow(preEv), disc = toWindow(discEv);
+     const mdeBps = Number.isFinite(pre.se) && pre.se > 0 ? (1.645 + 0.8416) * pre.se : NaN;
+@@ -100,10 +101,11 @@ export interface ConfirmAllOpts { sidePayouts?: SidePayouts; costBps?: number |
+ export function runConfirmation(series: Record<string, CandleData[]>, opts: ConfirmAllOpts = {}): { results: ConfirmResult[]; text: string } {
+     const primary = opts.primaryTarget ?? PREREG_FX.primaryTarget, cutoff = opts.cutoffEpoch ?? PREREG_FX.cutoffEpoch, ruleId = opts.ruleId ?? PREREG_FX.ruleId;
+     const pairs = Object.keys(series).sort(), results: ConfirmResult[] = [], skipped: string[] = [];
++    const alphaOthers = PREREG_FX.alpha / Math.max(1, pairs.length - 1); // Bonferroni nos pares exploratórios
+     for (const pair of pairs) {
+         const b = buildUsdBasket(series, pair);
+         if (!b) { skipped.push(`${pair} (cesta do USD com menos de 3 pares)`); continue; }
+-        const r = confirmRule(b.candles, series[pair], pair, { names: { ref: 'USDX', target: pair }, cutoffEpoch: cutoff, ruleId, sidePayouts: pair === primary ? opts.sidePayouts : undefined, costBps: opts.costBps });
++        const r = confirmRule(b.candles, series[pair], pair, { names: { ref: 'USDX', target: pair }, cutoffEpoch: cutoff, ruleId, alpha: pair === primary ? PREREG_FX.alpha : alphaOthers, sidePayouts: pair === primary ? opts.sidePayouts : undefined, costBps: opts.costBps });
+         results.push(r);
+     }
+     const L = [`[CONFIRMAÇÃO PRÉ-REGISTRADA ${PREREG_FX.id}] regra ${ruleId} | corte ${d(cutoff)} 00:00 UTC (PRÉ = eventos que terminam antes; DESCOBERTA = entradas a partir do corte)`, '='.repeat(60)];
+@@ -123,7 +125,7 @@ export function runConfirmation(series: Record<string, CandleData[]>, opts: Conf
+     }
+     const others = results.filter(r => r.target !== primary && r.ok), K = others.length;
+     if (K) {
+-        L.push('', `REPLICAÇÃO EXPLORATÓRIA nos demais pares (mesma regra; Bonferroni K=${K} sobre p unilateral; NÃO é confirmação pré-registrada):`);
++        L.push('', `REPLICAÇÃO EXPLORATÓRIA nos demais pares (mesma regra; Bonferroni K=${K}: o veredito usa alfa = 5%/${K}; NÃO é confirmação pré-registrada):`);
+         others.forEach(r => L.push(`  ${r.target}: PRÉ ${win(r.pre!)} | p ajustado ${Math.min(1, r.pre!.pOne * K).toFixed(4)} | ${r.verdict}`));
+     }
+     if (skipped.length) L.push('', 'Não executados: ' + skipped.join('; '));
+diff --git a/src/features/trading/services/fx-calendar.ts b/src/features/trading/services/fx-calendar.ts
+new file mode 100644
+index 00000000..6c1b22b1
+--- /dev/null
++++ b/src/features/trading/services/fx-calendar.ts
+@@ -0,0 +1,32 @@
++// src/features/trading/services/fx-calendar.ts
++/**
++ * @fileOverview ETAPA 27 — calendário do Forex: horário de verão dos EUA e janela da VIRADA DIÁRIA (17h de Nova York).
++ * Na virada o spread explode (de ~1 bp para 7–20 bps em AUDUSD/NZDUSD/USDCHF) e o preço de fechamento (bid) cai e volta em minutos.
++ * Esse movimento é de COTAÇÃO, não de preço, e se repete todo dia: gera "padrões" falsos (ex.: E_HORA20/E_HORA21 do V26).
++ */
++
++/** 2º domingo de março 07:00 UTC até o 1º domingo de novembro 06:00 UTC (regra dos EUA). */
++export function isUsDst(epochSec: number): boolean {
++    const y = new Date(epochSec * 1000).getUTCFullYear();
++    const nthSunday = (mon: number, n: number) => { let k = 0; for (let d = 1; d <= 31; d++) { const x = new Date(Date.UTC(y, mon, d)); if (x.getUTCMonth() !== mon) break; if (x.getUTCDay() === 0 && ++k === n) return d; } return 1; };
++    const start = Date.UTC(y, 2, nthSunday(2, 2), 7) / 1000, end = Date.UTC(y, 10, nthSunday(10, 1), 6) / 1000;
++    return epochSec >= start && epochSec < end;
++}
++
++/** Hora UTC da virada do dia da vela: 21 no verão dos EUA, 22 no inverno. */
++export function rolloverUtcHour(epochSec: number): number {
++    const dayStart = Math.floor(epochSec / 86400) * 86400;
++    return isUsDst(dayStart + 12 * 3600) ? 21 : 22;
++}
++
++export const ROLL_BEFORE_MIN = 15, ROLL_AFTER_MIN = 30;
++
++/** 1 nas velas dentro de [virada - 15 min, virada + 30 min] (DST-aware), 0 nas demais. */
++export function rolloverMask(epochs: ArrayLike<number>, before = ROLL_BEFORE_MIN, after = ROLL_AFTER_MIN): Uint8Array {
++    const m = new Uint8Array(epochs.length);
++    for (let i = 0; i < epochs.length; i++) {
++        const e = epochs[i], dayStart = Math.floor(e / 86400) * 86400, mins = (e - dayStart) / 60 - rolloverUtcHour(e) * 60;
++        if (mins >= -before && mins <= after) m[i] = 1;
++    }
++    return m;
++}
+diff --git a/src/features/trading/services/super-report.ts b/src/features/trading/services/super-report.ts
+index ab743b08..a0b6f50b 100644
+--- a/src/features/trading/services/super-report.ts
++++ b/src/features/trading/services/super-report.ts
+@@ -26,6 +26,7 @@
+ import type { CandleData } from '@/lib/types';
+ import { wilsonInterval, holmAdjust, mulberry32 } from './leadlag-backtest';
+ import { alignBars, type Bars } from './horizon-hypotheses';
++import { rolloverMask, ROLL_BEFORE_MIN, ROLL_AFTER_MIN } from './fx-calendar';
+ import { normalCdf, compareWindows, buildWindowComparisonReport } from './window-comparison';
+ import { evaluateMultiplier, buildMultiplierReport } from './multiplier-economics';
+ 
+@@ -131,15 +132,19 @@ export interface Ev { i: number; day: number; month: string; dir: number; retLon
+ const ret = (e: Ev) => e.dir * e.retLong;
+ const adv = (e: Ev) => (e.dir === 1 ? e.advLong : e.advShort);
+ 
+-export function collectEvents(bars: Bars, rule: RuleSpec, gc: Int32Array, lb = 750): Ev[] {
++/** `mask` (opcional, ETAPA 27): 1 nas velas da virada diária; descarta o evento se a janela [i-15, i+h] toca a virada (sinal ou saída contaminados pela cotação). */
++export function collectEvents(bars: Bars, rule: RuleSpec, gc: Int32Array, lb = 750, mask?: Uint8Array): Ev[] {
+     const n = bars.epochs.length, h = rule.horizon, out: Ev[] = [];
+     const le = bars.c.e;
++    let pm: Int32Array | null = null;
++    if (mask) { pm = new Int32Array(n + 1); for (let k = 0; k < n; k++) pm[k + 1] = pm[k] + mask[k]; }
+     let next = 0;
+     for (let i = SUPER_WARMUP; i < n - h - 1; i++) {
+         if (i < next) continue;
+         const d = rule.dirAt(i);
+         if (!d) continue;
+         if (gc[i + h] !== gc[i - lb]) continue;
++        if (pm && pm[i + h + 1] - pm[Math.max(0, i - 15)] > 0) continue;
+         let lo = Infinity, hi = -Infinity;
+         for (let j = i + 1; j <= i + h; j++) { if (bars.l.e[j] < lo) lo = bars.l.e[j]; if (bars.h.e[j] > hi) hi = bars.h.e[j]; }
+         out.push({
+@@ -202,7 +207,7 @@ export const CRYPTO_REPORT_CFG: ReportCfg = {
+ export interface SuperOpts {
+     includeWindows?: boolean; placeboReps?: number; seed?: number; extraNotes?: string[]; costs?: { multiplier: number; costBps: number | null }[]; source?: string;
+     names?: { ref: string; target: string }; frozenId?: string | null; title?: string; payouts?: number[]; multipliers?: number[]; costScenarios?: number[]; assetNote?: string;
+-    holdoutFraction?: number; minCandles?: number; extended?: boolean; sidePayouts?: SidePayouts;
++    holdoutFraction?: number; minCandles?: number; extended?: boolean; sidePayouts?: SidePayouts; excludeRollover?: boolean;
+ }
+ 
+ function runWalkForward(results: RuleResult[], bars: Bars, holdout: number): WalkForward | undefined {
+@@ -247,8 +252,10 @@ export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: Super
+     const gc = new Int32Array(n);
+     for (let i = 1; i < n; i++) gc[i] = gc[i - 1] + (bars.epochs[i] - bars.epochs[i - 1] !== 60 ? 1 : 0);
+ 
++    const rollMask = opts.excludeRollover ? rolloverMask(bars.epochs) : undefined;
++    const rollFlagged = rollMask ? rollMask.reduce((a, x) => a + x, 0) : 0;
+     const results: RuleResult[] = rules.map(rule => {
+-        const rawEvents = collectEvents(bars, rule, gc);
++        const rawEvents = collectEvents(bars, rule, gc, 750, rollMask);
+         let events = rawEvents;
+         let stats = summarizeEvents(events), flipped = false;
+         if (rule.twoSided && stats.mean < 0) { events = events.map(e => ({ ...e, dir: -e.dir })); stats = summarizeEvents(events); flipped = true; }
+@@ -299,7 +306,8 @@ export function runSuperReport(btc: CandleData[], eth: CandleData[], opts: Super
+         ok: true, days: (bars.epochs[n - 1] - bars.epochs[0]) / 86400, from: bars.epochs[0], to: bars.epochs[n - 1], candles: n,
+         results, survivors, rawSignificant: rawSig, expectedRawSignificant: 0.05 * results.length, frozenId: cfg.frozenId, windowsText, multiplierText, text: '', walkForward,
+     };
+-    rep.text = buildSuperReportText(rep, opts.extraNotes ?? [], opts.source, cfg);
++    const rollNote = rollMask ? `FILTRO DA VIRADA ATIVO: eventos cuja janela [sinal-15 min, saída] toca [virada-${ROLL_BEFORE_MIN} min, virada+${ROLL_AFTER_MIN} min] (21:00 UTC no verão dos EUA, 22:00 no inverno) foram descartados (${rollFlagged} velas marcadas = ${((rollFlagged / n) * 100).toFixed(1)}% da amostra). Motivo: na virada o spread explode e o bid cai e volta em minutos (artefato de cotação).` : 'FILTRO DA VIRADA DESLIGADO: regras que disparam perto de 17h NY podem refletir só o artefato de cotação da virada.';
++    rep.text = buildSuperReportText(rep, [...(opts.extraNotes ?? []), rollNote], opts.source, cfg);
+     return rep;
+ }
+ 
+-- 
+2.43.0
+

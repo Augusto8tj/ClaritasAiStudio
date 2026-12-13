@@ -1,0 +1,189 @@
+/* /src/app/globals.css */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+@layer base {
+  :root {
+    --background: 0 0% 96.1%;
+    --foreground: 240 10% 3.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 3.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 3.9%;
+    --primary: 236 65% 30%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 0 0% 92%;
+    --secondary-foreground: 240 5.9% 10%;
+    --muted: 0 0% 92%;
+    --muted-foreground: 240 3.8% 46.1%;
+    --accent: 16 100% 63%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 89.8%;
+    --input: 0 0% 89.8%;
+    --ring: 236 65% 30%;
+    --radius: 0.5rem;
+    
+    /* High-Contrast Chart Colors */
+    --chart-1: 220 85% 55%; /* Strong Blue */
+    --chart-2: 0 85% 55%;   /* Red */
+    --chart-3: 30 85% 55%;  /* Orange */
+    --chart-4: 50 85% 50%;  /* Yellow */
+    --chart-5: 80 85% 55%;  /* Lime Green */
+    --chart-6: 140 85% 45%; /* Green */
+    --chart-7: 170 85% 45%; /* Teal */
+    --chart-8: 260 85% 65%; /* Purple */
+    --chart-9: 300 85% 65%; /* Magenta */
+    --chart-10: 330 85% 65%;/* Pink */
+  }
+  .dark {
+    --background: 240 10% 3.9%;
+    --foreground: 0 0% 98%;
+    --card: 240 10% 3.9%;
+    --card-foreground: 0 0% 98%;
+    --popover: 240 10% 3.9%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 236 65% 50%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 240 3.7% 15.9%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 3.7% 15.9%;
+    --muted-foreground: 240 5% 64.9%;
+    --accent: 16 100% 63%;
+    --accent-foreground: 0 0% 10%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 3.7% 15.9%;
+    --input: 240 3.7% 15.9%;
+    --ring: 236 65% 50%;
+
+    /* High-Contrast Chart Colors */
+    --chart-1: 220 85% 60%; /* Strong Blue */
+    --chart-2: 0 85% 60%;   /* Red */
+    --chart-3: 30 85% 60%;  /* Orange */
+    --chart-4: 50 85% 55%;  /* Yellow */
+    --chart-5: 80 85% 60%;  /* Lime Green */
+    --chart-6: 140 85% 50%; /* Green */
+    --chart-7: 170 85% 50%; /* Teal */
+    --chart-8: 260 85% 70%; /* Purple */
+    --chart-9: 300 85% 70%; /* Magenta */
+    --chart-10: 330 85% 70%;/* Pink */
+  }
+
+  .theme-ocean {
+    --background: 220 40% 95%;
+    --foreground: 220 40% 5%;
+    --card: 220 40% 100%;
+    --card-foreground: 220 40% 5%;
+    --popover: 220 40% 100%;
+    --popover-foreground: 220 40% 5%;
+    --primary: 210 80% 45%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 215 30% 90%;
+    --secondary-foreground: 215 30% 10%;
+    --muted: 215 30% 90%;
+    --muted-foreground: 215 30% 45%;
+    --accent: 180 70% 50%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 70% 50%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 215 30% 85%;
+    --input: 215 30% 85%;
+    --ring: 210 80% 45%;
+
+    /* High-Contrast Chart Colors */
+    --chart-1: 220 85% 55%; /* Strong Blue */
+    --chart-2: 0 85% 55%;   /* Red */
+    --chart-3: 30 85% 55%;  /* Orange */
+    --chart-4: 50 85% 50%;  /* Yellow */
+    --chart-5: 80 85% 55%;  /* Lime Green */
+    --chart-6: 140 85% 45%; /* Green */
+    --chart-7: 170 85% 45%; /* Teal */
+    --chart-8: 260 85% 65%; /* Purple */
+    --chart-9: 300 85% 65%; /* Magenta */
+    --chart-10: 330 85% 65%;/* Pink */
+  }
+
+  .theme-desert {
+    --background: 40 40% 95%;
+    --foreground: 40 15% 5%;
+    --card: 40 40% 100%;
+    --card-foreground: 40 15% 5%;
+    --popover: 40 40% 100%;
+    --popover-foreground: 40 15% 5%;
+    --primary: 30 80% 50%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 35 30% 90%;
+    --secondary-foreground: 35 30% 10%;
+    --muted: 35 30% 90%;
+    --muted-foreground: 35 30% 45%;
+    --accent: 50 90% 60%;
+    --accent-foreground: 40 15% 5%;
+    --destructive: 0 60% 50%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 35 30% 85%;
+    --input: 35 30% 85%;
+    --ring: 30 80% 50%;
+    
+    /* High-Contrast Chart Colors */
+    --chart-1: 220 85% 55%; /* Strong Blue */
+    --chart-2: 0 85% 55%;   /* Red */
+    --chart-3: 30 85% 55%;  /* Orange */
+    --chart-4: 50 85% 50%;  /* Yellow */
+    --chart-5: 80 85% 55%;  /* Lime Green */
+    --chart-6: 140 85% 45%; /* Green */
+    --chart-7: 170 85% 45%; /* Teal */
+    --chart-8: 260 85% 65%; /* Purple */
+    --chart-9: 300 85% 65%; /* Magenta */
+    --chart-10: 330 85% 65%;/* Pink */
+  }
+  
+  .theme-forest {
+    --background: 110 20% 96%;
+    --foreground: 110 25% 5%;
+    --card: 110 20% 100%;
+    --card-foreground: 110 25% 5%;
+    --popover: 110 20% 100%;
+    --popover-foreground: 110 25% 5%;
+    --primary: 120 60% 30%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 115 15% 92%;
+    --secondary-foreground: 115 15% 10%;
+    --muted: 115 15% 92%;
+    --muted-foreground: 115 15% 45%;
+    --accent: 100 50% 45%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 50% 40%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 115 15% 88%;
+    --input: 115 15% 88%;
+    --ring: 120 60% 30%;
+
+    /* High-Contrast Chart Colors */
+    --chart-1: 220 85% 55%; /* Strong Blue */
+    --chart-2: 0 85% 55%;   /* Red */
+    --chart-3: 30 85% 55%;  /* Orange */
+    --chart-4: 50 85% 50%;  /* Yellow */
+    --chart-5: 80 85% 55%;  /* Lime Green */
+    --chart-6: 140 85% 45%; /* Green */
+    --chart-7: 170 85% 45%; /* Teal */
+    --chart-8: 260 85% 65%; /* Purple */
+    --chart-9: 300 85% 65%; /* Magenta */
+    --chart-10: 330 85% 65%;/* Pink */
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}

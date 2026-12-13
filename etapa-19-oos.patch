@@ -1,0 +1,580 @@
+From aea29a75ce2fae33b549a132717edc9dddf6c41c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 10 Nov 2026 02:10:06 +0000
+Subject: [PATCH] feat(19): confirmacao fora da amostra da regra congelada
+ H3_ALTA@15m + sonda de payout
+
+---
+ src/app/ai-quant-terminal-v4/page.tsx         |  60 +++++-
+ .../trading/hooks/use-backtest-runner.ts      |  25 ++-
+ .../trading/hooks/use-crypto-radar-v4.tsx     |  15 +-
+ .../trading/services/oos-confirmation.test.ts | 113 +++++++++++
+ .../trading/services/oos-confirmation.ts      | 180 ++++++++++++++++++
+ src/features/trading/services/payout-probe.ts |  60 ++++++
+ 6 files changed, 449 insertions(+), 4 deletions(-)
+ create mode 100644 src/features/trading/services/oos-confirmation.test.ts
+ create mode 100644 src/features/trading/services/oos-confirmation.ts
+ create mode 100644 src/features/trading/services/payout-probe.ts
+
+diff --git a/src/app/ai-quant-terminal-v4/page.tsx b/src/app/ai-quant-terminal-v4/page.tsx
+index f6564399..b70658de 100644
+--- a/src/app/ai-quant-terminal-v4/page.tsx
++++ b/src/app/ai-quant-terminal-v4/page.tsx
+@@ -47,6 +47,8 @@ import { Asset, Operation } from '@/lib/types';
+ import { buildLeadLagReport } from '@/features/trading/services/report-builders';
+ import { buildTickStudyReport } from '@/features/trading/services/leadlag-tick-study';
+ import { buildHorizonReport } from '@/features/trading/services/horizon-hypotheses';
++import { buildOosReport } from '@/features/trading/services/oos-confirmation';
++import { buildPayoutProbeText } from '@/features/trading/services/payout-probe';
+ 
+ type AssetGroup = { label: string; options: Asset[] };
+ 
+@@ -72,7 +74,7 @@ function CryptoLabContent() {
+         maxConcurrentTrades, setMaxConcurrentTrades,
+         multiplier, setMultiplier,
+         allowedActions, setAllowedActions, allowedContracts, setAllowedContracts,
+-        councilStats, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, backtest, buildBacktestReport, staleMinutes,
++        councilStats, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, runOosStudy, payoutProbe, runPayoutProbe, backtest, buildBacktestReport, staleMinutes,
+         ollamaConfig, availableModels, updateOllamaConfig, fetchAvailableModels,
+         resetSession, sessionStats, lockedProfitFloor, calibration
+     } = v4;
+@@ -590,6 +592,8 @@ function CryptoLabContent() {
+                                         <SelectItem value="20000">20k</SelectItem>
+                                         <SelectItem value="40000">40k</SelectItem>
+                                         <SelectItem value="60000">60k</SelectItem>
++                                        <SelectItem value="120000">120k</SelectItem>
++                                        <SelectItem value="200000">200k</SelectItem>
+                                     </SelectContent>
+                                 </Select>
+                             </div>
+@@ -691,6 +695,60 @@ function CryptoLabContent() {
+                                     </div>
+                                 )}
+                             </div>
++
++                            <div className="pt-3 border-t border-purple-200 space-y-2">
++                                <p className="text-xs font-bold text-amber-700">Confirmação fora da amostra (Etapa 19)</p>
++                                <p className="text-[10px] text-muted-foreground">Selecione 120k candles acima. Regra H3_ALTA@15m congelada, testada só em dados anteriores a 12/10.</p>
++                                <Button
++                                    onClick={() => runOosStudy(targetCount, 80)}
++                                    disabled={backtest.running}
++                                    size="sm"
++                                    className="w-full h-8 bg-amber-600 text-white font-bold"
++                                >
++                                    {backtest.running ? <Loader2 className="h-4 w-4 animate-spin" /> : "Rodar Confirmação OOS"}
++                                </Button>
++                                {backtest.oosReport && (
++                                    <div className="p-3 bg-white rounded border border-amber-200">
++                                        <p className="text-xs font-bold text-amber-700 mb-1">Veredito OOS: {backtest.oosReport.verdict}</p>
++                                        <p className="text-xs font-black">{backtest.oosReport.conclusion}</p>
++                                        <Button
++                                            variant="ghost"
++                                            size="sm"
++                                            className="w-full h-7 mt-2 text-[10px] font-bold text-amber-600 border border-amber-100"
++                                            onClick={() => {
++                                                navigator.clipboard.writeText(buildOosReport(backtest.oosReport!));
++                                                toast({ title: "Relatório OOS copiado!" });
++                                            }}
++                                        >
++                                            <Copy className="h-3 w-3 mr-1.5"/> Copiar Relatório
++                                        </Button>
++                                    </div>
++                                )}
++                                <Button
++                                    onClick={() => runPayoutProbe(900)}
++                                    size="sm"
++                                    variant="outline"
++                                    className="w-full h-8 font-bold"
++                                >
++                                    Sondar payout 15 min (sem comprar)
++                                </Button>
++                                {payoutProbe && (
++                                    <div className="p-3 bg-white rounded border border-amber-200">
++                                        <pre className="text-[10px] whitespace-pre-wrap">{buildPayoutProbeText(payoutProbe)}</pre>
++                                        <Button
++                                            variant="ghost"
++                                            size="sm"
++                                            className="w-full h-7 mt-2 text-[10px] font-bold text-amber-600 border border-amber-100"
++                                            onClick={() => {
++                                                navigator.clipboard.writeText(buildPayoutProbeText(payoutProbe));
++                                                toast({ title: "Sonda copiada!" });
++                                            }}
++                                        >
++                                            <Copy className="h-3 w-3 mr-1.5"/> Copiar
++                                        </Button>
++                                    </div>
++                                )}
++                            </div>
+                         </CardContent>
+                     </Card>
+ 
+diff --git a/src/features/trading/hooks/use-backtest-runner.ts b/src/features/trading/hooks/use-backtest-runner.ts
+index 3b135378..d3d2cdc1 100644
+--- a/src/features/trading/hooks/use-backtest-runner.ts
++++ b/src/features/trading/hooks/use-backtest-runner.ts
+@@ -8,6 +8,7 @@ import { groupOf } from '../services/report-builders';
+ import { runLeadLagBacktest as runLLLogic } from '../services/leadlag-backtest';
+ import { fetchTicksPaged, runTickStudy, type TickStudyReport } from '../services/leadlag-tick-study';
+ import { runHorizonHypotheses, type HypReport } from '../services/horizon-hypotheses';
++import { runOosConfirmation, type OosReport } from '../services/oos-confirmation';
+ 
+ export function useBacktestRunner(getHistoricalData: any) {
+     const [backtest, setBacktest] = useState<{
+@@ -22,6 +23,7 @@ export function useBacktestRunner(getHistoricalData: any) {
+         leadLagReport?: any;
+         tickStudyReport?: TickStudyReport;
+         horizonReport?: HypReport;
++        oosReport?: OosReport;
+     }>({ 
+         running: false, progress: '', ts: null, payoutPct: 85, 
+         merged: {}, perAsset: {}, assetCounts: {}, assetMeta: {} 
+@@ -197,5 +199,26 @@ export function useBacktestRunner(getHistoricalData: any) {
+         }
+     };
+ 
+-    return { backtest, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy };
++    // ETAPA 19: confirmação fora da amostra da regra congelada H3_ALTA@15m (dados anteriores à janela de descoberta)
++    const runOosStudy = async (targetCount = 120000, payoutPct = 80) => {
++        if (runningRef.current) return;
++        runningRef.current = true;
++        setBacktest(prev => ({ ...prev, running: true, progress: 'Baixando histórico longo BTC/ETH...' }));
++        try {
++            const onProgress = (msg: string) => setBacktest(prev => ({ ...prev, progress: msg }));
++            const btc = await fetchCandlesPaged('cryBTCUSD', targetCount, onProgress);
++            const eth = await fetchCandlesPaged('cryETHUSD', targetCount, onProgress);
++            setBacktest(prev => ({ ...prev, progress: 'Calculando confirmação fora da amostra...' }));
++            await new Promise(r => setTimeout(r, 20));
++            const report = runOosConfirmation(btc, eth, { payoutPct });
++            setBacktest(prev => ({ ...prev, oosReport: report }));
++        } catch (e) {
++            console.error('OOS study error:', e);
++        } finally {
++            runningRef.current = false;
++            setBacktest(prev => ({ ...prev, running: false, progress: '' }));
++        }
++    };
++
++    return { backtest, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, runOosStudy };
+ }
+\ No newline at end of file
+diff --git a/src/features/trading/hooks/use-crypto-radar-v4.tsx b/src/features/trading/hooks/use-crypto-radar-v4.tsx
+index 7d19964e..a27d15bf 100644
+--- a/src/features/trading/hooks/use-crypto-radar-v4.tsx
++++ b/src/features/trading/hooks/use-crypto-radar-v4.tsx
+@@ -8,6 +8,7 @@
+  * V5.8: Calibração Lead-Lag Walk-Forward e Bloqueio de Piloto Não-CalIBRADO.
+  */
+ 
++import { probePayout, type PayoutProbeResult } from '../services/payout-probe';
+ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+ import type { TickData, CandleData, OperationInitiator, DurationUnit, Operation, OllamaConfig } from '@/lib/types';
+ import { useDerivApiV2 as useDerivApi, type AccountType } from './use-deriv-api-v2';
+@@ -151,7 +152,7 @@ export function useCryptoRadarV4(
+     const [allowedActions, setAllowedActions] = useState<AllowedActionsV3>({ 'CALL': true, 'PUT': true });
+     const [allowedContracts, setAllowedContracts] = useState<AllowedContractsV3>({ 'OPTIONS': true, 'ACCUMULATORS': false, 'MULTIPLIERS': true });
+ 
+-    const { backtest, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy } = useBacktestRunner(getHistoricalData);
++    const { backtest, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, runOosStudy } = useBacktestRunner(getHistoricalData);
+ 
+     // V6.1: PERSISTE A CALIBRAÇÃO GERADA PELO BACKTEST LEAD-LAG (sem isso o interlock bloqueia o DEMO para sempre)
+     useEffect(() => {
+@@ -165,6 +166,16 @@ export function useCryptoRadarV4(
+         // eslint-disable-next-line react-hooks/exhaustive-deps
+     }, [backtest.leadLagReport, user]);
+ 
++    // ETAPA 19: sonda de payout (contracts_for + proposal, NUNCA compra)
++    const [payoutProbe, setPayoutProbe] = useState<PayoutProbeResult | null>(null);
++    const runPayoutProbe = useCallback(async (durationSec = 900, symbol = 'cryETHUSD') => {
++        const res = await probePayout(getContractsFor, getProposal, symbol, durationSec, 1);
++        setPayoutProbe(res);
++        addLog(`[V19] Sonda de payout ${symbol} ${durationSec}s: ${res.ok && res.put ? `PUT ${res.put.payoutPct.toFixed(1)}% (breakeven ${(res.put.breakeven * 100).toFixed(2)}%)` : `falhou: ${res.error ?? 'sem dados'}`}`, res.ok ? 'info' : 'warning');
++        return res;
++        // eslint-disable-next-line react-hooks/exhaustive-deps
++    }, [getContractsFor, getProposal]);
++
+     const [lastDecision, setLastDecision] = useState<CouncilDecision | null>(null);
+     const [radarStatus, setRadarStatus] = useState<Record<string, any>>({});
+     const [memoryBuffer, setMemoryBuffer] = useState<TradeMemoryBuffer>({ wins: [], losses: [] });
+@@ -777,7 +788,7 @@ ${context}`;
+         backgroundIntervalSec, setBackgroundIntervalSec,
+         chatMessages, isChatLoading, sendMessage,
+         resetSession, sessionStats, lockedProfitFloor,
+-        resilience, councilStats, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, backtest, buildBacktestReport: () => buildBacktestReport(backtest as any), staleMinutes,
++        resilience, councilStats, runBacktest, runLeadLagBacktest, runLeadLagTickStudy, runHorizonStudy, runOosStudy, payoutProbe, runPayoutProbe, backtest, buildBacktestReport: () => buildBacktestReport(backtest as any), staleMinutes,
+         ollamaConfig, availableModels, updateOllamaConfig, fetchAvailableModels,
+         executeManualDecision: () => activeSymbol && runAnalysisForSymbol(activeSymbol, getCandlesFor(activeSymbol), true),
+         calibration
+diff --git a/src/features/trading/services/oos-confirmation.test.ts b/src/features/trading/services/oos-confirmation.test.ts
+new file mode 100644
+index 00000000..159bdf8d
+--- /dev/null
++++ b/src/features/trading/services/oos-confirmation.test.ts
+@@ -0,0 +1,113 @@
++import { describe, it, expect } from 'vitest';
++import { mulberry32 } from './leadlag-backtest';
++import { DEFAULT_HYP_CONFIG } from './horizon-hypotheses';
++import { runOosConfirmation, buildOosReport, FROZEN_RULE, DEFAULT_CUTOFF_EPOCH } from './oos-confirmation';
++import { probePayout, buildPayoutProbeText } from './payout-probe';
++
++function gauss(rng: () => number) { return Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng()); }
++const START = 1_700_000_000;
++function synth(n: number, plant: boolean, seed = 3) {
++    const rb = mulberry32(seed), re = mulberry32(seed + 7);
++    let b = Math.log(60000), e = Math.log(3000);
++    const drift = new Float64Array(n + 40);
++    const btc: any[] = [], eth: any[] = [];
++    for (let i = 0; i < n; i++) {
++        const ob = b, oe = e;
++        b += gauss(rb) * 1e-4;
++        if (rb() < 1 / 200) { b += 1e-3; if (plant) for (let k = 1; k <= 15; k++) drift[i + k] -= 3e-4; }
++        e += gauss(re) * 1e-4 + drift[i];
++        const mk = (o: number, c: number) => ({ epoch: START + i * 60, open: Math.exp(o), close: Math.exp(c), high: Math.exp(Math.max(o, c) + 2e-5), low: Math.exp(Math.min(o, c) - 2e-5), volume: 1 });
++        btc.push(mk(ob, b)); eth.push(mk(oe, e));
++    }
++    return { btc, eth };
++}
++const FAR = START + 10_000_000;
++
++describe('regra congelada', () => {
++  it('usa exatamente a configuração pré-registrada', () => {
++    expect(FROZEN_RULE.id).toBe('H3_ALTA');
++    expect(FROZEN_RULE.horizon).toBe(15);
++    expect(FROZEN_RULE.config).toBe(DEFAULT_HYP_CONFIG);
++    expect(DEFAULT_HYP_CONFIG.zShock).toBe(2.5);
++    expect(DEFAULT_HYP_CONFIG.shockWin).toBe(5);
++    expect(DEFAULT_HYP_CONFIG.sigmaWin).toBe(120);
++  });
++  it('o corte padrão é 12/10/2026 00:00 UTC', () => {
++    expect(new Date(DEFAULT_CUTOFF_EPOCH * 1000).toISOString()).toBe('2026-10-12T00:00:00.000Z');
++  });
++});
++
++describe('runOosConfirmation', () => {
++  it('poucas velas antes do corte => falha com mensagem', () => {
++    const { btc, eth } = synth(2000, true);
++    const r = runOosConfirmation(btc, eth, { cutoffEpoch: FAR });
++    expect(r.ok).toBe(false);
++    expect(buildOosReport(r)).toContain('DADOS INSUFICIENTES');
++  });
++  it('descarta velas a partir do corte (sem vazamento)', () => {
++    const { btc, eth } = synth(20_000, true);
++    const cut = START + 10_000 * 60;
++    const r = runOosConfirmation(btc, eth, { cutoffEpoch: cut });
++    expect(r.ok).toBe(true);
++    expect(r.meta.candles).toBe(10_000);
++    expect(r.meta.candlesAfterCutoffDiscarded).toBe(10_000);
++    expect(r.meta.to).toBeLessThan(cut);
++  });
++  it('efeito presente => CONFIRMADO', () => {
++    const { btc, eth } = synth(40_000, true);
++    const r = runOosConfirmation(btc, eth, { cutoffEpoch: FAR });
++    expect(r.n).toBeGreaterThanOrEqual(100);
++    expect(r.verdict).toBe('CONFIRMADO');
++    expect(r.winRateB!).toBeGreaterThan(r.breakeven);
++    expect(r.blocks.length).toBeGreaterThan(0);
++    expect(buildOosReport(r)).toContain('VEREDITO: CONFIRMADO');
++  });
++  it('sem efeito => não confirma', () => {
++    const { btc, eth } = synth(40_000, false);
++    const r = runOosConfirmation(btc, eth, { cutoffEpoch: FAR });
++    expect(r.verdict).not.toBe('CONFIRMADO');
++    expect(r.conclusion).not.toContain('CONFIRMADO fora');
++  });
++  it('é determinístico', () => {
++    const { btc, eth } = synth(15_000, true, 4);
++    const a = runOosConfirmation(btc, eth, { cutoffEpoch: FAR, placeboReps: 99 });
++    const b = runOosConfirmation(btc, eth, { cutoffEpoch: FAR, placeboReps: 99 });
++    expect(a.pPlacebo).toBe(b.pPlacebo);
++    expect(a.winRate).toBe(b.winRate);
++  });
++});
++
++describe('probePayout', () => {
++  const cf = { contracts_for: { available: [
++    { contract_category: 'callput', contract_type: 'CALL', min_contract_duration: '15s', max_contract_duration: '1d' },
++    { contract_category: 'callput', contract_type: 'PUT', min_contract_duration: '15s', max_contract_duration: '1d' },
++    { contract_category: 'multiplier', min_contract_duration: '1m', max_contract_duration: '1d' },
++  ] } };
++  it('calcula payout e breakeven a partir do proposal', async () => {
++    const calls: any[] = [];
++    const r = await probePayout(async () => cf, async (p: any) => { calls.push(p); return { proposal: { ask_price: 1, payout: 1.8 } }; }, 'cryETHUSD', 900, 1);
++    expect(r.ok).toBe(true);
++    expect(r.durationAllowed).toBe(true);
++    expect(r.put!.payoutPct).toBeCloseTo(80, 5);
++    expect(r.put!.breakeven).toBeCloseTo(1 / 1.8, 6);
++    expect(calls[0]).toMatchObject({ contract_type: 'PUT', duration: 15, duration_unit: 'm', basis: 'stake' });
++    expect(buildPayoutProbeText(r)).toContain('nenhuma compra');
++  });
++  it('duração fora do intervalo não pede proposal', async () => {
++    let asked = 0;
++    const r = await probePayout(async () => cf, async () => { asked++; return {}; }, 'cryETHUSD', 3 * 86400);
++    expect(r.ok).toBe(false);
++    expect(asked).toBe(0);
++    expect(r.error).toContain('fora do intervalo');
++  });
++  it('erro do proposal é reportado sem lançar', async () => {
++    const r = await probePayout(async () => cf, async () => ({ error: { message: 'Trading is not offered' } }), 'cryETHUSD', 900);
++    expect(r.ok).toBe(false);
++    expect(r.notes.join(' ')).toContain('Trading is not offered');
++  });
++  it('captura exceção de rede', async () => {
++    const r = await probePayout(async () => { throw new Error('ws fechado'); }, async () => ({}), 'cryETHUSD', 900);
++    expect(r.ok).toBe(false);
++    expect(r.error).toBe('ws fechado');
++  });
++});
+diff --git a/src/features/trading/services/oos-confirmation.ts b/src/features/trading/services/oos-confirmation.ts
+new file mode 100644
+index 00000000..8111f5e6
+--- /dev/null
++++ b/src/features/trading/services/oos-confirmation.ts
+@@ -0,0 +1,180 @@
++// src/features/trading/services/oos-confirmation.ts
++'use client';
++
++/**
++ * @fileOverview ETAPA 19 — CONFIRMAÇÃO FORA DA AMOSTRA DA REGRA CONGELADA H3_ALTA @ 15 min.
++ *
++ * A regra (choque de alta do BTC em 5 min com z >= 2.5 => PUT na ETH por 15 min) foi o melhor de 14 testes na
++ * janela de 13/10 a 09/11/2026 (N=225, acerto 62,2%, Wilson inferior 55,7%). Aquele resultado sofre de "efeito do
++ * vencedor". Aqui a regra é testada UMA vez, SEM alterar nenhum parâmetro, em dados ANTERIORES (nunca vistos).
++ *
++ * Critérios definidos ANTES de rodar (m = 1 teste):
++ *   CONFIRMADO     : N >= 100, Wilson inferior > breakeven, as duas metades > breakeven (>= 30 eventos cada),
++ *                    placebo (deslocamento circular) p < 0.05 e variante B (entrada 1 vela depois) > breakeven.
++ *   NÃO CONFIRMADO : acerto pontual < breakeven OU Wilson superior < breakeven.
++ *   INCONCLUSIVO   : qualquer outro caso (ex.: amostra pequena).
++ * Também reporta: taxa-base de PUT em 15 min no período (deriva), acerto por blocos de 15 dias e se o acerto de
++ * referência (62,2%) cabe no IC fora da amostra.
++ *
++ * LIMITAÇÕES: velas de 1 min; payout assumido (use a sonda de payout); empate = perda; só Rise/Fall; a regra
++ * continua sendo UMA de 14 candidatas — confirmar aqui reduz, mas não elimina, o risco de falso positivo.
++ */
++
++import type { CandleData } from '@/lib/types';
++import { wilsonInterval, mulberry32, blockBootstrapDays } from './leadlag-backtest';
++import { alignBars, computeSignals, DEFAULT_HYP_CONFIG } from './horizon-hypotheses';
++
++/** Regra congelada (NÃO editar sem registrar nova hipótese). */
++export const FROZEN_RULE = { id: 'H3_ALTA', horizon: 15, direction: 'PUT', config: DEFAULT_HYP_CONFIG } as const;
++/** Referência da janela de descoberta (relatório V18). */
++export const IN_SAMPLE_REF = { n: 225, winRate: 0.622, wilsonLower: 0.557, from: '13/10/2026', to: '09/11/2026' } as const;
++/** 12/10/2026 00:00 UTC: >= 27 h antes da primeira vela da janela de descoberta (folga contra sobreposição). */
++export const DEFAULT_CUTOFF_EPOCH = Date.UTC(2026, 9, 12, 0, 0, 0) / 1000;
++export const MIN_OOS_EVENTS = 100;
++export const MIN_OOS_HALF = 30;
++
++export type OosVerdict = 'CONFIRMADO' | 'NÃO CONFIRMADO' | 'INCONCLUSIVO';
++
++export interface OosReport {
++    ok: boolean; reason?: string;
++    meta: { from: number; to: number; days: number; candles: number; cutoffEpoch: number; candlesAfterCutoffDiscarded: number };
++    payoutPct: number; breakeven: number;
++    n: number; wins: number; ties: number; winRate: number; wilson: [number, number];
++    halves: [number | null, number | null]; dayBootstrap: [number, number] | null;
++    winRateB: number | null; pPlacebo: number; basePutRate: number;
++    blocks: { from: number; to: number; n: number; winRate: number | null }[];
++    refInside: boolean; verdict: OosVerdict; motivo: string; conclusion: string;
++}
++
++function failReport(reason: string, meta: Partial<OosReport['meta']>, payoutPct: number): OosReport {
++    return {
++        ok: false, reason, meta: { from: 0, to: 0, days: 0, candles: 0, cutoffEpoch: 0, candlesAfterCutoffDiscarded: 0, ...meta },
++        payoutPct, breakeven: 1 / (1 + payoutPct / 100), n: 0, wins: 0, ties: 0, winRate: 0, wilson: [0, 1], halves: [null, null],
++        dayBootstrap: null, winRateB: null, pPlacebo: 1, basePutRate: 0, blocks: [], refInside: false,
++        verdict: 'INCONCLUSIVO', motivo: reason, conclusion: `DADOS INSUFICIENTES: ${reason}`,
++    };
++}
++
++export function runOosConfirmation(
++    btc: CandleData[], eth: CandleData[],
++    opts: { cutoffEpoch?: number; payoutPct?: number; placeboReps?: number; seed?: number; blockDays?: number } = {}
++): OosReport {
++    const cutoff = opts.cutoffEpoch ?? DEFAULT_CUTOFF_EPOCH;
++    const payoutPct = opts.payoutPct ?? 80;
++    const reps = opts.placeboReps ?? 999, seed = opts.seed ?? 19, blockDays = opts.blockDays ?? 15;
++    const H = FROZEN_RULE.horizon;
++    const all = alignBars(btc, eth);
++    const keep = all.epochs.filter(e => e < cutoff).length;
++    const discarded = all.epochs.length - keep;
++    const cut = <T,>(a: T[]) => a.slice(0, keep);
++    const bars = {
++        epochs: cut(all.epochs),
++        o: { b: cut(all.o.b), e: cut(all.o.e) }, h: { b: cut(all.h.b), e: cut(all.h.e) },
++        l: { b: cut(all.l.b), e: cut(all.l.e) }, c: { b: cut(all.c.b), e: cut(all.c.e) },
++    };
++    const n = bars.epochs.length;
++    if (n < 3000) return failReport(`apenas ${n} velas anteriores ao corte (mínimo 3000). Baixe mais histórico (candles por ativo maior).`, { candles: n, cutoffEpoch: cutoff, candlesAfterCutoffDiscarded: discarded }, payoutPct);
++
++    const { dir, warmup } = computeSignals(bars, FROZEN_RULE.config);
++    const sig = dir[FROZEN_RULE.id];
++    const le = bars.c.e.map(Math.log);
++    const breakeven = 1 / (1 + payoutPct / 100);
++
++    const t: number[] = [], win: boolean[] = [], tie: boolean[] = [], winB: boolean[] = [];
++    let next = 0;
++    for (let i = warmup; i < n - H - 1; i++) {
++        const d = sig[i];
++        if (!d || i < next) continue;
++        const rA = (le[i + H] - le[i]) * d, rB = (le[i + 1 + H] - le[i + 1]) * d;
++        t.push(i); win.push(rA > 0); tie.push(rA === 0); winB.push(rB > 0);
++        next = i + H;
++    }
++    const N = t.length, wins = win.filter(Boolean).length, ties = tie.filter(Boolean).length;
++    const wilson = wilsonInterval(wins, N);
++    const mid = Math.floor(N / 2);
++    const rate = (a: boolean[]) => (a.length >= MIN_OOS_HALF ? a.filter(Boolean).length / a.length : null);
++    const halves: [number | null, number | null] = [rate(win.slice(0, mid)), rate(win.slice(mid))];
++    const dayBootstrap = blockBootstrapDays(t.map((i, k) => ({ day: Math.floor(bars.epochs[i] / 86400), win: win[k], retBps: 0 })), 500, seed);
++    const winRateB = N ? winB.filter(Boolean).length / N : null;
++    const obs = N ? wins / N : 0;
++
++    // placebo (um teste): mesmos instantes, direção PUT, retornos da ETH em instantes deslocados circularmente
++    const rng = mulberry32(seed);
++    const minShift = Math.min(1440, Math.floor(n * 0.1));
++    let ge = 0, used = 0;
++    for (let r = 0; r < reps && N > 0; r++) {
++        const s = minShift + Math.floor(rng() * Math.max(1, n - 2 * minShift));
++        let w = 0, c = 0;
++        for (let k = 0; k < N; k++) {
++            const j = (t[k] + s) % n;
++            if (j + H >= n) continue;
++            c++; if ((le[j + H] - le[j]) * -1 > 0) w++;
++        }
++        if (c > 0) { used++; if (w / c >= obs) ge++; }
++    }
++    const pPlacebo = N && used ? (ge + 1) / (used + 1) : 1;
++
++    // taxa-base: fração de janelas de 15 min em que a ETH cai (deriva do período)
++    let down = 0, tot = 0;
++    for (let i = warmup; i < n - H; i++) { tot++; if (le[i + H] < le[i]) down++; }
++    const basePutRate = tot ? down / tot : 0;
++
++    // blocos cronológicos de `blockDays` dias
++    const blocks: OosReport['blocks'] = [];
++    if (N) {
++        const span = blockDays * 86400, t0 = bars.epochs[t[0]];
++        const byBlock = new Map<number, { w: number; n: number }>();
++        t.forEach((i, k) => { const b = Math.floor((bars.epochs[i] - t0) / span); const x = byBlock.get(b) ?? { w: 0, n: 0 }; x.n++; if (win[k]) x.w++; byBlock.set(b, x); });
++        Array.from(byBlock.keys()).sort((a, b) => a - b).forEach(b => {
++            const x = byBlock.get(b)!;
++            blocks.push({ from: t0 + b * span, to: t0 + (b + 1) * span, n: x.n, winRate: x.n >= 10 ? x.w / x.n : null });
++        });
++    }
++
++    const refInside = IN_SAMPLE_REF.winRate >= wilson[0] && IN_SAMPLE_REF.winRate <= wilson[1];
++    let verdict: OosVerdict, motivo: string;
++    if (N < MIN_OOS_EVENTS) { verdict = 'INCONCLUSIVO'; motivo = `amostra insuficiente (N=${N} < ${MIN_OOS_EVENTS})`; }
++    else if (obs < breakeven || wilson[1] < breakeven) { verdict = 'NÃO CONFIRMADO'; motivo = obs < breakeven ? 'acerto pontual abaixo do breakeven' : 'limite superior do Wilson abaixo do breakeven'; }
++    else {
++        const falhas: string[] = [];
++        if (!(wilson[0] > breakeven)) falhas.push('limite inferior do Wilson <= breakeven');
++        if (halves[0] === null || halves[1] === null) falhas.push('metade com poucos eventos');
++        else if (!(halves[0] > breakeven && halves[1] > breakeven)) falhas.push('uma das metades <= breakeven');
++        if (!(pPlacebo < 0.05)) falhas.push(`placebo p=${pPlacebo.toFixed(3)} >= 0.05`);
++        if (winRateB === null || !(winRateB > breakeven)) falhas.push('variante B <= breakeven');
++        if (falhas.length === 0) { verdict = 'CONFIRMADO'; motivo = 'todos os critérios pré-definidos atendidos'; }
++        else { verdict = 'INCONCLUSIVO'; motivo = falhas.join('; '); }
++    }
++    const pc = (x: number) => `${(x * 100).toFixed(1)}%`;
++    const conclusion = verdict === 'CONFIRMADO'
++        ? `CONFIRMADO fora da amostra: ${pc(obs)} em N=${N} (Wilson [${pc(wilson[0])} - ${pc(wilson[1])}]). Próximo passo: shadow à frente no tempo com a regra congelada. Ainda NÃO autoriza execução.`
++        : verdict === 'NÃO CONFIRMADO'
++            ? `NÃO CONFIRMADO: ${pc(obs)} em N=${N} (${motivo}). O resultado de 62,2% provavelmente foi efeito de seleção. Não executar.`
++            : `INCONCLUSIVO: ${motivo}. Não executar; aumente o histórico ou aguarde mais dados.`;
++
++    return {
++        ok: true, meta: { from: bars.epochs[0], to: bars.epochs[n - 1], days: (bars.epochs[n - 1] - bars.epochs[0]) / 86400, candles: n, cutoffEpoch: cutoff, candlesAfterCutoffDiscarded: discarded },
++        payoutPct, breakeven, n: N, wins, ties, winRate: obs, wilson, halves, dayBootstrap, winRateB, pPlacebo, basePutRate, blocks, refInside, verdict, motivo, conclusion,
++    };
++}
++
++export function buildOosReport(r: OosReport): string {
++    const pc = (x: number) => `${(x * 100).toFixed(1)}%`;
++    const d = (e: number) => new Date(e * 1000).toLocaleDateString();
++    const L: string[] = ['[RELATÓRIO CONFIRMAÇÃO FORA DA AMOSTRA V19]', '='.repeat(50)];
++    if (!r.ok) { L.push(r.conclusion); return L.join('\n'); }
++    L.push(`REGRA CONGELADA: ${FROZEN_RULE.id} @ ${FROZEN_RULE.horizon}m (${FROZEN_RULE.direction}) | zShock=${FROZEN_RULE.config.zShock}, janela ${FROZEN_RULE.config.shockWin}m, sem alterações`);
++    L.push(`DESCOBERTA (referência): ${IN_SAMPLE_REF.from} a ${IN_SAMPLE_REF.to} | N=${IN_SAMPLE_REF.n} | acerto ${pc(IN_SAMPLE_REF.winRate)} | Wilson inferior ${pc(IN_SAMPLE_REF.wilsonLower)}`);
++    L.push(`FORA DA AMOSTRA: ${d(r.meta.from)} a ${d(r.meta.to)} (${r.meta.days.toFixed(1)} dias, ${r.meta.candles} velas) | corte em ${d(r.meta.cutoffEpoch)} | descartadas após o corte: ${r.meta.candlesAfterCutoffDiscarded}`);
++    L.push(`Payout ${r.payoutPct}% => breakeven ${pc(r.breakeven)} | m=1 teste`, '', `>>> VEREDITO: ${r.verdict}`, `>>> ${r.conclusion}`, '');
++    L.push(`- N=${r.n} (${(r.n / Math.max(1, r.meta.days)).toFixed(1)}/dia) | acerto ${pc(r.winRate)} | Wilson95 [${pc(r.wilson[0])} - ${pc(r.wilson[1])}] | empates ${r.ties}`);
++    L.push(`- Metades: ${r.halves[0] === null ? 'n/d' : pc(r.halves[0])} / ${r.halves[1] === null ? 'n/d' : pc(r.halves[1])} | bootstrap/dia ${r.dayBootstrap ? `[${pc(r.dayBootstrap[0])} - ${pc(r.dayBootstrap[1])}]` : 'n/d'}`);
++    L.push(`- Variante B (1 vela depois): ${r.winRateB === null ? 'n/d' : pc(r.winRateB)} | placebo p=${r.pPlacebo.toFixed(4)} | taxa-base de PUT 15m no período: ${pc(r.basePutRate)}`);
++    L.push(`- Acerto de referência (${pc(IN_SAMPLE_REF.winRate)}) ${r.refInside ? 'CABE' : 'NÃO cabe'} no IC fora da amostra | encolhimento: ${((IN_SAMPLE_REF.winRate - r.winRate) * 100).toFixed(1)} pp`);
++    L.push('- Blocos cronológicos: ' + (r.blocks.length ? r.blocks.map(b => `${d(b.from)}: N=${b.n} ${b.winRate === null ? 'n/d' : pc(b.winRate)}`).join(' | ') : 'n/d'));
++    L.push(`- Motivo: ${r.motivo}`, '', 'NOTAS E LIMITAÇÕES:',
++        '* Teste único, parâmetros congelados; critérios definidos antes de rodar. Velas de 1 min; payout assumido; empate = perda; só Rise/Fall.',
++        '* A regra foi a melhor de 14 candidatas na descoberta. Confirmar aqui reduz o risco de falso positivo, não o elimina.',
++        '* Confirmação NÃO autoriza execução: o próximo passo é shadow à frente no tempo; REAL continua bloqueado.');
++    return L.join('\n');
++}
+diff --git a/src/features/trading/services/payout-probe.ts b/src/features/trading/services/payout-probe.ts
+new file mode 100644
+index 00000000..4a57951b
+--- /dev/null
++++ b/src/features/trading/services/payout-probe.ts
+@@ -0,0 +1,60 @@
++// src/features/trading/services/payout-probe.ts
++/**
++ * @fileOverview ETAPA 19 — SONDA DE PAYOUT: pede `contracts_for` e um `proposal` (NUNCA compra) para saber se a
++ * duração desejada existe para CALL/PUT e qual o payout real, logo o breakeven exato (= ask/payout).
++ */
++import { parseDurationToSeconds } from './pilot-guardrails';
++
++export interface ProbeSide { payoutPct: number; breakeven: number; ask: number; payout: number; }
++export interface PayoutProbeResult {
++    ok: boolean; error?: string; symbol: string; durationSec: number; stake: number;
++    minDurationSec: number | null; maxDurationSec: number | null; durationAllowed: boolean;
++    put: ProbeSide | null; call: ProbeSide | null; notes: string[];
++}
++
++type Fn = (arg: any) => Promise<any>;
++
++export async function probePayout(getContractsFor: Fn, getProposal: Fn, symbol: string, durationSec: number, stake = 1): Promise<PayoutProbeResult> {
++    const res: PayoutProbeResult = { ok: false, symbol, durationSec, stake, minDurationSec: null, maxDurationSec: null, durationAllowed: false, put: null, call: null, notes: [] };
++    try {
++        const cf = await getContractsFor(symbol);
++        if (cf?.error) { res.error = `contracts_for: ${cf.error.message}`; return res; }
++        const list = (cf?.contracts_for?.available || []).filter((c: any) => c.contract_category === 'callput' && c.start_type !== 'forward');
++        if (list.length === 0) { res.error = 'nenhum contrato Rise/Fall (callput) disponível para o símbolo'; return res; }
++        let mn = Infinity, mx = 0;
++        for (const c of list) {
++            const a = parseDurationToSeconds(c.min_contract_duration), b = parseDurationToSeconds(c.max_contract_duration);
++            if (a !== null) mn = Math.min(mn, a);
++            if (b !== null) mx = Math.max(mx, b);
++        }
++        res.minDurationSec = Number.isFinite(mn) ? mn : null; res.maxDurationSec = mx > 0 ? mx : null;
++        res.durationAllowed = res.minDurationSec !== null && res.maxDurationSec !== null && durationSec >= res.minDurationSec && durationSec <= res.maxDurationSec;
++        if (!res.durationAllowed) { res.error = `duração ${durationSec}s fora do intervalo permitido (${res.minDurationSec}s a ${res.maxDurationSec}s)`; return res; }
++
++        const dur = durationSec % 60 === 0 ? { duration: durationSec / 60, duration_unit: 'm' } : { duration: durationSec, duration_unit: 's' };
++        for (const side of ['PUT', 'CALL'] as const) {
++            const p = await getProposal({ contract_type: side, currency: 'USD', symbol, amount: stake, basis: 'stake', ...dur });
++            if (p?.error || !p?.proposal) { res.notes.push(`${side}: ${p?.error?.message ?? 'sem proposal'}`); continue; }
++            const ask = Number(p.proposal.ask_price), payout = Number(p.proposal.payout);
++            if (!(ask > 0) || !(payout > 0)) { res.notes.push(`${side}: valores inválidos no proposal`); continue; }
++            const v: ProbeSide = { payoutPct: ((payout - ask) / ask) * 100, breakeven: ask / payout, ask, payout };
++            if (side === 'PUT') res.put = v; else res.call = v;
++        }
++        res.ok = res.put !== null;
++        if (!res.ok) res.error = 'proposal de PUT indisponível';
++        return res;
++    } catch (e: any) {
++        res.error = e?.message || String(e);
++        return res;
++    }
++}
++
++export function buildPayoutProbeText(r: PayoutProbeResult): string {
++    const L = [`[SONDA DE PAYOUT] ${r.symbol} | ${r.durationSec}s | stake ${r.stake} USD (nenhuma compra realizada)`];
++    L.push(`Duração permitida (Rise/Fall): ${r.minDurationSec ?? 'n/d'}s a ${r.maxDurationSec ?? 'n/d'}s | ${r.durationAllowed ? 'OK' : 'NÃO permitida'}`);
++    if (r.put) L.push(`PUT: payout ${r.put.payoutPct.toFixed(1)}% | breakeven ${(r.put.breakeven * 100).toFixed(2)}% | ask ${r.put.ask} -> payout ${r.put.payout}`);
++    if (r.call) L.push(`CALL: payout ${r.call.payoutPct.toFixed(1)}% | breakeven ${(r.call.breakeven * 100).toFixed(2)}%`);
++    if (r.error) L.push(`ERRO: ${r.error}`);
++    r.notes.forEach(n => L.push(`nota: ${n}`));
++    return L.join('\n');
++}
+-- 
+2.43.0
+
