@@ -11,7 +11,6 @@ import {
   ChartTooltip,
   ChartTooltipContent,
 } from "@/components/ui/chart";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 import { useToast } from "@/hooks/use-toast";
 
 const chartConfig = {
@@ -69,10 +68,6 @@ export function SpendingChart() {
             description: "Não foi possível buscar os dados de despesas.",
             variant: "destructive"
         });
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            path: `users/${user.uid}/transactions`,
-            operation: 'list'
-        }));
       }
     };
 

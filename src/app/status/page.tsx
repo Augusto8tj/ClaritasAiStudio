@@ -9,7 +9,8 @@ import {
     Terminal, Lock, Key, Globe, Search, Play, CheckCircle2,
     XCircle, Info, Loader2, AlertCircle, RefreshCw, Laptop
 } from "lucide-react";
-import { checkGeminiConnection, checkFirestoreConnection, checkDerivConnection, checkOllamaConnection } from "@/app/actions";
+import { checkGeminiConnection, checkDerivConnection, checkOllamaConnection } from "@/app/actions";
+import { isGasConfigured, pingGas, getGasUrl } from "@/services/gasApi";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -93,9 +94,10 @@ function StatusPageContent() {
     const [statuses, setStatuses] = useState<Record<string, ServiceStatus>>({
         deriv: 'loading',
         gemini: 'loading',
-        firestore: 'loading',
+        sheets: 'loading',
         ollama: 'loading'
     });
+    const [sheetsMessage, setSheetsMessage] = useState<string>('Verificando...');
     
     const [testToken, setTestToken] = useState('');
     const [isTestingToken, setIsTestingToken] = useState(false);
@@ -104,7 +106,7 @@ function StatusPageContent() {
     const [ollamaInfo, setOllamaInfo] = useState<{ modelCount: number; url: string } | null>(null);
 
     const checkAll = useCallback(async () => {
-        setStatuses(prev => ({ ...prev, gemini: 'loading', firestore: 'loading', ollama: 'loading' }));
+        setStatuses(prev => ({ ...prev, gemini: 'loading', sheets: 'loading', ollama: 'loading' }));
         
         const ollamaConfigRaw = localStorage.getItem('ollamaConfig');
         let ollamaRes: { success: boolean; modelCount: number } = { success: false, modelCount: 0 };
@@ -121,17 +123,29 @@ function StatusPageContent() {
         }
 
         const savedGeminiKey = localStorage.getItem('geminiApiKey');
-        const [gemini, firestore] = await Promise.all([
-            checkGeminiConnection(savedGeminiKey || undefined),
-            checkFirestoreConnection()
-        ]);
+        const gemini = await checkGeminiConnection(savedGeminiKey || undefined);
+
+        let sheetsStatus: ServiceStatus = 'degraded';
+        if (isGasConfigured()) {
+            const ping = await pingGas();
+            if (ping.success) {
+                sheetsStatus = 'operational';
+                setSheetsMessage(`Conectado ao Apps Script (${String(ping.serverTime || 'OK')}).`);
+            } else {
+                sheetsStatus = 'critical';
+                setSheetsMessage(ping.error || 'Falha ao conectar com a URL do Apps Script.');
+            }
+        } else {
+            sheetsStatus = 'degraded';
+            setSheetsMessage('Modo Local / Demonstração ativo. Configure a URL da Planilha Google em Configurações.');
+        }
 
         setOllamaInfo({ modelCount: ollamaRes.modelCount, url: ollamaUrl });
 
         setStatuses({
             deriv: isConnecting ? 'loading' : isConnected ? 'operational' : 'critical',
             gemini: gemini.success ? 'operational' : 'critical',
-            firestore: firestore.success ? 'operational' : 'critical',
+            sheets: sheetsStatus,
             ollama: ollamaRes.success ? 'operational' : 'critical'
         });
     }, [isConnected, isConnecting]);
@@ -321,14 +335,17 @@ function StatusPageContent() {
                     </ServiceItem>
 
                     <ServiceItem 
-                        id="firestore"
-                        name="Firebase Firestore" 
-                        status={statuses.firestore} 
+                        id="sheets"
+                        name="Planilha Google (Google Apps Script)" 
+                        status={statuses.sheets} 
                         icon={<Database className="h-5 w-5" />}
-                        isOpen={openServices.firestore}
-                        onToggle={() => toggleService('firestore')}
+                        isOpen={openServices.sheets}
+                        onToggle={() => toggleService('sheets')}
                     >
-                        <p>Sincronização persistente ativa.</p>
+                        <div className="space-y-1">
+                            <p>{sheetsMessage}</p>
+                            {getGasUrl() && <p className="text-[11px] opacity-70 break-all">Endpoint: {getGasUrl()}</p>}
+                        </div>
                     </ServiceItem>
                 </div>
             </div>

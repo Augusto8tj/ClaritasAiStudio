@@ -4,14 +4,13 @@ import { AppLayout } from '@/components/layout/app-layout';
 import { Toaster } from '@/components/ui/toaster';
 import { ThemeProvider } from '@/features/theme/hooks/use-theme';
 import { AuthProvider } from '@/features/auth/hooks/use-auth';
-import { FirebaseClientProvider } from '@/firebase';
 
 export const metadata = {
-  title: 'Claritas Copilot',
-  description: 'Seu copiloto financeiro com IA.',
+  title: 'Claritas',
+  description: 'Seu copiloto financeiro e quantitativo com IA.',
   openGraph: {
-    title: 'Claritas Copilot',
-    description: 'Seu copiloto financeiro com IA.',
+    title: 'Claritas',
+    description: 'Seu copiloto financeiro e quantitativo com IA.',
   },
 };
 
@@ -29,14 +28,12 @@ export default function RootLayout({
       </head>
       <body className="font-body antialiased" suppressHydrationWarning>
         <ThemeProvider>
-          <FirebaseClientProvider>
-            <AuthProvider>
-                <AppLayout>
-                  {children}
-                </AppLayout>
-                <Toaster />
-            </AuthProvider>
-          </FirebaseClientProvider>
+          <AuthProvider>
+            <AppLayout>
+              {children}
+            </AppLayout>
+            <Toaster />
+          </AuthProvider>
         </ThemeProvider>
       </body>
     </html>

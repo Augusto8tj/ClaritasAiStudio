@@ -3,7 +3,14 @@
 
 import { useEffect, useState, useMemo } from 'react';
 import { useAuth } from '@/features/auth/hooks/use-auth';
-import { getTradeDecisionLogs, getPredictiveTradeLogs } from '@/services/financial-data-service';
+import {
+  getTradeDecisionLogs,
+  getPredictiveTradeLogs,
+  deleteTradeDecisionLog,
+  clearTradeDecisionLogs,
+  deletePredictiveTradeLog,
+  clearPredictiveTradeLogs,
+} from '@/services/financial-data-service';
 import { getTradeDecisionLogsV3 } from '@/services/financial-data-service-v3';
 import type { TradeDecisionLog, PredictiveTradeLog } from '@/lib/types';
 import { Filter, Trash2, Loader2, Bot, AlertCircle, List, UploadCloud, BrainCircuit } from 'lucide-react';
@@ -27,9 +34,6 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import TradingDecisionLogViewer from '@/components/deriv-trader/TradingDecisionLogViewer';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { collection, getDocs, doc, deleteDoc, query, limit } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
-import { errorEmitter, FirestorePermissionError } from '@/firebase';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import PredictiveLogViewer from '@/components/deriv-trader/PredictiveLogViewer';
@@ -81,17 +85,6 @@ export default function AuditLogPage() {
       } catch (error: any) {
         console.error("Failed to fetch trade decision logs:", error);
         toast({ title: "Erro ao Carregar Logs", description: error.message || "Não foi possível buscar os dados de auditoria.", variant: "destructive" });
-
-        // Emite um erro contextualizado para a depuração de regras de segurança
-        let collectionName = `decision_logs_${activeTab}`;
-        if (activeTab === 'predictive') {
-            collectionName = 'predictive_logs_v1';
-        }
-        
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            operation: 'list',
-            path: `users/${user.uid}/${collectionName}`
-        }));
       } finally {
         setLoading(false);
       }
@@ -124,62 +117,55 @@ export default function AuditLogPage() {
   const handleDeleteAll = async () => {
     if (!user) return;
     setIsDeletingAll(true);
-    let collectionName = `decision_logs_${activeTab}`;
-    if (activeTab === 'predictive') {
-        collectionName = `predictive_logs_v1`;
-    }
-    const logCollectionRef = collection(db, 'users', user.uid, collectionName);
-
     try {
-        const snapshot = await getDocs(logCollectionRef);
-        if (!snapshot.empty) {
-            const deletePromises = snapshot.docs.map(doc => deleteDoc(doc.ref));
-            await Promise.all(deletePromises);
-        }
-        
-        toast({ title: "Histórico Limpo!", description: `Todos os registos da versão ${activeTab.toUpperCase()} foram apagados.` });
-        if(activeTab === 'v1') setLogsV1([]);
-        if(activeTab === 'v2') setLogsV2([]);
-        if(activeTab === 'v3') setLogsV3([]);
-        if(activeTab === 'predictive') setPredictiveLogs([]);
-
+      if (activeTab === 'predictive') {
+        await clearPredictiveTradeLogs(user.uid);
+        setPredictiveLogs([]);
+      } else {
+        await clearTradeDecisionLogs(user.uid, activeTab);
+        if (activeTab === 'v1') setLogsV1([]);
+        if (activeTab === 'v2') setLogsV2([]);
+        if (activeTab === 'v3') setLogsV3([]);
+      }
+      toast({
+        title: "Histórico Limpo!",
+        description: `Todos os registos da versão ${activeTab.toUpperCase()} foram apagados.`,
+      });
     } catch (error: any) {
-        console.error(`Falha ao apagar logs de auditoria (versão ${activeTab}):`, error);
-        toast({ title: "Erro", description: error.message || "Ocorreu um erro ao tentar apagar os registos.", variant: "destructive" });
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            operation: 'delete',
-            path: logCollectionRef.path
-        }));
+      console.error(`Falha ao apagar logs de auditoria (versão ${activeTab}):`, error);
+      toast({
+        title: "Erro",
+        description: error.message || "Ocorreu um erro ao tentar apagar os registos.",
+        variant: "destructive",
+      });
     } finally {
-        setIsDeletingAll(false);
+      setIsDeletingAll(false);
     }
   };
-  
+
   const handleDeleteSingle = async (logId: string) => {
     if (!user) return;
     setDeletingLogId(logId);
-    let collectionName = `decision_logs_${activeTab}`;
-     if (activeTab === 'predictive') {
-        collectionName = `predictive_logs_v1`;
-    }
-    const logDocRef = doc(db, 'users', user.uid, collectionName, logId);
-
     try {
-        await deleteDoc(logDocRef);
-        toast({ title: "Registo Apagado", description: "O log de auditoria foi removido." });
-        if(activeTab === 'v1') setLogsV1(prev => prev.filter(log => log.id !== logId));
-        if(activeTab === 'v2') setLogsV2(prev => prev.filter(log => log.id !== logId));
-        if(activeTab === 'v3') setLogsV3(prev => prev.filter(log => log.id !== logId));
-        if(activeTab === 'predictive') setPredictiveLogs(prev => prev.filter(log => log.id !== logId));
+      if (activeTab === 'predictive') {
+        await deletePredictiveTradeLog(user.uid, logId);
+        setPredictiveLogs(prev => prev.filter(log => log.id !== logId));
+      } else {
+        await deleteTradeDecisionLog(user.uid, logId);
+        if (activeTab === 'v1') setLogsV1(prev => prev.filter(log => log.id !== logId));
+        if (activeTab === 'v2') setLogsV2(prev => prev.filter(log => log.id !== logId));
+        if (activeTab === 'v3') setLogsV3(prev => prev.filter(log => log.id !== logId));
+      }
+      toast({ title: "Registo Apagado", description: "O log de auditoria foi removido." });
     } catch (error: any) {
-        console.error(`Falha ao apagar o log de auditoria ${logId} (versão ${activeTab}):`, error);
-        toast({ title: "Erro", description: error.message || "Ocorreu um erro ao tentar apagar o registo.", variant: "destructive" });
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            operation: 'delete',
-            path: logDocRef.path
-        }));
+      console.error(`Falha ao apagar o log de auditoria ${logId} (versão ${activeTab}):`, error);
+      toast({
+        title: "Erro",
+        description: error.message || "Ocorreu um erro ao tentar apagar o registo.",
+        variant: "destructive",
+      });
     } finally {
-        setDeletingLogId(null);
+      setDeletingLogId(null);
     }
   };
 

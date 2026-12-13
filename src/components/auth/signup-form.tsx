@@ -1,15 +1,13 @@
 // /src/components/auth/signup-form.tsx
-"use client";
+'use client';
 
-import { useState } from "react";
-import Link from "next/link";
-import { useForm, type SubmitHandler } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import { createUserWithEmailAndPassword, updateProfile, sendEmailVerification } from "firebase/auth";
-import { auth } from "@/lib/firebase";
-import { Loader2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { useForm, type SubmitHandler } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+import { Loader2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import {
   Form,
   FormControl,
@@ -17,121 +15,168 @@ import {
   FormItem,
   FormLabel,
   FormMessage,
-} from "@/components/ui/form";
-import { Input } from "@/components/ui/input";
-import { useToast } from "@/hooks/use-toast";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
+} from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/features/auth/hooks/use-auth';
 
-const formSchema = z.object({
-  name: z.string().min(1, "O nome não pode estar vazio."),
-  email: z.string().email("Por favor, insira um email válido."),
-  password: z.string().min(6, "A senha deve ter pelo menos 6 caracteres."),
-});
+const formSchema = z
+  .object({
+    name: z.string().min(2, { message: 'O nome é obrigatório.' }),
+    login: z.string().min(3, { message: 'Informe um e-mail ou usuário válido.' }),
+    grupoOuSetor: z.string().optional(),
+    cargoOuFuncao: z.string().optional(),
+    password: z.string().min(6, { message: 'A senha deve ter pelo menos 6 caracteres.' }),
+    confirmPassword: z.string(),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'As senhas não coincidem.',
+    path: ['confirmPassword'],
+  });
 
 type FormValues = z.infer<typeof formSchema>;
 
 export function SignupForm() {
-  const [loading, setLoading] = useState(false);
+  const router = useRouter();
   const { toast } = useToast();
+  const { register } = useAuth();
+  const [loading, setLoading] = useState(false);
 
   const form = useForm<FormValues>({
     resolver: zodResolver(formSchema),
-    defaultValues: { name: "", email: "", password: "" },
+    defaultValues: {
+      name: '',
+      login: '',
+      grupoOuSetor: '',
+      cargoOuFuncao: '',
+      password: '',
+      confirmPassword: '',
+    },
   });
 
   const onSubmit: SubmitHandler<FormValues> = async (data) => {
     setLoading(true);
     try {
-      const userCredential = await createUserWithEmailAndPassword(
-        auth,
-        data.email,
-        data.password
-      );
-      await updateProfile(userCredential.user, {
-        displayName: data.name,
+      const res = await register({
+        nome: data.name,
+        login: data.login,
+        senha: data.password,
+        grupoOuSetor: data.grupoOuSetor || 'Geral',
+        cargoOuFuncao: data.cargoOuFuncao || 'Analista',
       });
 
-      await sendEmailVerification(userCredential.user);
-      
+      if (!res.success) {
+        toast({
+          variant: 'destructive',
+          title: 'Falha no Cadastro',
+          description: res.error || 'Não foi possível enviar sua solicitação.',
+        });
+        return;
+      }
+
       toast({
-        title: "Verifique seu Email",
-        description: "Um link de verificação foi enviado para o seu endereço de email.",
-      });
-      // O AuthGuard irá lidar com o redirecionamento automaticamente
-    } catch (error: any) {
-      console.error("[SignupForm] Falha no cadastro:", error);
-      toast({
-        variant: "destructive",
-        title: "Falha no Cadastro",
+        title: 'Solicitação enviada!',
         description:
-          error.code === "auth/email-already-in-use"
-            ? "Este email já está em uso."
-            : "Ocorreu um erro. Por favor, tente novamente.",
+          res.message ||
+          'Seu cadastro foi enviado com status pendente. Aguarde a aprovação do Administrador.',
       });
+      router.push('/login');
     } finally {
-        setLoading(false);
+      setLoading(false);
     }
   };
 
   return (
-    <Card>
-      <CardContent className="p-6">
-        <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
-            <FormField
-              control={form.control}
-              name="name"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Nome</FormLabel>
-                  <FormControl>
-                    <Input placeholder="Seu nome" {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={form.control}
-              name="email"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Email</FormLabel>
-                  <FormControl>
-                    <Input placeholder="voce@exemplo.com" {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={form.control}
-              name="password"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Senha</FormLabel>
-                  <FormControl>
-                    <Input type="password" placeholder="••••••••" {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <Button type="submit" disabled={loading} className="w-full">
-              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              Criar Conta
-            </Button>
-          </form>
-        </Form>
-      </CardContent>
-       <CardFooter className="p-6 pt-0">
-          <p className="text-sm text-center w-full text-muted-foreground">
-            Já tem uma conta?{" "}
-            <Link href="/login" className="text-primary hover:underline font-semibold">
-              Entrar
-            </Link>
-          </p>
-      </CardFooter>
-    </Card>
+    <Form {...form}>
+      <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+        <FormField
+          control={form.control}
+          name="name"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>Nome Completo</FormLabel>
+              <FormControl>
+                <Input placeholder="Seu Nome" {...field} />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        <FormField
+          control={form.control}
+          name="login"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>E-mail ou Usuário</FormLabel>
+              <FormControl>
+                <Input placeholder="seu@email.com ou usuario" {...field} />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        <div className="grid grid-cols-2 gap-3">
+          <FormField
+            control={form.control}
+            name="grupoOuSetor"
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>Grupo / Setor</FormLabel>
+                <FormControl>
+                  <Input placeholder="Financeiro" {...field} />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name="cargoOuFuncao"
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>Cargo / Função</FormLabel>
+                <FormControl>
+                  <Input placeholder="Analista" {...field} />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        </div>
+        <FormField
+          control={form.control}
+          name="password"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>Senha</FormLabel>
+              <FormControl>
+                <Input type="password" placeholder="••••••••" {...field} />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        <FormField
+          control={form.control}
+          name="confirmPassword"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>Confirmar Senha</FormLabel>
+              <FormControl>
+                <Input type="password" placeholder="••••••••" {...field} />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+        <p className="text-xs text-muted-foreground">
+          O autocadastro entra na planilha com aprovação pendente até liberação pelo Administrador.
+        </p>
+        <Button type="submit" className="w-full" disabled={loading}>
+          {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+          Solicitar Cadastro
+        </Button>
+      </form>
+    </Form>
   );
 }

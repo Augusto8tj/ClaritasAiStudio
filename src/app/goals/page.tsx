@@ -8,7 +8,6 @@ import { getGoals } from "@/services/financial-data-service";
 import type { Goal } from "@/lib/types";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/features/auth/hooks/use-auth";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 import { Button } from "@/components/ui/button";
 import { Target, PlusCircle } from "lucide-react";
 import Link from "next/link";
@@ -33,15 +32,10 @@ export default function GoalsPage() {
         setGoals(fetchedGoals);
       } catch (error) {
         console.error("Erro ao buscar metas:", error);
-        // O erro de permissão é capturado aqui no cliente
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-          path: `users/${user.uid}/goals`,
-          operation: 'list'
-        }));
         toast({
           variant: "destructive",
-          title: "Erro de Permissão",
-          description: "Não foi possível carregar suas metas. Verifique as configurações de segurança.",
+          title: "Erro ao Carregar Metas",
+          description: "Não foi possível carregar suas metas. Tente sincronizar novamente.",
         });
       } finally {
         setLoading(false);

@@ -22,7 +22,6 @@ import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getTransactions } from "@/services/financial-data-service";
 import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorEmitter, FirestorePermissionError } from "@/firebase";
 
 function getBills(transactions: Transaction[]) {
   const bills = transactions.filter(t => t.category === "Contas" && t.type === "expense");
@@ -58,11 +57,7 @@ export function UpcomingBills() {
         setBills(processedBills);
     } catch(error) {
         console.error("Failed to fetch transactions for bills:", error);
-        setBills([]); // Garante estado zerado em caso de erro
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-          path: `users/${user.uid}/transactions`,
-          operation: 'list'
-        }));
+        setBills([]);
     } finally {
       setLoading(false);
     }

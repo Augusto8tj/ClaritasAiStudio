@@ -1,27 +1,35 @@
+// /src/app/settings/page.tsx
 'use client';
 
-import { EmailNotificationsCard } from "@/components/settings/email-notifications-card";
+import { EmailNotificationsCard } from '@/components/settings/email-notifications-card';
 import {
   Card,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
-} from "@/components/ui/card";
-import { ThemeSelector } from "@/components/settings/theme-selector";
-import { FontSelector } from "@/components/settings/font-selector";
-import { Separator } from "@/components/ui/separator";
-import { ApiKeysCard } from "@/components/settings/api-keys-card";
-import { DerivApiProviderV2 } from "@/features/trading/hooks/use-deriv-api-v2";
+} from '@/components/ui/card';
+import { ThemeSelector } from '@/components/settings/theme-selector';
+import { FontSelector } from '@/components/settings/font-selector';
+import { Separator } from '@/components/ui/separator';
+import { ApiKeysCard } from '@/components/settings/api-keys-card';
+import { DerivApiProviderV2 } from '@/features/trading/hooks/use-deriv-api-v2';
+import { SheetsConfigPanel } from '@/components/admin/sheets-config-panel';
+import { DriveArchiveCard } from '@/components/drive/drive-archive-card';
+import { VersionHistoryCard } from '@/components/versioning/version-history-dialog';
 
 export default function SettingsPage() {
   return (
     <DerivApiProviderV2>
-      <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+      <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6">
         <h1 className="text-3xl font-bold tracking-tight font-headline">
           Configurações
         </h1>
-        
+
+        <SheetsConfigPanel />
+        <DriveArchiveCard />
+        <VersionHistoryCard />
+
         <ApiKeysCard />
         <EmailNotificationsCard />
 
@@ -33,9 +41,9 @@ export default function SettingsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
-             <ThemeSelector />
-             <Separator />
-             <FontSelector />
+            <ThemeSelector />
+            <Separator />
+            <FontSelector />
           </CardContent>
         </Card>
       </div>

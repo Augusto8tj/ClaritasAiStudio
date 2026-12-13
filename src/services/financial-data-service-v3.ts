@@ -1,146 +1,149 @@
-// src/services/financial-data-service-v3.ts
-'use server';
+// /src/services/financial-data-service-v3.ts
+'use client';
 
 /**
- * @fileOverview Serviço de dados V3, isolado para o IA Lab.
- * Interage com coleções específicas do Firestore com o sufixo '_v3'.
+ * Serviço de dados V3 (IA Lab) migrado para Google Sheets + Apps Script (gasStore).
  */
-import { db } from '@/lib/firebase';
-import { collection, doc, getDoc, setDoc, deleteDoc, query, orderBy, getDocs } from 'firebase/firestore';
 import type { EnhancedRobotPerformance, TradeDecisionLog } from '@/lib/types';
 import type { EvolutionEvent } from '@/features/trading/hooks/use-strategy-evolution-v3';
-import { sanitizeForFirestore } from './utils/sanitize-for-firestore';
-
+import {
+  deleteRecord,
+  getRecord,
+  listRecords,
+  upsertRecord,
+  type BaseEntityRecord,
+} from './gasStore';
+import { sanitizeData } from './utils/sanitize-data';
 
 // --- Trading Robot Performance V3 ---
 
-export async function saveRobotPerformanceV3(userId: string, performance: EnhancedRobotPerformance[]): Promise<void> {
-    if (!userId) return;
-    const docRef = doc(db, 'users', userId, 'performance_v3', 'robot_council');
-    const sanitizedData = sanitizeForFirestore({
-        updatedAt: new Date().toISOString(),
-        robots: performance,
-    });
-    try {
-        await setDoc(docRef, sanitizedData, { merge: true });
-    } catch (error) {
-        console.error("Falha ao salvar desempenho V3:", error);
-        throw error;
-    }
-};
+export async function saveRobotPerformanceV3(
+  userId: string,
+  performance: EnhancedRobotPerformance[]
+): Promise<void> {
+  if (!userId) return;
+  await upsertRecord(
+    'Performance_Robos',
+    userId,
+    {
+      id: 'robot_council_v3',
+      userId,
+      version: 'v3',
+      robotsJSON: sanitizeData(performance),
+    },
+    { immediate: false }
+  );
+}
 
-
-export async function loadRobotPerformanceV3(userId: string): Promise<EnhancedRobotPerformance[] | null> {
-    if (!userId) return null;
-    const docRef = doc(db, 'users', userId, 'performance_v3', 'robot_council');
-    try {
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-            const data = docSnap.data();
-            return (data.robots || []).map((robot: any) => ({
-                ...robot,
-                // Garante que tradeHistory é sempre um array
-                tradeHistory: robot.tradeHistory || [],
-            }));
-        }
-        return null;
-    } catch (error) {
-        console.error(`[Service Error V3] loadRobotPerformance for user ${userId} failed:`, error);
-        throw error;
-    }
-};
+export async function loadRobotPerformanceV3(
+  userId: string
+): Promise<EnhancedRobotPerformance[] | null> {
+  if (!userId) return null;
+  const doc = await getRecord<BaseEntityRecord>(
+    'Performance_Robos',
+    userId,
+    'robot_council_v3'
+  );
+  if (!doc) return null;
+  const robots = Array.isArray(doc.robotsJSON) ? doc.robotsJSON : [];
+  return robots.map((robot: any) => ({
+    ...robot,
+    tradeHistory: robot.tradeHistory || [],
+  }));
+}
 
 // --- Trading Decision Log V3 ---
 
-export async function saveTradeDecisionV3(userId: string, log: TradeDecisionLog) {
-    if (!userId) return;
-    const logCollectionRef = collection(db, 'users', userId, 'decision_logs_v3');
-    const logDocRef = doc(logCollectionRef, log.id);
-    const sanitizedLog = sanitizeForFirestore(log);
-    try {
-        await setDoc(logDocRef, sanitizedLog, { merge: true });
-    } catch (error) {
-         console.error("Falha ao salvar log de decisão V3:", error);
-         throw error;
-    }
+export async function saveTradeDecisionV3(userId: string, log: TradeDecisionLog): Promise<void> {
+  if (!userId) return;
+  await upsertRecord(
+    'Logs_Decisoes',
+    userId,
+    {
+      ...sanitizeData(log),
+      id: log.id || `dec_v3_${Date.now()}`,
+      userId,
+      version: 'v3',
+    },
+    { immediate: true }
+  );
 }
 
 export async function getTradeDecisionLogsV3(userId: string): Promise<TradeDecisionLog[]> {
-    if (!userId) {
-        return [];
-    }
-    const logCollectionRef = collection(db, `users/${userId}/decision_logs_v3`);
-    const q = query(logCollectionRef, orderBy('timestamp', 'desc'));
-    try {
-        const snapshot = await getDocs(q);
-        return snapshot.docs.map(d => d.data() as TradeDecisionLog);
-    } catch (error) {
-        console.error(`[Service Error V3] getTradeDecisionLogsV3 for user ${userId} failed:`, error);
-        throw error;
-    }
+  if (!userId) return [];
+  const rows = await listRecords<BaseEntityRecord>('Logs_Decisoes', userId, {
+    predicate: (r) => String(r.version || '') === 'v3',
+  });
+  return (rows as unknown as TradeDecisionLog[]).sort(
+    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+  );
 }
 
 // --- Evolution History V3 ---
 
-export async function saveEvolutionHistoryV3(userId: string, history: EvolutionEvent[], assetSymbol: string): Promise<void> {
-    if (!userId || !history || !assetSymbol) return;
-    const docRef = doc(db, 'users', userId, 'evolution_v3', assetSymbol);
-    const historyForFirestore = history.map(event => ({
-        ...event,
-        timestamp: event.timestamp.toISOString(),
-    }));
-    const sanitizedHistory = sanitizeForFirestore({ history: historyForFirestore });
-
-    try {
-        await setDoc(docRef, sanitizedHistory, { merge: true });
-    } catch (error) {
-        console.error("❌ [saveEvolutionHistoryV3] Erro ao gravar no Firestore:", error);
-        throw error;
-    }
+export async function saveEvolutionHistoryV3(
+  userId: string,
+  history: EvolutionEvent[],
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !history || !assetSymbol) return;
+  const serialized = history.map((event) => ({
+    ...event,
+    timestamp:
+      event.timestamp instanceof Date ? event.timestamp.toISOString() : String(event.timestamp),
+  }));
+  await upsertRecord(
+    'Historico_Evolucao',
+    userId,
+    {
+      id: `v3_${assetSymbol}`,
+      userId,
+      version: 'v3',
+      assetSymbol,
+      historyJSON: sanitizeData(serialized),
+    },
+    { immediate: false }
+  );
 }
 
-export async function loadEvolutionHistoryV3(userId: string, assetSymbol: string): Promise<EvolutionEvent[]> {
-    if (!userId || !assetSymbol) return [];
-    const docRef = doc(db, 'users', userId, 'evolution_v3', assetSymbol);
-    try {
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-            const data = docSnap.data();
-            const history = (data.history || []).map((event: any) => ({
-                ...event,
-                timestamp: new Date(event.timestamp)
-            }));
-            return history.sort((a: EvolutionEvent, b: EvolutionEvent) => b.timestamp.getTime() - a.timestamp.getTime());
-        }
-        return [];
-    } catch (error) {
-        console.error(`[Service Error V3] loadEvolutionHistory for user ${userId} failed:`, error);
-        throw error;
-    }
+export async function loadEvolutionHistoryV3(
+  userId: string,
+  assetSymbol: string
+): Promise<EvolutionEvent[]> {
+  if (!userId || !assetSymbol) return [];
+  const doc = await getRecord<BaseEntityRecord>(
+    'Historico_Evolucao',
+    userId,
+    `v3_${assetSymbol}`
+  );
+  if (!doc || !Array.isArray(doc.historyJSON)) return [];
+  return doc.historyJSON
+    .map((event: any) => ({
+      ...event,
+      timestamp: new Date(event.timestamp),
+    }))
+    .sort((a: EvolutionEvent, b: EvolutionEvent) => b.timestamp.getTime() - a.timestamp.getTime());
 }
 
-export async function clearEvolutionHistoryV3(userId: string, assetSymbol: string): Promise<void> {
-    if (!userId || !assetSymbol) return;
-    const docRef = doc(db, 'users', userId, 'evolution_v3', assetSymbol);
-    try {
-        await deleteDoc(docRef);
-    } catch (error) {
-        console.error("Falha ao limpar histórico de evolução V3:", error);
-        throw error;
-    }
+export async function clearEvolutionHistoryV3(
+  userId: string,
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !assetSymbol) return;
+  await deleteRecord('Historico_Evolucao', userId, `v3_${assetSymbol}`);
 }
 
-export async function deleteEvolutionEventV3(userId: string, eventTimestamp: string, assetSymbol: string): Promise<void> {
-    if (!userId || !assetSymbol) return;
-    try {
-        const currentHistory = await loadEvolutionHistoryV3(userId, assetSymbol);
-        const newHistory = currentHistory.filter(event => event.timestamp.toISOString() !== eventTimestamp);
-        if (newHistory.length < currentHistory.length) {
-            await saveEvolutionHistoryV3(userId, newHistory, assetSymbol);
-        }
-    } catch (error) {
-        // Error is already handled by loadEvolutionHistoryV3, we just need to avoid crashing.
-        console.error("Falha ao deletar evento de evolução V3:", error);
-        throw error;
-    }
+export async function deleteEvolutionEventV3(
+  userId: string,
+  eventTimestamp: string,
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !assetSymbol) return;
+  const currentHistory = await loadEvolutionHistoryV3(userId, assetSymbol);
+  const newHistory = currentHistory.filter(
+    (event) => event.timestamp.toISOString() !== eventTimestamp
+  );
+  if (newHistory.length < currentHistory.length) {
+    await saveEvolutionHistoryV3(userId, newHistory, assetSymbol);
+  }
 }

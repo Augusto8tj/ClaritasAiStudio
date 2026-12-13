@@ -13,7 +13,6 @@ import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
 import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 
 function BalanceSkeleton() {
     return (
@@ -50,13 +49,7 @@ export function MonthlyBalance() {
       setSummary(data);
     } catch (error) {
       console.error("Failed to fetch financial summary:", error);
-      // Garante que o estado seja zerado em caso de erro.
       setSummary({ income: 0, expenses: 0, balance: 0 });
-      // Emite o erro para depuração, assumindo que a falha em getFinancialSummary é por permissão em getTransactions
-      errorEmitter.emit('permission-error', new FirestorePermissionError({
-        path: `users/${user.uid}/transactions`,
-        operation: 'list'
-      }));
     } finally {
         setLoading(false);
     }

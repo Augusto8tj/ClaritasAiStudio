@@ -34,6 +34,7 @@ import {
   Terminal,
   Radar,
   Brain,
+  ShieldCheck,
 } from "lucide-react";
 import {
   Sidebar,
@@ -52,6 +53,9 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Logo } from "@/components/icons";
 import { UserNav } from "@/components/auth/user-nav";
+import { SessionSecurityBar } from "@/components/auth/session-security-bar";
+import { AuthGuard } from "@/components/auth/auth-guard";
+import { useAuth } from "@/features/auth/hooks/use-auth";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useSidebar } from "@/components/ui/sidebar";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -173,6 +177,12 @@ const navItems = [
     label: "Status do Sistema",
   },
   {
+    href: "/admin",
+    icon: ShieldCheck,
+    label: "Admin & Planilha",
+    adminOnly: true,
+  },
+  {
     href: "/profile",
     icon: User,
     label: "Perfil",
@@ -182,7 +192,6 @@ const navItems = [
     href: "/settings",
     icon: Settings,
     label: "Configurações",
-    hidden: true,
   },
   {
     href: "/help",
@@ -193,10 +202,13 @@ const navItems = [
 
 function MainNav() {
   const pathname = usePathname();
+  const { isAdmin } = useAuth();
   
   return (
     <SidebarMenu>
-      {navItems.filter(item => !item.hidden).map((item) => (
+      {navItems
+        .filter((item) => !item.hidden && (!item.adminOnly || isAdmin))
+        .map((item) => (
         <SidebarMenuItem key={item.href}>
           <SidebarMenuButton
             asChild
@@ -325,24 +337,38 @@ function SidebarContent({children}: {children: React.ReactNode}) {
 export function AppLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isMobile = useIsMobile();
-  
-  const pageTitle = navItems.find(item => item.href === pathname)?.label || 'Claritas Copilot';
+  const isAuthRoute = pathname === '/login' || pathname === '/signup' || pathname === '/verify-email';
+
+  const pageTitle = navItems.find(item => item.href === pathname)?.label || 'Claritas';
+
+  if (isAuthRoute) {
+    return (
+      <AuthGuard>
+        <main className="min-h-screen">{children}</main>
+      </AuthGuard>
+    );
+  }
 
   return (
-    <SidebarProvider>
-      {isMobile ? <MobileSidebar /> : <DesktopSidebar />}
-      <SidebarInset>
-        <header className="sticky top-0 z-10 flex items-center justify-between h-16 px-4 bg-background/80 backdrop-blur-sm border-b">
-          <div className="flex items-center gap-4">
+    <AuthGuard>
+      <SidebarProvider>
+        {isMobile ? <MobileSidebar /> : <DesktopSidebar />}
+        <SidebarInset>
+          <header className="sticky top-0 z-10 flex items-center justify-between h-16 px-4 bg-background/80 backdrop-blur-sm border-b gap-2">
+            <div className="flex items-center gap-4 min-w-0">
               <SidebarTrigger className="md:hidden" />
-              <h2 className="text-lg font-semibold font-headline">
+              <h2 className="text-lg font-semibold font-headline truncate">
                 {pageTitle}
               </h2>
-          </div>
-          <UserNav />
-        </header>
-        <main>{children}</main>
-      </SidebarInset>
-    </SidebarProvider>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <SessionSecurityBar />
+              <UserNav />
+            </div>
+          </header>
+          <main>{children}</main>
+        </SidebarInset>
+      </SidebarProvider>
+    </AuthGuard>
   );
 }

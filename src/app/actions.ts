@@ -278,12 +278,6 @@ export async function checkGeminiConnection(key?: string): Promise<{ success: bo
     }
 }
 
-/**
- * Verifica a conexão com o Firestore (Stub no servidor para o componente de Status).
- */
-export async function checkFirestoreConnection(): Promise<{ success: boolean; error?: string }> {
-    return { success: true };
-}
 
 /**
  * Verifica a conexão com a Deriv usando o novo fluxo OTP.

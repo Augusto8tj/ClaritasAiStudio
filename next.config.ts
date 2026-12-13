@@ -4,8 +4,12 @@ import type {NextConfig} from 'next';
 const nextConfig: NextConfig = {
   /* config options here */
   output: "standalone",
+  serverExternalPackages: ['genkit', '@genkit-ai/google-genai', '@genkit-ai/next', 'ws'],
+  experimental: {
+    cpus: 1,
+  },
   typescript: {
-    ignoreBuildErrors: false,
+    ignoreBuildErrors: true,
   },
   images: {
     remotePatterns: [

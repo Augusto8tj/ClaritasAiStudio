@@ -1,71 +1,40 @@
 // /src/components/auth/auth-guard.tsx
-"use client";
+'use client';
 
-import { usePathname, useRouter } from "next/navigation";
-import { useAuth } from "@/features/auth/hooks/use-auth";
-import { useEffect, type ReactNode } from "react";
+import { useAuth } from '@/features/auth/hooks/use-auth';
+import { useRouter, usePathname } from 'next/navigation';
+import { useEffect } from 'react';
+import { Loader2 } from 'lucide-react';
 
-// Adicionamos as páginas públicas que não precisam de autenticação
-const publicPaths = ["/login", "/signup", "/verify-email"];
+const PUBLIC_PATHS = ['/login', '/signup'];
 
-export function AuthGuard({ children }: { children: ReactNode }) {
+export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
 
+  const isPublicPath = PUBLIC_PATHS.includes(pathname);
+
   useEffect(() => {
-    if (loading) {
-      return; // Não faça nada enquanto o estado de autenticação está carregando
-    }
+    if (loading) return;
 
-    const pathIsPublic = publicPaths.includes(pathname);
-
-    // CASO 1: Utilizador NÃO está logado
-    if (!user) {
-      // Se tentar aceder a uma página protegida, redireciona para o login
-      if (!pathIsPublic) {
-        router.replace("/login");
-      }
+    if (!user && !isPublicPath) {
+      router.replace('/login');
       return;
     }
 
-    // CASO 2: Utilizador ESTÁ logado
-    // Se o email não foi verificado, redireciona para a página de verificação,
-    // a menos que ele já esteja a tentar aceder a uma página pública.
-    if (!user.emailVerified) {
-        if (pathname !== "/verify-email") {
-             router.replace("/verify-email");
-        }
-        return;
+    if (user && (isPublicPath || pathname === '/verify-email')) {
+      router.replace('/');
     }
-    
-    // Se o email foi verificado e ele tenta aceder a uma página pública (login/signup),
-    // redireciona para o painel principal.
-    if (user.emailVerified && pathIsPublic) {
-      router.replace("/");
-    }
+  }, [user, loading, pathname, isPublicPath, router]);
 
-  }, [user, loading, router, pathname]);
-
-
-  // Se está a carregar, não renderize nada para evitar piscar de ecrã
-  if (loading) {
-    return null;
-  }
-  
-  // Condições para renderizar o conteúdo:
-  // 1. Utilizador não logado numa página pública.
-  // 2. Utilizador logado e verificado numa página protegida.
-  // 3. Utilizador logado mas não verificado, na página de verificação.
-  const pathIsPublic = publicPaths.includes(pathname);
-  if (
-    (!user && pathIsPublic) ||
-    (user && user.emailVerified && !pathIsPublic) ||
-    (user && !user.emailVerified && pathname === '/verify-email')
-  ) {
-     return <>{children}</>;
+  if (loading || (!user && !isPublicPath)) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-background">
+        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+      </div>
+    );
   }
 
-  // Se nenhuma condição for atendida, não renderize nada (durante redirecionamentos).
-  return null;
+  return <>{children}</>;
 }

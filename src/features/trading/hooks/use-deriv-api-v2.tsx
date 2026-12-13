@@ -3,7 +3,6 @@
 
 import { createContext, useContext, useState, useEffect, type ReactNode, useCallback, useRef, useMemo } from 'react';
 import type { TradeResult, Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
-import { FirebaseErrorListener } from '@/components/FirebaseErrorListener';
 import { useAuth } from '@/features/auth/hooks/use-auth';
 import { getDerivWebSocketUrl } from '@/app/actions';
 import { useToast } from '@/hooks/use-toast';
@@ -1113,7 +1112,6 @@ export function DerivApiProviderV2({ children }: { children: ReactNode }) {
     const contextValue = useDerivApiV2State();
     return (
         <DerivApiContextV2.Provider value={contextValue}>
-            <FirebaseErrorListener />
             {children}
         </DerivApiContextV2.Provider>
     );

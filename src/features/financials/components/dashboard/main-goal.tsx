@@ -21,7 +21,6 @@ import {
 } from "@/components/ui/carousel";
 import { GoalProgressChart } from "./goal-progress-chart";
 import { Skeleton } from "@/components/ui/skeleton";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 
 function MainGoalSkeleton() {
   return (
@@ -56,14 +55,10 @@ export function MainGoal() {
         const userGoals = await getGoals(user.uid);
         setGoals(userGoals);
     } catch (err: any) {
-        console.error("[MainGoal] Firestore Error:", err); 
+        console.error("[MainGoal] Data Error:", err); 
         const errorMessage = "Não foi possível carregar as metas.";
         setError(errorMessage);
-        setGoals([]); // Garante estado zerado em caso de erro
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-          path: `users/${user.uid}/goals`,
-          operation: 'list'
-        }));
+        setGoals([]);
     } finally {
         setLoading(false);
     }

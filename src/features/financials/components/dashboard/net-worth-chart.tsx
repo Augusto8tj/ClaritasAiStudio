@@ -15,7 +15,6 @@ import type { Transaction } from "@/lib/types";
 import { useEffect, useState, useCallback } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorEmitter, FirestorePermissionError } from "@/firebase";
 
 interface ChartDataPoint {
   name: string;
@@ -85,16 +84,10 @@ export function NetWorthChart() {
             const processed = processData(transactions);
             setData(processed);
         } catch (err: any) {
-            console.error("[NetWorthChart] Firestore Error:", err); 
+            console.error("[NetWorthChart] Data Error:", err); 
             const errorMessage = "Não foi possível carregar os dados de transações.";
             setError(errorMessage);
-            setData(getInitialData()); // Em caso de erro, reverte para o estado inicial zerado.
-            // O serviço agora lança o erro, então podemos capturá-lo aqui
-            // e emitir o nosso erro contextualizado para a depuração.
-            errorEmitter.emit('permission-error', new FirestorePermissionError({
-              path: `users/${user.uid}/transactions`,
-              operation: 'list'
-            }));
+            setData(getInitialData());
         } finally {
             setLoading(false);
         }

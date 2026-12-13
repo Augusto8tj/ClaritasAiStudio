@@ -32,7 +32,6 @@ import {
   Loader2,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 
 const categoryIcons: { [key: string]: React.ReactNode } = {
   "Alimentação": <Utensils className="h-4 w-4 text-muted-foreground" />,
@@ -68,10 +67,6 @@ export function TransactionsTable() {
             description: "Não foi possível buscar o seu histórico de transações.",
             variant: "destructive"
         });
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            path: `users/${user.uid}/transactions`,
-            operation: 'list'
-        }));
       } finally {
         setLoading(false);
       }

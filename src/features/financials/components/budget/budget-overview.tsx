@@ -27,7 +27,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { EditBudgetDialog } from "@/components/budget/edit-budget-dialog";
 import { useToast } from "@/hooks/use-toast";
-import { FirestorePermissionError, errorEmitter } from "@/firebase";
 
 const categoryIcons: { [key: string]: LucideIcon } = {
   Moradia: Home,
@@ -60,10 +59,6 @@ export function BudgetOverview() {
           description: "Não foi possível buscar os dados do seu orçamento.",
           variant: "destructive"
       });
-      errorEmitter.emit('permission-error', new FirestorePermissionError({
-          path: `users/${user.uid}/transactions`, // Assumindo que a falha mais provável é a leitura de transações
-          operation: 'list'
-      }));
     } finally {
       setLoading(false);
     }

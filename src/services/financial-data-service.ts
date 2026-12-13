@@ -1,179 +1,193 @@
-
-// Service module for financial data operations.
+// /src/services/financial-data-service.ts
 'use client';
 
-import { db } from '@/lib/firebase';
-import { collection, getDocs, doc, setDoc, query, orderBy, getDoc, addDoc, deleteDoc, limit, updateDoc, where, Timestamp } from 'firebase/firestore';
-import type { Goal, BudgetCategory, Transaction, RobotPerformance, TradeDecisionLog, EnhancedRobotPerformance, AssetProfileV1 } from '@/lib/types';
-import { addDocumentNonBlocking, deleteDocumentNonBlocking, setDocumentNonBlocking, updateDocumentNonBlocking } from '@/firebase/non-blocking-updates';
-import { EvolutionEvent } from '@/features/trading/hooks/use-strategy-evolution-v2';
-import { sanitizeForFirestore } from './utils/sanitize-for-firestore';
-import { errorEmitter, FirestorePermissionError } from '@/firebase';
+import type {
+  Goal,
+  BudgetCategory,
+  Transaction,
+  RobotPerformance,
+  TradeDecisionLog,
+  EnhancedRobotPerformance,
+  AssetProfileV1,
+} from '@/lib/types';
+import type { EvolutionEvent } from '@/features/trading/hooks/use-strategy-evolution-v2';
+import {
+  clearEntityRecords,
+  deleteRecord,
+  getRecord,
+  listRecords,
+  upsertRecord,
+  type BaseEntityRecord,
+} from './gasStore';
+import { sanitizeData } from './utils/sanitize-data';
 
+const DEFAULT_BUDGET_LIMITS: Record<string, number> = {
+  Moradia: 2000,
+  Alimentação: 1000,
+  Transporte: 500,
+  Lazer: 400,
+  Compras: 600,
+  Outros: 300,
+  Contas: 800,
+};
 
 // --- Transactions ---
 
 export async function getTransactions(userId: string): Promise<Transaction[]> {
-    if (!userId) {
-        throw new Error("User ID is required.");
-    }
-    const transactionsCol = collection(db, `users/${userId}/transactions`);
-    try {
-        const snapshot = await getDocs(transactionsCol);
-        return snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Transaction));
-    } catch (error) {
-        console.error(`[Service Error] getTransactions for user ${userId} failed:`, error);
-        throw error;
-    }
+  if (!userId) throw new Error('User ID is required.');
+  const rows = await listRecords<BaseEntityRecord>('Transacoes', userId);
+  return rows.map((r) => ({
+    id: String(r.id),
+    userId: String(r.userId || userId),
+    description: String(r.description || ''),
+    amount: Number(r.amount || 0),
+    type: (r.type === 'income' ? 'income' : 'expense') as Transaction['type'],
+    category: String(r.category || 'Outros'),
+    date: String(r.date || new Date().toISOString().slice(0, 10)),
+  }));
 }
 
-export async function addTransaction(userId: string, data: Omit<Transaction, 'id' | 'userId'>): Promise<string> {
-    if (!userId) {
-        throw new Error("User not authenticated.");
-    }
-    const dataWithUser = { ...data, userId };
-    const transactionsCol = collection(db, `users/${userId}/transactions`);
-    addDocumentNonBlocking(transactionsCol, dataWithUser);
-    return `Transação "${data.description}" de R$${data.amount.toFixed(2)} está a ser adicionada.`;
+export async function addTransaction(
+  userId: string,
+  data: Omit<Transaction, 'id' | 'userId'>
+): Promise<string> {
+  if (!userId) throw new Error('User not authenticated.');
+  await upsertRecord(
+    'Transacoes',
+    userId,
+    {
+      id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ...data,
+      userId,
+    },
+    { immediate: true }
+  );
+  return `Transação "${data.description}" de R$${data.amount.toFixed(2)} foi salva com sucesso.`;
 }
-
 
 // --- Financial Summary ---
 
-export async function getFinancialSummary(userId: string): Promise<{ income: number; expenses: number; balance: number; }> {
-   try {
-        const transactions = await getTransactions(userId);
-        const income = transactions.filter(t => t.type === 'income').reduce((acc, t) => acc + t.amount, 0);
-        const expenses = transactions.filter(t => t.type === 'expense').reduce((acc, t) => acc + t.amount, 0);
-        return { income, expenses, balance: income - expenses };
-    } catch (error) {
-        console.error(`[Service Error] getFinancialSummary for user ${userId} failed:`, error);
-        throw error;
-    }
+export async function getFinancialSummary(
+  userId: string
+): Promise<{ income: number; expenses: number; balance: number }> {
+  const transactions = await getTransactions(userId);
+  const income = transactions
+    .filter((t) => t.type === 'income')
+    .reduce((acc, t) => acc + t.amount, 0);
+  const expenses = transactions
+    .filter((t) => t.type === 'expense')
+    .reduce((acc, t) => acc + t.amount, 0);
+  return { income, expenses, balance: income - expenses };
 }
 
 // --- Goals ---
 
 export async function getGoals(userId: string): Promise<Goal[]> {
-    if (!userId) {
-        throw new Error("User ID is required.");
-    }
-    const goalsCol = collection(db, `users/${userId}/goals`);
-    try {
-        const snapshot = await getDocs(goalsCol);
-        return snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Goal));
-    } catch (error) {
-        console.error(`[Service Error] getGoals for user ${userId} failed:`, error);
-        throw error;
-    }
+  if (!userId) throw new Error('User ID is required.');
+  const rows = await listRecords<BaseEntityRecord>('Metas', userId);
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name || ''),
+    targetAmount: Number(r.targetAmount || 0),
+    currentAmount: Number(r.currentAmount || 0),
+    deadline: r.deadline ? String(r.deadline) : undefined,
+    imageUrl: String(r.imageUrl || 'https://placehold.co/600x400.png'),
+    imageHint: String(r.imageHint || 'financial goal'),
+  }));
 }
 
 export async function saveGoal(userId: string, goalData: Omit<Goal, 'id'>): Promise<Goal> {
-  if (!userId) {
-    throw new Error("User not authenticated.");
-  }
-  const goalsCol = collection(db, `users/${userId}/goals`);
-  const docRef = await addDoc(goalsCol, goalData);
-  return { id: docRef.id, ...goalData };
+  if (!userId) throw new Error('User not authenticated.');
+  const id = `goal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await upsertRecord(
+    'Metas',
+    userId,
+    { id, userId, ...goalData },
+    { immediate: true }
+  );
+  return { id, ...goalData };
 }
 
+export async function updateGoalImage(
+  userId: string,
+  goalId: string,
+  imageUrl: string
+): Promise<void> {
+  if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
+  const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
+  if (!existing) return;
+  await upsertRecord(
+    'Metas',
+    userId,
+    { ...existing, id: goalId, imageUrl },
+    { immediate: true }
+  );
+}
 
 export async function deleteGoal(userId: string, goalId: string): Promise<void> {
-    if(!goalId || !userId) {
-        throw new Error("User ID e Goal ID são obrigatórios.");
-    }
-    const goalDocRef = doc(db, `users/${userId}/goals`, goalId);
-    try {
-        await deleteDoc(goalDocRef);
-    } catch (error) {
-        console.error(`[Service Error] Falha ao deletar meta ${goalId}:`, error);
-        errorEmitter.emit('permission-error', new FirestorePermissionError({
-            path: goalDocRef.path,
-            operation: 'delete'
-        }));
-        throw error;
-    }
+  if (!goalId || !userId) throw new Error('User ID e Goal ID são obrigatórios.');
+  await deleteRecord('Metas', userId, goalId);
 }
 
 // --- Budget ---
 
-async function getBudgetLimits(userId: string): Promise<{ [key: string]: number }> {
-    if (!userId) {
-        throw new Error("User ID is required.");
-    }
-    const settingsDocRef = doc(db, `users/${userId}/settings/budget`);
-    try {
-        const docSnap = await getDoc(settingsDocRef);
-        if (docSnap.exists()) {
-            return docSnap.data().limits || {};
-        }
-        return {
-            "Moradia": 2000, "Alimentação": 1000, "Transporte": 500,
-            "Lazer": 400, "Compras": 600, "Outros": 300, "Contas": 800,
-        };
-    } catch (error) {
-         console.error(`[Service Error] getBudgetLimits for user ${userId} failed:`, error);
-        throw error;
-    }
+async function getBudgetLimits(userId: string): Promise<Record<string, number>> {
+  if (!userId) throw new Error('User ID is required.');
+  const doc = await getRecord<BaseEntityRecord>('Orcamento', userId, 'budget');
+  if (doc?.limitsJSON && typeof doc.limitsJSON === 'object') {
+    return doc.limitsJSON as Record<string, number>;
+  }
+  if (doc?.limits && typeof doc.limits === 'object') {
+    return doc.limits as Record<string, number>;
+  }
+  return { ...DEFAULT_BUDGET_LIMITS };
 }
 
 export async function getBudgetData(userId: string): Promise<BudgetCategory[]> {
-   try {
-    const [transactions, budgetLimits] = await Promise.all([
-        getTransactions(userId),
-        getBudgetLimits(userId)
-    ]);
-    
-    const expensesByCategory = transactions
-      .filter(t => t.type === 'expense')
-      .reduce((acc, t) => {
-        const category = t.category || "Outros";
-        if (!acc[category]) {
-            acc[category] = 0;
-        }
-        acc[category] += t.amount;
-        return acc;
-      }, {} as { [key: string]: number });
-  
-    return Object.entries(budgetLimits).map(([name, budgeted]) => ({
-      name,
-      budgeted,
-      spent: expensesByCategory[name] || 0,
-    }));
-   } catch(error) {
-     console.error(`[Service Error] getBudgetData for user ${userId} failed:`, error);
-     throw error;
-   }
+  const [transactions, budgetLimits] = await Promise.all([
+    getTransactions(userId),
+    getBudgetLimits(userId),
+  ]);
+
+  const expensesByCategory = transactions
+    .filter((t) => t.type === 'expense')
+    .reduce((acc, t) => {
+      const category = t.category || 'Outros';
+      acc[category] = (acc[category] || 0) + t.amount;
+      return acc;
+    }, {} as Record<string, number>);
+
+  return Object.entries(budgetLimits).map(([name, budgeted]) => ({
+    name,
+    budgeted: Number(budgeted || 0),
+    spent: expensesByCategory[name] || 0,
+  }));
 }
 
-export async function updateBudgetLimit(userId: string, name: string, newLimit: number): Promise<BudgetCategory | null> {
-    if (!userId) {
-        throw new Error("User not authenticated.");
-    }
-    const settingsDocRef = doc(db, `users/${userId}/settings`, 'budget');
-    const dataToSet = { [`limits.${name}`]: newLimit };
-    setDocumentNonBlocking(settingsDocRef, dataToSet, { merge: true });
-    try {
-        const transactions = await getTransactions(userId);
-        const spent = transactions
-            .filter(t => t.type === 'expense' && t.category === name)
-            .reduce((sum, t) => sum + t.amount, 0);
-        return { name, budgeted: newLimit, spent };
-    } catch(error) {
-         console.error(`[Service Error] updateBudgetLimit failed to compute spent for ${name}:`, error);
-         return { name, budgeted: newLimit, spent: 0 };
-    }
+export async function updateBudgetLimit(
+  userId: string,
+  name: string,
+  newLimit: number
+): Promise<BudgetCategory | null> {
+  if (!userId) throw new Error('User not authenticated.');
+  const currentLimits = await getBudgetLimits(userId);
+  const updatedLimits = { ...currentLimits, [name]: newLimit };
+  await upsertRecord(
+    'Orcamento',
+    userId,
+    { id: 'budget', userId, limitsJSON: updatedLimits },
+    { immediate: false }
+  );
+  const transactions = await getTransactions(userId);
+  const spent = transactions
+    .filter((t) => t.type === 'expense' && t.category === name)
+    .reduce((sum, t) => sum + t.amount, 0);
+  return { name, budgeted: newLimit, spent };
 }
-
 
 export async function getExpenseCategories(userId: string): Promise<string[]> {
-   try {
-    const limits = await getBudgetLimits(userId);
-    return Object.keys(limits);
-   } catch (error) {
-     console.error(`[Service Error] getExpenseCategories for user ${userId} failed:`, error);
-     throw error;
-   }
+  const limits = await getBudgetLimits(userId);
+  return Object.keys(limits);
 }
 
 // --- TRADING SERVICES ---
@@ -181,262 +195,360 @@ export async function getExpenseCategories(userId: string): Promise<string[]> {
 type PerformanceData = RobotPerformance | EnhancedRobotPerformance;
 type Version = 'v1' | 'v2' | 'v3';
 
-export async function saveRobotPerformance(userId: string, performance: PerformanceData[], version: Version): Promise<void> {
-    if (!userId) return;
-    const docRef = doc(db, 'users', userId, `performance_${version}`, 'robot_council');
-    const sanitizedData = sanitizeForFirestore({ updatedAt: new Date().toISOString(), robots: performance });
-    setDoc(docRef, sanitizedData, { merge: true }).catch(async (serverError) => {
-        console.error(`[Service Error] saveRobotPerformance failed for ${docRef.path}:`, serverError);
-        const permissionError = new FirestorePermissionError({ path: docRef.path, operation: 'write', requestResourceData: sanitizedData });
-        errorEmitter.emit('permission-error', permissionError);
-    });
-};
+export async function saveRobotPerformance(
+  userId: string,
+  performance: PerformanceData[],
+  version: Version
+): Promise<void> {
+  if (!userId) return;
+  await upsertRecord(
+    'Performance_Robos',
+    userId,
+    {
+      id: `robot_council_${version}`,
+      userId,
+      version,
+      robotsJSON: sanitizeData(performance),
+    },
+    { immediate: false }
+  );
+}
 
-export async function loadRobotPerformance(userId: string, version: Version): Promise<PerformanceData[] | null> {
+export async function loadRobotPerformance(
+  userId: string,
+  version: Version
+): Promise<PerformanceData[] | null> {
   if (!userId) return null;
-  const docRef = doc(db, 'users', userId, `performance_${version}`, 'robot_council');
-  try {
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      const data = docSnap.data();
-      return (data.robots || []).map((robot: any) => ({ ...robot, tradeHistory: robot.tradeHistory || [] }));
-    }
-    return null;
-  } catch (error) {
-    console.error(`[Service Error] loadRobotPerformance (${version}) failed:`, error);
-    throw error;
-  }
-};
+  const doc = await getRecord<BaseEntityRecord>(
+    'Performance_Robos',
+    userId,
+    `robot_council_${version}`
+  );
+  if (!doc) return null;
+  const robots = Array.isArray(doc.robotsJSON) ? doc.robotsJSON : [];
+  return robots.map((robot: any) => ({ ...robot, tradeHistory: robot.tradeHistory || [] }));
+}
 
 export async function getHallOfFameRobots(userId: string): Promise<RobotPerformance[]> {
   const performanceData = await loadRobotPerformance(userId, 'v1');
   if (!performanceData) return [];
-  return (performanceData as RobotPerformance[]).filter((p) => (p.wins || 0) >= 3 && (p.totalProfit || 0) > 4 && (p.sharpeRatio || 0) > 0.62);
+  return (performanceData as RobotPerformance[]).filter(
+    (p) => (p.wins || 0) >= 3 && (p.totalProfit || 0) > 4 && (p.sharpeRatio || 0) > 0.62
+  );
 }
 
-export async function saveTradeDecision(userId: string, log: TradeDecisionLog, version: 'v1' | 'v2' | 'v3' = 'v2') {
-    if (!userId) return;
-    const logDocRef = doc(db, 'users', userId, `decision_logs_${version}`, log.id);
-    const sanitizedLog = sanitizeForFirestore(log);
-    setDocumentNonBlocking(logDocRef, sanitizedLog, { merge: true });
+export async function saveTradeDecision(
+  userId: string,
+  log: TradeDecisionLog,
+  version: 'v1' | 'v2' | 'v3' = 'v2'
+): Promise<void> {
+  if (!userId) return;
+  await upsertRecord(
+    'Logs_Decisoes',
+    userId,
+    {
+      ...sanitizeData(log),
+      id: log.id || `dec_${Date.now()}`,
+      userId,
+      version,
+    },
+    { immediate: true }
+  );
 }
 
-export async function getTradeDecisionLogs(userId: string, version: 'v1' | 'v2' | 'v3' = 'v2'): Promise<TradeDecisionLog[]> {
-    if (!userId) return [];
-    const q = query(collection(db, `users/${userId}/decision_logs_${version}`), orderBy('timestamp', 'desc'));
-    try {
-        const snapshot = await getDocs(q);
-        return snapshot.docs.map(d => d.data() as TradeDecisionLog);
-    } catch (error) {
-        console.error(`[Service Error] getTradeDecisionLogs (${version}) failed:`, error);
-        return [];
-    }
+export async function getTradeDecisionLogs(
+  userId: string,
+  version: 'v1' | 'v2' | 'v3' = 'v2'
+): Promise<TradeDecisionLog[]> {
+  if (!userId) return [];
+  const rows = await listRecords<BaseEntityRecord>('Logs_Decisoes', userId, {
+    predicate: (r) => String(r.version || 'v2') === version,
+  });
+  return (rows as unknown as TradeDecisionLog[]).sort(
+    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+  );
+}
+
+export async function deleteTradeDecisionLog(userId: string, logId: string): Promise<void> {
+  if (!userId || !logId) return;
+  await deleteRecord('Logs_Decisoes', userId, logId);
+}
+
+export async function clearTradeDecisionLogs(
+  userId: string,
+  version: 'v1' | 'v2' | 'v3'
+): Promise<number> {
+  if (!userId) return 0;
+  return clearEntityRecords(
+    'Logs_Decisoes',
+    userId,
+    (r) => String(r.version || 'v2') === version
+  );
 }
 
 // --- Evolution History ---
 
-export async function saveEvolutionHistory(userId: string, history: EvolutionEvent[], version: Version, assetSymbol: string): Promise<void> {
-    if (!userId || !history || !assetSymbol) return;
-    const docRef = doc(db, 'users', userId, `evolution_${version}`, assetSymbol);
-    try {
-        const historyForFirestore = history.map(event => ({ ...event, timestamp: event.timestamp.toISOString() }));
-        const sanitizedHistory = sanitizeForFirestore({ history: historyForFirestore });
-        await setDoc(docRef, sanitizedHistory, { merge: true });
-    } catch (error) {
-        console.error(`[Service Error] saveEvolutionHistory (${version}, ${assetSymbol}) failed:`, error);
-        throw new Error(`Falha ao salvar o histórico de evolução ${version}.`);
-    }
+export async function saveEvolutionHistory(
+  userId: string,
+  history: EvolutionEvent[],
+  version: Version,
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !history || !assetSymbol) return;
+  const serialized = history.map((event) => ({
+    ...event,
+    timestamp:
+      event.timestamp instanceof Date ? event.timestamp.toISOString() : String(event.timestamp),
+  }));
+  await upsertRecord(
+    'Historico_Evolucao',
+    userId,
+    {
+      id: `${version}_${assetSymbol}`,
+      userId,
+      version,
+      assetSymbol,
+      historyJSON: sanitizeData(serialized),
+    },
+    { immediate: false }
+  );
 }
 
-export async function loadEvolutionHistory(userId: string, version: Version, assetSymbol: string): Promise<EvolutionEvent[]> {
-    if (!userId || !assetSymbol) return [];
-    const docRef = doc(db, 'users', userId, `evolution_${version}`, assetSymbol);
-    try {
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-            const data = docSnap.data();
-            const history = (data.history || []).map((event: any) => ({ ...event, timestamp: new Date(event.timestamp) }));
-            return history.sort((a: EvolutionEvent, b: EvolutionEvent) => b.timestamp.getTime() - a.timestamp.getTime());
-        }
-        return [];
-    } catch (error) {
-        console.error(`[Service Error] loadEvolutionHistory (${version}, ${assetSymbol}) failed:`, error);
-        return [];
-    }
+export async function loadEvolutionHistory(
+  userId: string,
+  version: Version,
+  assetSymbol: string
+): Promise<EvolutionEvent[]> {
+  if (!userId || !assetSymbol) return [];
+  const doc = await getRecord<BaseEntityRecord>(
+    'Historico_Evolucao',
+    userId,
+    `${version}_${assetSymbol}`
+  );
+  if (!doc || !Array.isArray(doc.historyJSON)) return [];
+  return doc.historyJSON
+    .map((event: any) => ({ ...event, timestamp: new Date(event.timestamp) }))
+    .sort((a: EvolutionEvent, b: EvolutionEvent) => b.timestamp.getTime() - a.timestamp.getTime());
 }
 
-export async function clearEvolutionHistory(userId: string, version: Version, assetSymbol: string): Promise<void> {
-    if (!userId || !assetSymbol) return;
-    const docRef = doc(db, 'users', userId, `evolution_${version}`, assetSymbol);
-    await deleteDoc(docRef);
+export async function clearEvolutionHistory(
+  userId: string,
+  version: Version,
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !assetSymbol) return;
+  await deleteRecord('Historico_Evolucao', userId, `${version}_${assetSymbol}`);
 }
 
-export async function deleteEvolutionEvent(userId: string, eventTimestamp: string, version: Version, assetSymbol: string): Promise<void> {
-    if (!userId || !assetSymbol) return;
-    try {
-        const currentHistory = await loadEvolutionHistory(userId, version, assetSymbol);
-        const newHistory = currentHistory.filter(event => event.timestamp.toISOString() !== eventTimestamp);
-        if (newHistory.length < currentHistory.length) {
-            await saveEvolutionHistory(userId, newHistory, version, assetSymbol);
-        }
-    } catch (error) {
-        console.error("Falha ao deletar evento de evolução:", error);
-    }
+export async function deleteEvolutionEvent(
+  userId: string,
+  eventTimestamp: string,
+  version: Version,
+  assetSymbol: string
+): Promise<void> {
+  if (!userId || !assetSymbol) return;
+  const currentHistory = await loadEvolutionHistory(userId, version, assetSymbol);
+  const newHistory = currentHistory.filter(
+    (event) => event.timestamp.toISOString() !== eventTimestamp
+  );
+  if (newHistory.length < currentHistory.length) {
+    await saveEvolutionHistory(userId, newHistory, version, assetSymbol);
+  }
 }
 
 // --- Asset Profile V1 ---
 
-export async function loadAssetProfileV1(userId: string, assetSymbol: string): Promise<AssetProfileV1 | null> {
+export async function loadAssetProfileV1(
+  userId: string,
+  assetSymbol: string
+): Promise<AssetProfileV1 | null> {
   if (!userId || !assetSymbol) return null;
-  const docRef = doc(db, 'users', userId, 'asset_profiles_v1', assetSymbol);
-  try {
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) return { id: docSnap.id, ...docSnap.data() } as AssetProfileV1;
-    return null;
-  } catch (error) {
-    console.error(`[Service Error] loadAssetProfileV1 (${assetSymbol}) failed:`, error);
-    return null; 
-  }
+  const doc = await getRecord<BaseEntityRecord>('Perfis_Ativos', userId, assetSymbol);
+  return doc ? (doc as unknown as AssetProfileV1) : null;
 }
 
-export async function saveAssetProfileV1(userId: string, profile: AssetProfileV1): Promise<void> {
+export async function saveAssetProfileV1(
+  userId: string,
+  profile: AssetProfileV1
+): Promise<void> {
   if (!userId || !profile.assetSymbol) return;
-  const docRef = doc(db, 'users', userId, 'asset_profiles_v1', profile.assetSymbol);
-  setDocumentNonBlocking(docRef, sanitizeForFirestore(profile), { merge: true });
+  await upsertRecord(
+    'Perfis_Ativos',
+    userId,
+    { ...sanitizeData(profile), id: profile.assetSymbol, userId },
+    { immediate: false }
+  );
 }
 
 // --- Predictive Trade Log ---
 
-export async function savePredictiveTradeLog(userId: string, log: any) {
+export async function savePredictiveTradeLog(userId: string, log: any): Promise<void> {
   if (!userId) return;
-  const logDocRef = doc(db, 'users', userId, 'predictive_logs_v1', log.id);
-  setDocumentNonBlocking(logDocRef, sanitizeForFirestore(log), { merge: true });
+  await upsertRecord(
+    'Logs_Preditivos',
+    userId,
+    {
+      ...sanitizeData(log),
+      id: log.id || `pred_${Date.now()}`,
+      userId,
+      archived: 'NAO',
+    },
+    { immediate: true }
+  );
 }
 
 export async function getPredictiveTradeLogs(userId: string): Promise<any[]> {
-    if (!userId) return [];
-    const q = query(collection(db, `users/${userId}/predictive_logs_v1`), orderBy('timestamp', 'desc'));
-    try {
-        const snapshot = await getDocs(q);
-        return snapshot.docs.map(d => d.data());
-    } catch (error) {
-        console.error("[Service Error] getPredictiveTradeLogs failed:", error);
-        throw error;
-    }
+  if (!userId) return [];
+  const rows = await listRecords<BaseEntityRecord>('Logs_Preditivos', userId, {
+    predicate: (r) => String(r.archived || 'NAO') !== 'SIM',
+  });
+  return rows.sort(
+    (a, b) =>
+      new Date(String(b.timestamp || 0)).getTime() - new Date(String(a.timestamp || 0)).getTime()
+  );
+}
+
+export async function deletePredictiveTradeLog(userId: string, logId: string): Promise<void> {
+  if (!userId || !logId) return;
+  await deleteRecord('Logs_Preditivos', userId, logId);
+}
+
+export async function clearPredictiveTradeLogs(userId: string): Promise<number> {
+  if (!userId) return 0;
+  return clearEntityRecords(
+    'Logs_Preditivos',
+    userId,
+    (r) => String(r.archived || 'NAO') !== 'SIM'
+  );
 }
 
 export const archiveOldLogs = async (userId: string): Promise<number> => {
-    if (!userId) return 0;
-    const cutoffDate = new Date();
-    cutoffDate.setMonth(cutoffDate.getMonth() - 3);
-    const logsRef = collection(db, `users/${userId}/predictive_logs_v1`);
-    const oldLogsQuery = query(logsRef, where('timestamp', '<', cutoffDate.toISOString()), limit(100));
-    try {
-        const snapshot = await getDocs(oldLogsQuery);
-        if (snapshot.empty) return 0;
-        const archivePromises = snapshot.docs.map(async (logDoc) => {
-            const archiveRef = doc(db, `users/${userId}/archived_logs_v1`, logDoc.id);
-            await setDoc(archiveRef, logDoc.data());
-            await deleteDoc(logDoc.ref);
-        });
-        await Promise.all(archivePromises);
-        return snapshot.size;
-    } catch (error) {
-        console.error("[Service Error] archiveOldLogs failed:", error);
-        return 0;
-    }
+  if (!userId) return 0;
+  const cutoffDate = new Date();
+  cutoffDate.setMonth(cutoffDate.getMonth() - 3);
+  const cutoffMs = cutoffDate.getTime();
+  const active = await getPredictiveTradeLogs(userId);
+  const old = active.filter((l) => Date.parse(String(l.timestamp || '')) < cutoffMs).slice(0, 100);
+  for (const item of old) {
+    await upsertRecord(
+      'Logs_Preditivos',
+      userId,
+      { ...item, id: String(item.id), userId, archived: 'SIM' },
+      { immediate: false }
+    );
+  }
+  return old.length;
 };
 
-// --- Council Decision Persistence (NEW) ---
+// --- Council Decision Persistence ---
 
 export async function saveCouncilDecisionLog(userId: string, data: any): Promise<void> {
-    if (!userId) return;
-    const docRef = doc(db, 'users', userId, 'council_decisions', `dec_${Date.now()}`);
-    const sanitizedData = sanitizeForFirestore(data);
-    try {
-        await setDoc(docRef, sanitizedData);
-    } catch (error) {
-        console.error("Falha ao salvar log de decisão do conselho:", error);
-    }
+  if (!userId) return;
+  await upsertRecord(
+    'Decisoes_Conselho',
+    userId,
+    {
+      ...sanitizeData(data),
+      id: `dec_${Date.now()}`,
+      userId,
+      timestamp: data?.timestamp || new Date().toISOString(),
+    },
+    { immediate: true }
+  );
 }
 
-export async function getCouncilDecisionLogs(userId: string, limitN: number = 15): Promise<any[]> {
-    if (!userId) return [];
-    const q = query(collection(db, `users/${userId}/council_decisions`), orderBy('timestamp', 'desc'), limit(limitN));
-    try {
-        const snapshot = await getDocs(q);
-        return snapshot.docs.map(d => d.data());
-    } catch (error) {
-        console.error("Falha ao buscar histórico de decisões do conselho:", error);
-        return [];
-    }
+export async function getCouncilDecisionLogs(userId: string, limitN = 15): Promise<any[]> {
+  if (!userId) return [];
+  const rows = await listRecords<BaseEntityRecord>('Decisoes_Conselho', userId);
+  return rows
+    .sort(
+      (a, b) =>
+        new Date(String(b.timestamp || 0)).getTime() -
+        new Date(String(a.timestamp || 0)).getTime()
+    )
+    .slice(0, limitN);
 }
 
 // --- Models Persistence ---
 
-export async function savePredictiveModels(userId: string, models: Record<string, any>): Promise<void> {
+export async function savePredictiveModels(
+  userId: string,
+  models: Record<string, any>
+): Promise<void> {
   if (!userId) return;
-  const docRef = doc(db, 'users', userId, 'predictive_models', 'all_horizons');
-  const data = sanitizeForFirestore({ ...models });
-  try {
-    await setDoc(docRef, data, { merge: true });
-  } catch (error) {
-    console.error("Falha ao salvar modelos preditivos:", error);
-  }
-};
+  await upsertRecord(
+    'Modelos_Preditivos',
+    userId,
+    {
+      id: 'all_horizons',
+      userId,
+      modelsJSON: sanitizeData(models),
+    },
+    { immediate: false }
+  );
+}
 
 export async function loadPredictiveModels(userId: string): Promise<Record<string, any> | null> {
   if (!userId) return null;
-  const docRef = doc(db, 'users', userId, 'predictive_models', 'all_horizons');
-  try {
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) return docSnap.data();
-    return null;
-  } catch (error) {
-    console.error("[Service Error] loadPredictiveModels failed:", error);
-    throw error;
-  }
-};
+  const doc = await getRecord<BaseEntityRecord>('Modelos_Preditivos', userId, 'all_horizons');
+  if (!doc) return null;
+  return (doc.modelsJSON as Record<string, any>) || null;
+}
 
 // --- Backtesting ---
 
-export async function saveBacktestRun(userId: string, asset: string, run: any) {
-  if (!userId) throw new Error("User not authenticated.");
-  const collectionRef = collection(db, 'users', userId, 'backtests_v1', asset, 'runs');
-  await addDoc(collectionRef, run);
+export async function saveBacktestRun(userId: string, asset: string, run: any): Promise<void> {
+  if (!userId) throw new Error('User not authenticated.');
+  await upsertRecord(
+    'Backtests',
+    userId,
+    {
+      ...sanitizeData(run),
+      id: run?.id || `bt_${Date.now()}`,
+      userId,
+      asset,
+      timestamp: run?.timestamp || new Date().toISOString(),
+    },
+    { immediate: true }
+  );
 }
 
-export async function getBacktestRuns(userId: string, asset: string, limitN: number = 10) {
-  if (!userId) throw new Error("User not authenticated.");
-  const q = query(collection(db, `users/${userId}/backtests_v1/${asset}/runs`), orderBy('timestamp', 'desc'), limit(limitN));
-  const snapshot = await getDocs(q);
-  return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+export async function getBacktestRuns(userId: string, asset: string, limitN = 10) {
+  if (!userId) throw new Error('User not authenticated.');
+  const rows = await listRecords<BaseEntityRecord>('Backtests', userId, {
+    predicate: (r) => String(r.asset || '') === asset,
+  });
+  return rows
+    .sort(
+      (a, b) =>
+        new Date(String(b.timestamp || 0)).getTime() -
+        new Date(String(a.timestamp || 0)).getTime()
+    )
+    .slice(0, limitN);
 }
 
 // --- Ollama Benchmark ---
 
 export async function saveOllamaBenchmark(userId: string, result: any): Promise<void> {
-    if (!userId) return;
-    const docRef = doc(db, 'users', userId, 'ollama_benchmarks', `bench_${Date.now()}`);
-    const data = sanitizeForFirestore({
-        ...result,
-        timestamp: new Date().toISOString()
-    });
-    try {
-        await setDoc(docRef, data);
-    } catch (error) {
-        console.error("Falha ao salvar benchmark do Ollama:", error);
-    }
+  if (!userId) return;
+  await upsertRecord(
+    'Benchmarks_Ollama',
+    userId,
+    {
+      ...sanitizeData(result),
+      id: `bench_${Date.now()}`,
+      userId,
+      timestamp: new Date().toISOString(),
+    },
+    { immediate: true }
+  );
 }
 
 export async function getOllamaBenchmarkHistory(userId: string): Promise<any[]> {
-    if (!userId) return [];
-    const q = query(collection(db, `users/${userId}/ollama_benchmarks`), orderBy('timestamp', 'desc'));
-    try {
-        const snapshot = await getDocs(q);
-        return snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-    } catch (error) {
-        console.error("Falha ao buscar histórico de benchmarks:", error);
-        return [];
-    }
+  if (!userId) return [];
+  const rows = await listRecords<BaseEntityRecord>('Benchmarks_Ollama', userId);
+  return rows.sort(
+    (a, b) =>
+      new Date(String(b.timestamp || 0)).getTime() - new Date(String(a.timestamp || 0)).getTime()
+  );
 }

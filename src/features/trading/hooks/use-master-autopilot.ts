@@ -9,9 +9,8 @@ import { getCouncilStrategies } from '@/features/trading/services/council-strate
 import type { DurationUnit, Operation, OperationInitiator, MarketRegime as RegimeType, CandleData, PredictiveTradeLog } from '@/lib/types';
 import { extractMicrostructureFeatures, type MicrostructureFeatures } from '@/features/trading/services/advanced-trading-services';
 import { evaluateTriggerConditions, evaluateManualTrigger } from '../services/predictive-logic';
-import { useAuth } from '@/features/auth/hooks/use-auth';
+import { useAuth, type ClaritasUser as User } from '@/features/auth/hooks/use-auth';
 import { savePredictiveTradeLog } from '@/services/financial-data-service';
-import type { User } from 'firebase/auth';
 import { useStochasticModels, VolatilityRegime } from './use-stochastic-models';
 
 

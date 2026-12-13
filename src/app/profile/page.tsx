@@ -1,43 +1,42 @@
 // /src/app/profile/page.tsx
-"use client";
+'use client';
 
-import { useState, useRef } from "react";
-import { useForm, type SubmitHandler } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import { updateProfile } from "firebase/auth";
-import { auth } from "@/lib/firebase";
-import { useAuth } from "@/features/auth/hooks/use-auth";
-import { Loader2, Pencil } from "lucide-react";
+import { useState, useRef } from 'react';
+import { useForm, type SubmitHandler } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+import { useAuth } from '@/features/auth/hooks/use-auth';
+import { Loader2, Pencil } from 'lucide-react';
 import {
   Card,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
-} from "@/components/ui/card";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Button } from "@/components/ui/button";
+} from '@/components/ui/card';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import {
   Form,
   FormControl,
   FormField,
   FormItem,
   FormMessage,
-} from "@/components/ui/form";
-import { useToast } from "@/hooks/use-toast";
+} from '@/components/ui/form';
+import { useToast } from '@/hooks/use-toast';
 
 const formSchema = z.object({
-  name: z.string().min(1, "O nome não pode estar vazio."),
-  email: z.string().email("Email inválido."),
+  name: z.string().min(1, 'O nome não pode estar vazio.'),
+  login: z.string().min(1),
 });
 
 type FormValues = z.infer<typeof formSchema>;
 
 export default function ProfilePage() {
-  const { user, updateUser } = useAuth();
+  const { user, updateProfile } = useAuth();
   const { toast } = useToast();
   const [loading, setLoading] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -46,8 +45,8 @@ export default function ProfilePage() {
   const form = useForm<FormValues>({
     resolver: zodResolver(formSchema),
     defaultValues: {
-      name: user?.displayName || "",
-      email: user?.email || "",
+      name: user?.displayName || user?.nome || '',
+      login: user?.login || user?.email || '',
     },
   });
 
@@ -55,17 +54,19 @@ export default function ProfilePage() {
     if (!user) return;
     setLoading(true);
     try {
-      await updateProfile(user, { displayName: data.name });
+      const res = await updateProfile(data.name);
+      if (!res.success) {
+        throw new Error(res.error || 'Falha ao salvar alterações.');
+      }
       toast({
-        title: "Perfil Atualizado",
-        description: "Suas informações foram salvas com sucesso.",
+        title: 'Perfil Atualizado',
+        description: 'Suas informações foram salvas na planilha.',
       });
-    } catch (error) {
-      console.error("[Profile] Erro ao atualizar perfil:", error);
+    } catch (error: any) {
       toast({
-        variant: "destructive",
-        title: "Erro ao Atualizar",
-        description: "Não foi possível salvar suas informações. Tente novamente.",
+        variant: 'destructive',
+        title: 'Erro ao Atualizar',
+        description: error?.message || 'Não foi possível salvar suas informações.',
       });
     } finally {
       setLoading(false);
@@ -74,80 +75,73 @@ export default function ProfilePage() {
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (file) {
-      if (!file.type.startsWith("image/")) {
-        toast({
-          variant: "destructive",
-          title: "Arquivo Inválido",
-          description: "Por favor, selecione um arquivo de imagem.",
-        });
-        return;
-      }
-      handleImageUpload(file);
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      toast({
+        variant: 'destructive',
+        title: 'Arquivo Inválido',
+        description: 'Por favor, selecione um arquivo de imagem.',
+      });
+      return;
     }
-  };
-
-  const handleImageUpload = async (file: File) => {
-    if (!user) return;
     setIsUploading(true);
-
-    // Simulação de upload para um serviço de armazenamento
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    const newPhotoURL = `https://placehold.co/100x100.png?text=${user.displayName?.[0].toUpperCase()}`;
-
-    try {
-      // Em um app real, você faria o upload para o Firebase Storage e obteria a URL
-      // await uploadBytes(storageRef, file);
-      // const newPhotoURL = await getDownloadURL(storageRef);
-
-      await updateProfile(user, { photoURL: newPhotoURL });
-      
-      // Atualiza o estado do usuário no contexto
-      const updatedUser = { ...user, photoURL: newPhotoURL };
-      updateUser(updatedUser);
-
-
-      toast({
-        title: "Foto Atualizada",
-        description: "Sua foto de perfil foi alterada com sucesso.",
-      });
-    } catch (error) {
-      console.error("[Profile] Erro ao atualizar foto de perfil:", error);
-      toast({
-        variant: "destructive",
-        title: "Erro no Upload",
-        description: "Não foi possível atualizar sua foto. Tente novamente.",
-      });
-    } finally {
-      setIsUploading(false);
-    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (dataUrl && user) {
+          const res = await updateProfile(user.nome, { photoURL: dataUrl });
+          if (!res.success) throw new Error(res.error || 'Erro ao atualizar foto.');
+          toast({
+            title: 'Foto Atualizada',
+            description: 'Sua foto de perfil foi alterada com sucesso.',
+          });
+        }
+      } catch (err: any) {
+        toast({
+          variant: 'destructive',
+          title: 'Erro no Upload',
+          description: err?.message || 'Não foi possível atualizar sua foto.',
+        });
+      } finally {
+        setIsUploading(false);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   if (!user) return null;
 
   return (
     <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
-      <h1 className="text-3xl font-bold tracking-tight font-headline">
-        Perfil
-      </h1>
+      <div className="flex items-center justify-between">
+        <h1 className="text-3xl font-bold tracking-tight font-headline">Perfil</h1>
+        <Badge variant={user.nivel === 'ADMIN' ? 'default' : 'secondary'}>
+          Perfil: {user.nivel}
+        </Badge>
+      </div>
       <Card>
         <CardHeader>
           <CardTitle className="font-headline">Suas Informações</CardTitle>
           <CardDescription>
-            Veja e atualize suas informações pessoais aqui.
+            Veja e atualize suas informações pessoais sincronizadas com a Planilha Google.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
           <div className="flex items-center space-x-4">
             <Avatar className="h-24 w-24">
               {user.photoURL ? (
-                <AvatarImage src={user.photoURL} alt={user.displayName || "User"} />
-              ) : (
-                <AvatarImage src="https://placehold.co/100x100.png" alt="@usuario" data-ai-hint="user avatar" />
-              )}
-              <AvatarFallback>{user.displayName?.[0].toUpperCase() || "U"}</AvatarFallback>
+                <AvatarImage src={user.photoURL} alt={user.displayName || 'Usuário'} />
+              ) : null}
+              <AvatarFallback className="text-2xl">
+                {(user.displayName || user.login || 'U').charAt(0).toUpperCase()}
+              </AvatarFallback>
             </Avatar>
-            <Button variant="outline" onClick={() => fileInputRef.current?.click()} disabled={isUploading}>
+            <Button
+              variant="outline"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isUploading}
+            >
               {isUploading ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               ) : (
@@ -181,12 +175,12 @@ export default function ProfilePage() {
                 />
                 <FormField
                   control={form.control}
-                  name="email"
+                  name="login"
                   render={({ field }) => (
                     <FormItem>
-                      <Label>Email</Label>
+                      <Label>Login / E-mail</Label>
                       <FormControl>
-                        <Input type="email" {...field} disabled />
+                        <Input {...field} disabled />
                       </FormControl>
                       <FormMessage />
                     </FormItem>

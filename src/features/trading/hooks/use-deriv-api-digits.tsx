@@ -4,7 +4,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo, type ReactNode } from 'react';
 import type { TradeResult, Operation, OperationInitiator, DurationUnit, TickData, Asset, ChartData, CandleData, TimePeriod, ChartType, TradeAnnotation, DurationLimits } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
-import { FirebaseErrorListener } from '@/components/FirebaseErrorListener';
 import { useAuth } from '@/features/auth/hooks/use-auth';
 import { saveLiveTickForDigits } from '@/services/digits-data-service';
 import { validateAndLogContract } from '@/features/trading/utils/contract-validator';
@@ -691,7 +690,6 @@ export function DerivApiProviderDigits({ children }: { children: ReactNode }) {
     const contextValue = useDerivApiDigitsState();
     return (
         <DerivApiContextDigits.Provider value={contextValue}>
-            <FirebaseErrorListener />
             {children}
         </DerivApiContextDigits.Provider>
     );

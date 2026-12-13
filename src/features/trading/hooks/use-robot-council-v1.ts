@@ -17,9 +17,6 @@ import { calculateAllIndicators } from '@/features/trading/services/indicator-se
 import { initialCouncilStrategies } from '@/features/trading/services/council-strategies';
 import { useAuth } from '@/features/auth/hooks/use-auth';
 import { useStrategyEvolutionV1 } from './use-strategy-evolution-v1';
-import { errorEmitter, FirestorePermissionError } from '@/firebase';
-import { db } from '@/lib/firebase';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { saveRobotPerformance, loadRobotPerformance, saveTradeDecision, loadAssetProfileV1, saveAssetProfileV1, getHallOfFameRobots } from '@/services/financial-data-service';
 
 
@@ -243,11 +240,6 @@ export function useRobotCouncilV1(activeSymbol: string | null, priceTicks: TickD
       })
       .catch(error => {
         console.error('[Council V1] Erro ao carregar performance dos robôs:', error);
-        const permissionError = new FirestorePermissionError({
-            path: `users/${user.uid}/performance_v1/robot_council`,
-            operation: 'get',
-        });
-        errorEmitter.emit('permission-error', permissionError);
       });
   }, [user, isAuthLoading]);
 

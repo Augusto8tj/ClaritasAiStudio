@@ -1,83 +1,79 @@
-// src/features/trading/services/live-trade-log.ts
+// /src/features/trading/services/live-trade-log.ts
 'use client';
 
-/**
- * @fileOverview LIVE TRADE LOG V5.3
- * Serviço de auditoria para execuções em conta Demo/Real.
- */
-
-import { db } from '@/lib/firebase';
-import { collection, addDoc, serverTimestamp, doc, updateDoc } from 'firebase/firestore';
-import { sanitizeForFirestore } from '@/services/utils/sanitize-for-firestore';
+import { getRecord, upsertRecord, type BaseEntityRecord } from '@/services/gasStore';
+import { sanitizeData } from '@/services/utils/sanitize-data';
 
 export interface LiveTradeEntry {
-    symbol: string;
-    direction: 'CALL' | 'PUT';
-    contract: string;
-    stake: number;
-    payout: number;
-    duration: number;
-    durationUnit: string;
-    
-    // Telemetria de Preço
-    spotAtDecision: number;
-    spotAtPurchase: number;
-    slippagePips: number;
-    
-    // Latências
-    decisionLatencyMs: number;
-    executionLatencyMs: number;
-    totalLatencyMs: number;
-    
-    // Contexto
-    rule: string;
-    gravityState: string;
-    confidence: number;
-    sentinelScore: number;
-    entropy: number;
-    
-    // Timestamps
-    signalTs: number;
-    decisionTs: number;
-    purchaseTs: number;
-    
-    status: 'pending' | 'won' | 'lost';
-    accountType: string;
+  symbol: string;
+  direction: 'CALL' | 'PUT';
+  contract: string;
+  stake: number;
+  payout: number;
+  duration: number;
+  durationUnit: string;
+  spotAtDecision: number;
+  spotAtPurchase: number;
+  slippagePips: number;
+  decisionLatencyMs: number;
+  executionLatencyMs: number;
+  totalLatencyMs: number;
+  rule: string;
+  gravityState: string;
+  confidence: number;
+  sentinelScore: number;
+  entropy: number;
+  signalTs: number;
+  decisionTs: number;
+  purchaseTs: number;
+  status: 'pending' | 'won' | 'lost';
+  accountType: string;
 }
 
 export async function logLiveTrade(userId: string, trade: LiveTradeEntry) {
-    if (!userId) return;
-    
-    try {
-        const docRef = await addDoc(collection(db, 'users', userId, 'crypto_live_trades'), sanitizeForFirestore({
-            ...trade,
-            timestamp: new Date().toISOString(),
-            createdAt: serverTimestamp()
-        }));
-        return docRef.id;
-    } catch (e) {
-        console.error("[LiveLog] Falha ao registrar trade institucional:", e);
-        return null;
-    }
+  if (!userId) return null;
+  try {
+    const id = `live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await upsertRecord(
+      'Trades_Live_Crypto',
+      userId,
+      sanitizeData({
+        ...trade,
+        id,
+        userId,
+        profit: 0,
+        timestamp: new Date().toISOString(),
+      }),
+      { immediate: true }
+    );
+    return id;
+  } catch (e) {
+    console.error('[LiveLog] Falha ao registrar trade institucional:', e);
+    return null;
+  }
 }
 
-/**
- * Atualiza o desfecho de um trade real após o fechamento. (Etapa 14)
- */
 export async function updateLiveTradeResult(
-    userId: string, 
-    docId: string, 
-    result: { status: 'won' | 'lost'; profit: number; exitSpot: number; closedTs: number }
+  userId: string,
+  docId: string,
+  result: { status: 'won' | 'lost'; profit: number; exitSpot: number; closedTs: number }
 ) {
-    if (!userId || !docId) return;
-    
-    try {
-        const docRef = doc(db, 'users', userId, 'crypto_live_trades', docId);
-        await updateDoc(docRef, {
-            ...result,
-            closedAt: serverTimestamp()
-        });
-    } catch (e) {
-        console.error("[LiveLog] Falha ao atualizar resultado do trade:", e);
-    }
+  if (!userId || !docId) return;
+  try {
+    const existing = await getRecord<BaseEntityRecord>('Trades_Live_Crypto', userId, docId);
+    await upsertRecord(
+      'Trades_Live_Crypto',
+      userId,
+      {
+        ...(existing || {}),
+        ...result,
+        id: docId,
+        userId,
+        closedAt: new Date().toISOString(),
+      },
+      { immediate: true }
+    );
+  } catch (e) {
+    console.error('[LiveLog] Falha ao atualizar resultado do trade:', e);
+  }
 }

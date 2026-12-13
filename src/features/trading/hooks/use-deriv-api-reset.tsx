@@ -5,7 +5,6 @@ import { createContext, useContext, useState, useEffect, type ReactNode, useCall
 import type { TradeResult } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
 import type { Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
-import { FirebaseErrorListener } from '@/components/FirebaseErrorListener';
 
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
 const DERIV_REAL_TOKEN_KEY = 'derivRealApiToken';
@@ -743,7 +742,6 @@ export const DerivApiProviderReset = ({ children }: { children: ReactNode }) => 
 
   return (
     <DerivApiResetContext.Provider value={contextValue}>
-      <FirebaseErrorListener />
       {children}
     </DerivApiResetContext.Provider>
   );

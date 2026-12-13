@@ -27,11 +27,9 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
-import { deleteGoal } from "@/services/financial-data-service";
+import { deleteGoal, updateGoalImage } from "@/services/financial-data-service";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { generateGoalImage } from "@/ai/flows/goal-image-generation";
-import { doc, updateDoc } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
 
 interface GoalCardProps {
   goal: Goal;
@@ -79,8 +77,7 @@ export function GoalCard({ goal, onGoalDeleted }: GoalCardProps) {
       const result = await generateGoalImage({ goalName: goal.name });
       if (result.imageUrl) {
         setImageUrl(result.imageUrl);
-        const goalDocRef = doc(db, 'users', user.uid, 'goals', goal.id);
-        await updateDoc(goalDocRef, { imageUrl: result.imageUrl });
+        await updateGoalImage(user.uid, goal.id, result.imageUrl);
         toast({ title: "Imagem Gerada!", description: "A imagem da sua meta foi atualizada." });
       } else {
         throw new Error("A API não retornou uma imagem.");

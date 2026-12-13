@@ -29,8 +29,6 @@ import { CryptoShadowEngine } from '../services/crypto-shadow-engine';
 import { buildAssetFeatures } from '../services/asset-features';
 import { checkGuardrails, DEFAULT_GUARDRAILS, parseDurationToSeconds } from '../services/pilot-guardrails';
 import { logLiveTrade, updateLiveTradeResult } from '../services/live-trade-log';
-import { db } from '@/lib/firebase';
-import { doc, getDoc } from 'firebase/firestore';
 import { CalibrationService } from '../services/calibration-service';
 
 export interface ChatMessage {

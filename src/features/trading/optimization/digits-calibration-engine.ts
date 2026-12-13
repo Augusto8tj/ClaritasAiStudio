@@ -15,7 +15,6 @@ import type {
   DigitStrategyDefinition,
 } from '@/app/deriv-trader-digits/strategies-config';
 import type { TickData } from '@/lib/types';
-import { sanitizeForFirestore } from '@/services/utils/sanitize-for-firestore';
 
 // ============================================================================
 // 1. TIPOS E INTERFACES

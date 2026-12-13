@@ -1,6 +1,7 @@
 // /src/app/help/page.tsx
 'use client';
 
+import { Fragment } from "react";
 import {
   Accordion,
   AccordionContent,
@@ -227,7 +228,7 @@ const renderInlineMarkdown = (text: string) => {
                 </code>
             );
         }
-        return <React.Fragment key={idx}>{token}</React.Fragment>;
+        return <Fragment key={idx}>{token}</Fragment>;
     });
 };
 

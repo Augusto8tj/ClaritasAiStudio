@@ -23,11 +23,8 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { useToast } from '@/hooks/use-toast';
 import PredictiveLogViewer from '@/components/deriv-trader/PredictiveLogViewer';
-import { getPredictiveTradeLogs, savePredictiveTradeLog, archiveOldLogs, saveBacktestRun } from '@/services/financial-data-service';
+import { getPredictiveTradeLogs, savePredictiveTradeLog, archiveOldLogs, saveBacktestRun, deletePredictiveTradeLog } from '@/services/financial-data-service';
 import { useAuth } from '@/features/auth/hooks/use-auth';
-import { db } from '@/lib/firebase';
-import { doc, deleteDoc } from 'firebase/firestore';
-import { errorEmitter, FirestorePermissionError } from '@/firebase';
 import { Button } from '@/components/ui/button';
 import { Slider } from '@/components/ui/slider';
 import { Separator } from '@/components/ui/separator';
@@ -675,11 +672,7 @@ function PageContent() {
         setPredictiveLogs(fetched.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
       } catch (error: any) {
         console.error("Failed to fetch predictive logs:", error);
-        if (error instanceof FirestorePermissionError) {
-           errorEmitter.emit('permission-error', error);
-        } else {
-             toast({ title: "Erro ao Carregar Logs", description: "Não foi possível buscar os dados de auditoria preditiva.", variant: "destructive" });
-        }
+        toast({ title: "Erro ao Carregar Logs", description: "Não foi possível buscar os dados de auditoria preditiva.", variant: "destructive" });
       } finally {
         setIsLogsLoading(false);
       }
@@ -708,17 +701,12 @@ function PageContent() {
     if (!user) return;
     setDeletingPredictiveLogId(logId);
     try {
-      const docRef = doc(db, `users/${user.uid}/predictive_logs_v1`, logId);
-      await deleteDoc(docRef);
+      await deletePredictiveTradeLog(user.uid, logId);
       setPredictiveLogs(prev => prev.filter(log => log.id !== logId));
       toast({ title: "Log Apagado", description: "O registo de auditoria foi removido." });
     } catch (error: any) {
       console.error(`Failed to delete predictive log ${logId}:`, error);
       toast({ title: "Erro ao Apagar", description: error.message || "Não foi possível apagar o registo.", variant: "destructive" });
-      errorEmitter.emit('permission-error', new FirestorePermissionError({
-        operation: 'delete',
-        path: `users/${user.uid}/predictive_logs_v1/${logId}`
-      }));
     } finally {
       setDeletingPredictiveLogId(null);
     }
