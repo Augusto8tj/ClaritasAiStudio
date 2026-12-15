@@ -78,10 +78,10 @@ export function ApiStatusIndicatorV2() {
             setIaLocalStatus('error');
         }
     } else {
-        // Fallback check for process.env (Melhoria 5)
+        // Fallback check for server-side OLLAMA_BASE_URL / OLLAMA_API_KEY secrets
         const config = {
             baseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "",
-            apiKey: process.env.NEXT_PUBLIC_OLLAMA_API_KEY || "",
+            apiKey: "",
             model: "llama3",
             temperature: 0.2,
             keepAlive: "5m"

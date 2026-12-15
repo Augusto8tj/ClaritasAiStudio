@@ -4,7 +4,7 @@
 import { createContext, useContext, useState, useEffect, type ReactNode, useCallback, useRef, useMemo } from 'react';
 import type { TradeResult, Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
 import { useAuth } from '@/features/auth/hooks/use-auth';
-import { getDerivWebSocketUrl } from '@/app/actions';
+import { getDerivWebSocketUrl, getDerivServerEnvStatus } from '@/app/actions';
 import { useToast } from '@/hooks/use-toast';
 
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
@@ -99,7 +99,7 @@ export interface DerivApiContextTypeV2 {
   durationLimits: DurationLimits | null;
   connectionEvents: ConnectionEvent[];
   rawErrorCode: string | null;
-  tokenSource: 'local' | 'default';
+  tokenSource: 'local' | 'default' | 'secrets';
   maskedToken: string | null;
   appId: string;
   hookVersion: string;
@@ -203,7 +203,12 @@ export function useDerivApiV2State() {
 
   const [connectionEvents, setConnectionEvents] = useState<ConnectionEvent[]>([]);
   const [rawErrorCode, setRawErrorCode] = useState<string | null>(null);
-  const [tokenSource, setTokenSource] = useState<'local' | 'default'>('local');
+  const [tokenSource, setTokenSource] = useState<'local' | 'default' | 'secrets'>('local');
+  const [serverDerivSecrets, setServerDerivSecrets] = useState<{ hasApiKey: boolean; hasDemoToken: boolean; hasRealToken: boolean }>({
+    hasApiKey: false,
+    hasDemoToken: false,
+    hasRealToken: false,
+  });
 
   const WATCHED_SYMBOLS_DEFAULT = ['1HZ10V', '1HZ25V', '1HZ50V', '1HZ75V', '1HZ100V'];
   const [watchedSymbols, setWatchedSymbols] = useState<string[]>(WATCHED_SYMBOLS_DEFAULT);
@@ -226,6 +231,9 @@ export function useDerivApiV2State() {
   const botSubscriptionIdRef = useRef<string | null>(null);
 
   const activeToken = accountType === 'demo' ? demoToken : realToken;
+  const hasServerSecretForAccount =
+    serverDerivSecrets.hasApiKey ||
+    (accountType === 'demo' ? serverDerivSecrets.hasDemoToken : serverDerivSecrets.hasRealToken);
 
   useEffect(() => {
     activeSymbolRef.current = activeSymbol;
@@ -781,24 +789,39 @@ export function useDerivApiV2State() {
       } catch (e) {
           console.error("Failed to access localStorage in V2:", e);
       } finally {
-          setIsLoading(false);
+          getDerivServerEnvStatus()
+            .then((status) => {
+              setServerDerivSecrets(status);
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              setIsLoading(false);
+            });
       }
   }, [setAndPersistOperationsLog]);
 
   useEffect(() => {
-    if (!activeToken || isLoading) {
+    const canUseServerSecret = !activeToken && hasServerSecretForAccount;
+    if ((!activeToken && !canUseServerSecret) || isLoading) {
       if (wsRef.current) wsRef.current.close();
       return;
     }
+
+    setTokenSource(activeToken ? 'local' : 'secrets');
     
     const connect = async () => {
         setIsConnecting(true);
-        addEvent('Iniciando conexão (handshake OTP)...', 'info');
+        addEvent(
+          activeToken
+            ? 'Iniciando conexão (handshake OTP)...'
+            : 'Iniciando conexão via DERIV_API_KEY (Secrets do servidor)...',
+          'info'
+        );
         setConnectionError(null);
         setIsAssetsLoading(true);
 
         const accountId = ACCOUNT_IDS[accountType];
-        const otpResult = await getDerivWebSocketUrl(activeToken.trim(), accountId);
+        const otpResult = await getDerivWebSocketUrl(activeToken ? activeToken.trim() : '', accountId, accountType);
         
         if (!otpResult.success || !otpResult.url) {
             const errMsg = otpResult.error || 'Falha ao obter URL segura (OTP).';
@@ -1077,7 +1100,7 @@ export function useDerivApiV2State() {
       reconnectInProgressRef.current = false;
       multiSubscriptionIdsRef.current = {};
     };
-  }, [activeToken, isLoading, triggerReconnect, user, addEvent, accountType, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
+  }, [activeToken, hasServerSecretForAccount, isLoading, triggerReconnect, user, addEvent, accountType, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
 
   
   useEffect(() => {
@@ -1088,7 +1111,10 @@ export function useDerivApiV2State() {
     if (isConnected) subscribeToWatchedSymbols(watchedSymbols);
   }, [isConnected, watchedSymbols, subscribeToWatchedSymbols]);
 
-  const maskedToken = useMemo(() => activeToken ? `${activeToken.substring(0, 8)}...` : null, [activeToken]);
+  const maskedToken = useMemo(
+    () => (activeToken ? `${activeToken.substring(0, 8)}...` : hasServerSecretForAccount ? 'Secrets (Servidor)' : null),
+    [activeToken, hasServerSecretForAccount]
+  );
 
   const contextValue: DerivApiContextTypeV2 = useMemo(() => ({
     ws: wsRef.current, isConnected, isConnecting, connectionError, demoToken, realToken, activeToken,

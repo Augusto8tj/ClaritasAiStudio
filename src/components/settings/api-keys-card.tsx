@@ -13,7 +13,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Loader2, CheckCircle, Globe, RefreshCw, Info, Key, Zap, Laptop, ShieldCheck, BarChart3, Medal, BrainCircuit, History, Target, FileText, PlayCircle, MessageSquare, Send, User, Bot as BotIcon } from "lucide-react";
+import { Loader2, CheckCircle, Globe, RefreshCw, Info, Key, Zap, Laptop, ShieldCheck, BarChart3, Medal, BrainCircuit, History, Target, FileText, PlayCircle, MessageSquare, Send, User, Bot as BotIcon, Cpu, AlertCircle } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import {
   Form,
@@ -25,13 +25,17 @@ import {
   FormMessage,
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDerivApiV2 as useDerivApi, type AccountType } from "@/features/trading/hooks/use-deriv-api-v2";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { checkOllamaConnection, checkGeminiConnection, runOllamaBenchmark, getOllamaResponse } from "@/app/actions";
+import { checkOllamaConnection, checkGeminiConnection, checkDerivConnection, runOllamaBenchmark, getOllamaResponse, fetchOllamaModelsServer, getOllamaServerEnvStatus, getDerivServerEnvStatus } from "@/app/actions";
+import { checkNvidiaConnection, testNvidiaFallbackPrompt } from "@/app/actions/nvidia-actions";
 import { cn } from "@/lib/utils";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Progress } from "@/components/ui/progress";
@@ -46,7 +50,10 @@ const derivSchema = z.object({
 });
 
 const ollamaSchema = z.object({
-  baseUrl: z.string().url("URL inválida (inclua https://)"),
+  baseUrl: z
+    .string()
+    .trim()
+    .refine((v) => !v || /^https?:\/\/.+/i.test(v), "URL inválida (inclua https://)"),
   apiKey: z.string().optional(),
   model: z.string().min(1, "Selecione um modelo"),
   temperature: z.coerce.number().min(0).max(1),
@@ -84,11 +91,36 @@ const isValidDerivPatFormat = (token: string) => {
 export function ApiKeysCard() {
   const { user } = useAuth();
   const { demoToken, realToken, setTokens } = useDerivApi();
-  const [loading, setLoading] = useState<AccountType | 'ollama' | 'fetching_models' | 'gemini' | 'benchmark' | 'chat' | null>(null);
+  const [loading, setLoading] = useState<AccountType | 'deriv_test' | 'ollama' | 'fetching_models' | 'gemini' | 'nvidia_ping' | 'nvidia_prompt' | 'benchmark' | 'chat' | null>(null);
   const [availableModels, setAvailableModels] = useState<Array<{ name: string; size: number; details: any }>>([]);
+  const [ollamaError, setOllamaError] = useState<string | null>(null);
+  const [ollamaEnvStatus, setOllamaEnvStatus] = useState<{ hasApiKey: boolean; hasBaseUrl: boolean; hasAllowedHosts: boolean } | null>(null);
+  const [derivEnvStatus, setDerivEnvStatus] = useState<{ hasApiKey: boolean; hasDemoToken: boolean; hasRealToken: boolean } | null>(null);
   const [benchmarks, setBenchmarks] = useState<Record<string, BenchmarkResult>>({});
   const [benchHistory, setBenchHistory] = useState<any[]>([]);
   const { toast } = useToast();
+
+  // NVIDIA NIM Fallback Test State
+  const [nvidiaHealth, setNvidiaHealth] = useState<{
+    success: boolean;
+    configured: boolean;
+    model: string;
+    latencyMs?: number;
+    error?: string;
+  } | null>(null);
+  const [nvidiaPrompt, setNvidiaPrompt] = useState(
+    "Escreva um limerick curto sobre o poder da computação em GPU."
+  );
+  const [nvidiaThinking, setNvidiaThinking] = useState(true);
+  const [nvidiaTestOutput, setNvidiaTestOutput] = useState<{
+    success: boolean;
+    content?: string;
+    reasoning?: string;
+    model?: string;
+    latencyMs?: number;
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+    error?: string;
+  } | null>(null);
 
   // Chat Local State
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -106,7 +138,7 @@ export function ApiKeysCard() {
   const ollamaForm = useForm<OllamaFormValues>({
     resolver: zodResolver(ollamaSchema),
     defaultValues: {
-      baseUrl: "http://localhost:11434",
+      baseUrl: "",
       apiKey: "",
       model: "",
       temperature: 0.1,
@@ -132,12 +164,47 @@ export function ApiKeysCard() {
       }
     }
     
+    getOllamaServerEnvStatus()
+      .then(setOllamaEnvStatus)
+      .catch(() => undefined);
+
+    getDerivServerEnvStatus()
+      .then(setDerivEnvStatus)
+      .catch(() => undefined);
+
     if (user) {
         getOllamaBenchmarkHistory(user.uid)
           .then(setBenchHistory)
           .catch((err) => console.error('[ApiKeysCard] Erro ao carregar histórico de benchmarks:', err));
     }
   }, [ollamaForm, user]);
+
+  const handleTestDerivSecret = async () => {
+    setLoading('deriv_test');
+    try {
+      const res = await checkDerivConnection('', 'DOT93059550', 'demo');
+      if (res.success) {
+        toast({
+          title: "Deriv Conectada via Secrets!",
+          description: `Handshake OTP OK (${res.assetCount ?? 0} ativos carregados).`,
+        });
+      } else {
+        toast({
+          variant: "destructive",
+          title: "Falha ao testar DERIV_API_KEY",
+          description: res.error || "Não foi possível autenticar na Deriv.",
+        });
+      }
+    } catch (e: any) {
+      toast({
+        variant: "destructive",
+        title: "Erro no Teste Deriv",
+        description: e?.message || "Erro inesperado ao testar Deriv.",
+      });
+    } finally {
+      setLoading(null);
+    }
+  };
 
   const handleDerivSubmit = async (type: AccountType) => {
     setLoading(type);
@@ -155,24 +222,27 @@ export function ApiKeysCard() {
 
   const fetchOllamaModels = async () => {
     setLoading('fetching_models');
+    setOllamaError(null);
     const config = ollamaForm.getValues();
     try {
-      const url = config.baseUrl.replace(/\/+$/, '') + '/api/tags';
-      const response = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${config.apiKey}`,
-          'ngrok-skip-browser-warning': 'true'
-        }
+      const res = await fetchOllamaModelsServer({
+        baseUrl: config.baseUrl,
+        apiKey: config.apiKey,
       });
-      if (!response.ok) throw new Error("Falha ao buscar modelos");
-      const data = await response.json();
-      const models = data.models || [];
+      if (!res.success) {
+        const msg = res.error || "Falha ao buscar modelos no Ollama.";
+        setOllamaError(msg);
+        toast({ variant: "destructive", title: "Erro de Conexão Ollama", description: msg });
+        return;
+      }
+      const models = res.models || [];
       setAvailableModels(models);
       if (models.length > 0 && !ollamaForm.getValues('model')) ollamaForm.setValue('model', models[0].name);
       toast({ title: "Modelos Sincronizados", description: `${models.length} modelos encontrados no Ollama.` });
     } catch (e: any) {
-      console.error('[ApiKeysCard] Erro ao buscar modelos do Ollama:', e);
-      toast({ variant: "destructive", title: "Erro de Conexão", description: e.message });
+      const msg = e?.message || "Falha inesperada ao consultar modelos do Ollama.";
+      setOllamaError(msg);
+      toast({ variant: "destructive", title: "Erro de Conexão Ollama", description: msg });
     } finally {
       setLoading(null);
     }
@@ -301,6 +371,59 @@ export function ApiKeysCard() {
     }
   };
 
+  const handleCheckNvidia = async () => {
+    setLoading('nvidia_ping');
+    try {
+      const res = await checkNvidiaConnection();
+      setNvidiaHealth(res);
+      if (res.success) {
+        toast({
+          title: "NVIDIA NIM Conectada!",
+          description: `Modelo ${res.model} pronto (${res.latencyMs ?? 0}ms).`,
+        });
+      } else {
+        toast({
+          variant: "destructive",
+          title: res.configured ? "Falha na Conexão NVIDIA" : "NVIDIA_API_KEY Ausente",
+          description: res.error || "Não foi possível validar a chave no servidor.",
+        });
+      }
+    } catch (e: any) {
+      toast({ variant: "destructive", title: "Erro no Teste NVIDIA", description: e?.message || "Erro inesperado." });
+    } finally {
+      setLoading(null);
+    }
+  };
+
+  const handleRunNvidiaTestPrompt = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!nvidiaPrompt.trim() || loading === 'nvidia_prompt') return;
+    setLoading('nvidia_prompt');
+    setNvidiaTestOutput(null);
+    try {
+      const res = await testNvidiaFallbackPrompt(nvidiaPrompt, nvidiaThinking);
+      setNvidiaTestOutput(res);
+      if (res.success) {
+        toast({
+          title: "Inferência NVIDIA OK",
+          description: `Resposta recebida em ${res.latencyMs ?? 0}ms.`,
+        });
+      } else {
+        toast({
+          variant: "destructive",
+          title: "Falha no Teste de Inferência",
+          description: res.error || "Não foi possível gerar resposta.",
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Erro ao chamar API NVIDIA NIM.";
+      setNvidiaTestOutput({ success: false, error: msg });
+      toast({ variant: "destructive", title: "Erro no Teste NVIDIA", description: msg });
+    } finally {
+      setLoading(null);
+    }
+  };
+
   const benchmarkRanking = Object.values(benchmarks)
     .filter(b => b.status === 'success')
     .sort((a, b) => b.powerScore - a.powerScore);
@@ -313,13 +436,36 @@ export function ApiKeysCard() {
       </CardHeader>
       <CardContent>
         <Tabs defaultValue="broker">
-          <TabsList className="grid w-full grid-cols-3">
+          <TabsList className="grid w-full grid-cols-2 sm:grid-cols-4 h-auto gap-1">
             <TabsTrigger value="broker"><Globe className="w-4 h-4 mr-2"/>Corretora</TabsTrigger>
             <TabsTrigger value="ollama"><Laptop className="w-4 h-4 mr-2"/>IA Local (Ollama)</TabsTrigger>
             <TabsTrigger value="ai"><Key className="w-4 h-4 mr-2"/>IA Cloud (Gemini)</TabsTrigger>
+            <TabsTrigger value="nvidia"><Cpu className="w-4 h-4 mr-2"/>NVIDIA NIM</TabsTrigger>
           </TabsList>
 
           <TabsContent value="broker" className="pt-4 space-y-6">
+            {derivEnvStatus && (derivEnvStatus.hasApiKey || derivEnvStatus.hasDemoToken || derivEnvStatus.hasRealToken) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
+                  <span className="text-muted-foreground">Secrets Deriv ativos no servidor:</span>
+                  {derivEnvStatus.hasApiKey && <Badge variant="secondary" className="text-[10px]">DERIV_API_KEY</Badge>}
+                  {derivEnvStatus.hasDemoToken && <Badge variant="secondary" className="text-[10px]">DERIV_DEMO_TOKEN</Badge>}
+                  {derivEnvStatus.hasRealToken && <Badge variant="secondary" className="text-[10px]">DERIV_REAL_TOKEN</Badge>}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={handleTestDerivSecret}
+                  disabled={loading === 'deriv_test'}
+                >
+                  {loading === 'deriv_test' ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
+                  Testar Deriv (Secrets)
+                </Button>
+              </div>
+            )}
             <Form {...derivForm}>
                <div className="space-y-4">
                   <FormField
@@ -366,6 +512,21 @@ export function ApiKeysCard() {
                 </TabsList>
 
                 <TabsContent value="config" className="space-y-4">
+                    {ollamaEnvStatus && (ollamaEnvStatus.hasApiKey || ollamaEnvStatus.hasBaseUrl) && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+                        <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
+                        <span className="text-muted-foreground">Secrets ativos no servidor:</span>
+                        {ollamaEnvStatus.hasBaseUrl && <Badge variant="secondary" className="text-[10px]">OLLAMA_BASE_URL</Badge>}
+                        {ollamaEnvStatus.hasApiKey && <Badge variant="secondary" className="text-[10px]">OLLAMA_API_KEY</Badge>}
+                      </div>
+                    )}
+                    {ollamaError && (
+                      <Alert variant="destructive">
+                        <AlertCircle className="h-4 w-4" />
+                        <AlertTitle className="text-xs font-semibold">Falha ao conectar no Ollama</AlertTitle>
+                        <AlertDescription className="text-xs">{ollamaError}</AlertDescription>
+                      </Alert>
+                    )}
                     <Form {...ollamaForm}>
                     <form onSubmit={ollamaForm.handleSubmit(handleOllamaSubmit)} className="space-y-4">
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -374,8 +535,8 @@ export function ApiKeysCard() {
                             name="baseUrl"
                             render={({ field }) => (
                             <FormItem>
-                                <FormLabel className="text-xs">Gateway URL (Ngrok)</FormLabel>
-                                <FormControl><Input placeholder="https://..." {...field}/></FormControl>
+                                <FormLabel className="text-xs">Gateway URL (Ngrok — opcional se definido em Secrets)</FormLabel>
+                                <FormControl><Input placeholder="Usa OLLAMA_BASE_URL do servidor se vazio (ex.: https://...ngrok-free.dev)" {...field}/></FormControl>
                                 <FormMessage />
                             </FormItem>
                             )}
@@ -385,8 +546,8 @@ export function ApiKeysCard() {
                             name="apiKey"
                             render={({ field }) => (
                             <FormItem>
-                                <FormLabel className="text-xs">Token Secreto</FormLabel>
-                                <FormControl><Input type="password" {...field}/></FormControl>
+                                <FormLabel className="text-xs">Token Secreto (opcional se definido em Secrets)</FormLabel>
+                                <FormControl><Input type="password" placeholder="Usa OLLAMA_API_KEY do servidor se vazio" {...field}/></FormControl>
                                 <FormMessage />
                             </FormItem>
                             )}
@@ -639,6 +800,182 @@ export function ApiKeysCard() {
                   Para configuração permanente, defina <code>GEMINI_API_KEY</code> no arquivo <code>.env</code> do servidor.
                 </AlertDescription>
              </Alert>
+          </TabsContent>
+
+          <TabsContent value="nvidia" className="pt-4 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border bg-muted/30 p-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Cpu className="h-4 w-4 text-primary" />
+                  <h4 className="text-sm font-semibold">Fallback NVIDIA NIM (Servidor)</h4>
+                  {nvidiaHealth && (
+                    <Badge
+                      variant={nvidiaHealth.success ? "default" : "destructive"}
+                      className="text-[10px]"
+                    >
+                      {nvidiaHealth.success
+                        ? `Conectado (${nvidiaHealth.latencyMs ?? 0}ms)`
+                        : nvidiaHealth.configured
+                        ? "Erro na Chave"
+                        : "Não Configurada"}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Modelo padrão: <code>{nvidiaHealth?.model || "nvidia/nemotron-3.5-lightning-30b-a3b"}</code> · Endpoint: <code>integrate.api.nvidia.com/v1</code>
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCheckNvidia}
+                disabled={loading === 'nvidia_ping'}
+              >
+                {loading === 'nvidia_ping' ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <ShieldCheck className="mr-2 h-4 w-4" />
+                )}
+                Testar Conexão NVIDIA
+              </Button>
+            </div>
+
+            {nvidiaHealth && !nvidiaHealth.success && (
+              <Alert variant="destructive">
+                <AlertCircle className="h-4 w-4" />
+                <AlertTitle className="text-xs font-semibold">
+                  {nvidiaHealth.configured ? "Falha ao autenticar na NVIDIA NIM" : "Variável NVIDIA_API_KEY não detectada"}
+                </AlertTitle>
+                <AlertDescription className="text-xs">
+                  {nvidiaHealth.error}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <form onSubmit={handleRunNvidiaTestPrompt} className="space-y-3 rounded-lg border p-4">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="nvidia-test-prompt" className="text-xs font-semibold">
+                  Teste de Inferência ao Vivo
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    id="nvidia-thinking-toggle"
+                    checked={nvidiaThinking}
+                    onCheckedChange={setNvidiaThinking}
+                  />
+                  <Label htmlFor="nvidia-thinking-toggle" className="text-xs text-muted-foreground cursor-pointer">
+                    Modo Thinking / Reasoning
+                  </Label>
+                </div>
+              </div>
+
+              <Textarea
+                id="nvidia-test-prompt"
+                value={nvidiaPrompt}
+                onChange={(e) => setNvidiaPrompt(e.target.value)}
+                rows={3}
+                placeholder="Digite um prompt de teste para validar a resposta da NVIDIA NIM..."
+                className="text-xs font-mono"
+                disabled={loading === 'nvidia_prompt'}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-[11px]"
+                    onClick={() =>
+                      setNvidiaPrompt("Escreva um limerick curto sobre o poder da computação em GPU.")
+                    }
+                  >
+                    Prompt GPU
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-[11px]"
+                    onClick={() =>
+                      setNvidiaPrompt(
+                        'Retorne apenas JSON válido: {"action":"CALL","confidence":80,"recommendedContract":"OPTIONS","reasoning":"Teste de agente quantitativo","vetoTriggered":false}'
+                      )
+                    }
+                  >
+                    Teste JSON Trading
+                  </Button>
+                </div>
+
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={loading === 'nvidia_prompt' || !nvidiaPrompt.trim()}
+                >
+                  {loading === 'nvidia_prompt' ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Zap className="mr-2 h-4 w-4" />
+                  )}
+                  Executar Teste NVIDIA
+                </Button>
+              </div>
+            </form>
+
+            {nvidiaTestOutput && (
+              <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
+                {nvidiaTestOutput.success ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold flex items-center gap-1.5 text-emerald-500">
+                        <CheckCircle className="h-4 w-4" />
+                        Resposta recebida com sucesso
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                        {nvidiaTestOutput.latencyMs !== undefined && (
+                          <Badge variant="outline">{nvidiaTestOutput.latencyMs}ms</Badge>
+                        )}
+                        {nvidiaTestOutput.usage && nvidiaTestOutput.usage.totalTokens > 0 && (
+                          <Badge variant="outline">{nvidiaTestOutput.usage.totalTokens} tokens</Badge>
+                        )}
+                        {nvidiaTestOutput.model && (
+                          <Badge variant="secondary">{nvidiaTestOutput.model}</Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    {nvidiaTestOutput.reasoning && (
+                      <details className="rounded border bg-background/60 p-2.5 text-xs">
+                        <summary className="cursor-pointer font-medium text-muted-foreground">
+                          Ver raciocínio interno (reasoning_content)
+                        </summary>
+                        <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] text-muted-foreground max-h-48 overflow-y-auto">
+                          {nvidiaTestOutput.reasoning}
+                        </pre>
+                      </details>
+                    )}
+
+                    <div className="rounded border bg-card p-3 text-xs whitespace-pre-wrap break-words">
+                      {nvidiaTestOutput.content}
+                    </div>
+                  </>
+                ) : (
+                  <Alert variant="destructive">
+                    <AlertCircle className="h-4 w-4" />
+                    <AlertTitle className="text-xs font-semibold">Erro na Inferência</AlertTitle>
+                    <AlertDescription className="text-xs">{nvidiaTestOutput.error}</AlertDescription>
+                  </Alert>
+                )}
+              </div>
+            )}
+
+            <Alert className="bg-muted/50 border-dashed">
+              <Info className="h-4 w-4" />
+              <AlertDescription className="text-xs">
+                Por segurança, a chave <code>NVIDIA_API_KEY</code> é lida exclusivamente das variáveis de ambiente do servidor (nunca armazenada no navegador). Ela atua automaticamente como fallback sempre que o Ollama local ou o Gemini falharem.
+              </AlertDescription>
+            </Alert>
           </TabsContent>
         </Tabs>
       </CardContent>

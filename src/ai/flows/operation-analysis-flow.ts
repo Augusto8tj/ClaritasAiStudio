@@ -10,12 +10,9 @@
 import { ai } from '@/lib/genkit';
 import { z } from 'zod';
 import { OperationAnalysisInputSchema, OperationAnalysisOutputSchema, type OperationAnalysisInput } from '@/lib/types';
+import { callNvidiaChat, isNvidiaFallbackConfigured } from '@/lib/nvidia-nim';
 
-const analyzerPrompt = ai.definePrompt({
-  name: 'operationAnalyzerPrompt',
-  input: { schema: z.object({ operationsJson: z.string() }) },
-  output: { schema: OperationAnalysisOutputSchema },
-  system: `Você é um analista de performance e risco, especialista em mercado financeiro. Sua tarefa é analisar um histórico de operações de trading e fornecer um resumo estatístico e insights valiosos em português.
+const OPERATION_SYSTEM_PROMPT = `Você é um analista de performance e risco, especialista em mercado financeiro. Sua tarefa é analisar um histórico de operações de trading e fornecer um resumo estatístico e insights valiosos em português.
 Seja conciso e direto.
 
 Calcule e apresente os seguintes pontos:
@@ -25,13 +22,19 @@ Calcule e apresente os seguintes pontos:
 4.  **Payoff Ratio:** A razão entre o lucro médio das operações vencedoras e o prejuízo médio das operações perdedoras.
 5.  **Conclusão:** Uma ou duas frases com um insight ou conselho prático com base nos dados (ex: "Sua taxa de acerto é boa, mas suas perdas são maiores que seus ganhos, sugerindo que você pode precisar gerenciar melhor seus stops." ou "Seu desempenho é positivo, continue assim!").
 
-Se não houver operações concluídas, informe que não há dados suficientes para a análise.`,
+Se não houver operações concluídas, informe que não há dados suficientes para a análise.`;
+
+const analyzerPrompt = ai.definePrompt({
+  name: 'operationAnalyzerPrompt',
+  input: { schema: z.object({ operationsJson: z.string() }) },
+  output: { schema: OperationAnalysisOutputSchema },
+  system: OPERATION_SYSTEM_PROMPT,
   prompt: `
 Por favor, analise o seguinte histórico de operações de trading da sessão atual:
 
-\'\'\'json
+'''json
 {{{operationsJson}}}
-\'\'\'
+'''
 `
 });
 
@@ -42,12 +45,34 @@ const analyzeOperationsFlow = ai.defineFlow(
     outputSchema: OperationAnalysisOutputSchema,
   },
   async ({ operations }) => {
-    // Converte o array de operações para uma string JSON antes de passar para o prompt.
     const operationsJson = JSON.stringify(operations, null, 2);
 
-    const { output } = await analyzerPrompt({ operationsJson });
-    if (!output) throw new Error("A IA não conseguiu analisar o histórico de operações.");
-    return output;
+    try {
+      const { output } = await analyzerPrompt({ operationsJson });
+      if (!output) throw new Error("A IA não conseguiu analisar o histórico de operações.");
+      return output;
+    } catch (primaryErr) {
+      if (!isNvidiaFallbackConfigured()) {
+        throw primaryErr;
+      }
+      console.warn('[analyzeOperationsFlow] Gemini falhou, acionando fallback NVIDIA NIM:', primaryErr);
+      const nvidiaRes = await callNvidiaChat({
+        messages: [
+          { role: 'system', content: OPERATION_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `Por favor, analise o seguinte histórico de operações de trading da sessão atual:\n\n${operationsJson}`,
+          },
+        ],
+        temperature: 0.5,
+        topP: 0.95,
+        maxTokens: 8192,
+        enableThinking: true,
+        reasoningBudget: 4096,
+        stream: true,
+      });
+      return { analysis: nvidiaRes.content };
+    }
   }
 );
 

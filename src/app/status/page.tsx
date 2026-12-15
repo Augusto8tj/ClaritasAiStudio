@@ -10,6 +10,7 @@ import {
     XCircle, Info, Loader2, AlertCircle, RefreshCw, Laptop
 } from "lucide-react";
 import { checkGeminiConnection, checkDerivConnection, checkOllamaConnection } from "@/app/actions";
+import { checkNvidiaConnection } from "@/app/actions/nvidia-actions";
 import { isGasConfigured, pingGas, getGasUrl } from "@/services/gasApi";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -90,14 +91,16 @@ function StatusPageContent() {
     } = useDerivApiV2();
     
     const { toast } = useToast();
-    const [openServices, setOpenServices] = useState<Record<string, boolean>>({ deriv: true, ollama: true, gemini: true });
+    const [openServices, setOpenServices] = useState<Record<string, boolean>>({ deriv: true, ollama: true, gemini: true, nvidia: true });
     const [statuses, setStatuses] = useState<Record<string, ServiceStatus>>({
         deriv: 'loading',
         gemini: 'loading',
+        nvidia: 'loading',
         sheets: 'loading',
         ollama: 'loading'
     });
     const [sheetsMessage, setSheetsMessage] = useState<string>('Verificando...');
+    const [nvidiaInfo, setNvidiaInfo] = useState<{ configured: boolean; model: string; latencyMs?: number; error?: string } | null>(null);
     
     const [testToken, setTestToken] = useState('');
     const [isTestingToken, setIsTestingToken] = useState(false);
@@ -106,24 +109,39 @@ function StatusPageContent() {
     const [ollamaInfo, setOllamaInfo] = useState<{ modelCount: number; url: string } | null>(null);
 
     const checkAll = useCallback(async () => {
-        setStatuses(prev => ({ ...prev, gemini: 'loading', sheets: 'loading', ollama: 'loading' }));
+        setStatuses(prev => ({ ...prev, gemini: 'loading', nvidia: 'loading', sheets: 'loading', ollama: 'loading' }));
         
         const ollamaConfigRaw = localStorage.getItem('ollamaConfig');
         let ollamaRes: { success: boolean; modelCount: number } = { success: false, modelCount: 0 };
         let ollamaUrl = 'N/D';
 
+        let parsedOllamaConfig: Partial<OllamaConfig> | undefined;
         if (ollamaConfigRaw) {
-            const config = JSON.parse(ollamaConfigRaw) as OllamaConfig;
-            const res = await checkOllamaConnection(config);
-            ollamaRes = {
-                success: res.success,
-                modelCount: res.modelCount ?? 0
-            };
-            ollamaUrl = config.baseUrl;
+            try {
+                parsedOllamaConfig = JSON.parse(ollamaConfigRaw) as OllamaConfig;
+            } catch {
+                parsedOllamaConfig = undefined;
+            }
         }
+        const res = await checkOllamaConnection(parsedOllamaConfig);
+        ollamaRes = {
+            success: res.success,
+            modelCount: res.modelCount ?? 0
+        };
+        ollamaUrl = parsedOllamaConfig?.baseUrl || (res.success ? 'Secrets (Servidor)' : 'N/D');
 
         const savedGeminiKey = localStorage.getItem('geminiApiKey');
-        const gemini = await checkGeminiConnection(savedGeminiKey || undefined);
+        const [gemini, nvidia] = await Promise.all([
+            checkGeminiConnection(savedGeminiKey || undefined),
+            checkNvidiaConnection(),
+        ]);
+
+        setNvidiaInfo({
+            configured: nvidia.configured,
+            model: nvidia.model,
+            latencyMs: nvidia.latencyMs,
+            error: nvidia.error,
+        });
 
         let sheetsStatus: ServiceStatus = 'degraded';
         if (isGasConfigured()) {
@@ -145,6 +163,7 @@ function StatusPageContent() {
         setStatuses({
             deriv: isConnecting ? 'loading' : isConnected ? 'operational' : 'critical',
             gemini: gemini.success ? 'operational' : 'critical',
+            nvidia: nvidia.success ? 'operational' : nvidia.configured ? 'critical' : 'degraded',
             sheets: sheetsStatus,
             ollama: ollamaRes.success ? 'operational' : 'critical'
         });
@@ -331,6 +350,28 @@ function StatusPageContent() {
                                     {localStorage.getItem('geminiApiKey') ? "Chave Personalizada Ativa" : "Usando Chave do Servidor"}
                                 </Badge>
                             </div>
+                        </div>
+                    </ServiceItem>
+
+                    <ServiceItem 
+                        id="nvidia"
+                        name="NVIDIA NIM IA (Fallback Automático)" 
+                        status={statuses.nvidia} 
+                        icon={<Server className="h-5 w-5" />}
+                        isOpen={openServices.nvidia}
+                        onToggle={() => toggleService('nvidia')}
+                    >
+                        <div className="space-y-2">
+                            <p>Modelo de Fallback: <strong>{nvidiaInfo?.model || 'nvidia/nemotron-3.5-lightning-30b-a3b'}</strong></p>
+                            {nvidiaInfo?.latencyMs !== undefined && (
+                                <p>Latência do endpoint: <strong>{nvidiaInfo.latencyMs}ms</strong></p>
+                            )}
+                            {nvidiaInfo?.error && (
+                                <p className="text-[#F0B429] text-xs">{nvidiaInfo.error}</p>
+                            )}
+                            <p className="text-[11px] opacity-70">
+                                Acionado automaticamente no servidor via NVIDIA_API_KEY quando Ollama local ou Gemini estiverem indisponíveis.
+                            </p>
                         </div>
                     </ServiceItem>
 

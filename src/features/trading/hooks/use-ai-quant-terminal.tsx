@@ -133,7 +133,7 @@ export function useAIQuantTerminal(
         }
         return {
             baseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "",
-            apiKey: process.env.NEXT_PUBLIC_OLLAMA_API_KEY || "",
+            apiKey: "",
             model: "llama3",
             temperature: 0.2
         };

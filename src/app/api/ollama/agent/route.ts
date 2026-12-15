@@ -1,6 +1,10 @@
-
 import { NextResponse } from 'next/server';
-import { validateOllamaBaseUrl } from '@/lib/ollama-host-guard';
+import { validateOllamaBaseUrl, resolveOllamaBaseUrl } from '@/lib/ollama-host-guard';
+import {
+  callNvidiaChat,
+  extractJsonFromLlmText,
+  isNvidiaFallbackConfigured,
+} from '@/lib/nvidia-nim';
 
 const VALID_CONTRACTS = ['OPTIONS', 'ACCUMULATORS', 'MULTIPLIERS'];
 const VALID_ACTIONS = ['CALL', 'PUT', 'HOLD'];
@@ -33,34 +37,69 @@ function sanitizeOpinion(raw: any, symbol: string): any {
     return { ...raw, action, recommendedContract: contract };
 }
 
+async function runNvidiaAgentFallback(
+  systemPrompt: string,
+  userPrompt: string,
+  symbol: string,
+  primaryReason: string
+) {
+  console.warn(`[Agent API] Fallback NVIDIA NIM acionado (${primaryReason}).`);
+  const nvidiaRes = await callNvidiaChat({
+    messages: [
+      {
+        role: 'system',
+        content:
+          (systemPrompt || 'Você é um agente quantitativo de trading.') +
+          '\nResponda EXCLUSIVAMENTE com um objeto JSON válido contendo: action ("CALL"|"PUT"|"HOLD"), confidence (0-100), recommendedContract ("OPTIONS"|"ACCUMULATORS"|"MULTIPLIERS"), reasoning (string curta), vetoTriggered (boolean).',
+      },
+      { role: 'user', content: userPrompt },
+    ],
+    temperature: 0.2,
+    topP: 0.95,
+    maxTokens: 2048,
+    enableThinking: true,
+    reasoningBudget: 1024,
+    stream: true,
+    timeoutMs: 25000,
+  });
+
+  const parsed = extractJsonFromLlmText<Record<string, unknown>>(nvidiaRes.content);
+  const opinion = sanitizeOpinion(parsed, symbol);
+  const completionTokens = nvidiaRes.usage?.completionTokens || 0;
+  const tps =
+    completionTokens > 0 && nvidiaRes.latencyMs > 0
+      ? Math.round(completionTokens / (nvidiaRes.latencyMs / 1000))
+      : 0;
+
+  return NextResponse.json({
+    opinion,
+    metrics: {
+      tokensPerSecond: tps,
+      totalTokens: nvidiaRes.usage?.totalTokens || completionTokens,
+      loadDuration: nvidiaRes.latencyMs,
+      provider: 'nvidia-fallback',
+      model: nvidiaRes.model,
+    },
+  });
+}
+
 export async function POST(req: Request) {
+  let body: any;
   try {
-    let body: any;
-    try {
-      body = await req.json();
-    } catch (err) {
-      console.error('[Agent API] Corpo JSON inválido:', err);
-      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
-    }
+    body = await req.json();
+  } catch (err) {
+    console.error('[Agent API] Corpo JSON inválido:', err);
+    return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+  }
 
-    const { systemPrompt, marketSnapshot, config } = body ?? {};
+  const { systemPrompt, marketSnapshot, config } = body ?? {};
+  const symbol = String(marketSnapshot?.symbol || '');
 
-    if (!config?.baseUrl || typeof config?.model !== 'string' || !config.model.trim()) {
-      return NextResponse.json({ error: 'Ollama config or model missing' }, { status: 400 });
-    }
-
-    // ETAPA 29: allowlist de host (anti-SSRF), igual à da crypto-agent, mas fail-closed.
-    const guard = validateOllamaBaseUrl(config.baseUrl);
-    if (!guard.ok) return NextResponse.json({ error: guard.error }, { status: 400 });
-
-    const url = guard.url + '/api/generate';
-    const trimmedKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
-
-    const prompt = `
-      ${systemPrompt}
+  const prompt = `
+      ${systemPrompt || ''}
       
       DADOS DO MERCADO ATUAL:
-      ${JSON.stringify(marketSnapshot, null, 2)}
+      ${JSON.stringify(marketSnapshot ?? {}, null, 2)}
       
       REGRAS DE RESPOSTA (Etapa 11):
       1. Se rule for 'LEADLAG_SLINGSHOT', a regra do RSI é secundária; siga o Bitcoin.
@@ -77,6 +116,38 @@ export async function POST(req: Request) {
       "reasoning": justificativa técnica curta.
       "vetoTriggered": boolean.
     `;
+
+  const tryFallback = async (reason: string, fallbackStatus = 500) => {
+    if (!isNvidiaFallbackConfigured()) {
+      return NextResponse.json({ error: reason }, { status: fallbackStatus });
+    }
+    try {
+      return await runNvidiaAgentFallback(String(systemPrompt || ''), prompt, symbol, reason);
+    } catch (nvidiaErr: any) {
+      console.error('[Agent API] Falha também no fallback NVIDIA NIM:', nvidiaErr);
+      return NextResponse.json(
+        { error: `${reason} | Fallback NVIDIA falhou: ${nvidiaErr?.message || 'erro desconhecido'}` },
+        { status: fallbackStatus }
+      );
+    }
+  };
+
+  try {
+    const resolvedBaseUrl = resolveOllamaBaseUrl(config?.baseUrl);
+    if (!resolvedBaseUrl || typeof config?.model !== 'string' || !config.model.trim()) {
+      return await tryFallback('Ollama config or model missing', 400);
+    }
+
+    // ETAPA 29: allowlist de host (anti-SSRF), igual à da crypto-agent, mas fail-closed.
+    const guard = validateOllamaBaseUrl(resolvedBaseUrl);
+    if (!guard.ok) {
+      return await tryFallback(guard.error || 'URL do Ollama inválida.', 400);
+    }
+
+    const url = guard.url + '/api/generate';
+    const trimmedKey =
+      (typeof config?.apiKey === 'string' && config.apiKey.trim()) ||
+      (process.env.OLLAMA_API_KEY || '').trim();
 
     console.log(`[Agent API] Iniciando requisição para: ${url} (Modelo: ${config.model})`);
 
@@ -104,7 +175,7 @@ export async function POST(req: Request) {
     if (!response.ok) {
       const errorText = await response.text();
       console.error(`[Agent API] Erro na resposta do Ollama (HTTP ${response.status}):`, errorText);
-      return NextResponse.json({ error: `Ollama error: ${errorText}` }, { status: response.status });
+      return await tryFallback(`Ollama error (HTTP ${response.status}): ${errorText}`, response.status);
     }
 
     const data = await response.json();
@@ -115,13 +186,10 @@ export async function POST(req: Request) {
     try {
         if (!content) throw new Error('Resposta vazia do modelo local.');
         parsedOpinion = JSON.parse(content);
-        parsedOpinion = sanitizeOpinion(parsedOpinion, String(marketSnapshot?.symbol || ''));
+        parsedOpinion = sanitizeOpinion(parsedOpinion, symbol);
     } catch (parseError: any) {
         console.error('[Agent API] Erro ao fazer parse da resposta JSON do Ollama:', parseError, { rawResponse: content });
-        return NextResponse.json({ 
-            error: "Falha ao processar resposta estruturada da IA local.",
-            rawResponse: content 
-        }, { status: 500 });
+        return await tryFallback('Falha ao processar resposta estruturada da IA local.', 500);
     }
 
     const evalDurationMs = (data.eval_duration || 0) / 1_000_000;
@@ -134,15 +202,15 @@ export async function POST(req: Request) {
         metrics: {
             tokensPerSecond: Math.round(tokensPerSecond),
             totalTokens: data.eval_count || 0,
-            loadDuration: Math.round((data.load_duration || 0) / 1_000_000)
+            loadDuration: Math.round((data.load_duration || 0) / 1_000_000),
+            provider: 'ollama',
+            model: config.model,
         }
     });
 
   } catch (error: any) {
     console.error('[Agent API] Erro na execução do agente Ollama:', error);
-    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
-        return NextResponse.json({ error: 'timeout' }, { status: 504 });
-    }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+    return await tryFallback(isTimeout ? 'timeout' : (error?.message || 'Erro no agente Ollama'), isTimeout ? 504 : 500);
   }
 }

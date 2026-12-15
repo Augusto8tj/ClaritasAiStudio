@@ -7,23 +7,61 @@ import {
 import type { FinancialChatbotInsightsInput, OllamaConfig } from "@/lib/types";
 import WebSocket from 'ws';
 import { generateFinancialInsights } from "@/ai/flows/financial-insights-flow";
-import { validateOllamaBaseUrl } from "@/lib/ollama-host-guard";
+import { validateOllamaBaseUrl, resolveOllamaBaseUrl, formatOllamaFetchError } from "@/lib/ollama-host-guard";
+import {
+  callNvidiaChat,
+  checkNvidiaNimHealth,
+  isNvidiaFallbackConfigured,
+  normalizeChatMessages,
+} from "@/lib/nvidia-nim";
 
 const NEW_DERIV_APP_ID = "34lwuJiPbEzxjgEdnEhbX";
 
+function resolveDerivServerToken(
+  clientToken?: string,
+  accountType?: 'demo' | 'real',
+  accountId?: string
+): string {
+  const fromClient = typeof clientToken === 'string' ? clientToken.trim() : '';
+  if (fromClient) return fromClient;
+  const inferredReal = accountType === 'real' || (accountId ? accountId.toUpperCase().startsWith('R') : false);
+  if (inferredReal) {
+    return (process.env.DERIV_REAL_TOKEN || process.env.DERIV_API_KEY || '').trim();
+  }
+  return (process.env.DERIV_DEMO_TOKEN || process.env.DERIV_API_KEY || '').trim();
+}
+
+export async function getDerivServerEnvStatus(): Promise<{
+  hasApiKey: boolean;
+  hasDemoToken: boolean;
+  hasRealToken: boolean;
+}> {
+  return {
+    hasApiKey: Boolean((process.env.DERIV_API_KEY || '').trim()),
+    hasDemoToken: Boolean((process.env.DERIV_DEMO_TOKEN || '').trim()),
+    hasRealToken: Boolean((process.env.DERIV_REAL_TOKEN || '').trim()),
+  };
+}
+
 /**
  * Obtém uma URL de WebSocket autenticada via OTP (novo fluxo Options API).
+ * Se o token do cliente vier vazio, utiliza automaticamente DERIV_DEMO_TOKEN / DERIV_REAL_TOKEN / DERIV_API_KEY dos Secrets do servidor.
  */
-export async function getDerivWebSocketUrl(token: string, accountId: string): Promise<{ success: boolean; url?: string; error?: string }> {
+export async function getDerivWebSocketUrl(
+  token: string,
+  accountId: string,
+  accountType?: 'demo' | 'real'
+): Promise<{ success: boolean; url?: string; error?: string }> {
   try {
-    if (!token || !accountId || !/^[A-Za-z0-9_-]{1,64}$/.test(accountId.trim())) {
-      return { success: false, error: "Token ou AccountID inválido." };
+    const resolvedToken = resolveDerivServerToken(token, accountType, accountId);
+    if (!resolvedToken || !accountId || !/^[A-Za-z0-9_-]{1,64}$/.test(accountId.trim())) {
+      return { success: false, error: "Token Deriv não configurado (defina DERIV_API_KEY em Secrets ou informe o Token PAT) ou AccountID inválido." };
     }
     const safeAccountId = encodeURIComponent(accountId.trim());
     const response = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${safeAccountId}/otp`, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${token}`,
+        'Authorization': `Bearer ${resolvedToken}`,
         'Deriv-App-ID': NEW_DERIV_APP_ID,
         'Content-Type': 'application/json'
       },
@@ -78,11 +116,52 @@ export async function getOllamaResponse(config: OllamaConfig, query: string, his
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s timeout
 
+  const fallbackToNvidia = async (primaryError: string): Promise<{ success?: string; error?: string; metadata?: any }> => {
+    if (!isNvidiaFallbackConfigured()) {
+      return { error: primaryError };
+    }
+    try {
+      console.warn(`[Action Fallback] Ollama indisponível (${primaryError}). Acionando NVIDIA NIM.`);
+      const messages = normalizeChatMessages([
+        ...(Array.isArray(history) ? history : []),
+        { role: 'user', content: query },
+      ]);
+      const nvidiaRes = await callNvidiaChat({
+        messages,
+        temperature: typeof config?.temperature === 'number' ? config.temperature : 1,
+        topP: 0.95,
+        maxTokens: 16384,
+        enableThinking: true,
+        reasoningBudget: 16384,
+        stream: true,
+        timeoutMs: 60000,
+      });
+      return {
+        success: nvidiaRes.content,
+        metadata: {
+          provider: 'nvidia-fallback',
+          model: nvidiaRes.model,
+          reasoning: nvidiaRes.reasoning,
+          total_duration: nvidiaRes.latencyMs * 1e6,
+          eval_duration: nvidiaRes.latencyMs * 1e6,
+          eval_count: nvidiaRes.usage?.completionTokens || 0,
+        },
+      };
+    } catch (nvidiaErr: any) {
+      console.error("[Action Fallback] NVIDIA NIM também falhou:", nvidiaErr);
+      return { error: `${primaryError} (Fallback NVIDIA falhou: ${nvidiaErr?.message || 'erro desconhecido'})` };
+    }
+  };
+
   try {
-    const guard = validateOllamaBaseUrl(config.baseUrl);
-    if (!guard.ok) return { error: guard.error };
+    const resolvedBaseUrl = resolveOllamaBaseUrl(config?.baseUrl);
+    const guard = validateOllamaBaseUrl(resolvedBaseUrl);
+    if (!guard.ok) {
+      clearTimeout(timeoutId);
+      return await fallbackToNvidia(guard.error || 'URL do Ollama inválida.');
+    }
     const url = guard.url + '/api/chat';
-    const trimmedKey = config.apiKey?.trim();
+    const trimmedKey = config?.apiKey?.trim() || process.env.OLLAMA_API_KEY?.trim() || '';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'ngrok-skip-browser-warning': 'true'
@@ -93,7 +172,7 @@ export async function getOllamaResponse(config: OllamaConfig, query: string, his
 
     const payload = {
       model: config.model,
-      messages: [...history, { role: 'user', content: query }],
+      messages: [...(Array.isArray(history) ? history : []), { role: 'user', content: query }],
       stream: false,
       keep_alive: config.keepAlive === "-1" ? -1 : config.keepAlive,
       options: {
@@ -113,19 +192,20 @@ export async function getOllamaResponse(config: OllamaConfig, query: string, his
 
     if (!response.ok) {
       const errorText = await response.text();
-      return { error: `Erro na IA Local (Ollama): ${errorText}` };
+      return await fallbackToNvidia(`Erro na IA Local (Ollama): ${errorText}`);
     }
 
     const data = await response.json();
     return { 
       success: data.message?.content || "(Sem resposta do Ollama)",
-      metadata: data
+      metadata: { ...data, provider: 'ollama' }
     };
   } catch (e: any) {
     clearTimeout(timeoutId);
     console.error("[Action Error] getOllamaResponse:", e);
-    const isTimeout = e.name === 'AbortError';
-    return { error: isTimeout ? "A IA demorou muito a responder (Timeout)." : "Falha ao conectar com o gateway da IA Local." };
+    const isTimeout = e?.name === 'AbortError';
+    const msg = isTimeout ? "A IA demorou muito a responder (Timeout)." : "Falha ao conectar com o gateway da IA Local.";
+    return await fallbackToNvidia(msg);
   }
 }
 
@@ -186,12 +266,13 @@ export async function runOllamaBenchmark(config: OllamaConfig, testType: 'speed'
     }
 }
 
-export async function checkOllamaConnection(config: OllamaConfig): Promise<{ success: boolean; error?: string; modelCount?: number }> {
+export async function checkOllamaConnection(config?: Partial<OllamaConfig>): Promise<{ success: boolean; error?: string; modelCount?: number }> {
+    const resolvedBaseUrl = resolveOllamaBaseUrl(config?.baseUrl);
+    const guard = validateOllamaBaseUrl(resolvedBaseUrl);
+    if (!guard.ok) return { success: false, error: guard.error };
+    const url = guard.url + '/api/tags';
     try {
-        const guard = validateOllamaBaseUrl(config.baseUrl);
-        if (!guard.ok) return { success: false, error: guard.error };
-        const url = guard.url + '/api/tags';
-        const trimmedKey = config.apiKey?.trim();
+        const trimmedKey = config?.apiKey?.trim() || process.env.OLLAMA_API_KEY?.trim() || '';
         const headers: Record<string, string> = {
             'ngrok-skip-browser-warning': 'true'
         };
@@ -203,15 +284,77 @@ export async function checkOllamaConnection(config: OllamaConfig): Promise<{ suc
             method: 'GET',
             headers,
             redirect: 'error',
-            signal: AbortSignal.timeout(10000),
+            signal: AbortSignal.timeout(12000),
         });
 
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+            const errBody = await response.text().catch(() => '');
+            const hint = response.status === 401 || response.status === 403
+                ? ' (Verifique OLLAMA_API_KEY em Secrets ou o Token Secreto informado)'
+                : '';
+            return { success: false, error: `Gateway respondeu HTTP ${response.status}${hint}${errBody ? `: ${errBody.slice(0, 120)}` : ''}` };
+        }
         const data = await response.json();
         return { success: true, modelCount: data.models?.length || 0 };
-    } catch (e: any) {
+    } catch (e: unknown) {
         console.error("[Action Error] checkOllamaConnection:", e);
-        return { success: false, error: e.message };
+        return { success: false, error: formatOllamaFetchError(e, url) };
+    }
+}
+
+export async function getOllamaServerEnvStatus(): Promise<{
+    hasApiKey: boolean;
+    hasBaseUrl: boolean;
+    hasAllowedHosts: boolean;
+}> {
+    return {
+        hasApiKey: Boolean((process.env.OLLAMA_API_KEY || '').trim()),
+        hasBaseUrl: Boolean((process.env.OLLAMA_BASE_URL || '').trim()),
+        hasAllowedHosts: Boolean((process.env.OLLAMA_ALLOWED_HOSTS || '').trim()),
+    };
+}
+
+export async function fetchOllamaModelsServer(config?: { baseUrl?: string; apiKey?: string }): Promise<{
+    success: boolean;
+    models: Array<{ name: string; size: number; details: any }>;
+    error?: string;
+}> {
+    const resolvedBaseUrl = resolveOllamaBaseUrl(config?.baseUrl);
+    const guard = validateOllamaBaseUrl(resolvedBaseUrl);
+    if (!guard.ok) return { success: false, models: [], error: guard.error };
+    const url = guard.url + '/api/tags';
+    try {
+        const trimmedKey = config?.apiKey?.trim() || process.env.OLLAMA_API_KEY?.trim() || '';
+        const headers: Record<string, string> = {
+            'ngrok-skip-browser-warning': 'true'
+        };
+        if (trimmedKey) {
+            headers['Authorization'] = trimmedKey.startsWith('Bearer ') ? trimmedKey : `Bearer ${trimmedKey}`;
+        }
+
+        const response = await fetch(url, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(12000),
+        });
+
+        if (!response.ok) {
+            const errBody = await response.text().catch(() => '');
+            const hint = response.status === 401 || response.status === 403
+                ? ' (Verifique OLLAMA_API_KEY em Secrets ou o Token Secreto informado)'
+                : '';
+            return {
+                success: false,
+                models: [],
+                error: `Falha ao buscar modelos (HTTP ${response.status})${hint}${errBody ? `: ${errBody.slice(0, 120)}` : ''}`,
+            };
+        }
+        const data = await response.json();
+        return { success: true, models: Array.isArray(data.models) ? data.models : [] };
+    } catch (e: unknown) {
+        console.error("[Action Error] fetchOllamaModelsServer:", e);
+        return { success: false, models: [], error: formatOllamaFetchError(e, url) };
     }
 }
 
@@ -278,16 +421,89 @@ export async function checkGeminiConnection(key?: string): Promise<{ success: bo
     }
 }
 
+export async function checkNvidiaConnection(): Promise<{
+    success: boolean;
+    configured: boolean;
+    model: string;
+    latencyMs?: number;
+    error?: string;
+}> {
+    return checkNvidiaNimHealth();
+}
+
+export async function testNvidiaFallbackPrompt(
+    prompt: string,
+    enableThinking = true
+): Promise<{
+    success: boolean;
+    content?: string;
+    reasoning?: string;
+    model?: string;
+    latencyMs?: number;
+    usage?: {
+        promptTokens: number;
+        completionTokens: number;
+        totalTokens: number;
+    };
+    error?: string;
+}> {
+    const cleanedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!cleanedPrompt) {
+        return { success: false, error: 'Informe um prompt para testar a API NVIDIA NIM.' };
+    }
+    if (cleanedPrompt.length > 4000) {
+        return { success: false, error: 'Prompt excede o limite de 4.000 caracteres para teste.' };
+    }
+    if (!isNvidiaFallbackConfigured()) {
+        return {
+            success: false,
+            error: 'NVIDIA_API_KEY não configurada nas variáveis de ambiente do servidor.',
+        };
+    }
+
+    try {
+        const result = await callNvidiaChat({
+            messages: [{ role: 'user', content: cleanedPrompt }],
+            temperature: 1,
+            topP: 0.95,
+            maxTokens: 4096,
+            enableThinking,
+            reasoningBudget: enableThinking ? 2048 : 0,
+            stream: true,
+            timeoutMs: 45000,
+        });
+        return {
+            success: true,
+            content: result.content,
+            reasoning: result.reasoning,
+            model: result.model,
+            latencyMs: result.latencyMs,
+            usage: result.usage,
+        };
+    } catch (e: any) {
+        console.error('[Action Error] testNvidiaFallbackPrompt:', e);
+        return {
+            success: false,
+            error: e?.message || 'Falha ao executar teste na API NVIDIA NIM.',
+        };
+    }
+}
+
 
 /**
  * Verifica a conexão com a Deriv usando o novo fluxo OTP.
  */
-export async function checkDerivConnection(token: string, accountId: string): Promise<{ success: boolean; error?: string, assetCount?: number }> {
-    if (!token || !accountId) {
-        return { success: false, error: "Token ou AccountID não fornecidos." };
+export async function checkDerivConnection(
+    token: string,
+    accountId: string,
+    accountType?: 'demo' | 'real'
+): Promise<{ success: boolean; error?: string, assetCount?: number }> {
+    const resolvedToken = resolveDerivServerToken(token, accountType, accountId);
+    if (!resolvedToken || !accountId) {
+        return { success: false, error: "Token Deriv não fornecido nem encontrado em Secrets (DERIV_API_KEY)." };
     }
 
-    const urlResult = await getDerivWebSocketUrl(token, accountId);
+    const urlResult = await getDerivWebSocketUrl(resolvedToken, accountId, accountType);
     if (!urlResult.success) {
         return { success: false, error: urlResult.error };
     }

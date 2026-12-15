@@ -8,8 +8,12 @@
  */
 
 import { ai } from '@/lib/genkit';
-import { z } from 'zod';
 import { AssetAnalysisInputSchema, AssetAnalysisOutputSchema, type AssetAnalysisInput, type AssetAnalysisOutput } from './asset-analysis.types';
+import {
+  callNvidiaChat,
+  extractJsonFromLlmText,
+  isNvidiaFallbackConfigured,
+} from '@/lib/nvidia-nim';
 
 const ANALYSIS_PROMPT = `Você é um copiloto de negociação e gestor de risco. Sua tarefa é analisar os dados do ativo, o contexto do trader e fornecer uma sugestão de negociação inteligente e segura.
 
@@ -33,9 +37,9 @@ Sua Análise deve seguir estes passos:
     - **Justificativa (justification):** Forneça uma justificativa clara, concisa (máximo 2 frases) que combine a análise técnica com a gestão de risco. Ex: "A tendência de curto prazo é de alta, mas sua aposta é arriscada em relação à sua banca diária. Sugiro reduzir para manter a gestão de risco." ou "Tendência de queda clara nos últimos minutos. A configuração atual parece boa."
 
 Dados de Preço Recentes para o ativo {{{symbol}}} (JSON):
-\'\'\'json
+'''json
 {{{historicalData}}}
-\'\'\'
+'''
 `;
 
 const analysisPrompt = ai.definePrompt(
@@ -54,13 +58,67 @@ const getAssetAnalysisFlow = ai.defineFlow(
     outputSchema: AssetAnalysisOutputSchema,
   },
   async (input) => {
-    const { output } = await analysisPrompt(input);
+    try {
+      const { output } = await analysisPrompt(input);
+      if (!output) throw new Error("A IA não conseguiu analisar o ativo.");
+      output.analysisDataPointsCount = input.historicalData.length;
+      return output;
+    } catch (primaryErr) {
+      if (!isNvidiaFallbackConfigured()) {
+        throw primaryErr;
+      }
+      console.warn('[getAssetAnalysisFlow] Gemini falhou, acionando fallback NVIDIA NIM:', primaryErr);
+      const nvidiaRes = await callNvidiaChat({
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Você é um copiloto de negociação e gestor de risco. Responda EXCLUSIVAMENTE em JSON válido com os campos: {"suggestion": "RISE"|"FALL"|"HOLD", "justification": string, "confidenceScore": number (0-100), "suggestedStake": number, "suggestedDuration": number}.',
+          },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              symbol: input.symbol,
+              balance: input.balance,
+              dailyBalance: input.dailyBalance,
+              currency: input.currency,
+              stake: input.stake,
+              duration: input.duration,
+              durationUnit: input.durationUnit,
+              recentTrades: input.recentTrades.slice(-10),
+              historicalData: input.historicalData.slice(-120),
+            }),
+          },
+        ],
+        temperature: 0.3,
+        topP: 0.95,
+        maxTokens: 4096,
+        enableThinking: true,
+        reasoningBudget: 2048,
+        stream: true,
+      });
 
-    if (!output) throw new Error("A IA não conseguiu analisar o ativo.");
-    
-    output.analysisDataPointsCount = input.historicalData.length;
-    
-    return output;
+      const raw = extractJsonFromLlmText<Record<string, unknown>>(nvidiaRes.content);
+      const rawSuggestion = String(raw.suggestion || 'HOLD').toUpperCase();
+      const suggestion: 'RISE' | 'FALL' | 'HOLD' =
+        rawSuggestion === 'RISE' || rawSuggestion === 'CALL'
+          ? 'RISE'
+          : rawSuggestion === 'FALL' || rawSuggestion === 'PUT'
+          ? 'FALL'
+          : 'HOLD';
+
+      return AssetAnalysisOutputSchema.parse({
+        suggestion,
+        justification:
+          typeof raw.justification === 'string' && raw.justification.trim()
+            ? raw.justification.trim()
+            : 'Análise gerada via fallback NVIDIA NIM.',
+        confidenceScore: Math.min(100, Math.max(0, Number(raw.confidenceScore) || 50)),
+        suggestedStake: typeof raw.suggestedStake === 'number' ? raw.suggestedStake : input.stake,
+        suggestedDuration: typeof raw.suggestedDuration === 'number' ? raw.suggestedDuration : input.duration,
+        analysisDataPointsCount: input.historicalData.length,
+      });
+    }
   }
 );
 

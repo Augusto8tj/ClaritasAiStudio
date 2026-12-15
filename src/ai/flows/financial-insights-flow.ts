@@ -2,7 +2,12 @@
 
 import { ai } from '@/lib/genkit';
 import { z } from 'zod';
-import { FinancialInsightsInputSchema, FinancialInsightsOutputSchema, type FinancialInsightsInput } from '@/ai/flows/financial-insights.types';
+import { FinancialInsightsInputSchema, FinancialInsightsOutputSchema } from '@/ai/flows/financial-insights.types';
+import {
+  callNvidiaChat,
+  extractJsonFromLlmText,
+  isNvidiaFallbackConfigured,
+} from '@/lib/nvidia-nim';
 
 const insightsPrompt = ai.definePrompt({
   name: 'financialInsightsPrompt',
@@ -18,11 +23,50 @@ const financialInsightsFlow = ai.defineFlow({
     inputSchema: z.object({ financialData: z.string() }),
     outputSchema: FinancialInsightsOutputSchema,
 }, async ({ financialData }) => {
-    const { output } = await insightsPrompt({ financialData });
-    if (!output) {
-        throw new Error("A IA não conseguiu gerar insights.");
+    try {
+      const { output } = await insightsPrompt({ financialData });
+      if (!output) {
+          throw new Error("A IA não conseguiu gerar insights.");
+      }
+      return output;
+    } catch (primaryErr) {
+      if (!isNvidiaFallbackConfigured()) {
+        throw primaryErr;
+      }
+      console.warn('[financialInsightsFlow] Gemini falhou, acionando fallback NVIDIA NIM:', primaryErr);
+      const nvidiaRes = await callNvidiaChat({
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Você é um consultor financeiro de IA. Responda EXCLUSIVAMENTE em JSON válido no formato {"insights": ["sugestão 1", "sugestão 2", "sugestão 3"]} com exatamente 3 sugestões práticas em português do Brasil (máximo 2 frases cada).',
+          },
+          { role: 'user', content: `Dados Financeiros:\n${financialData}` },
+        ],
+        temperature: 0.6,
+        topP: 0.95,
+        maxTokens: 4096,
+        enableThinking: true,
+        reasoningBudget: 2048,
+        stream: true,
+      });
+      const parsed = extractJsonFromLlmText<{ insights?: unknown }>(nvidiaRes.content);
+      const validated = FinancialInsightsOutputSchema.safeParse(parsed);
+      if (validated.success) {
+        return validated.data;
+      }
+      const fallbackLines = nvidiaRes.content
+        .split('\n')
+        .map((l) => l.replace(/^[-*\d.)\s]+/, '').trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      return {
+        insights:
+          fallbackLines.length > 0
+            ? fallbackLines
+            : ['Revise seus maiores gastos do mês e estabeleça limites claros por categoria.'],
+      };
     }
-    return output;
 });
 
 export async function generateFinancialInsights(financialData: string) {
