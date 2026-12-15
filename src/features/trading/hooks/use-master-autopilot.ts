@@ -21,6 +21,7 @@ export interface AssertivenessData {
     accuracy: number;
     vote: Signal;
     lastResult?: boolean;
+    total?: number;
 }
 
 export interface RiskManagerStatus {

@@ -79,23 +79,55 @@ const normalCDF = (x: number): number => {
     return prob;
 };
 
+/**
+ * Exact two-sided first-passage survival probability for Brownian motion
+ * staying strictly inside (-barrierDistance, +barrierDistance) over targetDuration ticks.
+ * Uses the image/reflection series for small diffusion ratios (u < 0.35) and
+ * the Lévy/Jacobi Fourier alternating series for u >= 0.35.
+ */
 function calculateSurvivalProbability(
   barrierDistance: number,
   targetDuration: number,
   currentVolatility: number
 ): number {
   const MIN_VOLATILITY = 1e-9;
-  // Piso de incerteza para evitar probabilidade de 100%
-  const VOLATILITY_FLOOR = 0.00005; 
+  // Piso de incerteza para evitar probabilidade artificial de 100%
+  const VOLATILITY_FLOOR = 0.00005;
   const effectiveVolatility = Math.max(currentVolatility, MIN_VOLATILITY, VOLATILITY_FLOOR);
-  
-  if (targetDuration <= 0) return 0;
-  
-  const normalized = barrierDistance / (effectiveVolatility * Math.sqrt(2 * targetDuration));
-  
-  const survivalProb = 2 * normalCDF(normalized * Math.sqrt(2)) - 1;
-  
-  // Impõe um teto de 99.9% para evitar a falácia do "risco zero"
+
+  if (targetDuration <= 0 || barrierDistance <= 0) return 0;
+
+  const sigmaSqrtT = effectiveVolatility * Math.sqrt(targetDuration);
+  const u = sigmaSqrtT / barrierDistance; // razão adimensional σ√T / L
+
+  let survivalProb = 0;
+
+  if (u >= 0.35) {
+    // Série de Fourier (Lévy / Jacobi theta) — convergência exponencial para u >= 0.35
+    const factor = (Math.PI * Math.PI * u * u) / 8;
+    for (let k = 0; k < 25; k++) {
+      const m = 2 * k + 1;
+      const exponent = -m * m * factor;
+      if (exponent < -50) break;
+      const term = ((k % 2 === 0 ? 1 : -1) / m) * Math.exp(exponent);
+      survivalProb += term;
+    }
+    survivalProb *= 4 / Math.PI;
+  } else {
+    // Método das imagens (reflexão) — convergência rápida para u < 0.35
+    const invU = barrierDistance / sigmaSqrtT;
+    survivalProb = normalCDF(invU) - normalCDF(-invU);
+    for (let k = 1; k <= 10; k++) {
+      const sign = k % 2 === 0 ? 1 : -1;
+      const upper = normalCDF((2 * k + 1) * invU);
+      const lower = normalCDF((2 * k - 1) * invU);
+      const term = 2 * sign * (upper - lower);
+      survivalProb += term;
+      if (Math.abs(term) < 1e-12) break;
+    }
+  }
+
+  // Impõe limites [0, 0.999] para evitar falácia de "risco zero"
   return Math.max(0, Math.min(0.999, survivalProb));
 }
 
@@ -323,12 +355,13 @@ export function useAccumulatorsCouncil() {
   
   const virtualArenaStats = useMemo(() => {
     const recentTrades = virtualOperationsLog.slice(0, 100).filter(op => op.status !== 'pending');
-    if (recentTrades.length === 0) return { wins: 0, losses: 0, winRate: 100, avgWin: 0.25, avgLoss: -1 };
+    // Sem histórico virtual, usa prior neutro 50% (nunca 100% otimista)
+    if (recentTrades.length === 0) return { wins: 0, losses: 0, winRate: 50, avgWin: 0.25, avgLoss: -1 };
     
     const wins = recentTrades.filter(op => op.status === 'win');
     const losses = recentTrades.filter(op => op.status === 'loss');
     const total = wins.length + losses.length;
-    const winRate = total > 0 ? (wins.length / total) * 100 : 100;
+    const winRate = total > 0 ? (wins.length / total) * 100 : 50;
     
     const avgWin = wins.length > 0 ? wins.reduce((s, o) => s + o.pnl, 0) / wins.length : 0.25;
     const avgLoss = losses.length > 0 ? losses.reduce((s, o) => s + o.pnl, 0) / losses.length : -1;
@@ -543,9 +576,11 @@ export function useAccumulatorsCouncil() {
 
       activeVirtualTradesRef.current.forEach(trade => {
         if (nowEpoch >= trade.exitTime) { 
+            const elapsedTicks = Math.max(1, Math.round((trade.exitTime - trade.entryTime) / 2));
+            const compoundedReturn = Math.min(2.0, Math.pow(1 + trade.growthRate, elapsedTicks) - 1);
             trade.status = 'win'; 
-            trade.reason = 'Sobreviveu'; 
-            trade.pnl = trade.entryStake * 0.25;
+            trade.reason = `Sobreviveu (${elapsedTicks} ticks est.)`; 
+            trade.pnl = Number((trade.entryStake * compoundedReturn).toFixed(2));
             finishedTrades.push(trade); 
         } 
         else {

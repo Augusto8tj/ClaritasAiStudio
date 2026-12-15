@@ -189,36 +189,18 @@ export function useAIQuantTerminalV2(
             .join('\n');
     }, [operationsLog]);
 
-    // PROTOCOLO DE FALLBACK MATEMÁTICO
+    // PROTOCOLO DE FALLBACK CONSERVADOR (alinhado à política de risco V3/V4)
+    // Nunca dispara ordens RSI ingênuas em quedas/timeouts da IA.
     const runMathematicalFallback = (symbol: string, indicators: Indicators | null): QuantDecision => {
-        if (!indicators || !indicators.rsi || !indicators.bb) {
-            return { action: 'HOLD', confidence: 0, reasoning: 'Dados insuficientes p/ Fallback.', duration: 5, unit: 't', recommendedContract: 'CALL/PUT', _isFallback: true };
-        }
-
-        const rsi = indicators.rsi;
-        
-        let action: 'RISE' | 'FALL' | 'HOLD' = 'HOLD';
-        let reason = 'Mercado em zona de equilíbrio (Fallback).';
-        let confidence = 50;
-
-        if (rsi < 30) {
-            action = 'RISE';
-            reason = 'RSI Oversold detectado por Failover Matemático.';
-            confidence = 65;
-        } else if (rsi > 70) {
-            action = 'FALL';
-            reason = 'RSI Overbought detectado por Failover Matemático.';
-            confidence = 65;
-        }
-
+        const rsiNote = indicators?.rsi ? ` (RSI=${indicators.rsi.toFixed(1)})` : '';
         return {
-            action,
-            confidence,
-            reasoning: reason,
+            action: 'HOLD',
+            confidence: 0,
+            reasoning: `Failover conservador ativado para ${symbol}${rsiNote}: IA indisponível ou timeout — capital protegido em HOLD.`,
             duration: 15,
             unit: 's',
             recommendedContract: 'CALL/PUT',
-            _isFallback: true
+            _isFallback: true,
         };
     };
 

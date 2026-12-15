@@ -15,21 +15,19 @@ import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 
 function BalanceSkeleton() {
-    return (
-         <Card>
-            <CardHeader>
-                <Skeleton className="h-6 w-3/4" />
-                <Skeleton className="h-4 w-1/2" />
-            </CardHeader>
-            <CardContent>
-                <div className="space-y-2">
-                   <Skeleton className="h-4 w-full" />
-                   <Skeleton className="h-2 w-full" />
-                   <Skeleton className="h-4 w-full" />
-                </div>
-            </CardContent>
-        </Card>
-    )
+  return (
+    <Card>
+      <CardHeader>
+        <Skeleton className="h-5 w-36" />
+        <Skeleton className="h-4 w-52" />
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <Skeleton className="h-4 w-full" />
+        <Skeleton className="h-2 w-full" />
+        <Skeleton className="h-4 w-full" />
+      </CardContent>
+    </Card>
+  );
 }
 
 export function MonthlyBalance() {
@@ -40,7 +38,7 @@ export function MonthlyBalance() {
   const fetchSummary = useCallback(async () => {
     if (!user) {
       setLoading(false);
-      setSummary({ income: 0, expenses: 0, balance: 0 }); // Garante estado zerado se não houver usuário
+      setSummary({ income: 0, expenses: 0, balance: 0 });
       return;
     }
     setLoading(true);
@@ -51,7 +49,7 @@ export function MonthlyBalance() {
       console.error("Failed to fetch financial summary:", error);
       setSummary({ income: 0, expenses: 0, balance: 0 });
     } finally {
-        setLoading(false);
+      setLoading(false);
     }
   }, [user]);
 
@@ -64,29 +62,35 @@ export function MonthlyBalance() {
   }
 
   const { income, expenses } = summary;
-  const progress = income > 0 ? (expenses / income) * 100 : 0;
+  const progress = income > 0 ? Math.min(100, (expenses / income) * 100) : 0;
 
   return (
     <Card>
-      <CardHeader>
-        <CardTitle className="font-headline">Balanço Mensal</CardTitle>
-        <CardDescription>Sua receita vs. despesas este mês.</CardDescription>
+      <CardHeader className="pb-3">
+        <CardTitle>Balanço Mensal</CardTitle>
+        <CardDescription>Comprometimento da receita no ciclo atual.</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         <div className="space-y-2">
-          <div className="flex justify-between text-sm">
-            <span className="font-medium text-muted-foreground">Despesas</span>
-            <span className="font-bold">
-              R${expenses.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+          <div className="flex items-baseline justify-between text-sm">
+            <span className="text-muted-foreground">Despesas</span>
+            <span className="font-semibold tabular-nums text-foreground">
+              {expenses.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
             </span>
           </div>
-          <Progress value={progress} />
-          <div className="flex justify-between text-sm">
-            <span className="font-medium text-muted-foreground">Receita</span>
-            <span className="font-bold text-green-600">
-              R${income.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+          <Progress value={progress} className="h-2" />
+          <div className="flex items-baseline justify-between text-sm">
+            <span className="text-muted-foreground">Receita</span>
+            <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {income.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
             </span>
           </div>
+        </div>
+        <div className="pt-2 border-t border-border/70 flex items-center justify-between text-xs text-muted-foreground">
+          <span>Índice de consumo</span>
+          <span className="font-mono font-medium text-foreground tabular-nums">
+            {income > 0 ? `${progress.toFixed(1)}%` : "0.0%"}
+          </span>
         </div>
       </CardContent>
     </Card>

@@ -113,15 +113,21 @@ export function runStochasticBacktest(
     const stabilityResults: { block: number; wins: number; total: number }[] = [];
     const BLOCK_SIZE = 1000;
     let currentBlock = 0;
+    let prevCumulativeWins = 0;
+    let prevCumulativeTotal = 0;
 
     // --- LOOP PRINCIPAL DO BACKTEST ---
     for (let i = 1; i < prices.length; i++) {
         const lastLogReturn = logReturns[i - 1] || 0;
 
-        // Atualizar estado do bloco de estabilidade
+        // Atualizar estado do bloco de estabilidade (corrigido: usa delta sobre acumulado real)
         if (i % BLOCK_SIZE === 0) {
-            const blockWins = Object.values(assertiveness).reduce((sum, h) => sum + h.wins, 0) - (stabilityResults[currentBlock-1]?.wins || 0);
-            const blockTotal = Object.values(assertiveness).reduce((sum, h) => sum + h.total, 0) - (stabilityResults[currentBlock-1]?.total || 0);
+            const cumulativeWins = Object.values(assertiveness).reduce((sum, h) => sum + h.wins, 0);
+            const cumulativeTotal = Object.values(assertiveness).reduce((sum, h) => sum + h.total, 0);
+            const blockWins = cumulativeWins - prevCumulativeWins;
+            const blockTotal = cumulativeTotal - prevCumulativeTotal;
+            prevCumulativeWins = cumulativeWins;
+            prevCumulativeTotal = cumulativeTotal;
             stabilityResults.push({ block: currentBlock, wins: blockWins, total: blockTotal });
             currentBlock++;
         }
@@ -134,42 +140,40 @@ export function runStochasticBacktest(
                     
                     const predictedDirection = pred.predictedEndPrice > pred.startPrice;
                     const actualDirection = actualEndPrice > pred.startPrice;
-                    const isWin = predictedDirection === actualDirection;
+                    const isWin = predictedDirection === actualDirection && actualEndPrice !== pred.startPrice;
 
                     assertiveness[h.name].wins += isWin ? 1 : 0;
                     assertiveness[h.name].total++;
 
-                    // 2. Atualizar Drift (em log-space)
-                    if(pred.predictedEndPrice > 0 && actualEndPrice > 0) {
-                        const error = Math.log(actualEndPrice / pred.predictedEndPrice);
+                    // 2. Atualizar Drift (em log-space) com erro da previsão determinística
+                    if (pred.predictedEndPrice > 0 && actualEndPrice > 0) {
+                        const error = Math.log(actualEndPrice / pred.predictedEndPrice) / Math.max(1, h.ticks);
                         errorEmas[h.name] = (error * DRIFT_EMA_ALPHA) + (errorEmas[h.name] * (1 - DRIFT_EMA_ALPHA));
                         const driftAdjustment = ADAPTIVE_DRIFT_LEARNING_RATE * errorEmas[h.name];
                         drifts[h.name] = clamp((drifts[h.name] * 0.95) + driftAdjustment, -DRIFT_LIMIT, DRIFT_LIMIT);
                     }
-                    return false; // Remover predição
+                    return false;
                 }
-                return true; // Manter predição
+                return true;
             });
 
-            // 3. Atualizar Sigma (Volatilidade)
+            // 3. Atualizar Sigma (Volatilidade EWMA)
             const lambda = h.name.endsWith('t') ? 0.90 : 0.94;
             const prevVariance = (sigmas[h.name] ** 2);
             const newVariance = ewmaVarianceUpdate(prevVariance, lastLogReturn, lambda);
             sigmas[h.name] = Math.sqrt(Math.max(1e-9, newVariance));
 
-            // 4. Gerar nova predição
-            let simPrice = prices[i];
+            // 4. Gerar nova predição analítica (mediana esperada em log-space, sem cara-ou-coroa de 1 caminho)
             const driftTerm = drifts[h.name] - 0.5 * (sigmas[h.name] ** 2);
-            for (let j = 0; j < h.ticks; j++) {
-                const Z = prng.normal();
-                simPrice *= Math.exp(driftTerm + sigmas[h.name] * Z);
+            const expectedEndPrice = prices[i] * Math.exp(driftTerm * h.ticks);
+
+            if (Math.abs(drifts[h.name]) > 1e-6) {
+                pendingPredictions[h.name].push({
+                    startPrice: prices[i],
+                    predictedEndPrice: expectedEndPrice,
+                    endIndex: i + h.ticks
+                });
             }
-            
-            pendingPredictions[h.name].push({
-                startPrice: prices[i],
-                predictedEndPrice: simPrice,
-                endIndex: i + h.ticks
-            });
         });
     }
 

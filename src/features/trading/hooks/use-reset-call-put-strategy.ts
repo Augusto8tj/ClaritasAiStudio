@@ -36,19 +36,19 @@ export function useResetCallPutStrategy(
     const [autopilotDuration, setAutopilotDuration] = useState(5);
     const [autopilotDurationUnit, setAutopilotDurationUnit] = useState<DurationUnit>('m');
 
-    // --- Gestão de Risco ---
-    const [isMartingaleEnabled, setIsMartingaleEnabled] = useState(true);
-    const [martingaleMultiplier, setMartingaleMultiplier] = useState(1.8);
-    const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState(5);
+    // --- Gestão de Risco (Seguro por padrão: Martingale desativado) ---
+    const [isMartingaleEnabled, setIsMartingaleEnabled] = useState(false);
+    const [martingaleMultiplier, setMartingaleMultiplier] = useState(1.5);
+    const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState(3);
     const [consecutiveLosses, setConsecutiveLosses] = useState(0);
     const [nextStake, setNextStake] = useState(form.getValues('stake'));
     const lastProcessedOpId = useRef<number | null>(null);
 
     // --- Parâmetros de Estratégia ---
-    const [adxThreshold, setAdxThreshold] = useState(15); 
+    const [adxThreshold, setAdxThreshold] = useState(20); 
     const [atrMultiplier, setAtrMultiplier] = useState(1.5); 
     const [useAdaptiveDuration, setUseAdaptiveDuration] = useState(false);
-    const [minConfirmations, setMinConfirmations] = useState(1);
+    const [minConfirmations, setMinConfirmations] = useState(2);
 
     // --- Estado de Sinal (para UI) ---
     const [signalStrength, setSignalStrength] = useState<SignalStrength>('NONE');
@@ -136,10 +136,19 @@ export function useResetCallPutStrategy(
 
             if (botStatus === 'SIGNAL_FOUND' || botStatus === 'EXECUTING') return;
 
+            const hasOpenPilotPosition = operationsLog.some(
+                op => op.initiator === 'Piloto' && op.status === 'pending'
+            );
+            if (hasOpenPilotPosition) {
+                setBotStatus('MONITORING');
+                return;
+            }
+
             setBotStatus('MONITORING');
 
-            const { adx, pdi, ndi, rsi, atr } = indicators;
+            const { adx, pdi, ndi, rsi, atr, ma, macd } = indicators;
             const lastCandle = botCandleData[botCandleData.length - 1];
+            const prevCandle = botCandleData[botCandleData.length - 2];
 
             setCurrentRsi(rsi ?? null);
             setCurrentAdx(adx ?? null);
@@ -152,24 +161,25 @@ export function useResetCallPutStrategy(
             
             let signal: 'call' | 'put' | null = null;
             if (rsi !== null) {
-                if (currentTrend === 'UP' && rsi < 75) {
+                if (currentTrend === 'UP' && rsi < 72) {
                     signal = 'call';
-                } else if (currentTrend === 'DOWN' && rsi > 25) {
+                } else if (currentTrend === 'DOWN' && rsi > 28) {
                     signal = 'put';
                 }
             }
 
+            // 4 confirmações INDEPENDENTES da condição de tendência ADX/DMI (corrige dupla contagem)
             let confirmations = 0;
             if (signal === 'call') {
-                if (rsi !== null && rsi > 50) confirmations++;
-                if (adx && adx > adxThreshold) confirmations++;
-                if (pdi && ndi && pdi > ndi) confirmations++;
-                if (lastCandle && lastCandle.close > lastCandle.open) confirmations++;
+                if (rsi !== null && rsi > 52 && rsi < 70) confirmations++;
+                if (ma?.short && ma?.long && ma.short > ma.long) confirmations++;
+                if (macd?.histogram !== null && macd?.histogram !== undefined && macd.histogram > 0) confirmations++;
+                if (lastCandle && prevCandle && lastCandle.close > lastCandle.open && lastCandle.close > prevCandle.close) confirmations++;
             } else if (signal === 'put') {
-                if (rsi !== null && rsi < 50) confirmations++;
-                if (adx && adx > adxThreshold) confirmations++;
-                if (pdi && ndi && ndi > pdi) confirmations++;
-                if (lastCandle && lastCandle.close < lastCandle.open) confirmations++;
+                if (rsi !== null && rsi < 48 && rsi > 30) confirmations++;
+                if (ma?.short && ma?.long && ma.short < ma.long) confirmations++;
+                if (macd?.histogram !== null && macd?.histogram !== undefined && macd.histogram < 0) confirmations++;
+                if (lastCandle && prevCandle && lastCandle.close < lastCandle.open && lastCandle.close < prevCandle.close) confirmations++;
             }
 
             setConfirmationCount(confirmations);
@@ -237,7 +247,7 @@ export function useResetCallPutStrategy(
 
         return () => clearTimeout(executionLogic);
     }, [
-        isAutopilotOn, isConnected, activeSymbol, indicators, botCandleData,
+        isAutopilotOn, isConnected, activeSymbol, indicators, botCandleData, operationsLog,
         executeTrade, form, toast, nextStake, botStatus,
         adxThreshold, atrMultiplier, minConfirmations, getAdaptiveDuration,
         calculatedBarrier, autopilotMode, autopilotBarrier, autopilotDuration, autopilotDurationUnit

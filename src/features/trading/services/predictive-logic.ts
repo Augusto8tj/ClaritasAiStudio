@@ -17,12 +17,13 @@ function isRegimeCompatible(contract: string, regime: MarketRegime): boolean {
     }
 }
 
+const MIN_EXPERT_SAMPLES = 20;
+
 const getEffectiveVote = (expert: AssertivenessData | undefined): 'RISE' | 'FALL' | 'HOLD' => {
     if (!expert) return 'HOLD';
-    // Se a precisão é < 50%, o modelo está ativamente errado, então invertemos o voto.
-    return expert.accuracy > 50 
-        ? expert.vote 
-        : (expert.vote === 'RISE' ? 'FALL' : (expert.vote === 'FALL' ? 'RISE' : 'HOLD'));
+    // Sem inversão contrarian: se a amostra é insuficiente ou assertividade real <= 50%, exige HOLD
+    if ((expert.total ?? 0) < MIN_EXPERT_SAMPLES || expert.accuracy <= 50) return 'HOLD';
+    return expert.vote;
 };
 
 function calculateDynamicEMA(data: CandleData[], period: number): number | null {
@@ -108,9 +109,8 @@ export function evaluateTriggerConditions(
       if (agreement) {
         const allPassThreshold = partners.every(partnerName => {
             const expert = newAssertiveness[partnerName];
-            const effectiveAccuracy = Math.max(expert.accuracy, 100 - expert.accuracy);
             const threshold = thresholds[partnerName] || 80;
-            return effectiveAccuracy >= threshold;
+            return (expert.total ?? 0) >= MIN_EXPERT_SAMPLES && expert.accuracy >= threshold;
         });
 
         if (!allPassThreshold) {
@@ -165,11 +165,10 @@ export function evaluateTriggerConditions(
         const expert = newAssertiveness[horizon.name];
         if(!expert) continue;
         
-        const effectiveAccuracy = Math.max(expert.accuracy, 100 - expert.accuracy);
         const threshold = thresholds[horizon.name] || 80;
 
-        if (effectiveAccuracy >= threshold && effectiveAccuracy > bestAccuracy) {
-            bestAccuracy = effectiveAccuracy;
+        if ((expert.total ?? 0) >= MIN_EXPERT_SAMPLES && expert.accuracy >= threshold && expert.accuracy > bestAccuracy) {
+            bestAccuracy = expert.accuracy;
             bestSignal = getEffectiveVote(expert);
             bestHorizon = horizon.name;
         }

@@ -9,30 +9,45 @@ import type { StrategyType } from './hf-strike-logic';
 interface GBMCache {
   drift: number;
   volatility: number;
+  driftStdError: number;
+  driftZScore: number;
+  sampleSize: number;
   lastUpdated: number;
-  candleCount: number;
 }
 
-let gbmCache: GBMCache | null = null;
+const gbmCacheByKey = new Map<string, GBMCache>();
+const MAX_GBM_CACHE_ENTRIES = 32;
 let isCalculatingGBM = false;
 const CACHE_TTL_MS = 30000; // 30 seconds
 
+function buildCandleSignature(candles: CandleData[], symbol?: string): string {
+  const n = candles.length;
+  if (n === 0) return `${symbol || 'default'}:0`;
+  const first = candles[0];
+  const last = candles[n - 1];
+  return `${symbol || 'auto'}:${n}:${first.epoch}:${last.epoch}:${last.close}`;
+}
+
 /**
- * Calculates GBM parameters from historical candles.
- * This is the core calculation logic, moved here for centralization.
+ * Calculates GBM parameters from historical candles, including drift standard error and t-stat.
  * @param candles - Array of candles to analyze.
- * @returns An object with drift and volatility per second.
+ * @returns An object with drift, volatility per second, driftStdError, driftZScore, and sampleSize.
  */
-function calibrateGBMParams(candles: CandleData[]): { drift: number; volatility: number } {
+function calibrateGBMParams(candles: CandleData[]): {
+  drift: number;
+  volatility: number;
+  driftStdError: number;
+  driftZScore: number;
+  sampleSize: number;
+} {
   const lookback = Math.min(100, candles.length);
   const dataSlice = candles.slice(-lookback);
 
   if (dataSlice.length < 10) {
-    return { drift: 0, volatility: 0.002 / Math.sqrt(60) };
+    return { drift: 0, volatility: 0.002 / Math.sqrt(60), driftStdError: Infinity, driftZScore: 0, sampleSize: 0 };
   }
 
-  // ✅ NOVO: Detectar duração real do candle a partir dos epochs
-  let candleDurationSeconds = 60; // valor default
+  let candleDurationSeconds = 60;
   if (dataSlice.length >= 2) {
     const epochDiffs: number[] = [];
     for (let i = 1; i < Math.min(10, dataSlice.length); i++) {
@@ -40,65 +55,86 @@ function calibrateGBMParams(candles: CandleData[]): { drift: number; volatility:
       if (diff > 0) epochDiffs.push(diff);
     }
     if (epochDiffs.length > 0) {
-      // Mediana para robustez (evita outliers de gaps)
       epochDiffs.sort((a, b) => a - b);
       candleDurationSeconds = epochDiffs[Math.floor(epochDiffs.length / 2)];
     }
   }
   
-  // Clamp para valores razoáveis (1s a 3600s)
   candleDurationSeconds = Math.max(1, Math.min(3600, candleDurationSeconds));
 
   const logReturns: number[] = [];
   for (let i = 1; i < dataSlice.length; i++) {
-    if (dataSlice[i - 1].close > 0) {
+    if (dataSlice[i - 1].close > 0 && dataSlice[i].close > 0) {
       logReturns.push(Math.log(dataSlice[i].close / dataSlice[i - 1].close));
     }
   }
 
   if (logReturns.length < 2) {
-    return { drift: 0, volatility: 0.002 / Math.sqrt(60) };
+    return { drift: 0, volatility: 0.002 / Math.sqrt(60), driftStdError: Infinity, driftZScore: 0, sampleSize: logReturns.length };
   }
 
-  const meanReturnPerCandle = logReturns.reduce((a, b) => a + b, 0) / logReturns.length;
-  const variancePerCandle = logReturns.reduce((sum, r) => sum + Math.pow(r - meanReturnPerCandle, 2), 0) / (logReturns.length - 1);
+  const m = logReturns.length;
+  const meanReturnPerCandle = logReturns.reduce((a, b) => a + b, 0) / m;
+  const variancePerCandle = logReturns.reduce((sum, r) => sum + Math.pow(r - meanReturnPerCandle, 2), 0) / (m - 1);
   const volatilityPerCandle = Math.sqrt(variancePerCandle);
 
-  // ✅ CORRIGIDO: Usa duração REAL detectada acima
   const driftPerSecond = meanReturnPerCandle / candleDurationSeconds;
   const volatilityPerSecond = volatilityPerCandle / Math.sqrt(candleDurationSeconds);
+  const driftStdError = volatilityPerCandle / (Math.sqrt(m) * candleDurationSeconds);
+  const driftZScore = driftStdError > 0 && Number.isFinite(driftStdError) ? driftPerSecond / driftStdError : 0;
 
-  console.debug(`[GBM_CALIBRATOR] Candle duração detectada: ${candleDurationSeconds}s | drift/s=${driftPerSecond.toFixed(8)} | σ/s=${volatilityPerSecond.toFixed(8)}`);
-
-  return { drift: driftPerSecond, volatility: volatilityPerSecond };
+  return {
+    drift: driftPerSecond,
+    volatility: volatilityPerSecond,
+    driftStdError,
+    driftZScore,
+    sampleSize: m,
+  };
 }
 
 
 /**
- * Gets GBM parameters, using a cache to avoid frequent recalculations.
- * @param candles - The full historical candle data.
- * @returns Cached or newly calculated GBM parameters.
+ * Gets GBM parameters, using a per-asset/candle-signature cache so switching symbols never reuses stale stats.
  */
-export function getGBMParams(candles: CandleData[]): { drift: number; volatility: number } {
+export function getGBMParams(
+  candles: CandleData[],
+  symbol?: string
+): { drift: number; volatility: number; driftStdError: number; driftZScore: number; sampleSize: number } {
   const now = Date.now();
+  const key = buildCandleSignature(candles, symbol);
+  const cached = gbmCacheByKey.get(key);
 
-  if (gbmCache && (now - gbmCache.lastUpdated < CACHE_TTL_MS) && gbmCache.candleCount === candles.length) {
-    return { drift: gbmCache.drift, volatility: gbmCache.volatility };
+  if (cached && now - cached.lastUpdated < CACHE_TTL_MS) {
+    return {
+      drift: cached.drift,
+      volatility: cached.volatility,
+      driftStdError: cached.driftStdError,
+      driftZScore: cached.driftZScore,
+      sampleSize: cached.sampleSize,
+    };
   }
 
-  if (isCalculatingGBM) {
-    // Return stale cache if available while recalculating
-    return gbmCache ? { drift: gbmCache.drift, volatility: gbmCache.volatility } : { drift: 0, volatility: 0.002 / Math.sqrt(60) };
+  if (isCalculatingGBM && cached) {
+    return {
+      drift: cached.drift,
+      volatility: cached.volatility,
+      driftStdError: cached.driftStdError,
+      driftZScore: cached.driftZScore,
+      sampleSize: cached.sampleSize,
+    };
   }
 
   isCalculatingGBM = true;
   try {
     const params = calibrateGBMParams(candles);
-    gbmCache = {
+    if (gbmCacheByKey.size >= MAX_GBM_CACHE_ENTRIES) {
+      const oldestKey = gbmCacheByKey.keys().next().value;
+      if (oldestKey) gbmCacheByKey.delete(oldestKey);
+    }
+    gbmCacheByKey.set(key, {
       ...params,
       lastUpdated: now,
-      candleCount: candles.length,
-    };
+    });
     return params;
   } finally {
     isCalculatingGBM = false;
@@ -109,7 +145,7 @@ export function getGBMParams(candles: CandleData[]): { drift: number; volatility
  * Resets the GBM parameter cache.
  */
 export function resetGBMCache(): void {
-  gbmCache = null;
+  gbmCacheByKey.clear();
 }
 
 // --- Part B: Optimal Duration Discovery ---

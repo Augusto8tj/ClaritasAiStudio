@@ -19,8 +19,8 @@ type TrendDirection = 'UP' | 'DOWN' | 'NONE';
 
 const ADX_THRESHOLD = 25;
 const RSI_MID_POINT = 50; 
-const COMMISSION_PERCENT = 0.02; 
-const SPREAD_ESTIMATE_PERCENT = 0.01;
+const COMMISSION_PERCENT = 0.15; // Proxy realista de comissão Deriv Multipliers (vs 0.02% otimista anterior)
+const SPREAD_ESTIMATE_PERCENT = 0.02;
 const MMB_ATR_MULTIPLIER = 2.0;
 const BREAKEVEN_PROFIT_PERCENT = 15;
 const TRAILING_STOP_PROFIT_PERCENT = 30;
@@ -42,6 +42,7 @@ export function useMultipliersCouncil(
         isConnected,
         operationsLog,
         updateContract,
+        sellContract,
     } = useDerivApiMultipliers();
 
     const { toast } = useToast();
@@ -59,6 +60,7 @@ export function useMultipliersCouncil(
     const executionRef = useRef({ isExecuting: false });
     const prevRsiRef = useRef(50);
     const cooldownRef = useRef(0);
+    const lastCandleEpochRef = useRef<number>(0);
     const trailingStateRef = useRef<{ [key: number]: { breakevenSet: boolean; highestProfit: number } }>({});
     
     // --- CÁLCULOS DERIVADOS (PnL) ---
@@ -142,26 +144,17 @@ export function useMultipliersCouncil(
                     trailingStateRef.current[contractId].breakevenSet = true;
                     toast({ title: "🛡️ Stop no Breakeven", description: `Risco na posição #${contractId} minimizado.` });
                 }
-                // B. Trailing Stop Dinâmico (ATR)
-                else if (profitPercent >= TRAILING_STOP_PROFIT_PERCENT && entryPrice) {
-                    let newStopLossAmount: number | undefined;
+                // B. Trailing Stop Dinâmico (ATR) — fechamento ativo de proteção de lucro
+                else if (trailingState.highestProfit >= stake * (TRAILING_STOP_PROFIT_PERCENT / 100) && entryPrice && indicators.atr) {
+                    const atrDollarMove = (stake * multiplier / entryPrice) * (indicators.atr * TRAILING_STOP_ATR_MULTIPLIER);
+                    const trailingFloorProfit = Math.max(0.05, trailingState.highestProfit - atrDollarMove);
 
-                    // A lógica aqui precisa calcular o valor da perda (um número positivo) que corresponde
-                    // a um certo preço de stop. profit = (stake * mult / entry) * (spot - entry)
-                    // stop_loss = -profit_at_stop_price = (stake * mult / entry) * (entry - stop_price)
-                    if (contractType === 'MULTUP') {
-                        const stopPrice = currentPrice - (indicators.atr * TRAILING_STOP_ATR_MULTIPLIER);
-                        newStopLossAmount = (stake * multiplier / entryPrice) * (entryPrice - stopPrice);
-                    } else { // MULTDOWN
-                        const stopPrice = currentPrice + (indicators.atr * TRAILING_STOP_ATR_MULTIPLIER);
-                        newStopLossAmount = (stake * multiplier / entryPrice) * (stopPrice - entryPrice);
-                    }
-                    
-                    if (newStopLossAmount > 0 && newStopLossAmount > (currentStopLoss || 0)) {
-                       // O valor do stop loss não pode ser negativo e deve ser maior que o stop anterior
-                       // A API da Deriv trata o stop loss como a perda máxima, não como um gatilho de lucro.
-                       // A lógica aqui é complexa, por agora vamos manter o breakeven.
-                       // A implementação correta exigiria uma refatoração da forma como o 'updateContract' é chamado.
+                    if (result <= trailingFloorProfit && result > 0) {
+                        await sellContract(contractId);
+                        toast({
+                            title: "🎯 Trailing Stop ATR Acionado",
+                            description: `Lucro travado em +$${result.toFixed(2)} (máx $${trailingState.highestProfit.toFixed(2)}) na posição #${contractId}.`,
+                        });
                     }
                 }
                 executionRef.current.isExecuting = false;
@@ -173,11 +166,19 @@ export function useMultipliersCouncil(
             }
 
             // =================================================================
-            // 4. PREPARAÇÃO PARA ANÁLISE DE ENTRADA
+            // 4. PREPARAÇÃO PARA ANÁLISE DE ENTRADA (Cooldown real por vela fechada)
             // =================================================================
+            const latestCandleEpoch = botCandleData[botCandleData.length - 1]?.epoch || 0;
+            const isNewCandle = latestCandleEpoch > lastCandleEpochRef.current;
+            if (isNewCandle) {
+                lastCandleEpochRef.current = latestCandleEpoch;
+                if (cooldownRef.current > 0) {
+                    cooldownRef.current--;
+                }
+            }
+
             if (cooldownRef.current > 0) {
                 setBotStatus('COOL_DOWN');
-                cooldownRef.current--;
                 executionRef.current.isExecuting = false;
                 return;
             }
@@ -265,7 +266,7 @@ export function useMultipliersCouncil(
     }, [
         botCandleData, isAutopilotOn, isConnected, activeSymbol, form, toast,
         accountBalance, dailyBalance, dailyTarget, dailyPnL,
-        executeTrade, updateContract, operationsLog, autopilotPosition, trend
+        executeTrade, updateContract, sellContract, operationsLog, autopilotPosition, trend
     ]);
     
     return {

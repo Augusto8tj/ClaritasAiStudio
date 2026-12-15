@@ -1,5 +1,7 @@
 'use client';
 
+import React, { useState } from "react";
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   BarChart3,
@@ -14,12 +16,8 @@ import {
   TestTube,
   Layers,
   ChevronDown,
-  Bot,
-  Settings2,
-  Laptop,
-  Smartphone,
+  ChevronRight,
   Activity,
-  Trophy,
   PanelLeftClose,
   PanelRightClose,
   Archive,
@@ -35,9 +33,17 @@ import {
   Radar,
   Brain,
   ShieldCheck,
+  FlaskConical,
+  History,
+  Moon,
+  Sun,
+  type LucideIcon,
 } from "lucide-react";
 import {
   Sidebar,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -48,7 +54,9 @@ import {
   SidebarMenuSub,
   SidebarMenuSubButton,
   SidebarMenuSubItem,
-  SidebarFooter
+  SidebarFooter,
+  SidebarSeparator,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Logo } from "@/components/icons";
@@ -56,295 +64,311 @@ import { UserNav } from "@/components/auth/user-nav";
 import { SessionSecurityBar } from "@/components/auth/session-security-bar";
 import { AuthGuard } from "@/components/auth/auth-guard";
 import { useAuth } from "@/features/auth/hooks/use-auth";
+import { useTheme } from "@/features/theme/hooks/use-theme";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { useSidebar } from "@/components/ui/sidebar";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
-import React from "react";
-import Link from "next/link";
 import { Button } from "../ui/button";
 
+interface NavItem {
+  href: string;
+  icon: LucideIcon;
+  label: string;
+  section: string;
+  adminOnly?: boolean;
+  hidden?: boolean;
+}
 
-const navItems = [
-  {
-    href: "/",
-    icon: LayoutDashboard,
-    label: "Painel",
-  },
-  {
-    href: "/copilot",
-    icon: Brain,
-    label: "AI Copilot",
-  },
-  {
-    href: "/ai-quant-terminal",
-    icon: Terminal,
-    label: "Terminal Quant IA (v1)",
-  },
-  {
-    href: "/ai-quant-terminal-v2",
-    icon: Radar,
-    label: "Quant Radar (V2 - Novo)",
-  },
-  {
-    href: "/ai-quant-terminal-v3",
-    icon: TestTube,
-    label: "Quant Radar V3 (Laboratório)",
-  },
-  {
-    href: "/ai-quant-terminal-v4",
-    icon: Zap,
-    label: "Crypto Lab (V4 - Concorrente)",
-  },
-  {
-    href: "/forex-lab",
-    icon: Globe,
-    label: "Forex Lab (Pesquisa)",
-  },
-  {
-    href: "/analysis",
-    icon: BarChart3,
-    label: "Análise",
-  },
-   {
-    href: "/budget",
-    icon: PiggyBank,
-    label: "Orçamento",
-  },
-  {
-    href: "/goals",
-    icon: Target,
-    label: "Metas",
-  },
-   {
-    href: "/portfolio",
-    icon: Briefcase,
-    label: "Portfólio",
-  },
-  {
-    href: "/backtesting",
-    icon: TestTube,
-    label: "Backtesting",
-  },
-   {
-    href: "/volatility-analysis",
-    icon: Calculator,
-    label: "Análise de Volatilidade",
-  },
-  {
-    href: "/hf-strike-zone",
-    icon: Zap,
-    label: "HF Strike Zone",
-  },
-  {
-    href: "/deriv-trader-reset",
-    icon: RefreshCw,
-    label: "Deriv Reset",
-  },
-  {
-    href: "/deriv-trader-accumulators",
-    icon: BarChartHorizontal,
-    label: "Deriv Accumulators",
-  },
-  {
-    href: "/deriv-trader-multipliers",
-    icon: Layers,
-    label: "Deriv Multipliers",
-  },
-   {
-    href: "/deriv-trader", 
-    icon: CandlestickChart,
-    label: "Deriv Trader V1",
-  },
-  {
-    href: "/deriv-trader-digits",
-    icon: Crosshair,
-    label: "Deriv Digits",
-  },
-   {
-    href: "/audit-log",
-    icon: Archive,
-    label: "Arquivo de Auditoria",
-  },
-  {
-    href: "/chat-insights",
-    icon: Sparkles,
-    label: "Chat Claritas",
-  },
-  {
-    href: "/status",
-    icon: Activity,
-    label: "Status do Sistema",
-  },
-  {
-    href: "/admin",
-    icon: ShieldCheck,
-    label: "Admin & Planilha",
-    adminOnly: true,
-  },
-  {
-    href: "/profile",
-    icon: User,
-    label: "Perfil",
-    hidden: true,
-  },
-   {
-    href: "/settings",
-    icon: Settings,
-    label: "Configurações",
-  },
-  {
-    href: "/help",
-    icon: HelpCircle,
-    label: "Ajuda",
-  },
+const primaryNavItems: NavItem[] = [
+  { href: "/", icon: LayoutDashboard, label: "Painel", section: "Finanças" },
+  { href: "/analysis", icon: BarChart3, label: "Análise", section: "Finanças" },
+  { href: "/budget", icon: PiggyBank, label: "Orçamento", section: "Finanças" },
+  { href: "/goals", icon: Target, label: "Metas", section: "Finanças" },
+  { href: "/portfolio", icon: Briefcase, label: "Portfólio", section: "Finanças" },
+  { href: "/copilot", icon: Brain, label: "AI Copilot", section: "Finanças" },
+  { href: "/chat-insights", icon: Sparkles, label: "Chat Claritas", section: "Finanças" },
 ];
 
-function MainNav() {
+const quantSuiteNavItems: NavItem[] = [
+  { href: "/forex-lab", icon: Globe, label: "Forex Lab", section: "Suíte Quant" },
+  { href: "/ai-quant-terminal-v4", icon: Zap, label: "Crypto Lab V4", section: "Suíte Quant" },
+  { href: "/ai-quant-terminal-v3", icon: TestTube, label: "Quant Radar V3", section: "Suíte Quant" },
+  { href: "/backtesting", icon: FlaskConical, label: "Backtesting Estatístico", section: "Suíte Quant" },
+];
+
+const derivLabsNavItems: NavItem[] = [
+  { href: "/deriv-trader-accumulators", icon: BarChartHorizontal, label: "Deriv Accumulators", section: "Laboratórios Deriv" },
+  { href: "/deriv-trader-multipliers", icon: Layers, label: "Deriv Multipliers", section: "Laboratórios Deriv" },
+  { href: "/deriv-trader-reset", icon: RefreshCw, label: "Deriv Reset", section: "Laboratórios Deriv" },
+  { href: "/deriv-trader-digits", icon: Crosshair, label: "Deriv Digits", section: "Laboratórios Deriv" },
+  { href: "/volatility-analysis", icon: Calculator, label: "Análise de Volatilidade", section: "Laboratórios Deriv" },
+  { href: "/deriv-trader-v2", icon: Wand2, label: "Deriv Trader 2.5", section: "Laboratórios Deriv" },
+];
+
+const legacyNavItems: NavItem[] = [
+  { href: "/ai-quant-terminal", icon: Terminal, label: "Terminal Quant V1", section: "Arquivo" },
+  { href: "/ai-quant-terminal-v2", icon: Radar, label: "Quant Radar V2", section: "Arquivo" },
+  { href: "/hf-strike-zone", icon: Zap, label: "HF Strike Zone", section: "Arquivo" },
+  { href: "/deriv-trader", icon: CandlestickChart, label: "Deriv Trader V1", section: "Arquivo" },
+  { href: "/deriv-trader-v3", icon: TestTube, label: "Trader 3.0 Lab", section: "Arquivo" },
+  { href: "/trader", icon: Layers, label: "Plataformas Futuras", section: "Arquivo" },
+];
+
+const systemNavItems: NavItem[] = [
+  { href: "/audit-log", icon: Archive, label: "Auditoria", section: "Sistema" },
+  { href: "/status", icon: Activity, label: "Status do Sistema", section: "Sistema" },
+  { href: "/admin", icon: ShieldCheck, label: "Admin & Planilha", section: "Sistema", adminOnly: true },
+  { href: "/profile", icon: User, label: "Perfil", section: "Sistema", hidden: true },
+  { href: "/settings", icon: Settings, label: "Configurações", section: "Sistema" },
+  { href: "/help", icon: HelpCircle, label: "Ajuda", section: "Sistema" },
+];
+
+const allNavItems: NavItem[] = [
+  ...primaryNavItems,
+  ...quantSuiteNavItems,
+  ...derivLabsNavItems,
+  ...legacyNavItems,
+  ...systemNavItems,
+];
+
+function NavGroupSection({
+  title,
+  items,
+  pathname,
+  isAdmin,
+  onNavigate,
+}: {
+  title: string;
+  items: NavItem[];
+  pathname: string;
+  isAdmin: boolean;
+  onNavigate?: () => void;
+}) {
+  const visibleItems = items.filter((item) => !item.hidden && (!item.adminOnly || isAdmin));
+  if (visibleItems.length === 0) return null;
+
+  return (
+    <SidebarGroup className="py-1.5 px-2">
+      <SidebarGroupLabel className="px-2.5 text-xs font-medium text-muted-foreground/85 tracking-normal">
+        {title}
+      </SidebarGroupLabel>
+      <SidebarGroupContent>
+        <SidebarMenu className="gap-0.5">
+          {visibleItems.map((item) => {
+            const active = pathname === item.href;
+            return (
+              <SidebarMenuItem key={item.href}>
+                <SidebarMenuButton
+                  asChild
+                  isActive={active}
+                  tooltip={item.label}
+                  className={cn(
+                    "h-9 rounded-lg px-2.5 text-[13.5px] justify-start transition-colors duration-150",
+                    active
+                      ? "bg-primary/10 text-primary font-medium hover:bg-primary/15 hover:text-primary"
+                      : "text-foreground/80 hover:bg-accent hover:text-foreground"
+                  )}
+                >
+                  <Link href={item.href} onClick={onNavigate} className="whitespace-nowrap">
+                    <item.icon className={cn("w-4 h-4 shrink-0", active ? "text-primary" : "text-muted-foreground")} />
+                    <span className="truncate">{item.label}</span>
+                  </Link>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            );
+          })}
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
+  );
+}
+
+function MainNav({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const { isAdmin } = useAuth();
-  
-  return (
-    <SidebarMenu>
-      {navItems
-        .filter((item) => !item.hidden && (!item.adminOnly || isAdmin))
-        .map((item) => (
-        <SidebarMenuItem key={item.href}>
-          <SidebarMenuButton
-            asChild
-            isActive={pathname === item.href}
-            className="justify-start"
-          >
-            <Link href={item.href}>
-              <item.icon className="w-5 h-5" />
-              <span>{item.label}</span>
-            </Link>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
-      ))}
+  const isLegacyActive = legacyNavItems.some((item) => pathname === item.href);
+  const [legacyOpen, setLegacyOpen] = useState(isLegacyActive);
 
-      <Collapsible>
-        <SidebarMenuItem>
-          <CollapsibleTrigger asChild>
-              <SidebarMenuButton
-                className="w-full justify-start"
-                isActive={pathname.startsWith('/deriv-trader-v2')}
-              >
-                <Wand2 className="w-5 h-5" />
-                <span>Deriv Trader V2</span>
-                <ChevronDown className={cn("ml-auto h-4 w-4 shrink-0 transition-transform", pathname.startsWith('/deriv-trader-v2') && "rotate-180")} />
-              </SidebarMenuButton>
-          </CollapsibleTrigger>
-        </SidebarMenuItem>
-        <CollapsibleContent asChild>
-            <SidebarMenuSub>
-                 <SidebarMenuSubItem>
-                    <SidebarMenuSubButton asChild isActive={pathname === '/deriv-trader-v2'}>
-                        <Link href="/deriv-trader-v2">
-                            <Wand2 />
-                            <span>Trader 2.5 (IA)</span>
-                        </Link>
-                    </SidebarMenuSubButton>
-                </SidebarMenuSubItem>
-                 <SidebarMenuSubItem>
-                    <SidebarMenuSubButton asChild isActive={pathname === '/deriv-trader-v3'}>
-                        <Link href="/deriv-trader-v3">
-                            <TestTube />
-                            <span>Trader 3.0 (IA Lab)</span>
-                        </Link>
-                    </SidebarMenuSubButton>
-                </SidebarMenuSubItem>
-                <SidebarMenuSubItem>
-                    <SidebarMenuSubButton asChild isActive={pathname === '/trader'}>
-                        <Link href="/trader">
-                            <Layers />
-                            <span>Plataformas Futuras</span>
-                        </Link>
-                    </SidebarMenuSubButton>
-                </SidebarMenuSubItem>
-            </SidebarMenuSub>
-        </CollapsibleContent>
-      </Collapsible>
-    </SidebarMenu>
-  )
+  return (
+    <div className="flex flex-col gap-0.5 pb-4">
+      <NavGroupSection
+        title="Principal & Finanças"
+        items={primaryNavItems}
+        pathname={pathname}
+        isAdmin={isAdmin}
+        onNavigate={onNavigate}
+      />
+
+      <SidebarSeparator className="my-1 mx-3 opacity-60" />
+
+      <NavGroupSection
+        title="Suíte Quant Oficial"
+        items={quantSuiteNavItems}
+        pathname={pathname}
+        isAdmin={isAdmin}
+        onNavigate={onNavigate}
+      />
+
+      <SidebarSeparator className="my-1 mx-3 opacity-60" />
+
+      <NavGroupSection
+        title="Laboratórios Deriv"
+        items={derivLabsNavItems}
+        pathname={pathname}
+        isAdmin={isAdmin}
+        onNavigate={onNavigate}
+      />
+
+      <SidebarGroup className="py-1 px-2">
+        <SidebarMenu>
+          <Collapsible open={legacyOpen || isLegacyActive} onOpenChange={setLegacyOpen}>
+            <SidebarMenuItem>
+              <CollapsibleTrigger asChild>
+                <SidebarMenuButton
+                  className="h-9 rounded-lg px-2.5 w-full justify-start text-[13px] text-muted-foreground hover:text-foreground hover:bg-accent"
+                  isActive={isLegacyActive}
+                  tooltip="Legado & Experimental"
+                >
+                  <History className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Legado & Experimental</span>
+                  <ChevronDown
+                    className={cn(
+                      "ml-auto h-3.5 w-3.5 shrink-0 transition-transform duration-150",
+                      (legacyOpen || isLegacyActive) && "rotate-180"
+                    )}
+                  />
+                </SidebarMenuButton>
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <SidebarMenuSub className="mt-0.5 ml-3.5 border-l border-border/70 pl-2">
+                  {legacyNavItems.map((item) => {
+                    const active = pathname === item.href;
+                    return (
+                      <SidebarMenuSubItem key={item.href}>
+                        <SidebarMenuSubButton
+                          asChild
+                          isActive={active}
+                          className={cn(
+                            "h-8 rounded-md text-xs",
+                            active
+                              ? "bg-primary/10 text-primary font-medium"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Link href={item.href} onClick={onNavigate} className="whitespace-nowrap">
+                            <item.icon className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                          </Link>
+                        </SidebarMenuSubButton>
+                      </SidebarMenuSubItem>
+                    );
+                  })}
+                </SidebarMenuSub>
+              </CollapsibleContent>
+            </SidebarMenuItem>
+          </Collapsible>
+        </SidebarMenu>
+      </SidebarGroup>
+
+      <SidebarSeparator className="my-1 mx-3 opacity-60" />
+
+      <NavGroupSection
+        title="Sistema & Governança"
+        items={systemNavItems}
+        pathname={pathname}
+        isAdmin={isAdmin}
+        onNavigate={onNavigate}
+      />
+    </div>
+  );
 }
 
 function MobileSidebar() {
-    const { openMobile, setOpenMobile } = useSidebar();
-    return (
-        <Sheet open={openMobile} onOpenChange={setOpenMobile}>
-          <SheetContent
-            side="left"
-            className="w-[18rem] bg-background p-0 text-foreground [&>button]:hidden"
-          >
-            <SheetHeader className="p-4">
-              <SheetTitle className="sr-only">Menu de Navegação</SheetTitle>
-              <div className="flex items-center gap-2">
-                <Logo className="w-8 h-8 text-primary" />
-                <h1 className="text-xl font-bold font-headline text-primary">
-                  Claritas
-                </h1>
-              </div>
-            </SheetHeader>
-            <MainNav />
-          </SheetContent>
-        </Sheet>
-    )
+  const { openMobile, setOpenMobile } = useSidebar();
+  return (
+    <Sheet open={openMobile} onOpenChange={setOpenMobile}>
+      <SheetContent
+        side="left"
+        className="w-[17.5rem] bg-card p-0 text-foreground flex flex-col border-r border-border [&>button]:hidden"
+      >
+        <SheetHeader className="h-14 px-4 flex flex-row items-center border-b border-border/80 space-y-0">
+          <SheetTitle className="sr-only">Menu de Navegação</SheetTitle>
+          <Link href="/" onClick={() => setOpenMobile(false)} className="flex items-center gap-2.5">
+            <Logo className="w-7 h-7 text-primary shrink-0" />
+            <span className="text-base font-semibold tracking-tight font-headline text-foreground whitespace-nowrap">
+              Claritas
+            </span>
+          </Link>
+        </SheetHeader>
+        <div className="flex-1 overflow-y-auto pt-2">
+          <MainNav onNavigate={() => setOpenMobile(false)} />
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
 }
 
 function DesktopSidebar() {
-    const { state, toggleSidebar } = useSidebar();
-    return (
-        <Sidebar>
-            <SidebarHeader className="p-4">
-              <div className="flex items-center gap-2">
-                <Logo className="w-8 h-8 text-primary" />
-                <h1 className="text-xl font-bold font-headline text-primary">
-                  Claritas
-                </h1>
-              </div>
-            </SidebarHeader>
-            <SidebarContent>
-              <MainNav />
-            </SidebarContent>
-             <SidebarFooter>
-                <div className="text-xs text-muted-foreground text-center p-2 group-data-[collapsible=icon]:hidden">
-                    Versão 5.5.0
-                </div>
-                <Button variant="ghost" onClick={toggleSidebar} className="w-full justify-start">
-                    {state === 'expanded' ? <PanelLeftClose /> : <PanelRightClose />}
-                    <span className="group-data-[collapsible=icon]:hidden">{state === 'expanded' ? 'Recolher' : 'Expandir'}</span>
-                </Button>
-            </SidebarFooter>
-        </Sidebar>
-    )
+  const { state, toggleSidebar } = useSidebar();
+  return (
+    <Sidebar className="border-r border-border/80 bg-card">
+      <SidebarHeader className="h-14 px-4 flex flex-row items-center border-b border-border/70">
+        <Link href="/" className="flex items-center gap-2.5 min-w-0">
+          <Logo className="w-7 h-7 text-primary shrink-0" />
+          <span className="text-base font-semibold tracking-tight font-headline text-foreground whitespace-nowrap group-data-[collapsible=icon]:hidden">
+            Claritas
+          </span>
+        </Link>
+      </SidebarHeader>
+      <SidebarContent>
+        <MainNav />
+      </SidebarContent>
+      <SidebarFooter className="border-t border-border/70 p-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={toggleSidebar}
+          className="w-full justify-start text-muted-foreground hover:text-foreground h-9"
+        >
+          {state === "expanded" ? (
+            <PanelLeftClose className="h-4 w-4 shrink-0" />
+          ) : (
+            <PanelRightClose className="h-4 w-4 shrink-0" />
+          )}
+          <span className="group-data-[collapsible=icon]:hidden text-xs">
+            {state === "expanded" ? "Recolher menu" : "Expandir menu"}
+          </span>
+        </Button>
+      </SidebarFooter>
+    </Sidebar>
+  );
 }
 
-function SidebarContent({children}: {children: React.ReactNode}) {
+function SidebarContent({ children }: { children: React.ReactNode }) {
   return (
     <div
       data-sidebar="content"
-      className={cn(
-        "flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=icon]:overflow-hidden",
-      )}
+      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pt-2 group-data-[collapsible=icon]:overflow-hidden"
     >
-        {children}
+      {children}
     </div>
-  )
+  );
 }
-
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isMobile = useIsMobile();
-  const isAuthRoute = pathname === '/login' || pathname === '/signup' || pathname === '/verify-email';
+  const { theme, toggleDarkMode } = useTheme();
+  const isAuthRoute = pathname === "/login" || pathname === "/signup" || pathname === "/verify-email";
 
-  const pageTitle = navItems.find(item => item.href === pathname)?.label || 'Claritas';
+  const activeNav = allNavItems.find((item) => item.href === pathname);
+  const pageTitle = activeNav?.label || "Claritas";
+  const pageSection = activeNav?.section || "Workspace";
 
   if (isAuthRoute) {
     return (
       <AuthGuard>
-        <main className="min-h-screen">{children}</main>
+        <main className="min-h-screen bg-background">{children}</main>
       </AuthGuard>
     );
   }
@@ -353,20 +377,37 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
     <AuthGuard>
       <SidebarProvider>
         {isMobile ? <MobileSidebar /> : <DesktopSidebar />}
-        <SidebarInset>
-          <header className="sticky top-0 z-10 flex items-center justify-between h-16 px-4 bg-background/80 backdrop-blur-sm border-b gap-2">
-            <div className="flex items-center gap-4 min-w-0">
-              <SidebarTrigger className="md:hidden" />
-              <h2 className="text-lg font-semibold font-headline truncate">
-                {pageTitle}
-              </h2>
+        <SidebarInset className="bg-background min-h-screen">
+          <header className="sticky top-0 z-20 flex items-center justify-between h-14 px-4 sm:px-6 bg-background/85 backdrop-blur-md border-b border-border/80 gap-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <SidebarTrigger className="md:hidden shrink-0" />
+              <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm min-w-0">
+                <span className="hidden sm:inline text-muted-foreground whitespace-nowrap">
+                  {pageSection}
+                </span>
+                <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
+                <span className="font-semibold font-headline text-foreground truncate">
+                  {pageTitle}
+                </span>
+              </nav>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={toggleDarkMode}
+                className="h-9 w-9 text-muted-foreground hover:text-foreground"
+                aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+                title={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+              >
+                {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              </Button>
               <SessionSecurityBar />
               <UserNav />
             </div>
           </header>
-          <main>{children}</main>
+          <main className="flex-1">{children}</main>
         </SidebarInset>
       </SidebarProvider>
     </AuthGuard>

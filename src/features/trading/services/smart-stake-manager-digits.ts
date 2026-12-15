@@ -133,11 +133,13 @@ export function decideNextStake(
   let nextStake = baseStake; 
   reasoning.push(`Aposta Base: $${baseStake.toFixed(2)}.`);
   
-  // MODO 1: RECUPERAÇÃO GRADUAL
+  // MODO 1: RECUPERAÇÃO GRADUAL (bloqueada para contratos de payout assimétrico extremo como DIGITDIFF <= 0.15)
   if (isEnabled && accumulatedLoss > 0) {
     const payoutRatio = getPayoutRatio(contractType);
 
-    if (payoutRatio > 0 && martingaleRecoveryInstallments > 0) {
+    if (payoutRatio <= 0.15) {
+      reasoning.push(`🛡️ Recuperação bloqueada em ${contractType}: payout ${(payoutRatio * 100).toFixed(0)}% exigiria stake >6x (risco de ruína em EV negativo). Mantendo aposta base.`);
+    } else if (payoutRatio > 0 && martingaleRecoveryInstallments > 0) {
       const requiredExtraProfitPerTrade = accumulatedLoss / martingaleRecoveryInstallments;
       const stakeAddon = requiredExtraProfitPerTrade / payoutRatio;
       
@@ -157,11 +159,11 @@ export function decideNextStake(
     }
   }
   
-  // --- 3. PROTEÇÃO DE LIMITE ---
-  const maxSafeStake = Math.max(baseStake, currentBankroll * 0.10); 
+  // --- 3. PROTEÇÃO DE LIMITE RÍGIDA (máx 2.5x baseStake e máx 5% da banca) ---
+  const maxSafeStake = Math.max(baseStake, Math.min(baseStake * 2.5, currentBankroll * 0.05));
   if (nextStake > maxSafeStake) {
-    reasoning.push(`⚠️ Stake de $${nextStake.toFixed(2)} excede o limite de segurança ($${maxSafeStake.toFixed(2)}). Reduzindo para aposta base.`);
-    nextStake = baseStake;
+    reasoning.push(`⚠️ Stake de $${nextStake.toFixed(2)} excede o teto institucional ($${maxSafeStake.toFixed(2)}). Limitado com segurança.`);
+    nextStake = maxSafeStake;
   }
   
   return { nextStake: parseFloat(nextStake.toFixed(2)), shouldPause: false, reasoning };

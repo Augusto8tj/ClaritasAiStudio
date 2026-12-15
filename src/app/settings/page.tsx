@@ -1,6 +1,7 @@
 // /src/app/settings/page.tsx
 'use client';
 
+import { KeyRound, Database, Palette } from 'lucide-react';
 import { EmailNotificationsCard } from '@/components/settings/email-notifications-card';
 import {
   Card,
@@ -9,6 +10,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ThemeSelector } from '@/components/settings/theme-selector';
 import { FontSelector } from '@/components/settings/font-selector';
 import { Separator } from '@/components/ui/separator';
@@ -21,31 +23,62 @@ import { VersionHistoryCard } from '@/components/versioning/version-history-dial
 export default function SettingsPage() {
   return (
     <DerivApiProviderV2>
-      <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
-          Configurações
-        </h1>
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+        <header className="space-y-1">
+          <p className="text-xs text-muted-foreground">
+            Sistema · Credenciais, Persistência e Preferências
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
+            Configurações
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Gerencie conexões de IA e Deriv, sincronização com Google Sheets/Drive e a aparência da estação.
+          </p>
+        </header>
 
-        <SheetsConfigPanel />
-        <DriveArchiveCard />
-        <VersionHistoryCard />
+        <Tabs defaultValue="integrations" className="space-y-6">
+          <TabsList className="grid w-full sm:w-auto sm:inline-grid grid-cols-3 h-auto">
+            <TabsTrigger value="integrations" className="gap-2 py-2">
+              <KeyRound className="h-4 w-4 shrink-0" />
+              <span>Integrações & IA</span>
+            </TabsTrigger>
+            <TabsTrigger value="storage" className="gap-2 py-2">
+              <Database className="h-4 w-4 shrink-0" />
+              <span>Planilha & Backup</span>
+            </TabsTrigger>
+            <TabsTrigger value="appearance" className="gap-2 py-2">
+              <Palette className="h-4 w-4 shrink-0" />
+              <span>Aparência</span>
+            </TabsTrigger>
+          </TabsList>
 
-        <ApiKeysCard />
-        <EmailNotificationsCard />
+          <TabsContent value="integrations" className="space-y-6">
+            <ApiKeysCard />
+            <EmailNotificationsCard />
+          </TabsContent>
 
-        <Card>
-          <CardHeader>
-            <CardTitle className="font-headline">Aparência</CardTitle>
-            <CardDescription>
-              Personalize a aparência do aplicativo.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-6">
-            <ThemeSelector />
-            <Separator />
-            <FontSelector />
-          </CardContent>
-        </Card>
+          <TabsContent value="storage" className="space-y-6">
+            <SheetsConfigPanel />
+            <DriveArchiveCard />
+            <VersionHistoryCard />
+          </TabsContent>
+
+          <TabsContent value="appearance">
+            <Card>
+              <CardHeader>
+                <CardTitle>Aparência da Estação</CardTitle>
+                <CardDescription>
+                  Escolha a paleta de cores e a família tipográfica padrão para todos os painéis.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-6">
+                <ThemeSelector />
+                <Separator />
+                <FontSelector />
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
       </div>
     </DerivApiProviderV2>
   );

@@ -1008,15 +1008,19 @@ export function useDerivApiV2State() {
               reconnectInProgressRef.current = false;
               if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
               
-              const authRes: any = await makeRequest({ "authorize": activeToken });
-              if (authRes.error) {
-                if (authRes.error.message.includes('no recognized method')) {
-                    addEvent('Conexão estabelecida e autenticada via OTP v3.', 'success');
+              if (activeToken && activeToken.trim()) {
+                const authRes: any = await makeRequest({ "authorize": activeToken.trim() });
+                if (authRes.error) {
+                  if (authRes.error.message.includes('no recognized method')) {
+                      addEvent('Conexão estabelecida e autenticada via OTP v3.', 'success');
+                  } else {
+                      throw new Error(authRes.error.message);
+                  }
                 } else {
-                    throw new Error(authRes.error.message);
+                  addEvent('Conexão estabelecida e autenticada.', 'success');
                 }
               } else {
-                addEvent('Conexão estabelecida e autenticada.', 'success');
+                addEvent('Conexão estabelecida e autenticada via OTP (Secrets do Servidor).', 'success');
               }
 
               setIsConnected(true);

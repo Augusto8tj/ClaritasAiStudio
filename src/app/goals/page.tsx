@@ -8,9 +8,7 @@ import { getGoals } from "@/services/financial-data-service";
 import type { Goal } from "@/lib/types";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/features/auth/hooks/use-auth";
-import { Button } from "@/components/ui/button";
-import { Target, PlusCircle } from "lucide-react";
-import Link from "next/link";
+import { Target } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 
 export default function GoalsPage() {
@@ -23,8 +21,8 @@ export default function GoalsPage() {
     if (!user) {
       setLoading(false);
       return;
-    };
-    
+    }
+
     const fetchGoals = async () => {
       setLoading(true);
       try {
@@ -34,7 +32,7 @@ export default function GoalsPage() {
         console.error("Erro ao buscar metas:", error);
         toast({
           variant: "destructive",
-          title: "Erro ao Carregar Metas",
+          title: "Erro ao carregar metas",
           description: "Não foi possível carregar suas metas. Tente sincronizar novamente.",
         });
       } finally {
@@ -50,21 +48,28 @@ export default function GoalsPage() {
   };
 
   const handleGoalDeleted = (deletedGoalId: string) => {
-    setGoals((prevGoals) => prevGoals.filter(goal => goal.id !== deletedGoalId));
-  }
+    setGoals((prevGoals) => prevGoals.filter((goal) => goal.id !== deletedGoalId));
+  };
 
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
-      <div className="flex items-center justify-between space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
-          Metas Financeiras
-        </h1>
-        <AddGoalDialog onGoalAdded={handleGoalAdded} />
-      </div>
-      <p className="text-muted-foreground">
-        Acompanhe seu progresso e mantenha-se motivado para alcançar seus sonhos.
-      </p>
-      
+    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <p className="text-xs text-muted-foreground">
+            Finanças · Objetivos de Longo Prazo
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
+            Metas Financeiras
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Defina objetivos claros e acompanhe o progresso acumulado de cada reserva.
+          </p>
+        </div>
+        <div className="shrink-0">
+          <AddGoalDialog onGoalAdded={handleGoalAdded} />
+        </div>
+      </header>
+
       {loading ? (
         <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
@@ -72,11 +77,17 @@ export default function GoalsPage() {
           ))}
         </div>
       ) : goals.length === 0 ? (
-        <div className="flex flex-col items-center justify-center text-center text-muted-foreground p-8 border-2 border-dashed rounded-lg h-64">
-            <Target className="h-12 w-12 mb-4" />
-            <h3 className="text-xl font-semibold mb-2">Nenhuma meta encontrada</h3>
-            <p className="mb-4">Comece a planejar seu futuro financeiro. Crie sua primeira meta agora.</p>
+        <div className="surface-panel flex flex-col items-center justify-center text-center p-12 min-h-[280px] space-y-3">
+          <Target className="h-9 w-9 text-muted-foreground/60" />
+          <h3 className="text-base font-semibold font-headline text-foreground">
+            Nenhuma meta cadastrada
+          </h3>
+          <p className="text-sm text-muted-foreground max-w-md">
+            Comece criando uma reserva de emergência ou objetivo patrimonial para acompanhar sua evolução aqui.
+          </p>
+          <div className="pt-2">
             <AddGoalDialog onGoalAdded={handleGoalAdded} />
+          </div>
         </div>
       ) : (
         <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -89,17 +100,13 @@ export default function GoalsPage() {
   );
 }
 
-
 function CardSkeleton() {
-    return (
-        <div className="flex flex-col space-y-3">
-            <Skeleton className="h-[160px] w-full rounded-lg" />
-            <div className="space-y-2 p-2">
-                <Skeleton className="h-6 w-3/4" />
-                <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-4 w-1/2" />
-                 <Skeleton className="h-10 w-full mt-4" />
-            </div>
-        </div>
-    )
+  return (
+    <div className="surface-panel p-5 space-y-3">
+      <Skeleton className="h-36 w-full rounded-lg" />
+      <Skeleton className="h-5 w-3/4" />
+      <Skeleton className="h-4 w-full" />
+      <Skeleton className="h-9 w-full mt-2" />
+    </div>
+  );
 }

@@ -1,20 +1,24 @@
 // /src/features/financials/components/dashboard/net-worth-chart.tsx
 'use client';
+
 import {
-  Line,
-  LineChart,
+  Area,
+  AreaChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid
+  CartesianGrid,
 } from "recharts";
+import Link from "next/link";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getTransactions } from "@/services/financial-data-service";
 import type { Transaction } from "@/lib/types";
 import { useEffect, useState, useCallback } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Button } from "@/components/ui/button";
+import { ArrowUpRight } from "lucide-react";
 
 interface ChartDataPoint {
   name: string;
@@ -23,39 +27,39 @@ interface ChartDataPoint {
 
 const months = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
 
-const getInitialData = (): ChartDataPoint[] => months.map(m => ({ name: m, netWorth: 0 }));
+const getInitialData = (): ChartDataPoint[] => months.map((m) => ({ name: m, netWorth: 0 }));
 
 function processData(transactions: Transaction[]): ChartDataPoint[] {
-  const monthlyData: { [key: string]: { income: number, expenses: number } } = {};
+  const monthlyData: Record<string, { income: number; expenses: number }> = {};
 
   const currentYear = new Date().getFullYear();
   for (let i = 0; i < 12; i++) {
-    const monthKey = `${currentYear}-${String(i + 1).padStart(2, '0')}`;
+    const monthKey = `${currentYear}-${String(i + 1).padStart(2, "0")}`;
     monthlyData[monthKey] = { income: 0, expenses: 0 };
   }
-  
-  transactions.forEach(t => {
+
+  transactions.forEach((t) => {
     try {
       const transactionDate = new Date(t.date);
       if (transactionDate.getFullYear() !== currentYear) return;
-      
-      const monthKey = `${currentYear}-${String(transactionDate.getUTCMonth() + 1).padStart(2, '0')}`;
-      
+
+      const monthKey = `${currentYear}-${String(transactionDate.getUTCMonth() + 1).padStart(2, "0")}`;
+
       if (monthlyData[monthKey]) {
-        if (t.type === 'income') {
+        if (t.type === "income") {
           monthlyData[monthKey].income += t.amount;
         } else {
           monthlyData[monthKey].expenses += t.amount;
         }
       }
-    } catch(e) {
+    } catch (e) {
       console.error("Invalid date format for transaction:", t);
     }
   });
 
   let cumulativeNetWorth = 0;
   return months.map((monthName, index) => {
-    const monthKey = `${currentYear}-${String(index + 1).padStart(2, '0')}`;
+    const monthKey = `${currentYear}-${String(index + 1).padStart(2, "0")}`;
     const monthBalance = (monthlyData[monthKey]?.income || 0) - (monthlyData[monthKey]?.expenses || 0);
     cumulativeNetWorth += monthBalance;
     return {
@@ -66,128 +70,164 @@ function processData(transactions: Transaction[]): ChartDataPoint[] {
 }
 
 export function NetWorthChart() {
-    const { user } = useAuth();
-    const [data, setData] = useState<ChartDataPoint[]>(getInitialData);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
+  const { user } = useAuth();
+  const [data, setData] = useState<ChartDataPoint[]>(getInitialData);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-    const fetchData = useCallback(async () => {
-        if (!user) {
-            setLoading(false);
-            return;
-        }
-
-        setLoading(true);
-        setError(null);
-        try {
-            const transactions = await getTransactions(user.uid);
-            const processed = processData(transactions);
-            setData(processed);
-        } catch (err: any) {
-            console.error("[NetWorthChart] Data Error:", err); 
-            const errorMessage = "Não foi possível carregar os dados de transações.";
-            setError(errorMessage);
-            setData(getInitialData());
-        } finally {
-            setLoading(false);
-        }
-    }, [user]);
-
-    useEffect(() => {
-        fetchData();
-    }, [fetchData]);
-
-    if (loading) {
-       return (
-         <Card className="col-span-4">
-            <CardHeader>
-                <Skeleton className="h-6 w-3/4" />
-                <Skeleton className="h-4 w-1/2" />
-            </CardHeader>
-            <CardContent className="pl-2">
-                <Skeleton className="h-[350px] w-full" />
-            </CardContent>
-        </Card>
-       )
+  const fetchData = useCallback(async () => {
+    if (!user) {
+      setLoading(false);
+      return;
     }
 
-    if (error) {
-       return (
-         <Card className="col-span-4">
-            <CardHeader>
-                <CardTitle className="font-headline text-destructive">Erro no Gráfico</CardTitle>
-                <CardDescription className="text-destructive">{error}</CardDescription>
-            </CardHeader>
-            <CardContent className="pl-2">
-                <div className="flex h-[350px] w-full items-center justify-center text-center">
-                    <p className="text-muted-foreground">Ocorreu uma falha ao buscar os dados. Verifique a consola para mais detalhes.</p>
-                </div>
-            </CardContent>
-        </Card>
-       )
+    setLoading(true);
+    setError(null);
+    try {
+      const transactions = await getTransactions(user.uid);
+      setData(processData(transactions));
+    } catch (err) {
+      console.error("[NetWorthChart] Data Error:", err);
+      setError("Não foi possível carregar os dados de transações.");
+      setData(getInitialData());
+    } finally {
+      setLoading(false);
     }
+  }, [user]);
 
-    if (data.every(d => d.netWorth === 0)) {
-       return (
-         <Card className="col-span-4">
-            <CardHeader>
-                <CardTitle className="font-headline">Patrimônio Líquido</CardTitle>
-                <CardDescription>Sua jornada financeira no último ano.</CardDescription>
-            </CardHeader>
-            <CardContent className="pl-2">
-                <div className="flex h-[350px] w-full items-center justify-center text-center">
-                    <p className="text-muted-foreground">Adicione suas receitas e despesas para ver a evolução do seu patrimônio aqui.</p>
-                </div>
-            </CardContent>
-        </Card>
-       )
-    }
-    
-  return (
-    <Card className="col-span-4">
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  const latestValue = data[data.length - 1]?.netWorth ?? 0;
+
+  if (loading) {
+    return (
+      <Card className="lg:col-span-4">
         <CardHeader>
-            <CardTitle className="font-headline">Patrimônio Líquido</CardTitle>
-            <CardDescription>Sua jornada financeira no último ano.</CardDescription>
+          <Skeleton className="h-5 w-44" />
+          <Skeleton className="h-4 w-64" />
         </CardHeader>
-        <CardContent className="pl-2">
-            <ResponsiveContainer width="100%" height={350}>
-                <LineChart data={data}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                    <XAxis
-                    dataKey="name"
-                    stroke="hsl(var(--muted-foreground))"
-                    fontSize={12}
-                    tickLine={false}
-                    axisLine={false}
-                    />
-                    <YAxis
-                    stroke="hsl(var(--muted-foreground))"
-                    fontSize={12}
-                    tickLine={false}
-                    axisLine={false}
-                    tickFormatter={(value) => `R$${value / 1000}k`}
-                    />
-                    <Tooltip
-                        formatter={(value: number) => `R$${value.toLocaleString('pt-BR')}`}
-                        labelStyle={{ color: 'hsl(var(--foreground))' }}
-                        contentStyle={{
-                            backgroundColor: 'hsl(var(--background))',
-                            borderColor: 'hsl(var(--border))',
-                            borderRadius: 'var(--radius)'
-                        }}
-                    />
-                    <Line
-                    type="monotone"
-                    dataKey="netWorth"
-                    name="Patrimônio Líquido"
-                    stroke="hsl(var(--primary))"
-                    strokeWidth={2}
-                    dot={{ r: 4, fill: "hsl(var(--primary))" }}
-                    activeDot={{ r: 6 }}
-                    />
-                </LineChart>
-            </ResponsiveContainer>
-         </CardContent>
+        <CardContent>
+          <Skeleton className="h-[320px] w-full rounded-lg" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card className="lg:col-span-4">
+        <CardHeader>
+          <CardTitle className="text-destructive">Falha ao carregar patrimônio</CardTitle>
+          <CardDescription>{error}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="flex h-[320px] w-full flex-col items-center justify-center gap-3 text-center">
+            <p className="text-sm text-muted-foreground max-w-sm">
+              Verifique sua conexão com a planilha ou tente recarregar os lançamentos.
+            </p>
+            <Button variant="outline" size="sm" onClick={fetchData}>
+              Tentar novamente
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (data.every((d) => d.netWorth === 0)) {
+    return (
+      <Card className="lg:col-span-4 flex flex-col">
+        <CardHeader>
+          <CardTitle>Evolução Patrimonial</CardTitle>
+          <CardDescription>Acumulado mensal de receitas menos despesas no ano corrente.</CardDescription>
+        </CardHeader>
+        <CardContent className="flex-1 flex items-center justify-center">
+          <div className="flex h-[300px] w-full flex-col items-center justify-center gap-3 text-center px-4">
+            <p className="text-sm font-medium text-foreground">Sem histórico patrimonial neste ano</p>
+            <p className="text-xs text-muted-foreground max-w-sm">
+              Registre sua primeira receita ou despesa pelo Chat Claritas ou pela aba Análise para visualizar a curva acumulada.
+            </p>
+            <Button asChild variant="outline" size="sm" className="mt-1">
+              <Link href="/chat-insights">
+                Registrar lançamento
+                <ArrowUpRight className="ml-1.5 h-3.5 w-3.5" />
+              </Link>
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <Card className="lg:col-span-4 flex flex-col">
+      <CardHeader className="flex flex-row items-start justify-between gap-4 pb-4">
+        <div>
+          <CardTitle>Evolução Patrimonial</CardTitle>
+          <CardDescription>Saldo acumulado mensal em {new Date().getFullYear()}.</CardDescription>
+        </div>
+        <div className="text-right shrink-0">
+          <div className="text-xs text-muted-foreground">Acumulado</div>
+          <div className="text-lg font-semibold font-headline tabular-nums text-foreground">
+            {latestValue.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="flex-1 pl-2 pr-4 pb-5">
+        <ResponsiveContainer width="100%" height={310}>
+          <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+            <defs>
+              <linearGradient id="claritasNetWorthFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="5%" stopColor="hsl(var(--primary))" stopOpacity={0.22} />
+                <stop offset="95%" stopColor="hsl(var(--primary))" stopOpacity={0.0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="hsl(var(--border))" />
+            <XAxis
+              dataKey="name"
+              stroke="hsl(var(--muted-foreground))"
+              fontSize={12}
+              tickLine={false}
+              axisLine={false}
+              dy={6}
+            />
+            <YAxis
+              stroke="hsl(var(--muted-foreground))"
+              fontSize={11}
+              tickLine={false}
+              axisLine={false}
+              width={58}
+              tickFormatter={(value) =>
+                Math.abs(value) >= 1000 ? `R$${(value / 1000).toFixed(1)}k` : `R$${value}`
+              }
+            />
+            <Tooltip
+              formatter={(value: number) => [
+                value.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }),
+                "Acumulado",
+              ]}
+              labelStyle={{ color: "hsl(var(--muted-foreground))", fontSize: 12, marginBottom: 4 }}
+              contentStyle={{
+                backgroundColor: "hsl(var(--popover))",
+                borderColor: "hsl(var(--border))",
+                borderRadius: "0.625rem",
+                fontSize: 13,
+                boxShadow: "0 4px 12px rgba(15, 23, 42, 0.08)",
+              }}
+            />
+            <Area
+              type="monotone"
+              dataKey="netWorth"
+              stroke="hsl(var(--primary))"
+              strokeWidth={2.25}
+              fill="url(#claritasNetWorthFill)"
+              activeDot={{ r: 5, fill: "hsl(var(--primary))", stroke: "hsl(var(--card))", strokeWidth: 2 }}
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      </CardContent>
     </Card>
   );
 }

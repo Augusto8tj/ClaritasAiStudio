@@ -3,179 +3,159 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  font-family: Arial, Helvetica, sans-serif;
-}
-
 @layer base {
   :root {
-    --background: 0 0% 96.1%;
-    --foreground: 240 10% 3.9%;
+    /* 60-30-10 Cool Institutional Light Palette */
+    --background: 210 25% 97.5%;
+    --foreground: 222 44% 10%;
     --card: 0 0% 100%;
-    --card-foreground: 240 10% 3.9%;
+    --card-foreground: 222 44% 10%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 3.9%;
-    --primary: 236 65% 30%;
-    --primary-foreground: 0 0% 98%;
-    --secondary: 0 0% 92%;
-    --secondary-foreground: 240 5.9% 10%;
-    --muted: 0 0% 92%;
-    --muted-foreground: 240 3.8% 46.1%;
-    --accent: 16 100% 63%;
-    --accent-foreground: 0 0% 100%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 0 0% 89.8%;
-    --input: 0 0% 89.8%;
-    --ring: 236 65% 30%;
-    --radius: 0.5rem;
-    
-    /* High-Contrast Chart Colors */
-    --chart-1: 220 85% 55%; /* Strong Blue */
-    --chart-2: 0 85% 55%;   /* Red */
-    --chart-3: 30 85% 55%;  /* Orange */
-    --chart-4: 50 85% 50%;  /* Yellow */
-    --chart-5: 80 85% 55%;  /* Lime Green */
-    --chart-6: 140 85% 45%; /* Green */
-    --chart-7: 170 85% 45%; /* Teal */
-    --chart-8: 260 85% 65%; /* Purple */
-    --chart-9: 300 85% 65%; /* Magenta */
-    --chart-10: 330 85% 65%;/* Pink */
-  }
-  .dark {
-    --background: 240 10% 3.9%;
-    --foreground: 0 0% 98%;
-    --card: 240 10% 3.9%;
-    --card-foreground: 0 0% 98%;
-    --popover: 240 10% 3.9%;
-    --popover-foreground: 0 0% 98%;
-    --primary: 236 65% 50%;
-    --primary-foreground: 0 0% 98%;
-    --secondary: 240 3.7% 15.9%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
-    --accent: 16 100% 63%;
-    --accent-foreground: 0 0% 10%;
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 240 3.7% 15.9%;
-    --input: 240 3.7% 15.9%;
-    --ring: 236 65% 50%;
+    --popover-foreground: 222 44% 10%;
 
-    /* High-Contrast Chart Colors */
-    --chart-1: 220 85% 60%; /* Strong Blue */
-    --chart-2: 0 85% 60%;   /* Red */
-    --chart-3: 30 85% 60%;  /* Orange */
-    --chart-4: 50 85% 55%;  /* Yellow */
-    --chart-5: 80 85% 60%;  /* Lime Green */
-    --chart-6: 140 85% 50%; /* Green */
-    --chart-7: 170 85% 50%; /* Teal */
-    --chart-8: 260 85% 70%; /* Purple */
-    --chart-9: 300 85% 70%; /* Magenta */
-    --chart-10: 330 85% 70%;/* Pink */
+    /* Primary: Authoritative Institutional Cobalt */
+    --primary: 221 76% 42%;
+    --primary-foreground: 210 40% 98%;
+
+    /* Secondary & Muted: Whisper-quiet Cool Slate */
+    --secondary: 214 24% 93%;
+    --secondary-foreground: 222 36% 16%;
+    --muted: 214 24% 94%;
+    --muted-foreground: 215 16% 44%;
+
+    /* Accent: Subtle Interactive Hover Surface (never clashing neon) */
+    --accent: 214 28% 92%;
+    --accent-foreground: 222 44% 11%;
+
+    /* Semantic Destructive */
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 98%;
+
+    /* Hairline Structural Borders */
+    --border: 214 20% 89%;
+    --input: 214 20% 86%;
+    --ring: 221 76% 42%;
+    --radius: 0.625rem;
+
+    /* High-Legibility Institutional Chart Palette */
+    --chart-1: 221 76% 46%;
+    --chart-2: 160 72% 38%;
+    --chart-3: 32 88% 48%;
+    --chart-4: 262 64% 54%;
+    --chart-5: 348 74% 52%;
+    --chart-6: 192 78% 42%;
+    --chart-7: 142 66% 40%;
+    --chart-8: 238 64% 58%;
+    --chart-9: 290 60% 54%;
+    --chart-10: 14 78% 52%;
+  }
+
+  .dark {
+    /* 60-30-10 Obsidian Slate Dark Workstation */
+    --background: 222 40% 6.5%;
+    --foreground: 210 30% 95%;
+    --card: 222 34% 10%;
+    --card-foreground: 210 30% 95%;
+    --popover: 222 34% 10.5%;
+    --popover-foreground: 210 30% 95%;
+
+    /* Primary: Crisp Luminous Cobalt */
+    --primary: 217 90% 58%;
+    --primary-foreground: 222 44% 8%;
+
+    /* Secondary & Muted */
+    --secondary: 220 26% 15%;
+    --secondary-foreground: 210 30% 94%;
+    --muted: 220 26% 14.5%;
+    --muted-foreground: 215 18% 63%;
+
+    /* Accent: Refined Dark Slate Hover */
+    --accent: 220 26% 17%;
+    --accent-foreground: 210 35% 96%;
+
+    --destructive: 0 68% 50%;
+    --destructive-foreground: 0 0% 98%;
+
+    --border: 220 22% 18%;
+    --input: 220 22% 20%;
+    --ring: 217 90% 58%;
+
+    --chart-1: 217 90% 60%;
+    --chart-2: 160 68% 46%;
+    --chart-3: 36 90% 54%;
+    --chart-4: 262 72% 66%;
+    --chart-5: 350 78% 60%;
+    --chart-6: 192 80% 52%;
+    --chart-7: 142 66% 48%;
+    --chart-8: 238 72% 66%;
+    --chart-9: 290 66% 64%;
+    --chart-10: 16 82% 58%;
   }
 
   .theme-ocean {
-    --background: 220 40% 95%;
-    --foreground: 220 40% 5%;
-    --card: 220 40% 100%;
-    --card-foreground: 220 40% 5%;
-    --popover: 220 40% 100%;
-    --popover-foreground: 220 40% 5%;
-    --primary: 210 80% 45%;
+    --background: 210 36% 96.5%;
+    --foreground: 215 44% 10%;
+    --card: 0 0% 100%;
+    --card-foreground: 215 44% 10%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 215 44% 10%;
+    --primary: 204 82% 38%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 215 30% 90%;
-    --secondary-foreground: 215 30% 10%;
-    --muted: 215 30% 90%;
-    --muted-foreground: 215 30% 45%;
-    --accent: 180 70% 50%;
-    --accent-foreground: 0 0% 100%;
-    --destructive: 0 70% 50%;
+    --secondary: 206 32% 91%;
+    --secondary-foreground: 215 38% 15%;
+    --muted: 206 28% 92%;
+    --muted-foreground: 210 18% 43%;
+    --accent: 204 34% 89%;
+    --accent-foreground: 215 44% 12%;
+    --destructive: 0 72% 50%;
     --destructive-foreground: 0 0% 100%;
-    --border: 215 30% 85%;
-    --input: 215 30% 85%;
-    --ring: 210 80% 45%;
-
-    /* High-Contrast Chart Colors */
-    --chart-1: 220 85% 55%; /* Strong Blue */
-    --chart-2: 0 85% 55%;   /* Red */
-    --chart-3: 30 85% 55%;  /* Orange */
-    --chart-4: 50 85% 50%;  /* Yellow */
-    --chart-5: 80 85% 55%;  /* Lime Green */
-    --chart-6: 140 85% 45%; /* Green */
-    --chart-7: 170 85% 45%; /* Teal */
-    --chart-8: 260 85% 65%; /* Purple */
-    --chart-9: 300 85% 65%; /* Magenta */
-    --chart-10: 330 85% 65%;/* Pink */
+    --border: 206 24% 87%;
+    --input: 206 24% 85%;
+    --ring: 204 82% 38%;
   }
 
   .theme-desert {
-    --background: 40 40% 95%;
-    --foreground: 40 15% 5%;
-    --card: 40 40% 100%;
-    --card-foreground: 40 15% 5%;
-    --popover: 40 40% 100%;
-    --popover-foreground: 40 15% 5%;
-    --primary: 30 80% 50%;
+    --background: 36 24% 96.5%;
+    --foreground: 28 28% 11%;
+    --card: 36 30% 99.5%;
+    --card-foreground: 28 28% 11%;
+    --popover: 36 30% 99.5%;
+    --popover-foreground: 28 28% 11%;
+    --primary: 28 72% 40%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 35 30% 90%;
-    --secondary-foreground: 35 30% 10%;
-    --muted: 35 30% 90%;
-    --muted-foreground: 35 30% 45%;
-    --accent: 50 90% 60%;
-    --accent-foreground: 40 15% 5%;
-    --destructive: 0 60% 50%;
+    --secondary: 34 22% 91%;
+    --secondary-foreground: 28 26% 16%;
+    --muted: 34 20% 92%;
+    --muted-foreground: 28 14% 44%;
+    --accent: 34 24% 89%;
+    --accent-foreground: 28 28% 12%;
+    --destructive: 0 68% 48%;
     --destructive-foreground: 0 0% 100%;
-    --border: 35 30% 85%;
-    --input: 35 30% 85%;
-    --ring: 30 80% 50%;
-    
-    /* High-Contrast Chart Colors */
-    --chart-1: 220 85% 55%; /* Strong Blue */
-    --chart-2: 0 85% 55%;   /* Red */
-    --chart-3: 30 85% 55%;  /* Orange */
-    --chart-4: 50 85% 50%;  /* Yellow */
-    --chart-5: 80 85% 55%;  /* Lime Green */
-    --chart-6: 140 85% 45%; /* Green */
-    --chart-7: 170 85% 45%; /* Teal */
-    --chart-8: 260 85% 65%; /* Purple */
-    --chart-9: 300 85% 65%; /* Magenta */
-    --chart-10: 330 85% 65%;/* Pink */
+    --border: 34 18% 87%;
+    --input: 34 18% 85%;
+    --ring: 28 72% 40%;
   }
-  
-  .theme-forest {
-    --background: 110 20% 96%;
-    --foreground: 110 25% 5%;
-    --card: 110 20% 100%;
-    --card-foreground: 110 25% 5%;
-    --popover: 110 20% 100%;
-    --popover-foreground: 110 25% 5%;
-    --primary: 120 60% 30%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 115 15% 92%;
-    --secondary-foreground: 115 15% 10%;
-    --muted: 115 15% 92%;
-    --muted-foreground: 115 15% 45%;
-    --accent: 100 50% 45%;
-    --accent-foreground: 0 0% 100%;
-    --destructive: 0 50% 40%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 115 15% 88%;
-    --input: 115 15% 88%;
-    --ring: 120 60% 30%;
 
-    /* High-Contrast Chart Colors */
-    --chart-1: 220 85% 55%; /* Strong Blue */
-    --chart-2: 0 85% 55%;   /* Red */
-    --chart-3: 30 85% 55%;  /* Orange */
-    --chart-4: 50 85% 50%;  /* Yellow */
-    --chart-5: 80 85% 55%;  /* Lime Green */
-    --chart-6: 140 85% 45%; /* Green */
-    --chart-7: 170 85% 45%; /* Teal */
-    --chart-8: 260 85% 65%; /* Purple */
-    --chart-9: 300 85% 65%; /* Magenta */
-    --chart-10: 330 85% 65%;/* Pink */
+  .theme-forest {
+    --background: 144 16% 96.5%;
+    --foreground: 150 30% 10%;
+    --card: 0 0% 100%;
+    --card-foreground: 150 30% 10%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 150 30% 10%;
+    --primary: 158 64% 30%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 148 16% 91%;
+    --secondary-foreground: 150 28% 14%;
+    --muted: 148 14% 92%;
+    --muted-foreground: 150 12% 42%;
+    --accent: 148 20% 89%;
+    --accent-foreground: 150 30% 12%;
+    --destructive: 0 68% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 148 14% 87%;
+    --input: 148 14% 85%;
+    --ring: 158 64% 30%;
   }
 }
 
@@ -183,7 +163,74 @@ body {
   * {
     @apply border-border;
   }
+
+  html {
+    color-scheme: light;
+    scroll-behavior: smooth;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
   body {
     @apply bg-background text-foreground;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .dark body {
+    letter-spacing: 0.006em;
+  }
+
+  h1, h2, h3, .font-headline {
+    text-wrap: balance;
+  }
+
+  table, th, td {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .surface-panel {
+    @apply rounded-xl border border-border/80 bg-card text-card-foreground shadow-[0_1px_2px_rgba(15,23,42,0.04)];
+  }
+
+  .dark .surface-panel {
+    @apply shadow-none border-border;
+  }
+}
+
+/* Subtle institutional scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: hsl(var(--border));
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

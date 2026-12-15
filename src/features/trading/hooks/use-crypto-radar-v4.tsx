@@ -22,7 +22,8 @@ import { initialCouncilStrategies } from '../services/council-strategies';
 import { evaluateCryptoSignals, type CryptoSignalFeatures, SENTINEL_MIN_SCORE } from '../services/crypto-signal-engine';
 import { calculateBitcoinGravity, type BitcoinGravity } from '../services/crypto-gravity-engine';
 import { useAdaptiveResilience } from '@/hooks/useAdaptiveResilience';
-import { getOllamaResponse } from '@/app/actions';
+import { getOllamaResponse, fetchOllamaModelsServer } from '@/app/actions';
+import { wilsonInterval } from '../services/leadlag-backtest';
 import { useBacktestRunner } from './use-backtest-runner';
 import { buildStatusReport, buildAssetReport, buildBacktestReport, buildShortContext } from '../services/report-builders';
 import { CryptoShadowEngine } from '../services/crypto-shadow-engine';
@@ -72,18 +73,21 @@ const AGENT_PERSONAS = {
 };
 
 /**
- * Calcula o Valor Esperado (EV) de uma operação. (V5.6)
+ * Calcula o Valor Esperado (EV) estritamente empírico de uma operação (V6.2 - Hardened).
+ * Remove a contaminação por confiança subjetiva de LLM (não calibrada):
+ * usa exclusivamente o histórico empírico (Wilson inferior conservador quando N >= 20,
+ * ou prior Bayesiano Beta(5,5) centrado em 50% quando amostra ainda é pequena).
  */
-function calculateTradeEV(confidencePct: number, buffer: TradeMemoryBuffer, payoutRatioDecimal: number): number {
+function calculateTradeEV(_confidencePct: number, buffer: TradeMemoryBuffer, payoutRatioDecimal: number): number {
     const wins = buffer.wins.length;
     const losses = buffer.losses.length;
     const total = wins + losses;
-    // Laplace smoothing: (wins + 2) / (total + 4)
-    const empiricalProb = (wins + 2) / (total + 4);
-    
-    // Combine com a confiança do conselho (peso 50/50 se houver histórico)
-    const prob = total >= 5 ? (empiricalProb * 0.5) + ((confidencePct / 100) * 0.5) : (confidencePct / 100);
-    
+
+    // Prior cético Beta(5, 5) => 50% sem evidência empírica
+    const posteriorMean = (wins + 5) / (total + 10);
+    // Quando há amostra mínima (N >= 20), usa o menor valor entre média Bayesiana e limite inferior Wilson 95%
+    const prob = total >= 20 ? Math.min(posteriorMean, wilsonInterval(wins, total)[0]) : posteriorMean;
+
     // EV = (P * Payout) - (1 - P)
     return Number(((prob * payoutRatioDecimal) - (1 - prob)).toFixed(4));
 }
@@ -251,7 +255,7 @@ export function useCryptoRadarV4(
                     delete next[op.id];
                     return next;
                 });
-                addLog(`[V14-SYNC] Trade #${op.id} finalizado. Log atualizado no Firestore.`, 'info', undefined, op.asset);
+                addLog(`[V14-SYNC] Trade #${op.id} finalizado. Log atualizado na Planilha GAS.`, 'info', undefined, op.asset);
             }
         });
     }, [operationsLog, user, liveTradeRegistry, addLog]);
@@ -265,18 +269,16 @@ export function useCryptoRadarV4(
     }, []);
 
     const fetchAvailableModels = useCallback(async () => {
-        if (!ollamaConfig?.baseUrl) return;
         try {
-            const url = ollamaConfig.baseUrl.replace(/\/+$/, '') + '/api/tags';
-            const headers: Record<string, string> = { 'ngrok-skip-browser-warning': 'true' };
-            if (ollamaConfig.apiKey) headers['Authorization'] = `Bearer ${ollamaConfig.apiKey}`;
-            const res = await fetch(url, { headers });
-            if (res.ok) {
-                const data = await res.json();
-                setAvailableModels(data.models || []);
+            const res = await fetchOllamaModelsServer({
+                baseUrl: ollamaConfig?.baseUrl || '',
+                apiKey: ollamaConfig?.apiKey || '',
+            });
+            if (res.success && Array.isArray(res.models)) {
+                setAvailableModels(res.models);
             }
         } catch (e) {
-            console.error('[CryptoRadarV4] Falha ao buscar modelos Ollama:', e);
+            console.error('[CryptoRadarV4] Falha ao buscar modelos Ollama via servidor:', e);
         }
     }, [ollamaConfig]);
 

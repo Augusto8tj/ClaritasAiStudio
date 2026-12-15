@@ -8,30 +8,49 @@ import { recordSignal, recordVeto } from './strategy-metrics';
 import { getGBMParams } from './gbm-calibrator';
 
 
+import { normalCdf } from './window-comparison';
+
 // ============================================================================
-// DETECÇÃO DE ATIVO RANDÔMICO
+// DETECÇÃO DE ATIVO RANDÔMICO (Teste Variance Ratio de Lo-MacKinlay — independe de volume)
 // ============================================================================
 
 export function isRandomAsset(candles: CandleData[], indicators: Indicators): boolean {
   if (candles.length < 50) return false;
-  const recentCandles = candles.slice(-50);
-  const adxBelowThreshold = (indicators.adx || 30) < 22;
-  const rsi = indicators.rsi || 50;
+  const recentCandles = candles.slice(-80);
+  const logReturns: number[] = [];
+  for (let i = 1; i < recentCandles.length; i++) {
+    const prev = recentCandles[i - 1].close;
+    const curr = recentCandles[i].close;
+    if (prev > 0 && curr > 0) {
+      logReturns.push(Math.log(curr / prev));
+    }
+  }
+  if (logReturns.length < 30) return false;
+
+  // Variance Ratio VR(k=4): para um passeio aleatório puro (ex.: Índices Sintéticos), VR(k) ≈ 1
+  const n = logReturns.length;
+  const mean1 = logReturns.reduce((a, b) => a + b, 0) / n;
+  const var1 = logReturns.reduce((s, r) => s + (r - mean1) ** 2, 0) / (n - 1);
+  if (!(var1 > 0)) return false;
+
+  const k = 4;
+  const kReturns: number[] = [];
+  for (let i = k; i <= n; i++) {
+    let sumK = 0;
+    for (let j = i - k; j < i; j++) sumK += logReturns[j];
+    kReturns.push(sumK);
+  }
+  const meanK = kReturns.reduce((a, b) => a + b, 0) / kReturns.length;
+  const varK = kReturns.reduce((s, r) => s + (r - meanK) ** 2, 0) / Math.max(1, kReturns.length - 1);
+  const vr = varK / (k * var1);
+
+  const varianceRatioNearOne = vr >= 0.78 && vr <= 1.22;
+  const adxBelowThreshold = (indicators.adx ?? 30) < 22;
+  const rsi = indicators.rsi ?? 50;
   const rsiNeutral = rsi > 35 && rsi < 65;
-  const volumes = recentCandles.map(c => c.volume || 0).filter(v => v > 0);
-  if (volumes.length < 10) return false;
-  const avgVol = volumes.reduce((a, b) => a + b, 0) / volumes.length;
-  const maxVol = Math.max(...volumes);
-  const volumeVariation = maxVol / avgVol;
-  const volumeConsistent = volumeVariation < 3.0;
-  const prices = recentCandles.map(c => c.close);
-  const avgPrice = prices.reduce((a, b) => a + b, 0) / prices.length;
-  const priceStd = Math.sqrt(prices.reduce((sum, p) => sum + Math.pow(p - avgPrice, 2), 0) / prices.length);
-  const priceRange = Math.max(...prices) - Math.min(...prices);
-  const lowVolatilityTrend = priceRange < priceStd * 5;
-  const testsPass = [adxBelowThreshold, rsiNeutral, volumeConsistent, lowVolatilityTrend].filter(t => t).length;
-  const isRandom = testsPass >= 3;
-  return isRandom;
+
+  // Se VR está na zona de passeio aleatório E o mercado não mostra tendência forte, trata como randômico
+  return varianceRatioNearOne && (adxBelowThreshold || rsiNeutral);
 }
 
 export function getRandomAssetParams() {
@@ -106,43 +125,23 @@ export interface StrategyParams {
 
 
 // ============================================================================
-// GBM MONTE CARLO - ESTRATEGISTAS PREDITIVOS (NOVA IMPLEMENTAÇÃO)
+// GBM ANALÍTICO EXATO — SEM RUÍDO DE MONTE CARLO E COM FILTRO DE SIGNIFICÂNCIA
 // ============================================================================
-function runMonteCarloPrediction(
+function computeAnalyticalGBMPrediction(
   startPrice: number,
   durationSeconds: number,
   drift: number,
-  volatility: number,
-  numPaths: number = 200
+  volatility: number
 ): { probUp: number; probDown: number; meanPrice: number } {
-  const standardNormalRandom = (): number => {
-    let sum = 0.0;
-    for (let i = 0; i < 12; i++) {
-      sum += Math.random();
-    }
-    return sum - 6.0;
-  };
-  const dt = 1;
-  const sqrt_dt = 1;
-  let finalPrices: number[] = [];
-  let pathsEndingUp = 0;
-
-  for (let i = 0; i < numPaths; i++) {
-    let price = startPrice;
-    for (let t = 0; t < durationSeconds; t++) {
-      const Z = standardNormalRandom();
-      price = price * Math.exp((drift - 0.5 * volatility * volatility) * dt + volatility * sqrt_dt * Z);
-    }
-    finalPrices.push(price);
-    if (price > startPrice) {
-      pathsEndingUp++;
-    }
+  const denom = volatility * Math.sqrt(durationSeconds);
+  if (!(denom > 0) || !Number.isFinite(denom)) {
+    return { probUp: 0.5, probDown: 0.5, meanPrice: startPrice };
   }
-
-  const probUp = pathsEndingUp / numPaths;
+  // Solução fechada exata: P(S_T > S_0) = Φ(((μ - 0.5 σ²) * T) / (σ * √T))
+  const d2 = ((drift - 0.5 * volatility * volatility) * durationSeconds) / denom;
+  const probUp = Math.max(0.001, Math.min(0.999, normalCdf(d2)));
   const probDown = 1 - probUp;
-  const meanPrice = finalPrices.reduce((a, b) => a + b, 0) / numPaths;
-
+  const meanPrice = startPrice * Math.exp(drift * durationSeconds);
   return { probUp, probDown, meanPrice };
 }
 
@@ -152,27 +151,30 @@ function createGBMDetector(
   return (candles: CandleData[], indicators: Indicators, currentPrice: number, otherSignals: StrikeZone[], params: { gbmConfidenceThreshold: number; expertProjection?: any } = { gbmConfidenceThreshold: 15 }): StrikeZone | null => {
     const strategyType = `GBM_${duration}S` as StrategyType;
     
-    if (!currentPrice || candles.length < 20) {
+    if (!currentPrice || candles.length < 30) {
       recordVeto(strategyType, 'Dados de candle insuficientes para calibração');
       return null;
     }
     
-    const { drift, volatility } = getGBMParams(candles.slice(-100));
+    const { drift, volatility, driftZScore } = getGBMParams(candles.slice(-100));
     
-    if (volatility === 0) {
+    if (volatility === 0 || !Number.isFinite(volatility)) {
         recordVeto(strategyType, 'Volatilidade calculada é zero, impossível prever.');
         return null;
     }
+
+    // Trava estatística: sem drift estatisticamente diferente de zero (|t| < 1.96), é ruído puro
+    if (Math.abs(driftZScore) < 1.96) {
+      recordVeto(strategyType, `Drift sem significância estatística (t=${driftZScore.toFixed(2)}, exige |t| >= 1.96)`);
+      return null;
+    }
     
-    const { probUp } = runMonteCarloPrediction(
-      currentPrice, duration, drift, volatility, 200
+    const { probUp } = computeAnalyticalGBMPrediction(
+      currentPrice, duration, drift, volatility
     );
     
     const rawConfidence = Math.abs(probUp - 0.5) * 200;
     
-    const statusMessage = rawConfidence >= (params.gbmConfidenceThreshold || 15) ? 'SINAL GERADO ✅' : 'MONITORANDO (sem convicção suficiente)';
-    console.log(`[${strategyType}] Monte Carlo: P(up)=${(probUp*100).toFixed(1)}%, Conf=${rawConfidence.toFixed(1)}% | ${statusMessage}`);
-
     if (rawConfidence < (params.gbmConfidenceThreshold || 15)) {
       recordVeto(strategyType, `Convicção insuficiente (${rawConfidence.toFixed(1)}% < ${params.gbmConfidenceThreshold}%)`);
       return null;
@@ -187,8 +189,8 @@ function createGBMDetector(
       type,
       confidence,
       triggers: [
-        `🔮 GBM ${duration}s — P(up)=${(probUp * 100).toFixed(1)}%`,
-        `📐 drift=${(drift * 100).toFixed(4)}% σ=${(volatility * 100).toFixed(3)}%`
+        `📐 GBM Analítico ${duration}s — P(up)=${(probUp * 100).toFixed(1)}% (t=${driftZScore.toFixed(2)})`,
+        `📊 drift=${(drift * 100).toFixed(4)}%/s σ=${(volatility * 100).toFixed(3)}%/√s`
       ],
       entry: { price: currentPrice, timestamp: Date.now() },
       strategy: strategyType,

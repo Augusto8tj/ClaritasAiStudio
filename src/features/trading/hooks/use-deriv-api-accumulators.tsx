@@ -5,7 +5,13 @@ import { createContext, useContext, useState, useEffect, type ReactNode, useCall
 import type { TradeResult, Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/features/auth/hooks/use-auth';
-import { getDerivWebSocketUrl } from '@/app/actions';
+import {
+  getCachedDerivServerSecrets,
+  hasDerivServerSecret,
+  resolveUnifiedDerivWsUrl,
+  authorizeDerivSocketIfNeeded,
+  type DerivServerSecretsStatus,
+} from '../services/deriv-connection-helper';
 
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
 const DERIV_REAL_TOKEN_KEY = 'derivRealApiToken';
@@ -230,7 +236,7 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
     } catch (error) {
       console.error("Failed to access localStorage:", error);
     }
-    setIsLoading(false);
+    getCachedDerivServerSecrets().then(setServerSecrets).finally(() => setIsLoading(false));
   }, []);
 
    useEffect(() => {
@@ -240,7 +246,9 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
     }
   }, [toastQueue, toast]);
   
+  const [serverSecrets, setServerSecrets] = useState<DerivServerSecretsStatus>({ hasApiKey: false, hasDemoToken: false, hasRealToken: false });
   const activeToken = accountType === 'demo' ? demoToken : realToken;
+  const canUseServerSecret = !activeToken && hasDerivServerSecret(serverSecrets, accountType);
 
   const makeRequest = useCallback(<T,>(request: object, noResponse = false): Promise<T> => {
     return new Promise((resolve) => {
@@ -502,7 +510,7 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
   }, []);
   
   useEffect(() => {
-    if (!user || !activeToken || isLoading) {
+    if (!user || (!activeToken && !canUseServerSecret) || isLoading) {
       if (wsRef.current) wsRef.current.close();
       return;
     }
@@ -510,10 +518,15 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
         setIsConnecting(true);
         setConnectionError(null);
         setIsAssetsLoading(true);
-        addEvent(`Iniciando handshake OTP...`, 'info');
+        addEvent(
+          activeToken
+            ? `Iniciando handshake OTP...`
+            : `Conectando via DERIV_API_KEY (Secrets do Servidor)...`,
+          'info'
+        );
 
         const accountId = ACCOUNT_IDS[accountType];
-        const otpResult = await getDerivWebSocketUrl(activeToken.trim(), accountId);
+        const otpResult = await resolveUnifiedDerivWsUrl({ activeToken, accountType, accountId });
         
         if (!otpResult.success || !otpResult.url) {
             const msg = otpResult.error || 'Falha no túnel OTP.';
@@ -605,11 +618,11 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
                 reconnectInProgressRef.current = false;
                 if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
                 
-                const authRes: any = await makeRequest({ authorize: activeToken });
-                if (authRes.error) throw new Error(authRes.error.message);
+                const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken);
+                if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação Deriv.');
                 
                 setIsConnected(true); setIsConnecting(false); setConnectionError(null);
-                addEvent('Conexão OTP v3 estabelecida.', 'success');
+                addEvent(authCheck.viaOtp ? 'Conexão OTP v3 (Secrets/OTP) estabelecida.' : 'Conexão OTP v3 estabelecida.', 'success');
                 
                 ws.send(JSON.stringify({ "proposal_open_contract": 1, "subscribe": 1 }));
                 ws.send(JSON.stringify({ "balance": 1, "subscribe": 1 }));
@@ -667,7 +680,7 @@ export const DerivApiProviderAccumulators = ({ children }: { children: ReactNode
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       reconnectInProgressRef.current = false;
     };
-  }, [activeToken, isLoading, triggerReconnect, accountType, addEvent, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
+  }, [user, activeToken, canUseServerSecret, isLoading, triggerReconnect, accountType, addEvent, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
 
   useEffect(() => {
     if (isConnected && activeSymbol && !isConnecting) subscribeToStreams(activeSymbol);

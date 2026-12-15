@@ -8,7 +8,13 @@ import { useAuth } from '@/features/auth/hooks/use-auth';
 import { saveLiveTickForDigits } from '@/services/digits-data-service';
 import { validateAndLogContract } from '@/features/trading/utils/contract-validator';
 import { globalLatencyMonitor } from '../utils/latency-monitor';
-import { getDerivWebSocketUrl } from '@/app/actions';
+import {
+    getCachedDerivServerSecrets,
+    hasDerivServerSecret,
+    resolveUnifiedDerivWsUrl,
+    authorizeDerivSocketIfNeeded,
+    type DerivServerSecretsStatus,
+} from '../services/deriv-connection-helper';
 
 // --- CONSTANTS ---
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
@@ -250,6 +256,8 @@ export function useDerivApiDigitsState() {
         }, 30000);
     }, []);
 
+    const [serverSecrets, setServerSecrets] = useState<DerivServerSecretsStatus>({ hasApiKey: false, hasDemoToken: false, hasRealToken: false });
+
     useEffect(() => {
         try {
             const storedDemoToken = localStorage.getItem(DERIV_DEMO_TOKEN_KEY);
@@ -264,22 +272,28 @@ export function useDerivApiDigitsState() {
                 if(Array.isArray(parsedLog)) setOperationsLog(parsedLog.filter(op => op && op.id));
             }
         } catch (error) { console.error("Failed to access localStorage:", error); }
-        setIsLoading(false);
+        getCachedDerivServerSecrets().then(setServerSecrets).finally(() => setIsLoading(false));
     }, []);
 
     const activeToken = accountType === 'demo' ? demoToken : realToken;
+    const canUseServerSecret = !activeToken && hasDerivServerSecret(serverSecrets, accountType);
 
     useEffect(() => {
-        if (!user || !activeToken || isLoading) {
+        if (!user || (!activeToken && !canUseServerSecret) || isLoading) {
             if (wsRef.current) wsRef.current.close();
             return;
         }
         const connect = async () => {
             setIsConnecting(true); setConnectionError(null); setIsAssetsLoading(true);
-            addEvent(`Handshake seguro p/ ${accountType}...`, 'info');
+            addEvent(
+                activeToken
+                    ? `Handshake seguro p/ ${accountType}...`
+                    : `Conectando via DERIV_API_KEY (Secrets do Servidor) p/ ${accountType}...`,
+                'info'
+            );
             
             const accountId = ACCOUNT_IDS[accountType];
-            const otpResult = await getDerivWebSocketUrl(activeToken.trim(), accountId);
+            const otpResult = await resolveUnifiedDerivWsUrl({ activeToken, accountType, accountId });
             
             if (!otpResult.success || !otpResult.url) {
                 const errMsg = otpResult.error || 'Falha ao obter túnel OTP.';
@@ -423,11 +437,11 @@ export function useDerivApiDigitsState() {
                     reconnectInProgressRef.current = false;
                     if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
                     
-                    const authRes: any = await makeRequest({ authorize: activeToken });
-                    if (authRes.error) throw new Error(authRes.error.message);
+                    const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken);
+                    if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação.');
 
                     setIsConnected(true); setIsConnecting(false); setConnectionError(null);
-                    addEvent(`Autenticado via OTP v3.`, 'success');
+                    addEvent(authCheck.viaOtp ? `Autenticado via OTP v3 (Secrets/OTP).` : `Autenticado via OTP v3.`, 'success');
                     
                     ws.send(JSON.stringify({ "proposal_open_contract": 1, "subscribe": 1 }));
                     ws.send(JSON.stringify({ "balance": 1, "subscribe": 1 }));
@@ -504,7 +518,7 @@ export function useDerivApiDigitsState() {
             if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
             reconnectInProgressRef.current = false;
         };
-    }, [user, activeToken, isLoading, triggerReconnect, accountType, addEvent, makeRequest, startConnectionMonitor, setAndPersistOperationsLog]);
+    }, [user, activeToken, canUseServerSecret, isLoading, triggerReconnect, accountType, addEvent, makeRequest, startConnectionMonitor, setAndPersistOperationsLog]);
 
     const executeTrade = useCallback(async (
         contractType: DigitContractType, stake: number, symbol: string,

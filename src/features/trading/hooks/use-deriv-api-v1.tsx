@@ -8,11 +8,18 @@ import { useToast } from '@/hooks/use-toast';
 import type { Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
 
 
+import {
+  getCachedDerivServerSecrets,
+  hasDerivServerSecret,
+  resolveUnifiedDerivWsUrl,
+  authorizeDerivSocketIfNeeded,
+  type DerivServerSecretsStatus,
+} from '../services/deriv-connection-helper';
+
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
 const DERIV_REAL_TOKEN_KEY = 'derivRealApiToken';
 const DERIV_ACCOUNT_TYPE_KEY = 'derivAccountType';
 const DERIV_V1_LOG_KEY = 'derivV1OperationsLog_v1';
-const DERIV_APP_ID = process.env.NEXT_PUBLIC_DERIV_APP_ID || "1089";
 
 export type AccountType = 'demo' | 'real';
 
@@ -230,7 +237,7 @@ export const DerivApiProviderV1 = ({ children }: { children: ReactNode }) => {
     } catch (error) {
       console.error("Failed to access localStorage:", error);
     }
-    setIsLoading(false);
+    getCachedDerivServerSecrets().then(setServerSecrets).finally(() => setIsLoading(false));
   }, []);
 
   const addTradeAnnotation = useCallback((annotation: Omit<TradeAnnotation, 'id'>) => {
@@ -270,7 +277,9 @@ export const DerivApiProviderV1 = ({ children }: { children: ReactNode }) => {
     return () => clearInterval(interval);
   }, [operationsLog, updateTradeAnnotation, setAndPersistOperationsLog]);
   
+  const [serverSecrets, setServerSecrets] = useState<DerivServerSecretsStatus>({ hasApiKey: false, hasDemoToken: false, hasRealToken: false });
   const activeToken = accountType === 'demo' ? demoToken : realToken;
+  const canUseServerSecret = !activeToken && hasDerivServerSecret(serverSecrets, accountType);
 
   useEffect(() => {
     if (toastQueue.length > 0) {
@@ -581,22 +590,31 @@ const executeTrade = useCallback(async (
   }, []);
 
   useEffect(() => {
-    if (!activeToken || isLoading) {
+    if ((!activeToken && !canUseServerSecret) || isLoading) {
       if (wsRef.current) wsRef.current.close();
       return;
     }
     
-    const connect = () => {
+    const connect = async () => {
         setIsConnecting(true);
         setConnectionError(null);
         setIsAssetsLoading(true);
+
+        const otpResult = await resolveUnifiedDerivWsUrl({ activeToken, accountType });
+        if (!otpResult.success || !otpResult.url) {
+            setConnectionError(otpResult.error || 'Falha ao obter URL segura (OTP) da Deriv.');
+            setIsConnecting(false);
+            setIsConnected(false);
+            setIsAssetsLoading(false);
+            return;
+        }
       
         if (wsRef.current) {
             wsRef.current.close();
             wsRef.current = null;
         }
     
-        const ws = new WebSocket(`wss://ws.derivws.com/websockets/v3?app_id=${DERIV_APP_ID}`);
+        const ws = new WebSocket(otpResult.url);
         wsRef.current = ws;
         
         ws.onmessage = (event) => {
@@ -780,8 +798,8 @@ const executeTrade = useCallback(async (
               reconnectInProgressRef.current = false;
               if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
 
-              const authResponse: any = await makeRequest({ authorize: activeToken });
-              if (authResponse.error) throw new Error(authResponse.error.message);
+              const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken);
+              if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação Deriv.');
 
               setIsConnected(true);
               setIsConnecting(false);
@@ -891,7 +909,7 @@ const executeTrade = useCallback(async (
       }
       reconnectInProgressRef.current = false;
     };
-  }, [activeToken, isLoading, triggerReconnect]);
+  }, [activeToken, canUseServerSecret, accountType, isLoading, triggerReconnect]);
 
   
   useEffect(() => {

@@ -16,7 +16,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Badge } from "@/components/ui/badge";
+import { CheckCircle2, Clock } from "lucide-react";
 import type { Transaction } from "@/lib/types";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getTransactions } from "@/services/financial-data-service";
@@ -24,40 +24,41 @@ import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 
 function getBills(transactions: Transaction[]) {
-  const bills = transactions.filter(t => t.category === "Contas" && t.type === "expense");
+  const bills = transactions.filter((t) => t.category === "Contas" && t.type === "expense");
   const today = new Date();
-  
-  return bills.map(bill => {
-    const dueDate = new Date(bill.date);
-    const status = dueDate < today ? "Paga" : "Próxima";
-    return {
+
+  return bills
+    .map((bill) => {
+      const dueDate = new Date(bill.date);
+      const status = dueDate < today ? "Paga" : "Próxima";
+      return {
         recipient: bill.description,
         dueDate: bill.date,
         amount: bill.amount,
-        status: status,
-    }
-  }).sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
+        status,
+      };
+    })
+    .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
 }
 
 export function UpcomingBills() {
   const { user } = useAuth();
   const [bills, setBills] = useState<ReturnType<typeof getBills>>([]);
   const [loading, setLoading] = useState(true);
-  
+
   const fetchBills = useCallback(async () => {
     if (!user) {
-        setLoading(false);
-        setBills([]);
-        return;
+      setLoading(false);
+      setBills([]);
+      return;
     }
     setLoading(true);
     try {
-        const transactions = await getTransactions(user.uid);
-        const processedBills = getBills(transactions);
-        setBills(processedBills);
-    } catch(error) {
-        console.error("Failed to fetch transactions for bills:", error);
-        setBills([]);
+      const transactions = await getTransactions(user.uid);
+      setBills(getBills(transactions));
+    } catch (error) {
+      console.error("Failed to fetch transactions for bills:", error);
+      setBills([]);
     } finally {
       setLoading(false);
     }
@@ -67,51 +68,58 @@ export function UpcomingBills() {
     fetchBills();
   }, [fetchBills]);
 
-  const getStatusBadge = (status: string) => {
-    switch (status) {
-      case 'Paga':
-        return <Badge variant="secondary">Paga</Badge>;
-      case 'Próxima':
-        return <Badge variant="outline" className="border-accent/50 text-accent">Próxima</Badge>;
-      default:
-        return <Badge variant="outline">{status}</Badge>;
-    }
-  }
-
   if (loading) {
-    return <Skeleton className="h-64 w-full" />;
+    return <Skeleton className="h-56 w-full rounded-xl" />;
   }
 
   return (
     <Card>
-      <CardHeader>
-        <CardTitle className="font-headline">Contas Recentes</CardTitle>
+      <CardHeader className="pb-3">
+        <CardTitle>Contas Recentes</CardTitle>
         <CardDescription>
-          Suas contas pagas e próximas para este ciclo. (Use a categoria "Contas" ao adicionar despesas).
+          Compromissos registrados na categoria &ldquo;Contas&rdquo; para este ciclo.
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="p-0">
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>Beneficiário</TableHead>
-              <TableHead className="text-center">Status</TableHead>
-              <TableHead className="text-center">Data de Vencimento</TableHead>
+              <TableHead>Situação</TableHead>
+              <TableHead>Vencimento</TableHead>
               <TableHead className="text-right">Valor</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {bills.length > 0 ? bills.map((bill, index) => (
-              <TableRow key={index}>
-                <TableCell className="font-medium">{bill.recipient}</TableCell>
-                 <TableCell className="text-center">{getStatusBadge(bill.status)}</TableCell>
-                <TableCell className="text-center">{new Date(bill.dueDate).toLocaleDateString('pt-BR', { timeZone: 'UTC' })}</TableCell>
-                <TableCell className="text-right">R${bill.amount.toFixed(2).replace('.', ',')}</TableCell>
-              </TableRow>
-            )) : (
+            {bills.length > 0 ? (
+              bills.map((bill, index) => (
+                <TableRow key={index}>
+                  <TableCell className="font-medium text-foreground">{bill.recipient}</TableCell>
+                  <TableCell>
+                    {bill.status === "Paga" ? (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        Paga
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                        <Clock className="h-3.5 w-3.5 shrink-0" />
+                        Próxima
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground tabular-nums">
+                    {new Date(bill.dueDate).toLocaleDateString("pt-BR", { timeZone: "UTC" })}
+                  </TableCell>
+                  <TableCell className="text-right font-mono font-medium tabular-nums">
+                    {bill.amount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                  </TableCell>
+                </TableRow>
+              ))
+            ) : (
               <TableRow>
-                <TableCell colSpan={4} className="text-center h-24 text-muted-foreground">
-                  Nenhuma conta registrada. Adicione despesas na categoria "Contas" para vê-las aqui.
+                <TableCell colSpan={4} className="text-center py-10 text-sm text-muted-foreground">
+                  Nenhuma conta registrada. Adicione despesas na categoria &ldquo;Contas&rdquo; para acompanhá-las aqui.
                 </TableCell>
               </TableRow>
             )}

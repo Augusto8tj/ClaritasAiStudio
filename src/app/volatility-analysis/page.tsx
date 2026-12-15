@@ -74,7 +74,7 @@ const StrongestSignalCard = ({ signal, meanReversion, regime, className }: { sig
 
     const displayDirection = effectiveSignal.direction === 'LONG' ? 'RISE' : (effectiveSignal.direction === 'SHORT' ? 'FALL' : 'HOLD');
     const isHold = displayDirection === 'HOLD';
-    const displayAccuracy = 'rawWinRate' in effectiveSignal ? Math.max(effectiveSignal.rawWinRate, 100 - effectiveSignal.rawWinRate) : ('confidence' in effectiveSignal ? effectiveSignal.confidence : 0);
+    const displayAccuracy = 'rawWinRate' in effectiveSignal ? effectiveSignal.rawWinRate : ('confidence' in effectiveSignal ? effectiveSignal.confidence : 0);
 
     return (
         <Card className={cn("p-4 flex flex-col justify-center", 

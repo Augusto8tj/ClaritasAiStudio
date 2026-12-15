@@ -3,15 +3,18 @@ import { BudgetOverview } from "@/components/budget/budget-overview";
 
 export default function BudgetPage() {
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
-      <div className="flex items-center justify-between space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
+    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+      <header className="space-y-1">
+        <p className="text-xs text-muted-foreground">
+          Finanças · Planejamento & Limites
+        </p>
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
           Orçamento Mensal
         </h1>
-      </div>
-      <p className="text-muted-foreground">
-        Acompanhe e ajuste seus gastos em relação às metas de orçamento.
-      </p>
+        <p className="text-sm text-muted-foreground">
+          Acompanhe o consumo por categoria e ajuste seus tetos de gastos para o ciclo atual.
+        </p>
+      </header>
       <BudgetOverview />
     </div>
   );
