@@ -34,7 +34,7 @@ function Header() {
     } = useDerivApiAccumulators();
     
     return (
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div data-tip="accumulators-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <h1 className="text-3xl font-bold tracking-tight font-headline shrink-0 text-center md:text-left">
                 Deriv Accumulators
             </h1>
@@ -83,7 +83,7 @@ function IsolatedMarketChart() {
     } = useDerivApiAccumulators();
     
     return (
-        <Card>
+        <Card data-tip="accumulators-chart">
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <div>
                     <CardTitle className="font-headline text-lg">Gráfico ({activeSymbol})</CardTitle>

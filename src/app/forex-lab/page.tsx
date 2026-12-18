@@ -117,7 +117,7 @@ function ForexLabContent() {
             </Card>
 
             <div className="grid md:grid-cols-2 gap-4">
-                <Card>
+                <Card data-tip="forex-import-files">
                     <CardHeader className="pb-2"><CardTitle className="text-sm">1a) Arquivos (forexsb FSB/MetaTrader, Dukascopy, HistData; .csv ou .zip)</CardTitle></CardHeader>
                     <CardContent className="space-y-2">
                         <input type="file" multiple accept=".csv,.zip,.txt" className="text-xs w-full" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
@@ -134,7 +134,7 @@ function ForexLabContent() {
                     </CardContent>
                 </Card>
 
-                <Card>
+                <Card data-tip="forex-download-deriv">
                     <CardHeader className="pb-2"><CardTitle className="text-sm">1b) Baixar da Deriv (~28 dias de 1 min por par)</CardTitle></CardHeader>
                     <CardContent className="space-y-2">
                         <Input value={pairsText} onChange={e => setPairsText(e.target.value)} className="h-8 text-xs" />
@@ -172,7 +172,7 @@ function ForexLabContent() {
                 </CardContent>
             </Card>
 
-            <Card className="border-sky-300">
+            <Card data-tip="forex-config-generate" className="border-sky-300">
                 <CardHeader className="pb-2"><CardTitle className="text-sm">2) Configurar e gerar</CardTitle></CardHeader>
                 <CardContent className="space-y-2">
                     <div className="grid grid-cols-2 gap-2">

@@ -9,6 +9,11 @@ import { useFormContext } from 'react-hook-form';
 import type { MultipliersFormValues } from '../components/deriv-trader/deriv-trader-interface-multipliers.types';
 import { calculateAllIndicators, type Indicators } from '@/features/trading/services/indicator-service';
 import { initialCouncilStrategies } from '@/features/trading/services/council-strategies';
+import {
+    clampSafeStake,
+    countTodayConsecutiveLosses,
+    evaluatePreTradeSafety,
+} from '@/features/trading/services/execution-safety-guard';
 
 // ============================================================================
 // 1. CONFIGURAÇÕES E CONSTANTES
@@ -138,11 +143,13 @@ export function useMultipliersCouncil(
                     trailingStateRef.current[contractId] = { ...trailingState, highestProfit: result };
                 }
 
-                // A. Mover para Breakeven
+                // A. Mover para Breakeven (somente marca como ativo se a Deriv confirmar)
                 if (!trailingState.breakevenSet && profitPercent >= BREAKEVEN_PROFIT_PERCENT) {
-                    await updateContract(contractId, undefined, 0.01);
-                    trailingStateRef.current[contractId].breakevenSet = true;
-                    toast({ title: "🛡️ Stop no Breakeven", description: `Risco na posição #${contractId} minimizado.` });
+                    const updateRes = await updateContract(contractId, undefined, 0.01);
+                    if (updateRes.success) {
+                        trailingStateRef.current[contractId] = { ...trailingState, breakevenSet: true };
+                        toast({ title: "🛡️ Stop no Breakeven", description: `Risco na posição #${contractId} minimizado.` });
+                    }
                 }
                 // B. Trailing Stop Dinâmico (ATR) — fechamento ativo de proteção de lucro
                 else if (trailingState.highestProfit >= stake * (TRAILING_STOP_PROFIT_PERCENT / 100) && entryPrice && indicators.atr) {
@@ -226,12 +233,41 @@ export function useMultipliersCouncil(
             // 7. EXECUÇÃO
             // =================================================================
             if (signal) {
-                setBotStatus('EXECUTING_TRADE');
-                
                 const baseStake = Math.max(1.0, dailyBalance * 0.02);
                 const volatilityFactor = Math.max(0.5, 1 - (atr/currentPrice * 100));
-                const finalStake = Math.max(1.0, Math.min(baseStake * volatilityFactor, 5.0));
+                const rawStake = Math.max(1.0, Math.min(baseStake * volatilityFactor, 5.0));
+                const finalStake = clampSafeStake(rawStake, accountBalance, 0.05, 1.0);
 
+                const consecutiveLosses = countTodayConsecutiveLosses(operationsLog, 'Piloto');
+                const safety = evaluatePreTradeSafety({
+                    stake: finalStake,
+                    accountBalance,
+                    dailyPnL,
+                    dailyLossLimit: dailyBalance,
+                    dailyProfitTarget: dailyTarget,
+                    consecutiveLosses,
+                    maxConsecutiveLosses: 3,
+                    openPositionsCount: autopilotPosition ? 1 : 0,
+                    maxOpenPositions: 1,
+                    latestDataEpochSec: latestCandleEpoch || null,
+                    maxStaleSeconds: 150,
+                    maxStakePctOfBalance: 0.05,
+                    minAllowedStakeFloor: 1.0,
+                });
+
+                if (!safety.allowed) {
+                    if (safety.shouldPauseAutopilot) {
+                        setIsAutopilotOn(false);
+                        setBotStatus('PAUSED');
+                        toast({ title: '🛡️ Multipliers Pausado por Segurança', description: safety.reason, variant: 'destructive' });
+                    } else {
+                        setBotStatus('MONITORING');
+                    }
+                    executionRef.current.isExecuting = false;
+                    return;
+                }
+
+                setBotStatus('EXECUTING_TRADE');
                 const stopLoss = finalStake;
                 const takeProfit = finalStake * 1.5;
 

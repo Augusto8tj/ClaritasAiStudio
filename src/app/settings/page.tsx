@@ -37,7 +37,7 @@ export default function SettingsPage() {
         </header>
 
         <Tabs defaultValue="integrations" className="space-y-6">
-          <TabsList className="grid w-full sm:w-auto sm:inline-grid grid-cols-3 h-auto">
+          <TabsList data-tip="settings-tabs" className="grid w-full sm:w-auto sm:inline-grid grid-cols-3 h-auto">
             <TabsTrigger value="integrations" className="gap-2 py-2">
               <KeyRound className="h-4 w-4 shrink-0" />
               <span>Integrações & IA</span>

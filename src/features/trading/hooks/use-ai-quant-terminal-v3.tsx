@@ -95,7 +95,7 @@ export function useAIQuantTerminalV3(
     const [dailyBalance, setDailyBalance] = useState(10.0);
     const [dailyTarget, setDailyTarget] = useState(5.0);
     const [allowedActions, setAllowedActions] = useState<AllowedActionsV3>({ 'CALL': true, 'PUT': true });
-    const [allowedContracts, setAllowedContracts] = useState<AllowedContractsV3>({ 'OPTIONS': true, 'ACCUMULATORS': true, 'MULTIPLIERS': true });
+    const [allowedContracts, setAllowedContracts] = useState<AllowedContractsV3>({ 'OPTIONS': true, 'ACCUMULATORS': false, 'MULTIPLIERS': false });
 
     const [timeToNextAnalysis, setTimeToNextAnalysis] = useState(0);
     const [lastDecision, setLastDecision] = useState<CouncilDecision | null>(null);

@@ -24,22 +24,33 @@ function resolveDerivServerToken(
 ): string {
   const fromClient = typeof clientToken === 'string' ? clientToken.trim() : '';
   if (fromClient) return fromClient;
-  const inferredReal = accountType === 'real' || (accountId ? accountId.toUpperCase().startsWith('R') : false);
+  const inferredReal = accountType === 'real' || (accountId ? accountId.toUpperCase().startsWith('CR') : false);
   if (inferredReal) {
+    // Em conta REAL, nunca cai silenciosamente para DERIV_DEMO_TOKEN
     return (process.env.DERIV_REAL_TOKEN || process.env.DERIV_API_KEY || '').trim();
   }
   return (process.env.DERIV_DEMO_TOKEN || process.env.DERIV_API_KEY || '').trim();
+}
+
+function resolveDerivAccountId(requestedAccountId: string, accountType?: 'demo' | 'real'): string {
+  const envDemoId = (process.env.DERIV_DEMO_ACCOUNT_ID || '').trim();
+  const envRealId = (process.env.DERIV_REAL_ACCOUNT_ID || '').trim();
+  if (accountType === 'real' && envRealId) return envRealId;
+  if (accountType === 'demo' && envDemoId) return envDemoId;
+  return (requestedAccountId || '').trim();
 }
 
 export async function getDerivServerEnvStatus(): Promise<{
   hasApiKey: boolean;
   hasDemoToken: boolean;
   hasRealToken: boolean;
+  hasRealAccountId: boolean;
 }> {
   return {
     hasApiKey: Boolean((process.env.DERIV_API_KEY || '').trim()),
     hasDemoToken: Boolean((process.env.DERIV_DEMO_TOKEN || '').trim()),
     hasRealToken: Boolean((process.env.DERIV_REAL_TOKEN || '').trim()),
+    hasRealAccountId: Boolean((process.env.DERIV_REAL_ACCOUNT_ID || '').trim()),
   };
 }
 
@@ -53,11 +64,12 @@ export async function getDerivWebSocketUrl(
   accountType?: 'demo' | 'real'
 ): Promise<{ success: boolean; url?: string; error?: string }> {
   try {
-    const resolvedToken = resolveDerivServerToken(token, accountType, accountId);
-    if (!resolvedToken || !accountId || !/^[A-Za-z0-9_-]{1,64}$/.test(accountId.trim())) {
+    const effectiveAccountId = resolveDerivAccountId(accountId, accountType);
+    const resolvedToken = resolveDerivServerToken(token, accountType, effectiveAccountId);
+    if (!resolvedToken || !effectiveAccountId || !/^[A-Za-z0-9_-]{1,64}$/.test(effectiveAccountId)) {
       return { success: false, error: "Token Deriv não configurado (defina DERIV_API_KEY em Secrets ou informe o Token PAT) ou AccountID inválido." };
     }
-    const safeAccountId = encodeURIComponent(accountId.trim());
+    const safeAccountId = encodeURIComponent(effectiveAccountId);
     const response = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${safeAccountId}/otp`, {
       method: 'POST',
       headers: {

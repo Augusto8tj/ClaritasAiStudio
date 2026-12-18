@@ -8,6 +8,11 @@ import type { CandleData, Operation, TickData } from '@/lib/types';
 import { calculateAllIndicators, type Indicators } from '@/features/trading/services/indicator-service';
 import { initialCouncilStrategies } from '@/features/trading/services/council-strategies';
 import { useTimeMaster, type VolatilityRegime } from './use-time-master';
+import {
+  clampSafeStake,
+  countTodayConsecutiveLosses,
+  evaluatePreTradeSafety,
+} from '@/features/trading/services/execution-safety-guard';
 
 // --- TIPOS E CONFIGURAÇÕES DA ESTRATÉGIA ---
 
@@ -284,7 +289,7 @@ function calculateDynamicTakeProfit(
 export function useAccumulatorsCouncil() {
   const { 
     activeSymbol, botCandleData, priceTicks, executeTrade, 
-    sellContract, operationsLog, isConnected, dataVersion
+    sellContract, operationsLog, isConnected, dataVersion, accountBalance
   } = useDerivApiAccumulators();
   const { toast } = useToast();
   
@@ -541,30 +546,62 @@ export function useAccumulatorsCouncil() {
         const canEnter = survivalProbMet && microstructureSignal.isSafe;
 
         if (canEnter && activeVirtualTradesRef.current.length === 0) {
-          const stake = calculateOptimalStake(dailyBalance, virtualArenaStats.winRate, virtualArenaStats.avgWin, virtualArenaStats.avgLoss);
+          const rawStake = calculateOptimalStake(dailyBalance, virtualArenaStats.winRate, virtualArenaStats.avgWin, virtualArenaStats.avgLoss);
+          const stake = clampSafeStake(rawStake, accountBalance?.balance ?? null, 0.05, 1.0);
           setCalculatedStake(stake);
+
+          const consecutiveLosses = countTodayConsecutiveLosses(operationsLog, 'Piloto');
+          const safety = evaluatePreTradeSafety({
+            stake,
+            accountBalance: accountBalance?.balance ?? null,
+            dailyPnL,
+            dailyLossLimit: dailyBalance,
+            dailyProfitTarget: dailyTarget,
+            consecutiveLosses,
+            maxConsecutiveLosses: 3,
+            openPositionsCount: anyOpenPosition ? 1 : 0,
+            maxOpenPositions: 1,
+            latestDataEpochSec: currentTick.epoch,
+            maxStaleSeconds: 45,
+            maxStakePctOfBalance: 0.05,
+            minAllowedStakeFloor: 1.0,
+          });
+
+          if (!safety.allowed) {
+            if (safety.shouldPauseAutopilot) {
+              setIsAutopilotOn(false);
+              setBotStatus('PAUSED');
+              setTimeout(() => toast({ title: '🛡️ Accumulators Pausado por Segurança', description: safety.reason, variant: 'destructive' }), 0);
+            } else {
+              setBotStatus('MONITORING');
+            }
+            executionRef.current = false;
+            return;
+          }
 
           const growthRate = optimizeGrowthRate(currentSurvivalProb, virtualArenaStats.winRate / 100);
           setOptimizedGrowthRate(growthRate);
 
-          const newVirtualTrade: VirtualOperation = { 
-              id: `vt_${Date.now()}`, 
-              entryPrice: priceTicks[priceTicks.length - 1].price, 
-              entryTime: currentTick.epoch, 
-              exitTime: currentTick.epoch + effectiveDuration, 
-              status: 'pending', 
-              reason: 'Em jogo', 
-              growthRate: growthRate, 
-              entryStake: stake,
-              pnl: 0,
-              initialConditions: { atr: calculatedIndicators.atr!, survivalProbability: currentSurvivalProb }, 
-          };
-          activeVirtualTradesRef.current.push(newVirtualTrade);
-
           setBotStatus('CALM_DETECTED');
           const result = await executeTrade(stake, growthRate, activeSymbol, 'Piloto');
           if (result.success) {
+              const newVirtualTrade: VirtualOperation = { 
+                  id: `vt_${Date.now()}`, 
+                  entryPrice: priceTicks[priceTicks.length - 1].price, 
+                  entryTime: currentTick.epoch, 
+                  exitTime: currentTick.epoch + effectiveDuration, 
+                  status: 'pending', 
+                  reason: 'Em jogo', 
+                  growthRate: growthRate, 
+                  entryStake: stake,
+                  pnl: 0,
+                  initialConditions: { atr: calculatedIndicators.atr!, survivalProbability: currentSurvivalProb }, 
+              };
+              activeVirtualTradesRef.current.push(newVirtualTrade);
               setTimeout(() => toast({ title: "🤖 Piloto: Posição Aberta!", description: `Prob. de Sobrevivência: ${(currentSurvivalProb*100).toFixed(1)}%` }), 0);
+          } else {
+              setBotStatus('MONITORING');
+              setTimeout(() => toast({ title: "❌ Falha ao abrir Accumulator", description: result.message || "Ordem recusada pela Deriv.", variant: "destructive" }), 0);
           }
         } else { setBotStatus('MONITORING'); }
       }

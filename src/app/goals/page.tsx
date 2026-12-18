@@ -65,7 +65,7 @@ export default function GoalsPage() {
             Defina objetivos claros e acompanhe o progresso acumulado de cada reserva.
           </p>
         </div>
-        <div className="shrink-0">
+        <div className="shrink-0" data-tip="goals-add-btn">
           <AddGoalDialog onGoalAdded={handleGoalAdded} />
         </div>
       </header>

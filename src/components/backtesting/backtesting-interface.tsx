@@ -383,7 +383,7 @@ export function BacktestingInterface() {
 
   return (
     <Tabs defaultValue="statistical" className="space-y-6">
-      <TabsList className="grid w-full grid-cols-1 sm:grid-cols-3 h-auto">
+      <TabsList data-tip="backtest-tabs" className="grid w-full grid-cols-1 sm:grid-cols-3 h-auto">
         <TabsTrigger value="statistical" className="gap-2 py-2.5">
           <FlaskConical className="h-4 w-4" />
           Motor Estatístico (Holm & OOS)
@@ -412,7 +412,7 @@ export function BacktestingInterface() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid grid-cols-2 gap-2">
+              <div data-tip="backtest-data-source" className="grid grid-cols-2 gap-2">
                 <Button
                   type="button"
                   variant={dataSource === "deriv" ? "default" : "outline"}
@@ -615,6 +615,7 @@ export function BacktestingInterface() {
 
               <Button
                 type="button"
+                data-tip="backtest-run-btn"
                 onClick={handleRunStatisticalBacktest}
                 disabled={isRunningBacktest || isLoadingData || refCandles.length < 1000 || targetCandles.length < 1000}
                 className="w-full"
@@ -629,7 +630,7 @@ export function BacktestingInterface() {
             </CardContent>
           </Card>
 
-          <Card className="lg:col-span-7 flex flex-col">
+          <Card data-tip="backtest-results-panel" className="lg:col-span-7 flex flex-col">
             <CardHeader>
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>

@@ -60,6 +60,7 @@ export function FinancialKpiStrip() {
   return (
     <section
       aria-label="Indicadores financeiros do mês"
+      data-tip="dashboard-kpis"
       className="surface-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/80"
     >
       <div className="p-5 flex flex-col justify-between gap-2">

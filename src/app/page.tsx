@@ -1,7 +1,7 @@
 // /src/app/page.tsx
 import { Suspense } from "react";
 import Link from "next/link";
-import { ArrowUpRight, FlaskConical, Globe, Sparkles, TestTube, Zap } from "lucide-react";
+import { ArrowUpRight, FlaskConical, Gauge, Globe, Sparkles, TestTube, Zap } from "lucide-react";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -14,6 +14,12 @@ import { MainGoal } from "@/features/financials/components/dashboard/main-goal";
 import { FirstTransactionGuide } from "@/features/financials/components/dashboard/first-transaction-guide";
 
 const quantShortcuts = [
+  {
+    href: "/apex-hft-lab",
+    title: "Apex HFT Desk",
+    subtitle: "Microestrutura VR(k), OFI e convexidade HWM",
+    icon: Gauge,
+  },
   {
     href: "/forex-lab",
     title: "Forex Lab",
@@ -59,13 +65,13 @@ export default function DashboardPage() {
           </h1>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <Button asChild variant="outline" size="sm">
+          <Button asChild variant="outline" size="sm" data-tip="dashboard-backtest-cta">
             <Link href="/backtesting">
               <FlaskConical className="h-4 w-4" />
               Backtesting
             </Link>
           </Button>
-          <Button asChild size="sm">
+          <Button asChild size="sm" data-tip="dashboard-new-entry">
             <Link href="/chat-insights">
               <Sparkles className="h-4 w-4" />
               Novo Lançamento
@@ -107,7 +113,11 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <section aria-label="Acesso rápido à suíte quantitativa" className="space-y-2.5">
+      <section
+        aria-label="Acesso rápido à suíte quantitativa"
+        data-tip="dashboard-quant-suite"
+        className="space-y-2.5"
+      >
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold font-headline text-foreground">
             Suíte Quant Oficial
@@ -120,7 +130,7 @@ export default function DashboardPage() {
             <ArrowUpRight className="h-3.5 w-3.5" />
           </Link>
         </div>
-        <div className="surface-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/80">
+        <div className="surface-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-border/80">
           {quantShortcuts.map((item) => (
             <Link
               key={item.href}

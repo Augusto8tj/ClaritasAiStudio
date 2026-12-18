@@ -37,6 +37,7 @@ import {
   History,
   Moon,
   Sun,
+  Gauge,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -69,6 +70,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
+import { SuporteIAWidget } from "@/components/help/SuporteIAWidget";
 
 interface NavItem {
   href: string;
@@ -90,6 +92,7 @@ const primaryNavItems: NavItem[] = [
 ];
 
 const quantSuiteNavItems: NavItem[] = [
+  { href: "/apex-hft-lab", icon: Gauge, label: "Apex HFT Desk", section: "Suíte Quant" },
   { href: "/forex-lab", icon: Globe, label: "Forex Lab", section: "Suíte Quant" },
   { href: "/ai-quant-terminal-v4", icon: Zap, label: "Crypto Lab V4", section: "Suíte Quant" },
   { href: "/ai-quant-terminal-v3", icon: TestTube, label: "Quant Radar V3", section: "Suíte Quant" },
@@ -311,7 +314,7 @@ function MobileSidebar() {
 function DesktopSidebar() {
   const { state, toggleSidebar } = useSidebar();
   return (
-    <Sidebar className="border-r border-border/80 bg-card">
+    <Sidebar data-tip="sidebar-nav" className="border-r border-border/80 bg-card">
       <SidebarHeader className="h-14 px-4 flex flex-row items-center border-b border-border/70">
         <Link href="/" className="flex items-center gap-2.5 min-w-0">
           <Logo className="w-7 h-7 text-primary shrink-0" />
@@ -396,6 +399,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
                 type="button"
                 variant="ghost"
                 size="icon"
+                data-tip="header-theme-toggle"
                 onClick={toggleDarkMode}
                 className="h-9 w-9 text-muted-foreground hover:text-foreground"
                 aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
@@ -403,12 +407,15 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               >
                 {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
               </Button>
-              <SessionSecurityBar />
+              <div data-tip="header-security-bar">
+                <SessionSecurityBar />
+              </div>
               <UserNav />
             </div>
           </header>
           <main className="flex-1">{children}</main>
         </SidebarInset>
+        <SuporteIAWidget />
       </SidebarProvider>
     </AuthGuard>
   );

@@ -229,7 +229,7 @@ function TerminalV3Content() {
             )}
 
             {/* RADAR DE OPORTUNIDADES V3 */}
-            <Card className="bg-purple-500/5 border-purple-500/20 shadow-sm overflow-hidden">
+            <Card data-tip="quant-v3-radar" className="bg-purple-500/5 border-purple-500/20 shadow-sm overflow-hidden">
                 <CardHeader className="py-3 px-6 bg-purple-500/10 border-b border-purple-500/20 flex flex-row items-center justify-between space-y-0">
                     <CardTitle className="text-xs font-bold uppercase tracking-widest flex items-center gap-2 text-purple-700">
                         <Radar className="h-4 w-4 animate-spin-slow" /> Radar de Oportunidades V3

@@ -18,6 +18,8 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import type { OllamaConfig } from '@/lib/types';
+import Link from "next/link";
+import { LAB_READINESS_MATRIX } from "@/features/trading/services/execution-safety-guard";
 
 type ServiceStatus = 'operational' | 'degraded' | 'critical' | 'loading';
 
@@ -213,7 +215,7 @@ function StatusPageContent() {
                     </div>
                 </div>
 
-                <div className="space-y-2">
+                <div data-tip="status-services" className="space-y-2">
                     <ServiceItem 
                         id="deriv"
                         name="API Deriv (Options OTP Engine)" 
@@ -389,6 +391,58 @@ function StatusPageContent() {
                         </div>
                     </ServiceItem>
                 </div>
+
+                {/* Matriz Auditada de Prontidão dos Laboratórios */}
+                <section data-tip="status-lab-readiness" className="border border-[#30363D] bg-[#161B22] rounded-lg p-5 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#30363D] pb-3">
+                        <div className="flex items-center gap-2.5">
+                            <ShieldCheck className="h-5 w-5 text-[#3FB950]" />
+                            <div>
+                                <h2 className="text-base font-semibold text-[#E6EDF3]">
+                                    Auditoria de Prontidão dos Laboratórios
+                                </h2>
+                                <p className="text-xs text-[#8B949E]">
+                                    Classificação técnica por camada de risco (Pesquisa → Demo Validado → Pré-requisitos antes de capital real).
+                                </p>
+                            </div>
+                        </div>
+                        <Badge variant="outline" className="border-[#30363D] text-[#8B949E] font-mono text-[11px] w-fit">
+                            {LAB_READINESS_MATRIX.length} laboratórios auditados
+                        </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {LAB_READINESS_MATRIX.map((lab) => {
+                            const badgeStyle =
+                                lab.tier === 'PRODUCTION_RESEARCH'
+                                    ? 'border-[#3FB950]/40 text-[#3FB950] bg-[#3FB950]/10'
+                                    : lab.tier === 'DEMO_READY'
+                                      ? 'border-[#58A6FF]/40 text-[#58A6FF] bg-[#58A6FF]/10'
+                                      : 'border-[#F0B429]/40 text-[#F0B429] bg-[#F0B429]/10';
+                            return (
+                                <Link
+                                    key={lab.route}
+                                    href={lab.route}
+                                    className="block rounded-md border border-[#30363D] bg-[#0D1117]/70 p-3.5 hover:border-[#8B949E] transition-colors space-y-1.5"
+                                >
+                                    <div className="flex items-start justify-between gap-2">
+                                        <div>
+                                            <p className="text-sm font-semibold text-[#E6EDF3]">{lab.name}</p>
+                                            <p className="text-[11px] font-mono text-[#8B949E]">{lab.category} · {lab.route}</p>
+                                        </div>
+                                        <span className={cn("text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded border whitespace-nowrap", badgeStyle)}>
+                                            {lab.tierLabel}
+                                        </span>
+                                    </div>
+                                    <p className="text-xs text-[#C9D1D9] leading-relaxed">{lab.summary}</p>
+                                    <p className="text-[11px] text-[#8B949E] leading-relaxed">
+                                        <span className="text-[#E6EDF3]/90 font-medium">Pré-requisito:</span> {lab.prerequisites}
+                                    </p>
+                                </Link>
+                            );
+                        })}
+                    </div>
+                </section>
             </div>
         </div>
     );

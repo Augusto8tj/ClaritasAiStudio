@@ -65,11 +65,13 @@ function PortfolioContent() {
         </p>
       </header>
 
-      <OpenPositions
-        title="Posições Abertas Consolidadas"
-        description="Contratos de Opções e Multiplicadores ainda em aberto."
-        operations={allOpenPositions}
-      />
+      <div data-tip="portfolio-positions">
+        <OpenPositions
+          title="Posições Abertas Consolidadas"
+          description="Contratos de Opções e Multiplicadores ainda em aberto."
+          operations={allOpenPositions}
+        />
+      </div>
     </div>
   );
 }

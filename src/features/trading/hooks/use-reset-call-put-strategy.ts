@@ -9,6 +9,11 @@ import { useFormContext } from 'react-hook-form';
 import type { ResetFormValues } from '../components/deriv-trader/deriv-trader-interface-reset.types';
 import { calculateAllIndicators, type Indicators } from '@/features/trading/services/indicator-service';
 import { getCouncilStrategies } from '@/features/trading/services/council-strategies';
+import {
+    clampSafeStake,
+    computeTodayPnL,
+    evaluatePreTradeSafety,
+} from '@/features/trading/services/execution-safety-guard';
 
 type BotStatus = 'PAUSED' | 'MONITORING' | 'SIGNAL_FOUND' | 'EXECUTING' | 'RISK_PAUSE';
 type TrendDirection = 'UP' | 'DOWN' | 'NONE';
@@ -105,15 +110,16 @@ export function useResetCallPutStrategy(
                 setBotStatus('RISK_PAUSE');
                 toast({ title: '🛑 Piloto Pausado por Risco', description: `${maxConsecutiveLosses} perdas consecutivas atingidas.`, variant: 'destructive' });
             } else if (isMartingaleEnabled) {
-                const newStake = parseFloat((nextStake * martingaleMultiplier).toFixed(2));
+                const rawNext = parseFloat((nextStake * martingaleMultiplier).toFixed(2));
+                const newStake = clampSafeStake(rawNext, accountBalance, 0.05, 0.35);
                 setNextStake(newStake);
-                toast({ title: '⚠️ Martingale Ativado', description: `Próxima aposta: $${newStake}` });
+                toast({ title: '⚠️ Martingale Ativado (com teto de 5%)', description: `Próxima aposta limitada a $${newStake.toFixed(2)}` });
             }
         } else {
             setConsecutiveLosses(0);
             setNextStake(form.getValues('stake'));
         }
-    }, [operationsLog, consecutiveLosses, maxConsecutiveLosses, isMartingaleEnabled, nextStake, martingaleMultiplier, form, toast]);
+    }, [operationsLog, consecutiveLosses, maxConsecutiveLosses, isMartingaleEnabled, nextStake, martingaleMultiplier, form, toast, accountBalance]);
 
     const getAdaptiveDuration = useCallback((): number => {
         if (!useAdaptiveDuration || !indicators?.atr) return autopilotDuration;
@@ -193,8 +199,35 @@ export function useResetCallPutStrategy(
             setSignalStrength(strength);
 
             if (signal && confirmations >= minConfirmations) {
+                const baseStake = Math.max(0.35, Number(form.getValues('stake')) || 1);
+                const stakeToUse = clampSafeStake(nextStake, accountBalance, 0.05, 0.35);
+                const todayPnL = computeTodayPnL(operationsLog, 'Piloto');
+                const dailyLossLimit = Math.max(10, baseStake * 10);
+                const safety = evaluatePreTradeSafety({
+                    stake: stakeToUse,
+                    accountBalance,
+                    dailyPnL: todayPnL,
+                    dailyLossLimit,
+                    consecutiveLosses,
+                    maxConsecutiveLosses,
+                    openPositionsCount: hasOpenPilotPosition ? 1 : 0,
+                    maxOpenPositions: 1,
+                    latestDataEpochSec: lastCandle?.epoch ?? null,
+                    maxStaleSeconds: 150,
+                    maxStakePctOfBalance: 0.05,
+                    minAllowedStakeFloor: 0.35,
+                });
+
+                if (!safety.allowed) {
+                    if (safety.shouldPauseAutopilot) {
+                        setBotStatus('RISK_PAUSE');
+                        setIsAutopilotOn(false);
+                        toast({ title: '🛡️ Reset Piloto Pausado por Segurança', description: safety.reason, variant: 'destructive' });
+                    }
+                    return;
+                }
+
                 setBotStatus('SIGNAL_FOUND');
-                const stakeToUse = nextStake;
                 const duration = getAdaptiveDuration();
 
                 console.log(`[Reset Piloto] ${signal.toUpperCase()} | RSI=${rsi?.toFixed(1)} | ADX=${adx?.toFixed(1)} | ATR=${atr?.toFixed(5)} | Barrier=${calculatedBarrier} | ${strength} (${confirmations}/4)`);

@@ -12,6 +12,12 @@ import { evaluateTriggerConditions, evaluateManualTrigger } from '../services/pr
 import { useAuth, type ClaritasUser as User } from '@/features/auth/hooks/use-auth';
 import { savePredictiveTradeLog } from '@/services/financial-data-service';
 import { useStochasticModels, VolatilityRegime } from './use-stochastic-models';
+import {
+  clampSafeStake,
+  computeTodayPnL,
+  countTodayConsecutiveLosses,
+  evaluatePreTradeSafety,
+} from '../services/execution-safety-guard';
 
 
 type ContractType = 'Accumulators' | 'Rise/Fall' | 'Multipliers';
@@ -166,7 +172,7 @@ function evaluateSignalQuality(
 }
 
 export function useMasterAutopilot() {
-  const { activeSymbol, priceTicks, botCandleData, operationsLog, isConnected, executeTrade: executeRiseFallTrade } = useDerivApiV2();
+  const { activeSymbol, priceTicks, botCandleData, operationsLog, isConnected, accountBalance, executeTrade: executeRiseFallTrade } = useDerivApiV2();
   const { user } = useAuth();
   const { toast } = useToast();
 
@@ -263,20 +269,62 @@ export function useMasterAutopilot() {
     const quality = evaluateSignalQuality(finalSignal, projectionExperts, stats, operationsLog as Operation[]);
     setSignalQuality(quality);
 
-    // Calculate stake
-    const wins = (operationsLog as Operation[]).filter((op: Operation) => op.result && op.result > 0);
-    const losses = (operationsLog as Operation[]).filter((op: Operation) => op.result && op.result < 0);
+    // Calculate stake (clamped estritamente <= 5% da banca e <= saldo real)
+    const ops = operationsLog as Operation[];
+    const wins = ops.filter((op: Operation) => op.result && op.result > 0);
+    const losses = ops.filter((op: Operation) => op.result && op.result < 0);
     const winRate = wins.length / (wins.length + losses.length || 1) * 100;
     const avgWin = wins.reduce((s: number, op: Operation) => s + op.result!, 0) / (wins.length || 1);
     const avgLoss = losses.reduce((s: number, op: Operation) => s + op.result!, 0) / (losses.length || 1);
-    const newKellyStake = calculateOptimalStake(winRate, avgWin, avgLoss, dailyBalance);
+    const rawKellyStake = calculateOptimalStake(winRate, avgWin, avgLoss, dailyBalance);
+    const newKellyStake = clampSafeStake(rawKellyStake, accountBalance?.balance ?? null, 0.05, 0.35);
     setKellyStake(newKellyStake);
+
+    // Pre-Trade Safety Guardrail (Stop-Loss diário, Meta diária, 3 perdas seguidas, anti-stale, teto de banca)
+    const todayPnL = computeTodayPnL(ops, 'Piloto');
+    const consecutiveLosses = countTodayConsecutiveLosses(ops, 'Piloto');
+    const openTrades = ops.filter((op: Operation) => op.status === 'pending').length;
+    const latestTickEpoch = priceTicks.length > 0 ? priceTicks[priceTicks.length - 1]?.epoch : null;
+    const safety = evaluatePreTradeSafety({
+      stake: newKellyStake,
+      accountBalance: accountBalance?.balance ?? null,
+      dailyPnL: todayPnL,
+      dailyLossLimit: dailyBalance,
+      dailyProfitTarget: dailyTarget,
+      consecutiveLosses,
+      maxConsecutiveLosses: 3,
+      openPositionsCount: openTrades,
+      maxOpenPositions: allowMultiplePositions ? 2 : 1,
+      latestDataEpochSec: latestTickEpoch,
+      maxStaleSeconds: 45,
+      maxStakePctOfBalance: 0.05,
+      minAllowedStakeFloor: 0.35,
+    });
+
+    if (!safety.allowed && safety.shouldPauseAutopilot) {
+      setIsAutopilotOn(false);
+      toast({
+        title: '🛡️ Master Autopilot Pausado por Segurança',
+        description: safety.reason,
+        variant: 'destructive',
+      });
+      setMasterState(prev => ({
+        ...prev,
+        isReady: true,
+        trigger: { signal: 'HOLD', reason: safety.reason || 'Pausado por trava de segurança.', triggeredBy: null },
+        finalSignal,
+        projectionExperts,
+      }));
+      return;
+    }
 
     // Make trade decision
     let reason = "Aguardando sinal válido.";
     let shouldTrade = false;
     
-    if (volatilityRegime.type === 'HIGH') {
+    if (!safety.allowed) {
+        reason = safety.reason || "Bloqueado por trava pré-execução.";
+    } else if (volatilityRegime.type === 'HIGH') {
         reason = "Pausado: Alta volatilidade.";
     } else if (finalSignal.direction === 'HOLD') {
         reason = "Nenhum sinal claro dos modelos.";
@@ -287,12 +335,17 @@ export function useMasterAutopilot() {
         reason = `Sinal ${finalSignal.direction} (${finalSignal.source}) com qualidade de ${quality.score.toFixed(0)} aprovado.`
     }
 
-    const openTrades = (operationsLog as Operation[]).filter((op: Operation) => op.status === 'pending').length;
     if (shouldTrade && openTrades === 0) {
         executionLockRef.current = true;
+        const lastClosed = ops.find((op: Operation) => op.status === 'won' || op.status === 'lost');
+        const isLastWin = lastClosed ? lastClosed.status === 'won' : true;
         executeTradeAction('Piloto', finalSignal, user)
-            .finally(() => {
-                setTimeout(() => { executionLockRef.current = false; }, 2000);
+            .then(({ duration, unit }) => {
+                const cooldownMs = getAdaptiveCooldown(duration || 15, unit || 's', isLastWin);
+                setTimeout(() => { executionLockRef.current = false; }, cooldownMs);
+            })
+            .catch(() => {
+                setTimeout(() => { executionLockRef.current = false; }, 15000);
             });
     }
 
@@ -311,13 +364,23 @@ export function useMasterAutopilot() {
   }, [
     isAutopilotOn, isConnected, operationsLog, user, toast, 
     projectionExperts, strongestSignal, stats, meanReversionSignal, volatilityRegime,
-    executeTradeAction, dailyBalance
+    executeTradeAction, dailyBalance, dailyTarget, accountBalance, priceTicks, allowMultiplePositions
   ]);
 
-  const executeManualTrigger = () => { /* Stub */ };
+  const executeManualTrigger = useCallback(() => {
+    if (!masterState.finalSignal || masterState.finalSignal.direction === 'HOLD') {
+      toast({ title: 'Sem sinal manual válido', description: 'Aguarde consenso dos modelos antes de executar.', variant: 'destructive' });
+      return;
+    }
+    void executeTradeAction('Manual', masterState.finalSignal, user);
+  }, [masterState.finalSignal, executeTradeAction, user, toast]);
   
-  const setGlobalAssertivenessThreshold = (value: number) => { console.log("Set global threshold:", value); };
-  const setIndividualThreshold = (horizon: string, value: number) => { console.log(`Set ${horizon} threshold:`, value); };
+  const setGlobalAssertivenessThreshold = (value: number) => {
+    setRiskManager(prev => ({ ...prev, lastAdjustmentReason: `Limiar global ajustado para ${value}%` }));
+  };
+  const setIndividualThreshold = (horizon: string, value: number) => {
+    setRiskManager(prev => ({ ...prev, thresholds: { ...prev.thresholds, [horizon]: value }, lastAdjustmentReason: `${horizon}: ${value}%` }));
+  };
     
   return {
     isAutopilotOn, toggleAutopilot, contractType, setContractType, dailyBalance, setDailyBalance,

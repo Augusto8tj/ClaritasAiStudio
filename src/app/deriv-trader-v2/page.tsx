@@ -37,7 +37,7 @@ const Header = () => {
     } = useDerivApiV2();
 
     return (
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div data-tip="trader-v2-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <h1 className="text-3xl font-bold tracking-tight font-headline shrink-0 text-center md:text-left">
                 Deriv Trader 2.5
             </h1>
@@ -108,7 +108,7 @@ const IsolatedMarketChart = () => {
     return (
         <>
             {councilIndicators && <IndicatorPanel indicators={councilIndicators} latestDataPoint={chartData[chartData.length -1]} />}
-            <Card>
+            <Card data-tip="trader-v2-chart">
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                     <div>
                         <CardTitle className="font-headline text-lg">Gráfico ({activeSymbol})</CardTitle>

@@ -220,7 +220,7 @@ function CryptoLabContent() {
                         </Badge>
                     </div>
                 </CardHeader>
-                <CardContent className="p-4">
+                <CardContent className="p-4" data-tip="crypto-v4-radar">
                     <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                         {watchedSymbols.map((symbol: any) => {
                             const status = radarStatus[symbol];
@@ -298,7 +298,7 @@ function CryptoLabContent() {
             </Card>
 
             {/* HEADER CANÔNICO V5 */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-6">
+            <div data-tip="crypto-v4-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-6">
                 <div className="flex items-center gap-3">
                     <div className="bg-orange-500/10 p-2 rounded-xl border border-orange-500/20 shadow-sm">
                         <Zap className="h-8 w-8 text-orange-600 animate-pulse" />

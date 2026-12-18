@@ -182,14 +182,14 @@ export default function AuditLogPage() {
       </p>
 
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as any)} className="space-y-4">
-        <TabsList className="grid w-full grid-cols-4">
+        <TabsList data-tip="audit-tabs" className="grid w-full grid-cols-4">
           <TabsTrigger value="v1">Trader V1</TabsTrigger>
           <TabsTrigger value="v2">Trader V2.5</TabsTrigger>
           <TabsTrigger value="v3">Trader V3 (IA Lab)</TabsTrigger>
           <TabsTrigger value="predictive" className="flex items-center gap-2"><BrainCircuit className="h-4 w-4" />Preditivo</TabsTrigger>
         </TabsList>
       
-        <Card>
+        <Card data-tip="audit-filters">
             <CardHeader>
             <CardTitle className="flex items-center gap-2">
                 <Filter className="h-5 w-5" />

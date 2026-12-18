@@ -15,7 +15,9 @@ export default function BudgetPage() {
           Acompanhe o consumo por categoria e ajuste seus tetos de gastos para o ciclo atual.
         </p>
       </header>
-      <BudgetOverview />
+      <div data-tip="budget-overview">
+        <BudgetOverview />
+      </div>
     </div>
   );
 }

@@ -33,6 +33,7 @@ import { useVagalumeAlternante, type VagalumeConfig, type VagalumeSignal, type D
 import { timingMonitor } from '@/features/trading/utils/timing-monitor';
 import { globalLatencyMonitor, type LatencyMetrics } from '../utils/latency-monitor';
 import { buildTransitionMatrix, predictNTicksAhead, type BlockProbs } from '../services/sherlock-multi-step';
+import { clampSafeStake } from '../services/execution-safety-guard';
 
 
 // ============================================================================
@@ -84,7 +85,7 @@ const createInitialPilotState = (): PilotState => ({
     accumulatedLoss: 0,
     tradeHistory: [],
     activeContractId: null,
-    isMartingaleEnabled: true,
+    isMartingaleEnabled: false,
     martingaleRecoveryInstallments: 3,
 });
 
@@ -402,6 +403,12 @@ export function useRobotCouncilDigits(activeSymbol: string | null, priceTicks: T
     }
 
     const now = Date.now();
+    const latestTick = priceTicks[priceTicks.length - 1];
+    if (!latestTick || Math.floor(now / 1000) - latestTick.epoch > 45) {
+      executionRef.current = false;
+      return;
+    }
+
     if (now - lastExecutionTimestampRef.current < executionCooldown * 1000) {
       executionRef.current = false;
       return; 
@@ -426,7 +433,8 @@ export function useRobotCouncilDigits(activeSymbol: string | null, priceTicks: T
           const stakeDecision = decideNextStake(vagalumePilot.tradeHistory, stakeConfig, bankrollState, vagalumeSignal.suggestedContract, vagalumeSignal.adjustedConfidence, vagalumePilot.accumulatedLoss, vagalumePilot.consecutiveLosses);
 
           if (!stakeDecision.shouldPause) {
-              const finalStake = stakeDecision.nextStake * vagalumeSignal.suggestedStakeMultiplier;
+              const rawVagalumeStake = stakeDecision.nextStake * vagalumeSignal.suggestedStakeMultiplier;
+              const finalStake = clampSafeStake(rawVagalumeStake, accountBalance.balance ?? null, 0.05, 0.35);
               
               executeTrade(
                   vagalumeSignal.suggestedContract, 

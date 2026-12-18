@@ -27,7 +27,7 @@ export default function AnalysisPage() {
             Distribuição de gastos por categoria e extrato completo de lançamentos do ciclo.
           </p>
         </div>
-        <Button asChild size="sm" variant="outline" className="shrink-0">
+        <Button asChild size="sm" variant="outline" className="shrink-0" data-tip="analysis-add-cta">
           <Link href="/chat-insights">
             <Sparkles className="h-4 w-4" />
             Adicionar via Chat Claritas
@@ -35,7 +35,7 @@ export default function AnalysisPage() {
         </Button>
       </header>
 
-      <Card>
+      <Card data-tip="analysis-chart">
         <CardHeader>
           <CardTitle>Detalhamento por Categoria</CardTitle>
           <CardDescription>

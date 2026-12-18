@@ -583,7 +583,7 @@ const IsolatedMarketChart = () => {
     const autopilot = useMasterAutopilot();
 
     return (
-        <Card>
+        <Card data-tip="volatility-chart">
             <CardHeader>
                 <CardTitle className="font-headline text-lg">Gráfico de Mercado ({activeSymbol})</CardTitle>
                 <CardDescription>Análise de preço em tempo real.</CardDescription>

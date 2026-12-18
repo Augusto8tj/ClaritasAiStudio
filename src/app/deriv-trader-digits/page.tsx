@@ -49,7 +49,7 @@ function HeaderDigits() {
     } = useDerivApiDigits();
     
     return (
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div data-tip="digits-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <h1 className="text-3xl font-bold tracking-tight font-headline shrink-0 text-center md:text-left">
                 Deriv Digits
             </h1>
