@@ -596,8 +596,12 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
         makeRequest(subRequest, true);
 
     } catch (error: any) {
+        const msg = error instanceof Error ? error.message : String(error || '');
+        if (wsRef.current?.readyState !== WebSocket.OPEN || msg.includes('WebSocket connection closed')) {
+            return;
+        }
         console.error(`[Market Data] Error for ${symbol}:`, error);
-        setChartError(error.message || 'Falha ao carregar dados do mercado.');
+        setChartError(msg || 'Falha ao carregar dados do mercado.');
     } finally {
         setIsChartLoading(false);
     }
@@ -820,7 +824,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
               
               startConnectionMonitor();
               
-              const assetsRes: any = await makeRequest({ active_symbols: 'full', product_type: 'basic' });
+              const assetsRes: any = await makeRequest({ active_symbols: 'full' });
               if (assetsRes.error) throw new Error(assetsRes.error.message);
               
               const groupedAssets: { [key: string]: Asset[] } = {};

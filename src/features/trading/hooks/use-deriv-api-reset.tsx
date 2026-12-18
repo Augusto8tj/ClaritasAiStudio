@@ -658,7 +658,7 @@ export const DerivApiProviderReset = ({ children }: { children: ReactNode }) => 
                 ws.send(JSON.stringify({ "proposal_open_contract": 1, "subscribe": 1 }));
                 ws.send(JSON.stringify({ "balance": 1, "subscribe": 1 }));
                 startConnectionMonitor();
-                const assetsRes: any = await makeRequest({ active_symbols: 'full', product_type: 'basic' });
+                const assetsRes: any = await makeRequest({ active_symbols: 'full' });
                 if (assetsRes.error) throw new Error(assetsRes.error.message);
                 
                 const allSymbols = assetsRes.active_symbols.filter((s:any) => s.market === 'forex' || s.market === 'synthetic_index');

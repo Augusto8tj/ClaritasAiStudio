@@ -810,7 +810,7 @@ const executeTrade = useCallback(async (
               
               startConnectionMonitor();
               
-              const assetsRes: any = await makeRequest({ active_symbols: 'full', product_type: 'basic' });
+              const assetsRes: any = await makeRequest({ active_symbols: 'full' });
               if (assetsRes.error) throw new Error(assetsRes.error.message);
               
               const groupedAssets: { [key: string]: Asset[] } = {};
