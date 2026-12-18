@@ -71,6 +71,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { SuporteIAWidget } from "@/components/help/SuporteIAWidget";
+import { OfflineIndicator, PWAInstallButton } from "@/components/pwa/pwa-install-controls";
 
 interface NavItem {
   href: string;
@@ -395,6 +396,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               </nav>
             </div>
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <PWAInstallButton />
               <Button
                 type="button"
                 variant="ghost"
@@ -415,6 +417,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           </header>
           <main className="flex-1">{children}</main>
         </SidebarInset>
+        <OfflineIndicator />
         <SuporteIAWidget />
       </SidebarProvider>
     </AuthGuard>

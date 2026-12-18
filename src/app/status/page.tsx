@@ -87,9 +87,9 @@ const ServiceItem = ({ name, status, icon, children, isOpen, onToggle }: Service
 
 function StatusPageContent() {
     const { 
-        isConnected, isConnecting, activeToken, 
+        isConnected, isConnecting, activeToken, connectionError,
         connectionEvents, rawErrorCode, tokenSource, maskedToken, 
-        appId, hookVersion, accountType, setTokens 
+        appId, hookVersion, accountType, setTokens, disconnect
     } = useDerivApiV2();
     
     const { toast } = useToast();
@@ -176,15 +176,18 @@ function StatusPageContent() {
     }, [checkAll]);
 
     const handleTestToken = async () => {
-        if (!testToken) {
+        if (!testToken.trim()) {
             setTestResult({ success: false, msg: 'Insira um token para validar.' });
             return;
         }
         setIsTestingToken(true);
         const accountId = accountType === 'demo' ? 'DOT93059550' : 'ROT91769363';
-        const res = await checkDerivConnection(testToken.trim(), accountId);
+        const res = await checkDerivConnection(testToken.trim(), accountId, accountType);
         setIsTestingToken(false);
-        setTestResult({ success: res.success, msg: res.error || 'Handshake OTP e WebSocket OK!', assets: res.assetCount });
+        const okLabel = res.resolvedAccountId
+            ? `Conexão OK (${res.resolvedAccountId})`
+            : 'Handshake OTP e WebSocket OK!';
+        setTestResult({ success: res.success, msg: res.error || okLabel, assets: res.assetCount });
     };
 
     const applyTestedToken = () => {
@@ -235,6 +238,19 @@ function StatusPageContent() {
                                         <span className="text-[10px] text-[#8B949E]">Source: {tokenSource.toUpperCase()}</span>
                                         <span className="text-[10px] text-[#8B949E]">AppID: {appId}</span>
                                     </div>
+                                    {activeToken && (
+                                        <Button
+                                            size="sm"
+                                            variant="outline"
+                                            className="mt-2 h-7 text-[11px] border-[#30363D] hover:bg-[#21262d]"
+                                            onClick={() => {
+                                                disconnect(accountType);
+                                                toast({ title: "Token local removido", description: "Reconectando via Secrets do servidor (DERIV_API_KEY)." });
+                                            }}
+                                        >
+                                            Limpar Token Local (Usar Secrets)
+                                        </Button>
+                                    )}
                                 </div>
                                 <div className="bg-[#161B22] p-3 rounded-md border border-[#30363D]">
                                     <div className="flex items-center gap-2 mb-2 text-[#E6EDF3]">
@@ -243,13 +259,16 @@ function StatusPageContent() {
                                     <div className="space-y-1 text-xs">
                                         <div className="flex justify-between">
                                             <span>Estado:</span>
-                                            <span className={isConnected ? "text-[#3FB950]" : "text-[#F85149]"}>{isConnected ? 'ESTABLISHED' : 'DISCONNECTED'}</span>
+                                            <span className={isConnected ? "text-[#3FB950]" : "text-[#F85149]"}>{isConnected ? 'ESTABLISHED' : isConnecting ? 'CONNECTING...' : 'DISCONNECTED'}</span>
                                         </div>
                                         {rawErrorCode && (
                                             <div className="flex justify-between text-[#F85149]">
                                                 <span>Erro Bruto:</span>
                                                 <span className="font-bold">{rawErrorCode}</span>
                                             </div>
+                                        )}
+                                        {connectionError && (
+                                            <p className="text-[#F85149] text-[11px] mt-1 break-words">{connectionError}</p>
                                         )}
                                     </div>
                                 </div>

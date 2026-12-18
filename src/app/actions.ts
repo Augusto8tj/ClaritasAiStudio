@@ -15,29 +15,155 @@ import {
   normalizeChatMessages,
 } from "@/lib/nvidia-nim";
 
+import { createHash } from 'crypto';
+
 const NEW_DERIV_APP_ID = "34lwuJiPbEzxjgEdnEhbX";
+const DERIV_CLASSIC_WS_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089";
+
+interface DiscoveredOptionsAccounts {
+  demoAccountId?: string;
+  realAccountId?: string;
+  accountIds: string[];
+  expiresAt: number;
+}
+
+const optionsAccountCache = new Map<string, DiscoveredOptionsAccounts>();
+
+function isDerivPatToken(token: string): boolean {
+  return /^pat_[A-Za-z0-9_-]{20,}$/.test(token.trim());
+}
+
+function hashTokenKey(token: string): string {
+  return createHash('sha256').update(token).digest('hex').slice(0, 16);
+}
+
+async function discoverOptionsAccountsForPat(
+  patToken: string
+): Promise<{ demoAccountId?: string; realAccountId?: string; accountIds: string[]; error?: string }> {
+  const key = hashTokenKey(patToken);
+  const cached = optionsAccountCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      demoAccountId: cached.demoAccountId,
+      realAccountId: cached.realAccountId,
+      accountIds: cached.accountIds,
+    };
+  }
+
+  try {
+    const res = await fetch('https://api.derivws.com/trading/v1/options/accounts', {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${patToken}`,
+        'Deriv-App-ID': NEW_DERIV_APP_ID,
+        'Content-Type': 'application/json',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(errText);
+      } catch {
+        parsed = { message: errText };
+      }
+      return {
+        accountIds: [],
+        error: `HTTP ${res.status}: ${parsed?.message || parsed?.error?.message || 'Falha ao listar contas Options API'}`,
+      };
+    }
+
+    const payload = await res.json();
+    const rawList: any[] = Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload?.accounts)
+      ? payload.accounts
+      : Array.isArray(payload)
+      ? payload
+      : [];
+
+    let demoAccountId: string | undefined;
+    let realAccountId: string | undefined;
+    const accountIds: string[] = [];
+
+    for (const acc of rawList) {
+      const id = String(acc?.account_id || acc?.id || acc?.loginid || '').trim();
+      if (!id) continue;
+      accountIds.push(id);
+      const upper = id.toUpperCase();
+      const accType = String(acc?.account_type || acc?.type || '').toLowerCase();
+      const isDemo =
+        accType === 'demo' ||
+        accType === 'virtual' ||
+        acc?.is_virtual === true ||
+        acc?.is_virtual === 1 ||
+        upper.startsWith('DOT') ||
+        upper.startsWith('VRTC');
+      if (isDemo && !demoAccountId) {
+        demoAccountId = id;
+      } else if (!isDemo && !realAccountId) {
+        realAccountId = id;
+      }
+    }
+
+    optionsAccountCache.set(key, {
+      demoAccountId,
+      realAccountId,
+      accountIds,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    return { demoAccountId, realAccountId, accountIds };
+  } catch (err: any) {
+    return {
+      accountIds: [],
+      error: err?.message || 'Erro de rede ao consultar contas Options API.',
+    };
+  }
+}
+
+function stripOuterQuotes(value?: string): string {
+  const s = (value || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function isValidDerivAccountId(value: string): boolean {
+  if (!value || /^pat_/i.test(value)) return false;
+  return /^(DOT|ROT|CR|CRW|VRTC|MF|MLT|MX|VRT)[A-Za-z0-9]{3,20}$/i.test(value);
+}
 
 function resolveDerivServerToken(
   clientToken?: string,
   accountType?: 'demo' | 'real',
   accountId?: string
 ): string {
-  const fromClient = typeof clientToken === 'string' ? clientToken.trim() : '';
+  const fromClient = stripOuterQuotes(clientToken);
   if (fromClient) return fromClient;
-  const inferredReal = accountType === 'real' || (accountId ? accountId.toUpperCase().startsWith('CR') : false);
+  const upperId = stripOuterQuotes(accountId).toUpperCase();
+  const inferredReal =
+    accountType === 'real' ||
+    upperId.startsWith('CR') ||
+    upperId.startsWith('ROT');
   if (inferredReal) {
     // Em conta REAL, nunca cai silenciosamente para DERIV_DEMO_TOKEN
-    return (process.env.DERIV_REAL_TOKEN || process.env.DERIV_API_KEY || '').trim();
+    return stripOuterQuotes(process.env.DERIV_REAL_TOKEN || process.env.DERIV_API_KEY);
   }
-  return (process.env.DERIV_DEMO_TOKEN || process.env.DERIV_API_KEY || '').trim();
+  return stripOuterQuotes(process.env.DERIV_DEMO_TOKEN || process.env.DERIV_API_KEY);
 }
 
 function resolveDerivAccountId(requestedAccountId: string, accountType?: 'demo' | 'real'): string {
-  const envDemoId = (process.env.DERIV_DEMO_ACCOUNT_ID || '').trim();
-  const envRealId = (process.env.DERIV_REAL_ACCOUNT_ID || '').trim();
-  if (accountType === 'real' && envRealId) return envRealId;
-  if (accountType === 'demo' && envDemoId) return envDemoId;
-  return (requestedAccountId || '').trim();
+  const envDemoId = stripOuterQuotes(process.env.DERIV_DEMO_ACCOUNT_ID);
+  const envRealId = stripOuterQuotes(process.env.DERIV_REAL_ACCOUNT_ID);
+  if (accountType === 'real' && isValidDerivAccountId(envRealId)) return envRealId;
+  if (accountType === 'demo' && isValidDerivAccountId(envDemoId)) return envDemoId;
+  const reqId = stripOuterQuotes(requestedAccountId);
+  return isValidDerivAccountId(reqId) ? reqId : '';
 }
 
 export async function getDerivServerEnvStatus(): Promise<{
@@ -45,68 +171,159 @@ export async function getDerivServerEnvStatus(): Promise<{
   hasDemoToken: boolean;
   hasRealToken: boolean;
   hasRealAccountId: boolean;
+  envDemoAccountIdValid: boolean;
+  envRealAccountIdValid: boolean;
 }> {
+  const envDemoId = stripOuterQuotes(process.env.DERIV_DEMO_ACCOUNT_ID);
+  const envRealId = stripOuterQuotes(process.env.DERIV_REAL_ACCOUNT_ID);
   return {
-    hasApiKey: Boolean((process.env.DERIV_API_KEY || '').trim()),
-    hasDemoToken: Boolean((process.env.DERIV_DEMO_TOKEN || '').trim()),
-    hasRealToken: Boolean((process.env.DERIV_REAL_TOKEN || '').trim()),
-    hasRealAccountId: Boolean((process.env.DERIV_REAL_ACCOUNT_ID || '').trim()),
+    hasApiKey: Boolean(stripOuterQuotes(process.env.DERIV_API_KEY)),
+    hasDemoToken: Boolean(stripOuterQuotes(process.env.DERIV_DEMO_TOKEN)),
+    hasRealToken: Boolean(stripOuterQuotes(process.env.DERIV_REAL_TOKEN)),
+    hasRealAccountId: Boolean(envRealId),
+    envDemoAccountIdValid: !envDemoId || isValidDerivAccountId(envDemoId),
+    envRealAccountIdValid: !envRealId || isValidDerivAccountId(envRealId),
   };
 }
 
 /**
- * Obtém uma URL de WebSocket autenticada via OTP (novo fluxo Options API).
- * Se o token do cliente vier vazio, utiliza automaticamente DERIV_DEMO_TOKEN / DERIV_REAL_TOKEN / DERIV_API_KEY dos Secrets do servidor.
+ * Obtém URL de WebSocket da Deriv com suporte dual-mode:
+ * 1) Tokens PAT (`pat_...`) -> auto-descobre a conta Demo/Real do token e gera túnel OTP v3 seguro.
+ * 2) Tokens Clássicos da Deriv.com (sem prefixo `pat_`) -> retorna endpoint WebSocket v3 clássico para `{ authorize }` direto no navegador.
  */
 export async function getDerivWebSocketUrl(
   token: string,
   accountId: string,
   accountType?: 'demo' | 'real'
-): Promise<{ success: boolean; url?: string; error?: string }> {
+): Promise<{
+  success: boolean;
+  url?: string;
+  error?: string;
+  resolvedAccountId?: string;
+  authMode?: 'otp' | 'classic';
+}> {
   try {
-    const effectiveAccountId = resolveDerivAccountId(accountId, accountType);
-    const resolvedToken = resolveDerivServerToken(token, accountType, effectiveAccountId);
-    if (!resolvedToken || !effectiveAccountId || !/^[A-Za-z0-9_-]{1,64}$/.test(effectiveAccountId)) {
-      return { success: false, error: "Token Deriv não configurado (defina DERIV_API_KEY em Secrets ou informe o Token PAT) ou AccountID inválido." };
+    const isClientToken = Boolean(typeof token === 'string' && stripOuterQuotes(token));
+    const effectiveType: 'demo' | 'real' =
+      accountType ||
+      ((accountId || '').toUpperCase().startsWith('ROT') || (accountId || '').toUpperCase().startsWith('CR')
+        ? 'real'
+        : 'demo');
+    const resolvedToken = resolveDerivServerToken(token, effectiveType, accountId);
+
+    if (!resolvedToken) {
+      return {
+        success: false,
+        error: "Token Deriv não configurado (defina DERIV_API_KEY em Secrets ou informe seu Token Deriv).",
+      };
     }
-    const safeAccountId = encodeURIComponent(effectiveAccountId);
-    const response = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${safeAccountId}/otp`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${resolvedToken}`,
-        'Deriv-App-ID': NEW_DERIV_APP_ID,
-        'Content-Type': 'application/json'
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15000),
-    });
+
+    // Modo 2: Token clássico gerado em app.deriv.com/account/api-token (sem prefixo pat_)
+    if (!isDerivPatToken(resolvedToken)) {
+      return {
+        success: true,
+        url: DERIV_CLASSIC_WS_URL,
+        authMode: 'classic',
+        resolvedAccountId: effectiveType === 'real' ? 'Classic (Real)' : 'Classic (Demo)',
+      };
+    }
+
+    // Modo 1: Token PAT (`pat_...`) via Deriv Options API OTP
+    // Prioriza auto-descoberta (cache 5 min) para garantir que sempre use a conta real/demo pertencente ao PAT ativo,
+    // mesmo quando DERIV_DEMO_ACCOUNT_ID ou DERIV_REAL_ACCOUNT_ID estiverem ausentes ou malformados.
+    let effectiveAccountId = '';
+    const discovered = await discoverOptionsAccountsForPat(resolvedToken);
+    const picked =
+      effectiveType === 'real'
+        ? discovered.realAccountId || discovered.demoAccountId
+        : discovered.demoAccountId || discovered.realAccountId;
+
+    if (picked && isValidDerivAccountId(picked)) {
+      effectiveAccountId = picked;
+    } else {
+      effectiveAccountId = resolveDerivAccountId(accountId, effectiveType);
+    }
+
+    if (!effectiveAccountId) {
+      if (discovered.error) {
+        return {
+          success: false,
+          error: `Falha ao validar Token PAT na Deriv (${discovered.error}). Verifique se o token tem permissão da Options API e não foi revogado.`,
+        };
+      }
+      return {
+        success: false,
+        error: "Nenhuma conta Deriv Options válida foi encontrada para este Token PAT.",
+      };
+    }
+
+    const requestOtp = async (accId: string) => {
+      const safeAccountId = encodeURIComponent(accId);
+      return fetch(`https://api.derivws.com/trading/v1/options/accounts/${safeAccountId}/otp`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${resolvedToken}`,
+          'Deriv-App-ID': NEW_DERIV_APP_ID,
+          'Content-Type': 'application/json',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000),
+      });
+    };
+
+    let response = await requestOtp(effectiveAccountId);
+
+    // Se falhou com 403/404 usando ID padrão/env, tenta auto-descobrir a conta correta do PAT
+    if (!response.ok && (response.status === 403 || response.status === 404)) {
+      optionsAccountCache.delete(hashTokenKey(resolvedToken));
+      const discovered = await discoverOptionsAccountsForPat(resolvedToken);
+      const fallbackId =
+        effectiveType === 'real'
+          ? discovered.realAccountId || discovered.demoAccountId
+          : discovered.demoAccountId || discovered.realAccountId;
+      if (fallbackId && fallbackId !== effectiveAccountId) {
+        effectiveAccountId = fallbackId;
+        response = await requestOtp(effectiveAccountId);
+      }
+    }
 
     if (!response.ok) {
-      const errorText = await response.text();
-      let parsedError;
+      const errorText = await response.text().catch(() => '');
+      let parsedError: any;
       try {
         parsedError = JSON.parse(errorText);
-      } catch (e) {
-        console.error("[Action Error] Failed to parse Deriv OTP error response:", e);
+      } catch {
         parsedError = { message: errorText };
       }
-      return { 
-        success: false, 
-        error: `Erro API Deriv (HTTP ${response.status}): ${parsedError.message || parsedError.error?.message || 'Falha ao obter OTP'}` 
+      const rawMsg = parsedError?.message || parsedError?.error?.message || 'Falha ao obter OTP';
+      const hint =
+        response.status === 401
+          ? ' Verifique se o Token PAT (pat_...) está correto e não expirou.'
+          : response.status === 403 || response.status === 404
+          ? ` A conta ${effectiveAccountId} não pertence a este token ou está sem escopo de trading.`
+          : '';
+      return {
+        success: false,
+        error: `Erro API Deriv (HTTP ${response.status}): ${rawMsg}.${hint}`,
       };
     }
 
     const data = await response.json();
     const url = data.data?.url || data.url;
-    
+
     if (!url) {
       return { success: false, error: "Resposta da API não contém a URL do WebSocket." };
     }
 
-    return { success: true, url };
+    return {
+      success: true,
+      url,
+      resolvedAccountId: effectiveAccountId,
+      authMode: 'otp',
+    };
   } catch (e: any) {
     console.error("[Action Error] getDerivWebSocketUrl:", e);
-    return { success: false, error: e.message || "Erro de rede ao solicitar OTP." };
+    return { success: false, error: e?.message || "Erro de rede ao solicitar OTP." };
   }
 }
 
@@ -503,72 +720,124 @@ export async function testNvidiaFallbackPrompt(
 
 
 /**
- * Verifica a conexão com a Deriv usando o novo fluxo OTP.
+ * Verifica a conexão com a Deriv suportando tanto fluxo OTP v3 (Token PAT `pat_...`)
+ * quanto WebSocket clássico v3 (Token Deriv.com).
  */
 export async function checkDerivConnection(
     token: string,
     accountId: string,
     accountType?: 'demo' | 'real'
-): Promise<{ success: boolean; error?: string, assetCount?: number }> {
-    const resolvedToken = resolveDerivServerToken(token, accountType, accountId);
-    if (!resolvedToken || !accountId) {
+): Promise<{
+    success: boolean;
+    error?: string;
+    assetCount?: number;
+    resolvedAccountId?: string;
+    authMode?: 'otp' | 'classic';
+}> {
+    const effectiveType: 'demo' | 'real' =
+        accountType ||
+        ((accountId || '').toUpperCase().startsWith('ROT') || (accountId || '').toUpperCase().startsWith('CR')
+            ? 'real'
+            : 'demo');
+    const resolvedToken = resolveDerivServerToken(token, effectiveType, accountId);
+    if (!resolvedToken) {
         return { success: false, error: "Token Deriv não fornecido nem encontrado em Secrets (DERIV_API_KEY)." };
     }
 
-    const urlResult = await getDerivWebSocketUrl(resolvedToken, accountId, accountType);
-    if (!urlResult.success) {
+    const fallbackAccountId = accountId || (effectiveType === 'real' ? 'ROT91769363' : 'DOT93059550');
+    const urlResult = await getDerivWebSocketUrl(token, fallbackAccountId, effectiveType);
+    if (!urlResult.success || !urlResult.url) {
         return { success: false, error: urlResult.error };
     }
 
+    const isClassic = urlResult.authMode === 'classic';
+
     return new Promise((resolve) => {
+        let settled = false;
         const ws = new WebSocket(urlResult.url!);
         let timeoutId: NodeJS.Timeout;
 
-        const cleanup = () => {
+        const finish = (result: {
+            success: boolean;
+            error?: string;
+            assetCount?: number;
+            resolvedAccountId?: string;
+            authMode?: 'otp' | 'classic';
+        }) => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timeoutId);
             if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-                ws.close();
+                try { ws.close(); } catch { /* ignore */ }
             }
+            resolve(result);
         };
 
         ws.on('open', () => {
-            ws.send(JSON.stringify({ active_symbols: 'brief', "req_id": 2 }));
+            if (isClassic) {
+                ws.send(JSON.stringify({ authorize: resolvedToken, req_id: 1 }));
+            } else {
+                ws.send(JSON.stringify({ active_symbols: 'brief', req_id: 2 }));
+            }
         });
 
         ws.on('message', (data) => {
             try {
                 const response = JSON.parse(data.toString());
                 if (response.error) {
-                    resolve({ success: false, error: response.error.message });
-                    cleanup();
+                    finish({
+                        success: false,
+                        error: response.error.message,
+                        authMode: urlResult.authMode,
+                    });
+                    return;
+                }
+
+                if (isClassic && response.msg_type === 'authorize' && response.req_id === 1) {
+                    const loginid = response.authorize?.loginid || urlResult.resolvedAccountId;
+                    urlResult.resolvedAccountId = loginid;
+                    ws.send(JSON.stringify({ active_symbols: 'brief', req_id: 2 }));
                     return;
                 }
 
                 if (response.msg_type === 'active_symbols' && response.req_id === 2) {
-                    resolve({ success: true, assetCount: response.active_symbols.length });
-                    cleanup();
+                    finish({
+                        success: true,
+                        assetCount: Array.isArray(response.active_symbols) ? response.active_symbols.length : 0,
+                        resolvedAccountId: urlResult.resolvedAccountId,
+                        authMode: urlResult.authMode,
+                    });
                 }
             } catch (e) {
                 console.error("[Health Check] Deriv message parse error:", e);
-                resolve({ success: false, error: "Erro ao processar resposta da API." });
-                cleanup();
+                finish({ success: false, error: "Erro ao processar resposta da API." });
             }
         });
 
         ws.on('error', (error) => {
             console.error("[Health Check] Deriv WebSocket error:", error);
-            resolve({ success: false, error: `Erro de WebSocket: ${error.message}` });
-            cleanup();
+            const msg = String(error?.message || '');
+            if (isClassic && msg.includes('520')) {
+                finish({
+                    success: false,
+                    authMode: 'classic',
+                    error: "O endpoint clássico da Deriv (ws.derivws.com) bloqueou o teste via servidor (HTTP 520). Para conexão direta pelo servidor, use um Personal Access Token (pat_...) ou salve este token clássico para autenticação direta pelo seu navegador.",
+                });
+                return;
+            }
+            finish({ success: false, error: `Erro de WebSocket: ${msg}`, authMode: urlResult.authMode });
         });
 
         ws.on('close', () => {
-             resolve({ success: false, error: "A conexão com a API da Deriv foi encerrada durante o teste." });
-             cleanup();
+            finish({
+                success: false,
+                error: "A conexão com a API da Deriv foi encerrada durante o teste.",
+                authMode: urlResult.authMode,
+            });
         });
 
         timeoutId = setTimeout(() => {
-            resolve({ success: false, error: "Tempo de conexão esgotado." });
-            cleanup();
-        }, 15000); 
+            finish({ success: false, error: "Tempo de conexão esgotado.", authMode: urlResult.authMode });
+        }, 15000);
     });
 }

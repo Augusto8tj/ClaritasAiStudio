@@ -139,6 +139,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     'dashboard-kpis',
     'apex-hft-header',
     'apex-hft-kpis',
+    'apex-hft-radar',
     'apex-hft-telemetry',
     'apex-hft-backtest',
     'backtest-results-panel',

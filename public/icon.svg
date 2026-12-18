@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="claritasBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A" />
+      <stop offset="55%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#claritasBg)" />
+  <rect x="64" y="64" width="384" height="384" rx="84" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="20" />
+  <path d="M256 112L388 256L256 400L124 256L256 112Z" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round" />
+  <path d="M256 176L324 256L256 336L188 256L256 176Z" fill="#FFFFFF" />
+</svg>

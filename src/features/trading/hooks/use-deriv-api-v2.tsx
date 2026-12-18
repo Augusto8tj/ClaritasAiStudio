@@ -106,6 +106,9 @@ export interface DerivApiContextTypeV2 {
   watchedSymbols: string[];
   setWatchedSymbols: (symbols: string[]) => void;
   multiAssetCandles: Record<string, CandleData[]>;
+  watchedTickSymbols: string[];
+  setWatchedTickSymbols: (symbols: string[]) => void;
+  multiAssetTicks: Record<string, TickData[]>;
   
   // V4.2 New Helpers
   makeRequest: <T>(request: object, noResponse?: boolean) => Promise<T>;
@@ -215,6 +218,12 @@ export function useDerivApiV2State() {
   const [multiAssetCandles, setMultiAssetCandles] = useState<Record<string, CandleData[]>>({});
   const multiSubscriptionIdsRef = useRef<Record<string, string>>({});
 
+  const [watchedTickSymbols, setWatchedTickSymbolsState] = useState<string[]>([]);
+  const watchedTickSymbolsRef = useRef<string[]>([]);
+  const [multiAssetTicks, setMultiAssetTicks] = useState<Record<string, TickData[]>>({});
+  const multiAssetTicksRef = useRef<Record<string, TickData[]>>({});
+  const multiTickSubIdsRef = useRef<Record<string, string>>({});
+
   const wsRef = useRef<WebSocket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -242,6 +251,20 @@ export function useDerivApiV2State() {
     useEffect(() => {
         operationsLogRef.current = operationsLog;
     }, [operationsLog]);
+
+    useEffect(() => {
+        watchedTickSymbolsRef.current = watchedTickSymbols;
+    }, [watchedTickSymbols]);
+
+    useEffect(() => {
+        multiAssetTicksRef.current = multiAssetTicks;
+    }, [multiAssetTicks]);
+
+    const setWatchedTickSymbols = useCallback((symbols: string[]) => {
+        const clean = Array.from(new Set(symbols.map((s) => s.trim()).filter(Boolean))).slice(0, 8);
+        watchedTickSymbolsRef.current = clean;
+        setWatchedTickSymbolsState(clean);
+    }, []);
 
     const addEvent = useCallback((message: string, type: ConnectionEvent['type'] = 'info') => {
         setConnectionEvents(prev => [{ timestamp: new Date().toLocaleTimeString(), message, type }, ...prev].slice(0, 50));
@@ -448,6 +471,57 @@ export function useDerivApiV2State() {
                 }
             } catch (e) {
                 console.error(`[MultiAsset] Falha ao assinar ${symbol}:`, e);
+            }
+        }
+    }, [makeRequest, getHistoricalData]);
+
+    const subscribeToWatchedTickSymbols = useCallback(async (symbols: string[]) => {
+        if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+
+        for (const [sym, subId] of Object.entries(multiTickSubIdsRef.current)) {
+            if (!symbols.includes(sym)) {
+                try {
+                    if (subId && subId !== activeSubscriptionIdRef.current) {
+                        await makeRequest({ forget: subId }, true);
+                    }
+                } catch (e) {
+                    console.error(`[MultiTicks] Falha ao cancelar subscrição ${sym}:`, e);
+                }
+                delete multiTickSubIdsRef.current[sym];
+            }
+        }
+
+        for (const symbol of symbols) {
+            const existingTicks = multiAssetTicksRef.current[symbol] || [];
+            if (existingTicks.length < 30) {
+                try {
+                    const tickHist = await getHistoricalData(symbol, 'ticks', 140);
+                    const formatted: TickData[] = tickHist
+                        .filter((h) => typeof h.price === 'number' && typeof h.epoch === 'number')
+                        .map((h) => ({ epoch: h.epoch, price: h.price! }));
+                    if (formatted.length > 0) {
+                        setMultiAssetTicks((prev) => ({
+                            ...prev,
+                            [symbol]: formatted.slice(-240),
+                        }));
+                    }
+                } catch (e) {
+                    console.error(`[MultiTicks] Falha ao carregar histórico de ticks ${symbol}:`, e);
+                }
+            }
+
+            if (multiTickSubIdsRef.current[symbol]) continue;
+            if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+
+            try {
+                const subRes: any = await makeRequest({ ticks: symbol, subscribe: 1 });
+                if (subRes.subscription?.id) {
+                    multiTickSubIdsRef.current[symbol] = subRes.subscription.id;
+                } else if (subRes.error?.code === 'AlreadySubscribed') {
+                    multiTickSubIdsRef.current[symbol] = '__shared__';
+                }
+            } catch (e) {
+                console.error(`[MultiTicks] Falha ao assinar ticks ${symbol}:`, e);
             }
         }
     }, [makeRequest, getHistoricalData]);
@@ -679,10 +753,16 @@ export function useDerivApiV2State() {
               recentlyCreatedContractsRef.current.delete(contractId);
           }, 5000);
 
-          const latestTick = priceTicks.length > 0 ? priceTicks[priceTicks.length - 1].price : 0;
+          const symbolTicks = multiAssetTicksRef.current[symbol];
+          const latestSymbolTick =
+            symbolTicks && symbolTicks.length > 0
+              ? symbolTicks[symbolTicks.length - 1].price
+              : priceTicks.length > 0
+                ? priceTicks[priceTicks.length - 1].price
+                : 0;
           const entryPrice = buyResult.entry_tick_display_value 
             ? parseFloat(buyResult.entry_tick_display_value) 
-            : (buyResult.entry_spot_display_value ? parseFloat(buyResult.entry_spot_display_value) : latestTick);
+            : (buyResult.entry_spot_display_value ? parseFloat(buyResult.entry_spot_display_value) : latestSymbolTick);
 
           const isSellable = durationUnit !== 't' || contractType === 'ACCU' || contractType.startsWith('MULT');
           
@@ -807,13 +887,15 @@ export function useDerivApiV2State() {
       return;
     }
 
+    let isCancelled = false;
+    allowAutoReconnectRef.current = true;
     setTokenSource(activeToken ? 'local' : 'secrets');
     
     const connect = async () => {
         setIsConnecting(true);
         addEvent(
           activeToken
-            ? 'Iniciando conexão (handshake OTP)...'
+            ? 'Iniciando conexão Deriv (token local)...'
             : 'Iniciando conexão via DERIV_API_KEY (Secrets do servidor)...',
           'info'
         );
@@ -823,6 +905,8 @@ export function useDerivApiV2State() {
         const accountId = ACCOUNT_IDS[accountType];
         const otpResult = await getDerivWebSocketUrl(activeToken ? activeToken.trim() : '', accountId, accountType);
         
+        if (isCancelled) return;
+
         if (!otpResult.success || !otpResult.url) {
             const errMsg = otpResult.error || 'Falha ao obter URL segura (OTP).';
             setConnectionError(errMsg);
@@ -834,6 +918,7 @@ export function useDerivApiV2State() {
         }
       
         if (wsRef.current) {
+            wsRef.current.onclose = null;
             wsRef.current.close();
             wsRef.current = null;
         }
@@ -961,15 +1046,31 @@ export function useDerivApiV2State() {
                         });
                         break;
                     case 'tick':
-                        if (response.tick?.symbol === activeSymbolRef.current) {
+                        if (response.tick?.symbol) {
                             const tick = response.tick;
                             const newTick = { epoch: tick.epoch, price: tick.quote };
-                            if (chartTypeRef.current === 'Area') setChartData(prev => addDataPoint(prev, newTick));
-                            setPriceTicks(prev => {
-                                const newTicks = [...prev, newTick];
-                                return newTicks.length > MAX_DATA_POINTS ? newTicks.slice(1) : newTicks;
-                            });
-                            setDataVersion(v => v + 1);
+                            if (tick.symbol === activeSymbolRef.current) {
+                                if (chartTypeRef.current === 'Area') setChartData(prev => addDataPoint(prev, newTick));
+                                setPriceTicks(prev => {
+                                    const newTicks = [...prev, newTick];
+                                    return newTicks.length > MAX_DATA_POINTS ? newTicks.slice(1) : newTicks;
+                                });
+                                setDataVersion(v => v + 1);
+                            }
+                            if (watchedTickSymbolsRef.current.includes(tick.symbol)) {
+                                setMultiAssetTicks(prev => {
+                                    const curr = prev[tick.symbol] || [];
+                                    const last = curr[curr.length - 1];
+                                    if (last && last.epoch === newTick.epoch && last.price === newTick.price) {
+                                        return prev;
+                                    }
+                                    const next = [...curr, newTick];
+                                    return {
+                                        ...prev,
+                                        [tick.symbol]: next.length > 240 ? next.slice(next.length - 240) : next,
+                                    };
+                                });
+                            }
                         }
                         break;
                     case 'ohlc':
@@ -1004,23 +1105,29 @@ export function useDerivApiV2State() {
         };
     
         ws.onopen = async () => {
+          if (isCancelled || wsRef.current !== ws) {
+            try { ws.close(); } catch { /* ignore */ }
+            return;
+          }
           try {
               reconnectInProgressRef.current = false;
               if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
               
-              if (activeToken && activeToken.trim()) {
+              if (otpResult.authMode === 'classic' && activeToken && activeToken.trim()) {
                 const authRes: any = await makeRequest({ "authorize": activeToken.trim() });
                 if (authRes.error) {
-                  if (authRes.error.message.includes('no recognized method')) {
-                      addEvent('Conexão estabelecida e autenticada via OTP v3.', 'success');
-                  } else {
-                      throw new Error(authRes.error.message);
-                  }
-                } else {
-                  addEvent('Conexão estabelecida e autenticada.', 'success');
+                  throw new Error(authRes.error.message || 'Falha ao autorizar token Deriv clássico.');
                 }
+                const loginid = authRes.authorize?.loginid ? ` (${authRes.authorize.loginid})` : '';
+                addEvent(`Conexão estabelecida e autenticada via WebSocket v3${loginid}.`, 'success');
               } else {
-                addEvent('Conexão estabelecida e autenticada via OTP (Secrets do Servidor).', 'success');
+                const accLabel = otpResult.resolvedAccountId ? ` [${otpResult.resolvedAccountId}]` : '';
+                addEvent(
+                  activeToken
+                    ? `Conexão estabelecida e autenticada via OTP v3${accLabel}.`
+                    : `Conexão estabelecida e autenticada via OTP (Secrets do Servidor)${accLabel}.`,
+                  'success'
+                );
               }
 
               setIsConnected(true);
@@ -1071,7 +1178,7 @@ export function useDerivApiV2State() {
       };
     
         ws.onclose = (event) => {
-          if (!wsRef.current || reconnectInProgressRef.current) return;
+          if (isCancelled || wsRef.current !== ws || reconnectInProgressRef.current) return;
           if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
           promisesRef.current.forEach((p) => p.reject(new Error("WS Closed")));
           promisesRef.current.clear();
@@ -1087,7 +1194,8 @@ export function useDerivApiV2State() {
           setIsConnected(false); setIsConnecting(false);
           setAccountBalance({ balance: null, currency: null, loading: false });
           wsRef.current = null;
-          multiSubscriptionIdsRef.current = {}; 
+          multiSubscriptionIdsRef.current = {};
+          multiTickSubIdsRef.current = {};
         };
         ws.onerror = (error) => {
           console.error('[Deriv WS V2] WebSocket error:', error);
@@ -1097,12 +1205,14 @@ export function useDerivApiV2State() {
     connect();
   
     return () => {
+      isCancelled = true;
       allowAutoReconnectRef.current = false;
-      if (wsRef.current) { wsRef.current.onclose = null; wsRef.current.close(); }
+      if (wsRef.current) { wsRef.current.onclose = null; wsRef.current.close(); wsRef.current = null; }
       if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       reconnectInProgressRef.current = false;
       multiSubscriptionIdsRef.current = {};
+      multiTickSubIdsRef.current = {};
     };
   }, [activeToken, hasServerSecretForAccount, isLoading, triggerReconnect, user, addEvent, accountType, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
 
@@ -1115,6 +1225,10 @@ export function useDerivApiV2State() {
     if (isConnected) subscribeToWatchedSymbols(watchedSymbols);
   }, [isConnected, watchedSymbols, subscribeToWatchedSymbols]);
 
+  useEffect(() => {
+    if (isConnected && watchedTickSymbols.length > 0) subscribeToWatchedTickSymbols(watchedTickSymbols);
+  }, [isConnected, watchedTickSymbols, subscribeToWatchedTickSymbols]);
+
   const maskedToken = useMemo(
     () => (activeToken ? `${activeToken.substring(0, 8)}...` : hasServerSecretForAccount ? 'Secrets (Servidor)' : null),
     [activeToken, hasServerSecretForAccount]
@@ -1123,8 +1237,47 @@ export function useDerivApiV2State() {
   const contextValue: DerivApiContextTypeV2 = useMemo(() => ({
     ws: wsRef.current, isConnected, isConnecting, connectionError, demoToken, realToken, activeToken,
     accountType, setAccountType: (type: AccountType) => { try { localStorage.setItem(DERIV_ACCOUNT_TYPE_KEY, type); setAccountTypeState(type); setTriggerReconnect(c => c + 1); } catch (e) { console.error("Failed to save account type to localStorage:", e); } },
-    setTokens: (t: { demo?: string; real?: string }) => { try { if(t.demo) { localStorage.setItem(DERIV_DEMO_TOKEN_KEY, t.demo); setDemoToken(t.demo); } if(t.real) { localStorage.setItem(DERIV_REAL_TOKEN_KEY, t.real); setRealToken(t.real); } setTriggerReconnect(c => c + 1); } catch (e) { console.error("Failed to save tokens to localStorage:", e); } },
-    disconnect: (type: AccountType) => { try { if(type === 'demo') localStorage.removeItem(DERIV_DEMO_TOKEN_KEY); else localStorage.removeItem(DERIV_REAL_TOKEN_KEY); setTriggerReconnect(c => c + 1); } catch (e) { console.error("Failed to remove token from localStorage:", e); } },
+    setTokens: (t: { demo?: string; real?: string }) => {
+      try {
+        if (t.demo !== undefined) {
+          const cleanDemo = t.demo.trim();
+          if (cleanDemo) {
+            localStorage.setItem(DERIV_DEMO_TOKEN_KEY, cleanDemo);
+            setDemoToken(cleanDemo);
+          } else {
+            localStorage.removeItem(DERIV_DEMO_TOKEN_KEY);
+            setDemoToken(null);
+          }
+        }
+        if (t.real !== undefined) {
+          const cleanReal = t.real.trim();
+          if (cleanReal) {
+            localStorage.setItem(DERIV_REAL_TOKEN_KEY, cleanReal);
+            setRealToken(cleanReal);
+          } else {
+            localStorage.removeItem(DERIV_REAL_TOKEN_KEY);
+            setRealToken(null);
+          }
+        }
+        setTriggerReconnect(c => c + 1);
+      } catch (e) {
+        console.error("Failed to save tokens to localStorage:", e);
+      }
+    },
+    disconnect: (type: AccountType) => {
+      try {
+        if (type === 'demo') {
+          localStorage.removeItem(DERIV_DEMO_TOKEN_KEY);
+          setDemoToken(null);
+        } else {
+          localStorage.removeItem(DERIV_REAL_TOKEN_KEY);
+          setRealToken(null);
+        }
+        setTriggerReconnect(c => c + 1);
+      } catch (e) {
+        console.error("Failed to remove token from localStorage:", e);
+      }
+    },
     reconnect: async () => { setTriggerReconnect(c => c + 1); return true; },
     accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, setActiveSymbol: (s: string | null) => { setActiveSymbol(s); activeSymbolRef.current = s; }, 
     chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, setChartType, 
@@ -1132,8 +1285,9 @@ export function useDerivApiV2State() {
     clearActiveContracts: () => { setAndPersistOperationsLog([]); setTradeAnnotations([]); }, tradeAnnotations, durationLimits,
     connectionEvents, rawErrorCode, tokenSource, maskedToken, appId: DERIV_APP_ID, hookVersion: 'v2.5.0-otp',
     watchedSymbols, setWatchedSymbols, multiAssetCandles,
+    watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks,
     makeRequest, getContractsFor, getProposal
-  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, makeRequest, getContractsFor, getProposal]);
+  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal]);
 
   return contextValue;
 }

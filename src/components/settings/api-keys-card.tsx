@@ -84,13 +84,26 @@ interface ChatMessage {
     timestamp: string;
 }
 
-const isValidDerivPatFormat = (token: string) => {
-    return /^pat_[a-zA-Z0-9]{40,}$/.test(token.trim());
+const classifyDerivToken = (token: string): 'pat' | 'classic' | 'invalid' => {
+    const trimmed = token.trim();
+    if (/^pat_[A-Za-z0-9_-]{20,}$/.test(trimmed)) return 'pat';
+    if (/^[A-Za-z0-9_-]{10,40}$/.test(trimmed)) return 'classic';
+    return 'invalid';
 };
 
 export function ApiKeysCard() {
   const { user } = useAuth();
-  const { demoToken, realToken, setTokens } = useDerivApi();
+  const {
+    demoToken,
+    realToken,
+    setTokens,
+    disconnect: disconnectDeriv,
+    isConnected: derivConnected,
+    isConnecting: derivConnecting,
+    connectionError: derivConnectionError,
+    tokenSource: derivTokenSource,
+    accountType: derivAccountType,
+  } = useDerivApi();
   const [loading, setLoading] = useState<AccountType | 'deriv_test' | 'ollama' | 'fetching_models' | 'gemini' | 'nvidia_ping' | 'nvidia_prompt' | 'benchmark' | 'chat' | null>(null);
   const [availableModels, setAvailableModels] = useState<Array<{ name: string; size: number; details: any }>>([]);
   const [ollamaError, setOllamaError] = useState<string | null>(null);
@@ -179,14 +192,21 @@ export function ApiKeysCard() {
     }
   }, [ollamaForm, user]);
 
+  useEffect(() => {
+    derivForm.reset({
+      demoToken: demoToken || "",
+      realToken: realToken || "",
+    });
+  }, [demoToken, realToken, derivForm]);
+
   const handleTestDerivSecret = async () => {
     setLoading('deriv_test');
     try {
-      const res = await checkDerivConnection('', 'DOT93059550', 'demo');
+      const res = await checkDerivConnection('', '', derivAccountType);
       if (res.success) {
         toast({
           title: "Deriv Conectada via Secrets!",
-          description: `Handshake OTP OK (${res.assetCount ?? 0} ativos carregados).`,
+          description: `Handshake OTP OK${res.resolvedAccountId ? ` (${res.resolvedAccountId})` : ''} · ${res.assetCount ?? 0} ativos carregados.`,
         });
       } else {
         toast({
@@ -206,18 +226,72 @@ export function ApiKeysCard() {
     }
   };
 
+  const handleClearLocalDerivToken = (type: AccountType) => {
+    disconnectDeriv(type);
+    derivForm.setValue(type === 'demo' ? 'demoToken' : 'realToken', '');
+    toast({
+      title: `Token local (${type.toUpperCase()}) removido`,
+      description: "O aplicativo voltará a usar DERIV_API_KEY configurada nos Secrets do servidor.",
+    });
+  };
+
   const handleDerivSubmit = async (type: AccountType) => {
     setLoading(type);
-    const token = derivForm.getValues(type === 'demo' ? 'demoToken' : 'realToken');
-    if (!token || !isValidDerivPatFormat(token)) {
-        toast({ variant: "destructive", title: "Formato Inválido", description: "O token PAT deve ser válido." });
-        setLoading(null);
-        return;
+    const rawToken = derivForm.getValues(type === 'demo' ? 'demoToken' : 'realToken') || '';
+    const token = rawToken.trim();
+    if (!token) {
+      handleClearLocalDerivToken(type);
+      setLoading(null);
+      return;
     }
-    if (type === 'demo') setTokens({ demo: token });
-    else setTokens({ real: token });
-    setLoading(null);
-    toast({ title: "Token PAT Guardado" });
+
+    const tokenKind = classifyDerivToken(token);
+    if (tokenKind === 'invalid') {
+      toast({
+        variant: "destructive",
+        title: "Formato de Token Inválido",
+        description: "Informe um Personal Access Token (pat_...) ou um API Token clássico da Deriv.com (sem espaços extras).",
+      });
+      setLoading(null);
+      return;
+    }
+
+    try {
+      if (tokenKind === 'pat') {
+        const check = await checkDerivConnection(token, '', type);
+        if (!check.success) {
+          toast({
+            variant: "destructive",
+            title: "Falha ao validar Token PAT",
+            description: check.error || "A Deriv recusou este token PAT.",
+          });
+          setLoading(null);
+          return;
+        }
+        if (type === 'demo') setTokens({ demo: token });
+        else setTokens({ real: token });
+        toast({
+          title: "Token PAT Validado e Salvo!",
+          description: `Conta ${check.resolvedAccountId || type.toUpperCase()} conectada (${check.assetCount ?? 0} ativos disponíveis).`,
+        });
+      } else {
+        // Token clássico (app.deriv.com/account/api-token): conecta direto pelo navegador via ws.derivws.com/v3
+        if (type === 'demo') setTokens({ demo: token });
+        else setTokens({ real: token });
+        toast({
+          title: "Token Clássico Deriv Salvo!",
+          description: "A conexão será autenticada diretamente pelo navegador via WebSocket v3 (ws.derivws.com).",
+        });
+      }
+    } catch (e: any) {
+      toast({
+        variant: "destructive",
+        title: "Erro ao validar token Deriv",
+        description: e?.message || "Erro inesperado de rede.",
+      });
+    } finally {
+      setLoading(null);
+    }
   };
 
   const fetchOllamaModels = async () => {
@@ -443,29 +517,84 @@ export function ApiKeysCard() {
             <TabsTrigger value="nvidia"><Cpu className="w-4 h-4 mr-2"/>NVIDIA NIM</TabsTrigger>
           </TabsList>
 
-          <TabsContent value="broker" className="pt-4 space-y-6">
+          <TabsContent value="broker" className="pt-4 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={cn(
+                    "h-2.5 w-2.5 rounded-full shrink-0",
+                    derivConnected
+                      ? "bg-emerald-500"
+                      : derivConnecting
+                      ? "bg-amber-500 animate-pulse"
+                      : "bg-destructive"
+                  )}
+                />
+                <span className="font-medium">
+                  {derivConnected
+                    ? `Deriv Conectada (${derivAccountType.toUpperCase()})`
+                    : derivConnecting
+                    ? "Conectando à Deriv..."
+                    : "Deriv Desconectada"}
+                </span>
+                <Badge variant="outline" className="text-[10px]">
+                  Origem: {derivTokenSource === 'local' ? 'Navegador (Local)' : 'Secrets (Servidor)'}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {(demoToken || realToken) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      if (demoToken) handleClearLocalDerivToken('demo');
+                      if (realToken) handleClearLocalDerivToken('real');
+                    }}
+                  >
+                    Limpar Token Local (Usar Secrets)
+                  </Button>
+                )}
+                {derivEnvStatus && (derivEnvStatus.hasApiKey || derivEnvStatus.hasDemoToken || derivEnvStatus.hasRealToken) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={handleTestDerivSecret}
+                    disabled={loading === 'deriv_test'}
+                  >
+                    {loading === 'deriv_test' ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
+                    Testar Deriv (Secrets)
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {derivConnectionError && (
+              <Alert variant="destructive">
+                <AlertCircle className="h-4 w-4" />
+                <AlertTitle className="text-xs font-semibold">Erro na conexão ativa da Deriv</AlertTitle>
+                <AlertDescription className="text-xs">{derivConnectionError}</AlertDescription>
+              </Alert>
+            )}
+
             {derivEnvStatus && (derivEnvStatus.hasApiKey || derivEnvStatus.hasDemoToken || derivEnvStatus.hasRealToken) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
-                  <span className="text-muted-foreground">Secrets Deriv ativos no servidor:</span>
-                  {derivEnvStatus.hasApiKey && <Badge variant="secondary" className="text-[10px]">DERIV_API_KEY</Badge>}
-                  {derivEnvStatus.hasDemoToken && <Badge variant="secondary" className="text-[10px]">DERIV_DEMO_TOKEN</Badge>}
-                  {derivEnvStatus.hasRealToken && <Badge variant="secondary" className="text-[10px]">DERIV_REAL_TOKEN</Badge>}
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-xs"
-                  onClick={handleTestDerivSecret}
-                  disabled={loading === 'deriv_test'}
-                >
-                  {loading === 'deriv_test' ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
-                  Testar Deriv (Secrets)
-                </Button>
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed bg-muted/20 px-3 py-2 text-xs">
+                <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
+                <span className="text-muted-foreground">Secrets Deriv ativos no servidor:</span>
+                {derivEnvStatus.hasApiKey && <Badge variant="secondary" className="text-[10px]">DERIV_API_KEY</Badge>}
+                {derivEnvStatus.hasDemoToken && <Badge variant="secondary" className="text-[10px]">DERIV_DEMO_TOKEN</Badge>}
+                {derivEnvStatus.hasRealToken && <Badge variant="secondary" className="text-[10px]">DERIV_REAL_TOKEN</Badge>}
+                {(demoToken || realToken) && (
+                  <span className="text-[11px] text-amber-500">
+                    · Um token salvo no navegador está sobrescrevendo os Secrets.
+                  </span>
+                )}
               </div>
             )}
+
             <Form {...derivForm}>
                <div className="space-y-4">
                   <FormField
@@ -473,11 +602,18 @@ export function ApiKeysCard() {
                     name="demoToken"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel className="text-xs">Token PAT (Demo)</FormLabel>
+                        <FormLabel className="text-xs">Token Deriv (Demo) — PAT (pat_...) ou API Token Clássico</FormLabel>
                         <div className="flex gap-2">
-                          <FormControl><Input type="password" {...field} className="font-mono text-xs"/></FormControl>
-                          <Button size="sm" onClick={() => handleDerivSubmit('demo')} disabled={loading === 'demo'}>
-                            {loading === 'demo' ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Salvar'}
+                          <FormControl>
+                            <Input
+                              type="password"
+                              placeholder="Deixe vazio para usar DERIV_API_KEY dos Secrets ou cole seu token..."
+                              {...field}
+                              className="font-mono text-xs"
+                            />
+                          </FormControl>
+                          <Button type="button" size="sm" onClick={() => handleDerivSubmit('demo')} disabled={loading === 'demo'}>
+                            {loading === 'demo' ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Validar e Salvar'}
                           </Button>
                         </div>
                       </FormItem>
@@ -488,13 +624,23 @@ export function ApiKeysCard() {
                     name="realToken"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel className="text-xs">Token PAT (Real)</FormLabel>
+                        <FormLabel className="text-xs">Token Deriv (Real) — PAT (pat_...) ou API Token Clássico</FormLabel>
                         <div className="flex gap-2">
-                          <FormControl><Input type="password" {...field} className="font-mono text-xs"/></FormControl>
-                          <Button size="sm" variant="destructive" onClick={() => handleDerivSubmit('real')} disabled={loading === 'real'}>
-                            {loading === 'real' ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Salvar'}
+                          <FormControl>
+                            <Input
+                              type="password"
+                              placeholder="Deixe vazio para usar DERIV_REAL_TOKEN / DERIV_API_KEY dos Secrets..."
+                              {...field}
+                              className="font-mono text-xs"
+                            />
+                          </FormControl>
+                          <Button type="button" size="sm" variant="destructive" onClick={() => handleDerivSubmit('real')} disabled={loading === 'real'}>
+                            {loading === 'real' ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Validar e Salvar'}
                           </Button>
                         </div>
+                        <FormDescription className="text-[11px]">
+                          Aceita tanto Personal Access Tokens (<code>pat_...</code>, com descoberta automática de contas Options API) quanto API Tokens clássicos de <code>app.deriv.com/account/api-token</code>.
+                        </FormDescription>
                       </FormItem>
                     )}
                   />

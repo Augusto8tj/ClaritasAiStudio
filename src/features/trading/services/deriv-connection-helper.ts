@@ -20,7 +20,7 @@ export interface DerivServerSecretsStatus {
 
 export const DERIV_DEFAULT_ACCOUNT_IDS: Record<DerivAccountType, string> = {
   demo: 'DOT93059550',
-  real: 'DOT93059550',
+  real: 'ROT91769363',
 };
 
 let cachedSecretsPromise: Promise<DerivServerSecretsStatus> | null = null;
@@ -58,6 +58,8 @@ export async function resolveUnifiedDerivWsUrl(params: {
   success: boolean;
   url?: string;
   usedServerSecret: boolean;
+  authMode?: 'otp' | 'classic';
+  resolvedAccountId?: string;
   error?: string;
 }> {
   const trimmedToken = params.activeToken ? params.activeToken.trim() : '';
@@ -76,20 +78,22 @@ export async function resolveUnifiedDerivWsUrl(params: {
     success: true,
     url: otpResult.url,
     usedServerSecret: !trimmedToken,
+    authMode: otpResult.authMode,
+    resolvedAccountId: otpResult.resolvedAccountId,
   };
 }
 
 /**
- * Executa `authorize` somente quando há token explícito no cliente.
- * Em conexões OTP via Secrets do servidor, o túnel WebSocket já nasce autenticado —
- * enviar `{ authorize: null }` derrubaria a sessão indevidamente.
+ * Executa `authorize` somente quando há token clássico (sem prefixo `pat_`) no cliente.
+ * Em conexões OTP (PAT ou Secrets do servidor), o túnel WebSocket já nasce autenticado —
+ * enviar `{ authorize }` retorna `UnknownMethod: no recognized method in request`.
  */
 export async function authorizeDerivSocketIfNeeded(
   makeRequest: (req: any) => Promise<any>,
   activeToken: string | null
 ): Promise<{ ok: boolean; viaOtp: boolean; error?: string }> {
   const trimmed = activeToken ? activeToken.trim() : '';
-  if (!trimmed) {
+  if (!trimmed || /^pat_/i.test(trimmed)) {
     return { ok: true, viaOtp: true };
   }
 

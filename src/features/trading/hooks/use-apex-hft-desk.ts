@@ -13,12 +13,17 @@ import {
   type ApexHftConfig,
   type ApexRegime,
   type ApexSessionStats,
+  type ApexSignalDecision,
   type ApexStrategyId,
+  type MicrostructureSnapshot,
 } from '@/features/trading/services/apex-hft-engine';
 import { evaluatePreTradeSafety } from '@/features/trading/services/execution-safety-guard';
 import type { CandleData, TickData } from '@/lib/types';
 
 export type ApexExecutionMode = 'SHADOW' | 'DEMO_LIVE';
+
+export const DEFAULT_APEX_WATCHLIST = ['1HZ10V', '1HZ25V', '1HZ50V', 'R_100'];
+export const MAX_APEX_WATCHED_ASSETS = 8;
 
 export interface ApexLedgerEntry {
   id: string;
@@ -47,19 +52,52 @@ export interface ApexEquityPoint {
   hwmFloor: number | null;
 }
 
+export interface ActiveShadowPosition {
+  id: string;
+  symbol: string;
+  direction: 'CALL' | 'PUT';
+  strategy: Exclude<ApexStrategyId, 'NONE'>;
+  strategyLabel: string;
+  regime: ApexRegime;
+  stake: number;
+  entryPrice: number;
+  ticksRemaining: number;
+  targetTicks: number;
+  evAtEntry: number;
+}
+
+export interface ApexMonitoredAssetState {
+  symbol: string;
+  label: string;
+  marketIsOpen: boolean;
+  isArmed: boolean;
+  isFocused: boolean;
+  tickCount: number;
+  snapshot: MicrostructureSnapshot;
+  decision: ApexSignalDecision;
+  openShadowPosition: ActiveShadowPosition | null;
+  openDemoEntry: ApexLedgerEntry | null;
+  sessionTrades: number;
+  sessionWins: number;
+  sessionPnL: number;
+}
+
 interface PersistedApexState {
   config: ApexHftConfig;
+  selectedSymbols: string[];
+  armedSymbols: string[];
+  maxConcurrentPositions: number;
   stats: ApexSessionStats;
   ledger: ApexLedgerEntry[];
   equityHistory: ApexEquityPoint[];
 }
 
-const STORAGE_KEY = 'claritas_apex_hft_desk_v1';
+const STORAGE_KEY = 'claritas_apex_hft_desk_v2';
 
 function loadPersistedState(): Partial<PersistedApexState> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY) || window.localStorage.getItem('claritas_apex_hft_desk_v1');
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<PersistedApexState>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -71,8 +109,12 @@ function loadPersistedState(): Partial<PersistedApexState> {
 export function useApexHftDesk() {
   const {
     activeSymbol,
+    setActiveSymbol,
+    assetGroups,
     priceTicks,
     botCandleData,
+    multiAssetTicks,
+    setWatchedTickSymbols,
     isConnected,
     accountType,
     accountBalance,
@@ -86,10 +128,32 @@ export function useApexHftDesk() {
     return { ...DEFAULT_APEX_HFT_CONFIG, ...(saved.config ?? {}) };
   });
 
+  const [selectedSymbols, setSelectedSymbolsState] = useState<string[]>(() => {
+    const saved = loadPersistedState();
+    if (Array.isArray(saved.selectedSymbols) && saved.selectedSymbols.length > 0) {
+      return Array.from(new Set(saved.selectedSymbols)).slice(0, MAX_APEX_WATCHED_ASSETS);
+    }
+    return DEFAULT_APEX_WATCHLIST;
+  });
+
+  const [armedSymbols, setArmedSymbols] = useState<string[]>(() => {
+    const saved = loadPersistedState();
+    if (Array.isArray(saved.armedSymbols)) {
+      return saved.armedSymbols;
+    }
+    return DEFAULT_APEX_WATCHLIST;
+  });
+
+  const [maxConcurrentPositions, setMaxConcurrentPositionsState] = useState<number>(() => {
+    const saved = loadPersistedState();
+    const raw = saved.maxConcurrentPositions;
+    return typeof raw === 'number' && raw >= 1 && raw <= 8 ? Math.round(raw) : 3;
+  });
+
   const [mode, setModeState] = useState<ApexExecutionMode>('SHADOW');
   const [isRunning, setIsRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>(
-    'Standby em Modo Shadow (Paper ao vivo). Inicie o motor ou rode um Replay Histórico primeiro.'
+    'Standby Multi-Ativo em Modo Shadow (Paper ao vivo). Selecione os ativos desejados e inicie o motor.'
   );
   const [lastGuardBlock, setLastGuardBlock] = useState<string | null>(null);
 
@@ -111,98 +175,251 @@ export function useApexHftDesk() {
     return [{ step: 0, time: 'Início', equity: 0, hwmFloor: null }];
   });
 
-  const [backtestResult, setBacktestResult] = useState<ApexBacktestResult | null>(null);
+  const [backtestResultsBySymbol, setBacktestResultsBySymbol] = useState<
+    Record<string, ApexBacktestResult>
+  >({});
   const [isBacktesting, setIsBacktesting] = useState(false);
+  const [backtestProgressLabel, setBacktestProgressLabel] = useState<string | null>(null);
   const [backtestError, setBacktestError] = useState<string | null>(null);
 
-  // Refs para evitar entradas duplicadas no mesmo tick / cooldown entre ordens
-  const lastProcessedTickEpochRef = useRef<number>(0);
-  const lastEntryMsRef = useRef<number>(0);
-  const isSubmittingDemoRef = useRef<boolean>(false);
-  const openShadowRef = useRef<{
-    id: string;
-    symbol: string;
-    direction: 'CALL' | 'PUT';
-    strategy: Exclude<ApexStrategyId, 'NONE'>;
-    strategyLabel: string;
-    regime: ApexRegime;
-    stake: number;
-    entryPrice: number;
-    ticksRemaining: number;
-    targetTicks: number;
-    evAtEntry: number;
-  } | null>(null);
+  // Refs por símbolo para execução simultânea sem colisões
+  const lastProcessedEpochBySymbolRef = useRef<Record<string, number>>({});
+  const lastEntryMsBySymbolRef = useRef<Record<string, number>>({});
+  const inFlightDemoSymbolsRef = useRef<Set<string>>(new Set());
+  const openShadowPositionsRef = useRef<Record<string, ActiveShadowPosition>>({});
+  const [activeShadowPositions, setActiveShadowPositions] = useState<
+    Record<string, ActiveShadowPosition>
+  >({});
 
-  const [activeShadowPosition, setActiveShadowPosition] = useState<{
-    symbol: string;
-    direction: 'CALL' | 'PUT';
-    entryPrice: number;
-    stake: number;
-    ticksRemaining: number;
-    targetTicks: number;
-    strategyLabel: string;
-  } | null>(null);
+  // Sincroniza a assinatura de ticks multi-ativo na Deriv API V2
+  useEffect(() => {
+    setWatchedTickSymbols(selectedSymbols);
+  }, [selectedSymbols, setWatchedTickSymbols]);
 
-  // Persistência leve no localStorage
+  // Persistência no localStorage
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
       const payload: PersistedApexState = {
         config,
+        selectedSymbols,
+        armedSymbols,
+        maxConcurrentPositions,
         stats: sessionStats,
-        ledger: ledger.slice(0, 80),
-        equityHistory: equityHistory.slice(-120),
+        ledger: ledger.slice(0, 120),
+        equityHistory: equityHistory.slice(-150),
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // ignora quota excedida silenciosamente
     }
-  }, [config, sessionStats, ledger, equityHistory]);
+  }, [config, selectedSymbols, armedSymbols, maxConcurrentPositions, sessionStats, ledger, equityHistory]);
 
-  // Série ao vivo usada para microestrutura: prioriza ticks reais; usa velas 1m apenas durante aquecimento inicial
-  const { analysisSeries, dataSourceLabel } = useMemo<{
-    analysisSeries: TickData[];
-    dataSourceLabel: string;
-  }>(() => {
-    if (priceTicks.length >= 30) {
-      return {
-        analysisSeries: priceTicks.slice(-160),
-        dataSourceLabel: `Ticks Deriv Ao Vivo (${priceTicks.length})`,
-      };
+  // Índice rápido de metadados de ativos (label, marketIsOpen)
+  const assetMetaMap = useMemo(() => {
+    const map: Record<string, { label: string; marketIsOpen: boolean }> = {};
+    for (const group of assetGroups) {
+      for (const opt of group.options) {
+        map[opt.value] = { label: opt.label, marketIsOpen: opt.marketIsOpen };
+      }
     }
-    if (botCandleData.length >= 30) {
-      const candleTicks: TickData[] = botCandleData.slice(-120).map((c) => ({
-        epoch: c.epoch,
-        price: c.close,
-      }));
-      return {
-        analysisSeries: candleTicks,
-        dataSourceLabel: `Aquecendo Ticks (${priceTicks.length}/30) · Base Velas 1m`,
-      };
-    }
-    return {
-      analysisSeries: priceTicks,
-      dataSourceLabel: `Aguardando Ticks (${priceTicks.length}/30)`,
-    };
-  }, [priceTicks, botCandleData]);
+    return map;
+  }, [assetGroups]);
 
   const effectiveBalance = useMemo(() => {
     if (mode === 'DEMO_LIVE') {
       return accountBalance.balance;
     }
-    // Em Shadow Mode, usa banca virtual de referência ($500 + P&L) ou saldo Demo se disponível
     const base = accountBalance.balance && accountBalance.balance > 0 ? accountBalance.balance : 500;
     return Math.max(10, Number((base + sessionStats.sessionPnL).toFixed(2)));
   }, [mode, accountBalance.balance, sessionStats.sessionPnL]);
 
-  const snapshot = useMemo(
-    () => analyzeMicrostructure(analysisSeries, 120),
-    [analysisSeries]
+  // Monta séries de ticks e calcula microestrutura + sinal para cada ativo monitorado
+  const assetStates: ApexMonitoredAssetState[] = useMemo(() => {
+    return selectedSymbols.map((sym) => {
+      const multiTicks = multiAssetTicks[sym] || [];
+      let series: TickData[] = multiTicks;
+      if (sym === activeSymbol && priceTicks.length > series.length) {
+        series = priceTicks.slice(-200);
+      } else if (series.length < 25 && sym === activeSymbol && botCandleData.length >= 30) {
+        series = botCandleData.slice(-120).map((c) => ({ epoch: c.epoch, price: c.close }));
+      }
+
+      const snap = analyzeMicrostructure(series, 120);
+      const dec = evaluateApexSignal(snap, config, sessionStats, effectiveBalance);
+      const openDemoEntry =
+        ledger.find((e) => e.mode === 'DEMO_LIVE' && e.status === 'open' && e.symbol === sym) ?? null;
+
+      let symTrades = 0;
+      let symWins = 0;
+      let symPnL = 0;
+      for (const row of ledger) {
+        if (row.symbol !== sym || row.status === 'open') continue;
+        symTrades += 1;
+        if (row.status === 'won') symWins += 1;
+        symPnL += row.pnl;
+      }
+
+      const meta = assetMetaMap[sym];
+      return {
+        symbol: sym,
+        label: meta?.label || sym,
+        marketIsOpen: meta?.marketIsOpen ?? true,
+        isArmed: armedSymbols.includes(sym),
+        isFocused: sym === activeSymbol,
+        tickCount: series.length,
+        snapshot: snap,
+        decision: dec,
+        openShadowPosition: activeShadowPositions[sym] ?? null,
+        openDemoEntry,
+        sessionTrades: symTrades,
+        sessionWins: symWins,
+        sessionPnL: Number(symPnL.toFixed(2)),
+      };
+    });
+  }, [
+    selectedSymbols,
+    multiAssetTicks,
+    activeSymbol,
+    priceTicks,
+    botCandleData,
+    config,
+    sessionStats,
+    effectiveBalance,
+    ledger,
+    assetMetaMap,
+    armedSymbols,
+    activeShadowPositions,
+  ]);
+
+  // Ativo focado no gráfico principal (pode ser um da watchlist ou outro selecionado no AssetSelectorV2)
+  const focusedAssetState = useMemo(() => {
+    const inRadar = assetStates.find((a) => a.symbol === activeSymbol);
+    if (inRadar) return inRadar;
+
+    const fallbackSeries: TickData[] =
+      priceTicks.length >= 25
+        ? priceTicks.slice(-160)
+        : botCandleData.length >= 30
+          ? botCandleData.slice(-120).map((c) => ({ epoch: c.epoch, price: c.close }))
+          : priceTicks;
+    const snap = analyzeMicrostructure(fallbackSeries, 120);
+    const dec = evaluateApexSignal(snap, config, sessionStats, effectiveBalance);
+    const meta = activeSymbol ? assetMetaMap[activeSymbol] : undefined;
+
+    return {
+      symbol: activeSymbol || '1HZ10V',
+      label: meta?.label || activeSymbol || '1HZ10V',
+      marketIsOpen: meta?.marketIsOpen ?? true,
+      isArmed: activeSymbol ? armedSymbols.includes(activeSymbol) : false,
+      isFocused: true,
+      tickCount: fallbackSeries.length,
+      snapshot: snap,
+      decision: dec,
+      openShadowPosition: activeSymbol ? activeShadowPositions[activeSymbol] ?? null : null,
+      openDemoEntry: activeSymbol
+        ? ledger.find((e) => e.mode === 'DEMO_LIVE' && e.status === 'open' && e.symbol === activeSymbol) ?? null
+        : null,
+      sessionTrades: 0,
+      sessionWins: 0,
+      sessionPnL: 0,
+    };
+  }, [
+    assetStates,
+    activeSymbol,
+    priceTicks,
+    botCandleData,
+    config,
+    sessionStats,
+    effectiveBalance,
+    assetMetaMap,
+    armedSymbols,
+    activeShadowPositions,
+    ledger,
+  ]);
+
+  const snapshot = focusedAssetState.snapshot;
+  const decision = focusedAssetState.decision;
+
+  const totalOpenPositionsCount = useMemo(() => {
+    if (mode === 'SHADOW') {
+      return Object.keys(activeShadowPositions).length;
+    }
+    return ledger.filter((l) => l.mode === 'DEMO_LIVE' && l.status === 'open').length;
+  }, [mode, activeShadowPositions, ledger]);
+
+  const dataSourceLabel = useMemo(() => {
+    const warmed = assetStates.filter((a) => a.tickCount >= 30).length;
+    return `${selectedSymbols.length} ativos no radar (${warmed} prontos) · ${totalOpenPositionsCount}/${maxConcurrentPositions} posições`;
+  }, [assetStates, selectedSymbols.length, totalOpenPositionsCount, maxConcurrentPositions]);
+
+  // Gestão da Watchlist pelo usuário
+  const addMonitoredSymbol = useCallback(
+    (symbol: string) => {
+      const clean = symbol.trim();
+      if (!clean) return;
+      setSelectedSymbolsState((prev) => {
+        if (prev.includes(clean)) return prev;
+        if (prev.length >= MAX_APEX_WATCHED_ASSETS) {
+          setLastGuardBlock(`Limite máximo de ${MAX_APEX_WATCHED_ASSETS} ativos simultâneos atingido no radar.`);
+          return prev;
+        }
+        return [...prev, clean];
+      });
+      setArmedSymbols((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    },
+    []
   );
 
-  const decision = useMemo(
-    () => evaluateApexSignal(snapshot, config, sessionStats, effectiveBalance),
-    [snapshot, config, sessionStats, effectiveBalance]
+  const removeMonitoredSymbol = useCallback(
+    (symbol: string) => {
+      setSelectedSymbolsState((prev) => {
+        if (prev.length <= 1) {
+          setLastGuardBlock('Mantenha pelo menos 1 ativo monitorado no radar do Apex HFT Desk.');
+          return prev;
+        }
+        const next = prev.filter((s) => s !== symbol);
+        if (activeSymbol === symbol && next[0]) {
+          setActiveSymbol(next[0]);
+        }
+        return next;
+      });
+      setArmedSymbols((prev) => prev.filter((s) => s !== symbol));
+      if (openShadowPositionsRef.current[symbol]) {
+        const nextMap = { ...openShadowPositionsRef.current };
+        delete nextMap[symbol];
+        openShadowPositionsRef.current = nextMap;
+        setActiveShadowPositions(nextMap);
+      }
+    },
+    [activeSymbol, setActiveSymbol]
+  );
+
+  const toggleSymbolArmed = useCallback((symbol: string) => {
+    setArmedSymbols((prev) =>
+      prev.includes(symbol) ? prev.filter((s) => s !== symbol) : [...prev, symbol]
+    );
+  }, []);
+
+  const applyWatchlistPreset = useCallback((presetSymbols: string[]) => {
+    const clean = Array.from(new Set(presetSymbols)).slice(0, MAX_APEX_WATCHED_ASSETS);
+    if (clean.length === 0) return;
+    setSelectedSymbolsState(clean);
+    setArmedSymbols(clean);
+    setActiveSymbol(clean[0]);
+    setLastGuardBlock(null);
+  }, [setActiveSymbol]);
+
+  const setMaxConcurrentPositions = useCallback((count: number) => {
+    const clamped = Math.max(1, Math.min(8, Math.round(count) || 1));
+    setMaxConcurrentPositionsState(clamped);
+  }, []);
+
+  const focusSymbol = useCallback(
+    (symbol: string) => {
+      setActiveSymbol(symbol);
+    },
+    [setActiveSymbol]
   );
 
   // Troca segura de modo: DEMO_LIVE exige estritamente accountType === 'demo'
@@ -215,20 +432,20 @@ export function useApexHftDesk() {
         return;
       }
       setIsRunning(false);
-      openShadowRef.current = null;
-      setActiveShadowPosition(null);
+      openShadowPositionsRef.current = {};
+      setActiveShadowPositions({});
       setLastGuardBlock(null);
       setModeState(nextMode);
       setStatusMessage(
         nextMode === 'SHADOW'
-          ? 'Modo Shadow (Paper ao vivo) ativo — zero risco financeiro.'
-          : 'Modo Demo Live armado — ordens serão enviadas apenas na Conta Demo sob todas as travas.'
+          ? 'Modo Shadow Multi-Ativo ativo — zero risco financeiro.'
+          : 'Modo Demo Live Multi-Ativo armado — ordens enviadas apenas na Conta Demo.'
       );
     },
     [accountType]
   );
 
-  // Pausa automaticamente se usuário alternar para conta Real enquanto em DEMO_LIVE
+  // Proteção automática se usuário alternar para conta Real
   useEffect(() => {
     if (mode === 'DEMO_LIVE' && accountType !== 'demo') {
       setIsRunning(false);
@@ -240,7 +457,7 @@ export function useApexHftDesk() {
     }
   }, [mode, accountType]);
 
-  // Atualiza resultados de ordens reais na Conta Demo iniciadas pelo Apex_HFT
+  // Liquidação de ordens reais na Conta Demo vindas do operationsLog
   useEffect(() => {
     if (ledger.length === 0) return;
     const openDemoEntries = ledger.filter(
@@ -255,7 +472,9 @@ export function useApexHftDesk() {
       if (!matched) continue;
 
       const won = matched.status === 'won';
-      const pnl = Number((matched.result ?? (won ? entry.stake * (config.payoutPct / 100) : -entry.stake)).toFixed(2));
+      const pnl = Number(
+        (matched.result ?? (won ? entry.stake * (config.payoutPct / 100) : -entry.stake)).toFixed(2)
+      );
       const exitPrice = matched.exitPrice;
 
       setLedger((prev) =>
@@ -311,284 +530,363 @@ export function useApexHftDesk() {
     }
   }, [operationsLog, ledger, config.payoutPct, decision.hwmFloor]);
 
-  // Loop reativo a cada novo tick Deriv quando isRunning === true
+  // Loop reativo Multi-Ativo: processa novos ticks de TODOS os ativos simultaneamente
   useEffect(() => {
-    if (!isRunning || !isConnected || !activeSymbol) return;
-    if (priceTicks.length === 0) return;
+    if (!isRunning || !isConnected || selectedSymbols.length === 0) return;
 
-    const latestTick = priceTicks[priceTicks.length - 1];
-    if (!latestTick || latestTick.epoch === lastProcessedTickEpochRef.current) return;
-    lastProcessedTickEpochRef.current = latestTick.epoch;
+    let workingSession = {
+      ...sessionStats,
+      strategyStats: {
+        IMPULSE_CONTINUATION: { ...sessionStats.strategyStats.IMPULSE_CONTINUATION },
+        SNAPBACK_REVERSION: { ...sessionStats.strategyStats.SNAPBACK_REVERSION },
+      },
+    };
+    let sessionDirty = false;
+    let shadowMapDirty = false;
+    const nextShadowMap: Record<string, ActiveShadowPosition> = {
+      ...openShadowPositionsRef.current,
+    };
+    const ledgerUpdates: Array<{
+      id: string;
+      exitPrice: number;
+      status: 'won' | 'lost' | 'draw';
+      pnl: number;
+      ticksElapsed: number;
+    }> = [];
+    const newLedgerEntries: ApexLedgerEntry[] = [];
+    const newEquityDeltas: number[] = [];
 
-    // 1) Se há posição Shadow aberta, decrementa ticks restantes e liquida no vencimento
-    if (mode === 'SHADOW' && openShadowRef.current) {
-      const pos = openShadowRef.current;
-      const nextRem = pos.ticksRemaining - 1;
-      if (nextRem > 0) {
-        pos.ticksRemaining = nextRem;
-        setActiveShadowPosition({
-          symbol: pos.symbol,
-          direction: pos.direction,
-          entryPrice: pos.entryPrice,
-          stake: pos.stake,
-          ticksRemaining: nextRem,
-          targetTicks: pos.targetTicks,
-          strategyLabel: pos.strategyLabel,
-        });
-        return;
+    let openDemoCount = ledger.filter(
+      (l) => l.mode === 'DEMO_LIVE' && l.status === 'open'
+    ).length;
+
+    const nowMs = Date.now();
+    const effectiveRate = Math.max(0.1, (config.payoutPct - config.latencyDragPct) / 100);
+
+    for (const sym of selectedSymbols) {
+      const symTicks =
+        sym === activeSymbol && priceTicks.length > (multiAssetTicks[sym]?.length ?? 0)
+          ? priceTicks
+          : multiAssetTicks[sym] || [];
+      if (symTicks.length === 0) continue;
+
+      const latestTick = symTicks[symTicks.length - 1];
+      if (!latestTick || latestTick.epoch === lastProcessedEpochBySymbolRef.current[sym]) {
+        continue;
+      }
+      lastProcessedEpochBySymbolRef.current[sym] = latestTick.epoch;
+
+      // 1) Se há posição Shadow aberta neste símbolo específico, avança tick ou liquida
+      const openShadow = nextShadowMap[sym];
+      if (mode === 'SHADOW' && openShadow) {
+        const rem = openShadow.ticksRemaining - 1;
+        if (rem > 0) {
+          nextShadowMap[sym] = { ...openShadow, ticksRemaining: rem };
+          shadowMapDirty = true;
+        } else {
+          const exitPrice = latestTick.price;
+          const draw = exitPrice === openShadow.entryPrice;
+          const won =
+            openShadow.direction === 'CALL'
+              ? exitPrice > openShadow.entryPrice
+              : exitPrice < openShadow.entryPrice;
+          const pnl = draw
+            ? 0
+            : won
+              ? Number((openShadow.stake * effectiveRate).toFixed(2))
+              : Number((-openShadow.stake).toFixed(2));
+
+          delete nextShadowMap[sym];
+          shadowMapDirty = true;
+
+          ledgerUpdates.push({
+            id: openShadow.id,
+            exitPrice,
+            status: draw ? 'draw' : won ? 'won' : 'lost',
+            pnl,
+            ticksElapsed: openShadow.targetTicks,
+          });
+
+          const nextPnL = Number((workingSession.sessionPnL + pnl).toFixed(2));
+          workingSession = {
+            totalTrades: workingSession.totalTrades + 1,
+            wins: workingSession.wins + (won ? 1 : 0),
+            losses: workingSession.losses + (!won && !draw ? 1 : 0),
+            sessionPnL: nextPnL,
+            peakPnL: Math.max(workingSession.peakPnL, nextPnL),
+            consecutiveWins: won ? workingSession.consecutiveWins + 1 : 0,
+            consecutiveLosses: !won && !draw ? workingSession.consecutiveLosses + 1 : 0,
+            strategyStats: {
+              ...workingSession.strategyStats,
+              [openShadow.strategy]: {
+                wins: workingSession.strategyStats[openShadow.strategy].wins + (won ? 1 : 0),
+                total: workingSession.strategyStats[openShadow.strategy].total + 1,
+                pnl: Number((workingSession.strategyStats[openShadow.strategy].pnl + pnl).toFixed(2)),
+              },
+            },
+          };
+          sessionDirty = true;
+          newEquityDeltas.push(pnl);
+
+          setStatusMessage(
+            won
+              ? `Shadow WIN (+$${pnl.toFixed(2)}) em ${sym} (${openShadow.strategyLabel}).`
+              : draw
+                ? `Shadow EMPATE ($0.00) em ${sym}.`
+                : `Shadow LOSS (-$${Math.abs(pnl).toFixed(2)}) em ${sym}. Stake reduzido.`
+          );
+        }
+        continue;
       }
 
-      // Liquidação Shadow realista (payout já com haircut de latência)
-      const exitPrice = latestTick.price;
-      const draw = exitPrice === pos.entryPrice;
-      const won = pos.direction === 'CALL' ? exitPrice > pos.entryPrice : exitPrice < pos.entryPrice;
-      const effectiveRate = Math.max(0.1, (config.payoutPct - config.latencyDragPct) / 100);
-      const pnl = draw
-        ? 0
-        : won
-          ? Number((pos.stake * effectiveRate).toFixed(2))
-          : Number((-pos.stake).toFixed(2));
+      // 2) Se este ativo não está armado para operar, apenas monitora
+      if (!armedSymbols.includes(sym)) continue;
 
-      openShadowRef.current = null;
-      setActiveShadowPosition(null);
+      // Verifica se já há posição Demo aberta ou em submissão neste ativo
+      const hasOpenDemoOnSymbol =
+        inFlightDemoSymbolsRef.current.has(sym) ||
+        ledger.some((l) => l.mode === 'DEMO_LIVE' && l.status === 'open' && l.symbol === sym);
+      if (hasOpenDemoOnSymbol) continue;
 
-      setLedger((prev) =>
-        prev.map((item) =>
-          item.id === pos.id
+      // Analisa o sinal atualizado para este símbolo
+      const symSnapshot = analyzeMicrostructure(symTicks.slice(-120), 120);
+      const symDecision = evaluateApexSignal(
+        symSnapshot,
+        config,
+        workingSession,
+        effectiveBalance
+      );
+
+      if (symDecision.hwmLocked) {
+        setIsRunning(false);
+        setLastGuardBlock(symDecision.vetoReason);
+        setStatusMessage(
+          `Trava High-Water-Mark acionada: lucro preservado em $${workingSession.sessionPnL.toFixed(2)}.`
+        );
+        break;
+      }
+
+      const openCount =
+        mode === 'SHADOW'
+          ? Object.keys(nextShadowMap).length
+          : openDemoCount + inFlightDemoSymbolsRef.current.size;
+
+      const safety = evaluatePreTradeSafety({
+        stake: symDecision.recommendedStake,
+        accountBalance: effectiveBalance,
+        dailyPnL: workingSession.sessionPnL,
+        dailyLossLimit: config.dailyLossLimit,
+        dailyProfitTarget: config.dailyProfitTarget,
+        consecutiveLosses: workingSession.consecutiveLosses,
+        maxConsecutiveLosses: config.maxConsecutiveLosses,
+        openPositionsCount: openCount,
+        maxOpenPositions: maxConcurrentPositions,
+        latestDataEpochSec: latestTick.epoch,
+        maxStaleSeconds: 45,
+        maxStakePctOfBalance: 0.05,
+      });
+
+      if (!safety.allowed) {
+        if (safety.shouldPauseAutopilot) {
+          setLastGuardBlock(safety.reason ?? 'Bloqueado pelo Execution Safety Guard.');
+          setIsRunning(false);
+          setStatusMessage(safety.reason ?? 'Motor pausado por trava de risco.');
+          break;
+        }
+        continue;
+      }
+
+      // Trava adicional de exposição simultânea agregada (máximo 25% da banca aberta ao mesmo tempo)
+      const currentOpenExposure =
+        mode === 'SHADOW'
+          ? Object.values(nextShadowMap).reduce((sum, p) => sum + p.stake, 0)
+          : ledger
+              .filter((l) => l.mode === 'DEMO_LIVE' && l.status === 'open')
+              .reduce((sum, l) => sum + l.stake, 0);
+      if (
+        effectiveBalance !== null &&
+        currentOpenExposure + symDecision.recommendedStake > effectiveBalance * 0.25
+      ) {
+        continue;
+      }
+
+      // Cooldown de 4s por símbolo
+      const lastEntryMs = lastEntryMsBySymbolRef.current[sym] ?? 0;
+      if (nowMs - lastEntryMs < 4000) continue;
+
+      if (symDecision.direction === 'HOLD' || symDecision.strategy === 'NONE') {
+        continue;
+      }
+
+      // 3) Dispara entrada no símbolo!
+      lastEntryMsBySymbolRef.current[sym] = nowMs;
+      setLastGuardBlock(null);
+
+      if (mode === 'SHADOW') {
+        const id = `shd_${sym}_${nowMs}`;
+        const pos: ActiveShadowPosition = {
+          id,
+          symbol: sym,
+          direction: symDecision.direction,
+          strategy: symDecision.strategy,
+          strategyLabel: symDecision.strategyLabel,
+          regime: symDecision.regime,
+          stake: symDecision.recommendedStake,
+          entryPrice: latestTick.price,
+          ticksRemaining: config.durationTicks,
+          targetTicks: config.durationTicks,
+          evAtEntry: symDecision.netExpectedValuePerDollar,
+        };
+        nextShadowMap[sym] = pos;
+        shadowMapDirty = true;
+
+        newLedgerEntries.push({
+          id,
+          timestamp: new Date().toISOString(),
+          mode: 'SHADOW',
+          symbol: sym,
+          direction: symDecision.direction,
+          strategy: symDecision.strategy,
+          strategyLabel: symDecision.strategyLabel,
+          regime: symDecision.regime,
+          stake: symDecision.recommendedStake,
+          evAtEntry: symDecision.netExpectedValuePerDollar,
+          entryPrice: latestTick.price,
+          status: 'open',
+          pnl: 0,
+          ticksElapsed: 0,
+          targetTicks: config.durationTicks,
+        });
+        setStatusMessage(
+          `Shadow ${symDecision.direction} aberto em ${sym} ($${symDecision.recommendedStake.toFixed(2)}) · ${symDecision.strategyLabel}.`
+        );
+      } else {
+        // DEMO_LIVE (protegido)
+        if (accountType !== 'demo') continue;
+        inFlightDemoSymbolsRef.current.add(sym);
+        openDemoCount += 1;
+
+        const dir = symDecision.direction;
+        const strat = symDecision.strategy;
+        const stratLabel = symDecision.strategyLabel;
+        const reg = symDecision.regime;
+        const stake = symDecision.recommendedStake;
+        const ev = symDecision.netExpectedValuePerDollar;
+        const entrySpotFallback = latestTick.price;
+
+        void executeTrade(
+          dir,
+          stake,
+          sym,
+          dir === 'CALL' ? 'rise' : 'fall',
+          config.durationTicks,
+          't',
+          'HF_Strike',
+          `Apex HFT · ${stratLabel}`
+        )
+          .then((res) => {
+            if (res.success) {
+              const entry: ApexLedgerEntry = {
+                id: `demo_${sym}_${res.contractId ?? Date.now()}`,
+                timestamp: new Date().toISOString(),
+                mode: 'DEMO_LIVE',
+                symbol: sym,
+                direction: dir,
+                strategy: strat,
+                strategyLabel: stratLabel,
+                regime: reg,
+                stake,
+                evAtEntry: ev,
+                entryPrice: res.entryPrice ?? entrySpotFallback,
+                status: 'open',
+                pnl: 0,
+                contractId: res.contractId,
+                ticksElapsed: 0,
+                targetTicks: config.durationTicks,
+              };
+              setLedger((prev) => [entry, ...prev].slice(0, 120));
+              setStatusMessage(
+                `Ordem Demo ${dir} enviada em ${sym} (#${res.contractId}) · $${stake.toFixed(2)}.`
+              );
+            } else {
+              setLastGuardBlock(`Deriv recusou ordem em ${sym}: ${res.message}`);
+            }
+          })
+          .finally(() => {
+            inFlightDemoSymbolsRef.current.delete(sym);
+          });
+      }
+    }
+
+    if (shadowMapDirty) {
+      openShadowPositionsRef.current = nextShadowMap;
+      setActiveShadowPositions(nextShadowMap);
+    }
+
+    if (ledgerUpdates.length > 0 || newLedgerEntries.length > 0) {
+      setLedger((prev) => {
+        const updated = prev.map((item) => {
+          const hit = ledgerUpdates.find((u) => u.id === item.id);
+          return hit
             ? {
                 ...item,
-                exitPrice,
-                status: draw ? 'draw' : won ? 'won' : 'lost',
-                pnl,
-                ticksElapsed: pos.targetTicks,
+                exitPrice: hit.exitPrice,
+                status: hit.status,
+                pnl: hit.pnl,
+                ticksElapsed: hit.ticksElapsed,
               }
-            : item
-        )
-      );
-
-      setSessionStats((prev) => {
-        const nextPnL = Number((prev.sessionPnL + pnl).toFixed(2));
-        const nextPeak = Math.max(prev.peakPnL, nextPnL);
-        const strat = prev.strategyStats[pos.strategy];
-        return {
-          totalTrades: prev.totalTrades + 1,
-          wins: prev.wins + (won ? 1 : 0),
-          losses: prev.losses + (!won && !draw ? 1 : 0),
-          sessionPnL: nextPnL,
-          peakPnL: nextPeak,
-          consecutiveWins: won ? prev.consecutiveWins + 1 : 0,
-          consecutiveLosses: !won && !draw ? prev.consecutiveLosses + 1 : 0,
-          strategyStats: {
-            ...prev.strategyStats,
-            [pos.strategy]: {
-              wins: strat.wins + (won ? 1 : 0),
-              total: strat.total + 1,
-              pnl: Number((strat.pnl + pnl).toFixed(2)),
-            },
-          },
-        };
+            : item;
+        });
+        return [...newLedgerEntries.reverse(), ...updated].slice(0, 120);
       });
+    }
 
+    if (sessionDirty) {
+      setSessionStats(workingSession);
+    }
+
+    if (newEquityDeltas.length > 0) {
       setEquityHistory((prev) => {
-        const lastEq = prev[prev.length - 1]?.equity ?? 0;
-        const nextEq = Number((lastEq + pnl).toFixed(2));
-        return [
-          ...prev,
-          {
-            step: prev.length,
+        let runningEq = prev[prev.length - 1]?.equity ?? 0;
+        const appended: ApexEquityPoint[] = newEquityDeltas.map((delta, idx) => {
+          runningEq = Number((runningEq + delta).toFixed(2));
+          return {
+            step: prev.length + idx,
             time: new Date().toLocaleTimeString('pt-BR', { hour12: false }),
-            equity: nextEq,
+            equity: runningEq,
             hwmFloor: decision.hwmFloor,
-          },
-        ];
-      });
-
-      setStatusMessage(
-        won
-          ? `Shadow WIN (+$${pnl.toFixed(2)}) em ${pos.symbol} (${pos.strategyLabel}).`
-          : draw
-            ? `Shadow EMPATE ($0.00) em ${pos.symbol}.`
-            : `Shadow LOSS (-$${Math.abs(pnl).toFixed(2)}) em ${pos.symbol}. Stake defensivo ajustado.`
-      );
-      return;
-    }
-
-    // 2) Se trava HWM acionou, pausa automaticamente protegendo o lucro
-    if (decision.hwmLocked) {
-      setIsRunning(false);
-      setLastGuardBlock(decision.vetoReason);
-      setStatusMessage(
-        `Trava High-Water-Mark acionada: lucro preservado em $${sessionStats.sessionPnL.toFixed(2)}.`
-      );
-      return;
-    }
-
-    // 3) Validação global unificada (Execution Safety Guard)
-    const openCount =
-      mode === 'SHADOW'
-        ? openShadowRef.current
-          ? 1
-          : 0
-        : ledger.filter((l) => l.mode === 'DEMO_LIVE' && l.status === 'open').length;
-
-    const safety = evaluatePreTradeSafety({
-      stake: decision.recommendedStake,
-      accountBalance: effectiveBalance,
-      dailyPnL: sessionStats.sessionPnL,
-      dailyLossLimit: config.dailyLossLimit,
-      dailyProfitTarget: config.dailyProfitTarget,
-      consecutiveLosses: sessionStats.consecutiveLosses,
-      maxConsecutiveLosses: config.maxConsecutiveLosses,
-      openPositionsCount: openCount,
-      maxOpenPositions: 1,
-      latestDataEpochSec: latestTick.epoch,
-      maxStaleSeconds: 45,
-      maxStakePctOfBalance: 0.05,
-    });
-
-    if (!safety.allowed) {
-      setLastGuardBlock(safety.reason ?? 'Bloqueado pelo Execution Safety Guard.');
-      if (safety.shouldPauseAutopilot) {
-        setIsRunning(false);
-        setStatusMessage(safety.reason ?? 'Motor pausado por trava de risco.');
-      }
-      return;
-    }
-
-    // 4) Cooldown mínimo entre entradas (4s) para evitar rajadas em micro-ruído
-    const nowMs = Date.now();
-    if (nowMs - lastEntryMsRef.current < 4000) return;
-
-    if (decision.direction === 'HOLD' || decision.strategy === 'NONE') {
-      setLastGuardBlock(null);
-      setStatusMessage(decision.rationale);
-      return;
-    }
-
-    // 5) Execução (Shadow ou Demo Live)
-    lastEntryMsRef.current = nowMs;
-    setLastGuardBlock(null);
-
-    if (mode === 'SHADOW') {
-      const id = `shd_${nowMs}`;
-      const entry: ApexLedgerEntry = {
-        id,
-        timestamp: new Date().toISOString(),
-        mode: 'SHADOW',
-        symbol: activeSymbol,
-        direction: decision.direction,
-        strategy: decision.strategy,
-        strategyLabel: decision.strategyLabel,
-        regime: decision.regime,
-        stake: decision.recommendedStake,
-        evAtEntry: decision.netExpectedValuePerDollar,
-        entryPrice: latestTick.price,
-        status: 'open',
-        pnl: 0,
-        ticksElapsed: 0,
-        targetTicks: config.durationTicks,
-      };
-      openShadowRef.current = {
-        id,
-        symbol: activeSymbol,
-        direction: decision.direction,
-        strategy: decision.strategy,
-        strategyLabel: decision.strategyLabel,
-        regime: decision.regime,
-        stake: decision.recommendedStake,
-        entryPrice: latestTick.price,
-        ticksRemaining: config.durationTicks,
-        targetTicks: config.durationTicks,
-        evAtEntry: decision.netExpectedValuePerDollar,
-      };
-      setActiveShadowPosition({
-        symbol: activeSymbol,
-        direction: decision.direction,
-        entryPrice: latestTick.price,
-        stake: decision.recommendedStake,
-        ticksRemaining: config.durationTicks,
-        targetTicks: config.durationTicks,
-        strategyLabel: decision.strategyLabel,
-      });
-      setLedger((prev) => [entry, ...prev].slice(0, 80));
-      setStatusMessage(
-        `Shadow ${decision.direction} aberto ($${decision.recommendedStake.toFixed(2)}) · ${decision.strategyLabel} (${config.durationTicks} ticks).`
-      );
-      return;
-    }
-
-    // DEMO_LIVE (dupla confirmação de conta Demo)
-    if (accountType !== 'demo' || isSubmittingDemoRef.current) return;
-    isSubmittingDemoRef.current = true;
-
-    const dir = decision.direction;
-    const strat = decision.strategy;
-    const stratLabel = decision.strategyLabel;
-    const reg = decision.regime;
-    const stake = decision.recommendedStake;
-    const ev = decision.netExpectedValuePerDollar;
-
-    void executeTrade(
-      dir,
-      stake,
-      activeSymbol,
-      dir === 'CALL' ? 'rise' : 'fall',
-      config.durationTicks,
-      't',
-      'HF_Strike',
-      `Apex HFT · ${stratLabel}`
-    )
-      .then((res) => {
-        if (res.success) {
-          const entry: ApexLedgerEntry = {
-            id: `demo_${res.contractId ?? Date.now()}`,
-            timestamp: new Date().toISOString(),
-            mode: 'DEMO_LIVE',
-            symbol: activeSymbol,
-            direction: dir,
-            strategy: strat,
-            strategyLabel: stratLabel,
-            regime: reg,
-            stake,
-            evAtEntry: ev,
-            entryPrice: res.entryPrice ?? latestTick.price,
-            status: 'open',
-            pnl: 0,
-            contractId: res.contractId,
-            ticksElapsed: 0,
-            targetTicks: config.durationTicks,
           };
-          setLedger((prev) => [entry, ...prev].slice(0, 80));
-          setStatusMessage(
-            `Ordem Demo ${dir} enviada (#${res.contractId}) · $${stake.toFixed(2)} (${stratLabel}).`
-          );
-        } else {
-          setLastGuardBlock(`Deriv recusou ordem Demo: ${res.message}`);
-          setStatusMessage(`Ordem Demo não aceita: ${res.message}`);
-        }
-      })
-      .finally(() => {
-        isSubmittingDemoRef.current = false;
+        });
+        return [...prev, ...appended];
       });
+    }
   }, [
     isRunning,
     isConnected,
-    activeSymbol,
+    selectedSymbols,
+    armedSymbols,
+    multiAssetTicks,
     priceTicks,
+    activeSymbol,
     mode,
     config,
-    decision,
     effectiveBalance,
     sessionStats,
     ledger,
+    maxConcurrentPositions,
     accountType,
     executeTrade,
+    decision.hwmFloor,
   ]);
 
   const toggleRunning = useCallback(() => {
     if (!isRunning) {
-      if (!isConnected || !activeSymbol) {
-        setLastGuardBlock('Conecte-se à Deriv e selecione um ativo antes de iniciar o Apex HFT.');
+      if (!isConnected || selectedSymbols.length === 0) {
+        setLastGuardBlock('Conecte-se à Deriv e mantenha pelo menos 1 ativo no radar antes de iniciar.');
+        return;
+      }
+      if (armedSymbols.length === 0) {
+        setLastGuardBlock('Arme pelo menos 1 ativo no Radar Multi-Ativo para operar.');
         return;
       }
       if (mode === 'DEMO_LIVE' && accountType !== 'demo') {
@@ -599,76 +897,129 @@ export function useApexHftDesk() {
       setIsRunning(true);
       setStatusMessage(
         mode === 'SHADOW'
-          ? `Motor Apex HFT ativo em Shadow Paper sobre ${activeSymbol}.`
-          : `Motor Apex HFT ativo em Conta Demo sobre ${activeSymbol}.`
+          ? `Motor Multi-Ativo Shadow operando ${armedSymbols.length} ativo(s) (máx. ${maxConcurrentPositions} simultâneas).`
+          : `Motor Multi-Ativo Demo Live operando ${armedSymbols.length} ativo(s).`
       );
     } else {
       setIsRunning(false);
       setStatusMessage('Motor pausado manualmente.');
     }
-  }, [isRunning, isConnected, activeSymbol, mode, accountType]);
+  }, [isRunning, isConnected, selectedSymbols.length, armedSymbols.length, mode, accountType, maxConcurrentPositions]);
 
   const emergencyStop = useCallback(() => {
     setIsRunning(false);
-    openShadowRef.current = null;
-    setActiveShadowPosition(null);
-    setLastGuardBlock('Kill-Switch acionado manualmente. Execução interrompida.');
+    openShadowPositionsRef.current = {};
+    setActiveShadowPositions({});
+    setLastGuardBlock('Kill-Switch acionado manualmente. Todas as posições Shadow e execuções foram interrompidas.');
     setStatusMessage('Parada de emergência concluída.');
   }, []);
 
   const resetSession = useCallback(() => {
     setIsRunning(false);
-    openShadowRef.current = null;
-    setActiveShadowPosition(null);
+    openShadowPositionsRef.current = {};
+    setActiveShadowPositions({});
     setLastGuardBlock(null);
     setSessionStats(createEmptyApexSessionStats());
     setLedger([]);
     setEquityHistory([{ step: 0, time: 'Início', equity: 0, hwmFloor: null }]);
-    setStatusMessage('Sessão zerada. Pronto para nova bateria de validação.');
+    setStatusMessage('Sessão zerada. Pronto para nova bateria Multi-Ativo.');
   }, []);
 
   const updateConfig = useCallback(<K extends keyof ApexHftConfig>(key: K, value: ApexHftConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
   }, []);
 
-  const runInstantBacktest = useCallback(async () => {
-    if (!activeSymbol || !isConnected) {
-      setBacktestError('Conecte-se à Deriv e selecione um ativo para rodar o replay histórico.');
+  const runInstantBacktest = useCallback(
+    async (targetSymbol?: string) => {
+      const sym = targetSymbol || focusedAssetState.symbol;
+      if (!sym || !isConnected) {
+        setBacktestError('Conecte-se à Deriv e selecione um ativo para rodar o replay histórico.');
+        return;
+      }
+      setIsBacktesting(true);
+      setBacktestProgressLabel(`Testando ${sym}...`);
+      setBacktestError(null);
+      try {
+        const raw = await getHistoricalData(sym, 'candles', 1200, '1m');
+        const candles: CandleData[] = raw
+          .filter((d) => typeof d.close === 'number' && typeof d.epoch === 'number')
+          .map((d) => ({
+            epoch: d.epoch,
+            open: d.open ?? d.close!,
+            high: d.high ?? d.close!,
+            low: d.low ?? d.close!,
+            close: d.close!,
+          }));
+        if (candles.length < 120) {
+          setBacktestError(
+            `Histórico insuficiente recebido para ${sym} (${candles.length} velas; mínimo 120).`
+          );
+          return;
+        }
+        const result = runApexMicroBacktest(
+          sym,
+          candles,
+          config,
+          accountBalance.balance ?? 500
+        );
+        setBacktestResultsBySymbol((prev) => ({ ...prev, [sym]: result }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao baixar velas da Deriv.';
+        setBacktestError(msg);
+      } finally {
+        setIsBacktesting(false);
+        setBacktestProgressLabel(null);
+      }
+    },
+    [focusedAssetState.symbol, isConnected, getHistoricalData, config, accountBalance.balance]
+  );
+
+  const runAllBacktests = useCallback(async () => {
+    if (!isConnected || selectedSymbols.length === 0) {
+      setBacktestError('Conecte-se à Deriv com pelo menos 1 ativo no radar.');
       return;
     }
     setIsBacktesting(true);
     setBacktestError(null);
+    const results: Record<string, ApexBacktestResult> = {};
     try {
-      const raw = await getHistoricalData(activeSymbol, 'candles', 1200, '1m');
-      const candles: CandleData[] = raw
-        .filter((d) => typeof d.close === 'number' && typeof d.epoch === 'number')
-        .map((d) => ({
-          epoch: d.epoch,
-          open: d.open ?? d.close!,
-          high: d.high ?? d.close!,
-          low: d.low ?? d.close!,
-          close: d.close!,
-        }));
-      if (candles.length < 120) {
-        setBacktestError(
-          `Histórico insuficiente recebido para ${activeSymbol} (${candles.length} velas; mínimo 120).`
-        );
-        return;
+      for (let i = 0; i < selectedSymbols.length; i++) {
+        const sym = selectedSymbols[i];
+        setBacktestProgressLabel(`${sym} (${i + 1}/${selectedSymbols.length})...`);
+        const raw = await getHistoricalData(sym, 'candles', 1200, '1m');
+        const candles: CandleData[] = raw
+          .filter((d) => typeof d.close === 'number' && typeof d.epoch === 'number')
+          .map((d) => ({
+            epoch: d.epoch,
+            open: d.open ?? d.close!,
+            high: d.high ?? d.close!,
+            low: d.low ?? d.close!,
+            close: d.close!,
+          }));
+        if (candles.length >= 120) {
+          results[sym] = runApexMicroBacktest(
+            sym,
+            candles,
+            config,
+            accountBalance.balance ?? 500
+          );
+        }
       }
-      const result = runApexMicroBacktest(
-        activeSymbol,
-        candles,
-        config,
-        accountBalance.balance ?? 500
-      );
-      setBacktestResult(result);
+      if (Object.keys(results).length === 0) {
+        setBacktestError('Nenhum ativo retornou histórico mínimo de 120 velas.');
+      } else {
+        setBacktestResultsBySymbol((prev) => ({ ...prev, ...results }));
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao baixar velas da Deriv.';
+      const msg = err instanceof Error ? err.message : 'Erro ao rodar replay multi-ativo.';
       setBacktestError(msg);
     } finally {
       setIsBacktesting(false);
+      setBacktestProgressLabel(null);
     }
-  }, [activeSymbol, isConnected, getHistoricalData, config, accountBalance.balance]);
+  }, [isConnected, selectedSymbols, getHistoricalData, config, accountBalance.balance]);
+
+  const backtestResult = backtestResultsBySymbol[focusedAssetState.symbol] ?? null;
 
   return {
     config,
@@ -688,10 +1039,25 @@ export function useApexHftDesk() {
     effectiveBalance,
     ledger,
     equityHistory,
-    activeShadowPosition,
+    selectedSymbols,
+    armedSymbols,
+    maxConcurrentPositions,
+    setMaxConcurrentPositions,
+    addMonitoredSymbol,
+    removeMonitoredSymbol,
+    toggleSymbolArmed,
+    applyWatchlistPreset,
+    focusSymbol,
+    assetStates,
+    focusedAssetState,
+    activeShadowPositions,
+    totalOpenPositionsCount,
     backtestResult,
+    backtestResultsBySymbol,
     isBacktesting,
+    backtestProgressLabel,
     backtestError,
     runInstantBacktest,
+    runAllBacktests,
   };
 }
