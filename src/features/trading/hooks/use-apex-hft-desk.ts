@@ -632,10 +632,14 @@ export function useApexHftDesk() {
       if (!matched) continue;
 
       const won = matched.status === 'won';
-      const pnl = Number(
-        (matched.result ?? (won ? entry.stake * (config.payoutPct / 100) : -entry.stake)).toFixed(2)
-      );
-      const exitPrice = matched.exitPrice;
+      const parsedResult =
+        matched.result !== undefined && matched.result !== null ? Number(matched.result) : NaN;
+      const fallbackPnL = won ? entry.stake * (config.payoutPct / 100) : -entry.stake;
+      const rawPnL = Number.isFinite(parsedResult) ? parsedResult : fallbackPnL;
+      const pnl = Number(rawPnL.toFixed(2));
+      const parsedExit =
+        matched.exitPrice !== undefined && matched.exitPrice !== null ? Number(matched.exitPrice) : NaN;
+      const exitPrice = Number.isFinite(parsedExit) ? parsedExit : undefined;
 
       setLedger((prev) =>
         prev.map((item) =>

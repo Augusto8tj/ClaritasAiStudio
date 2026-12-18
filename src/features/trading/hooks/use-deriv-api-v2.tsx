@@ -970,7 +970,8 @@ export function useDerivApiV2State() {
                                 const op = updatedLog[existingOpIndex];
                                 if (op.status === 'pending' || op.resolvedBy === 'timeout') {
                                     if (isSold) {
-                                        const newStatus = contract.profit >= 0 ? 'won' : 'lost';
+                                        const numericProfit = Number.isFinite(Number(contract.profit)) ? Number(contract.profit) : 0;
+                                        const newStatus = numericProfit >= 0 ? 'won' : 'lost';
                                         const exitPrice = contract.exit_tick_display_value ? parseFloat(contract.exit_tick_display_value) : contract.sell_spot ? parseFloat(contract.sell_spot) : op.exitPrice;
                                         const exitTimeEpoch = contract.sell_time || contract.exit_tick_time;
                                         const sellTimeStr = exitTimeEpoch ? new Date(exitTimeEpoch * 1000).toISOString() : new Date().toISOString();
@@ -978,15 +979,14 @@ export function useDerivApiV2State() {
                                         setTimeout(() => {
                                             updateTradeAnnotation(String(contract.contract_id), { 
                                                 status: newStatus, 
-                                                profit: contract.profit, 
+                                                profit: numericProfit, 
                                                 exitPrice, 
                                                 exitTime: exitTimeEpoch 
                                             });
                                             
-                                            const profitVal = Number(contract.profit) || 0;
                                             setToastQueue(prev => [...prev, { 
                                                 title: `Posição Fechada`, 
-                                                description: `P&L: ${profitVal.toFixed(2)}`, 
+                                                description: `P&L: ${numericProfit.toFixed(2)}`, 
                                                 variant: newStatus === 'won' ? 'default' : 'destructive' 
                                             }]);
 
@@ -995,7 +995,7 @@ export function useDerivApiV2State() {
                                             }
                                         }, 0);
                                         
-                                        updatedLog[existingOpIndex] = { ...op, status: newStatus, result: contract.profit, exitPrice, exitTimestamp: sellTimeStr, resolvedBy: 'api' };
+                                        updatedLog[existingOpIndex] = { ...op, status: newStatus, result: numericProfit, exitPrice, exitTimestamp: sellTimeStr, resolvedBy: 'api' };
                                         return updatedLog;
                                     }
                                 }
@@ -1005,18 +1005,20 @@ export function useDerivApiV2State() {
                                 
                                 const direction = (contract.contract_type || '').includes('CALL') || (contract.contract_type || '').includes('MULTUP') ? 'rise' : 'fall';
                                 const purchaseTime = contract.purchase_time || Math.floor(Date.now() / 1000);
+                                const numericProfit = Number.isFinite(Number(contract.profit)) ? Number(contract.profit) : 0;
+                                const numericStake = Number.isFinite(Number(contract.buy_price)) ? Number(contract.buy_price) : 0;
                                 
                                 const newOp: Operation = {
                                     id: contract.contract_id, 
                                     asset: contract.underlying_symbol || contract.symbol || 'N/A', 
                                     direction, 
-                                    stake: contract.buy_price || 0,
-                                    status: isSold ? (contract.profit >= 0 ? 'won' : 'lost') : 'pending', 
+                                    stake: numericStake,
+                                    status: isSold ? (numericProfit >= 0 ? 'won' : 'lost') : 'pending', 
                                     timestamp: new Date(purchaseTime * 1000).toISOString(), 
                                     duration: 0, 
                                     durationUnit: 's', 
                                     initiator: 'Manual',
-                                    result: isSold ? contract.profit : undefined,
+                                    result: isSold ? numericProfit : undefined,
                                     contractType: contract.contract_type
                                 };
                                 
