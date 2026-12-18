@@ -66,6 +66,11 @@ export interface ActiveShadowPosition {
   evAtEntry: number;
 }
 
+export interface AssetLossPauseRule {
+  enabled: boolean;
+  maxConsecutiveLosses: number;
+}
+
 export interface ApexMonitoredAssetState {
   symbol: string;
   label: string;
@@ -80,6 +85,9 @@ export interface ApexMonitoredAssetState {
   sessionTrades: number;
   sessionWins: number;
   sessionPnL: number;
+  lossPauseRule: AssetLossPauseRule;
+  consecutiveLosses: number;
+  isPausedByLossStreak: boolean;
 }
 
 interface PersistedApexState {
@@ -87,6 +95,8 @@ interface PersistedApexState {
   selectedSymbols: string[];
   armedSymbols: string[];
   maxConcurrentPositions: number;
+  lossPauseBySymbol: Record<string, AssetLossPauseRule>;
+  consecutiveLossesBySymbol: Record<string, number>;
   stats: ApexSessionStats;
   ledger: ApexLedgerEntry[];
   equityHistory: ApexEquityPoint[];
@@ -150,6 +160,22 @@ export function useApexHftDesk() {
     return typeof raw === 'number' && raw >= 1 && raw <= 8 ? Math.round(raw) : 3;
   });
 
+  const [lossPauseBySymbol, setLossPauseBySymbol] = useState<Record<string, AssetLossPauseRule>>(() => {
+    const saved = loadPersistedState();
+    if (saved.lossPauseBySymbol && typeof saved.lossPauseBySymbol === 'object') {
+      return saved.lossPauseBySymbol;
+    }
+    return {};
+  });
+
+  const [consecutiveLossesBySymbol, setConsecutiveLossesBySymbol] = useState<Record<string, number>>(() => {
+    const saved = loadPersistedState();
+    if (saved.consecutiveLossesBySymbol && typeof saved.consecutiveLossesBySymbol === 'object') {
+      return saved.consecutiveLossesBySymbol;
+    }
+    return {};
+  });
+
   const [mode, setModeState] = useState<ApexExecutionMode>('SHADOW');
   const [isRunning, setIsRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>(
@@ -205,6 +231,8 @@ export function useApexHftDesk() {
         selectedSymbols,
         armedSymbols,
         maxConcurrentPositions,
+        lossPauseBySymbol,
+        consecutiveLossesBySymbol,
         stats: sessionStats,
         ledger: ledger.slice(0, 120),
         equityHistory: equityHistory.slice(-150),
@@ -213,7 +241,17 @@ export function useApexHftDesk() {
     } catch {
       // ignora quota excedida silenciosamente
     }
-  }, [config, selectedSymbols, armedSymbols, maxConcurrentPositions, sessionStats, ledger, equityHistory]);
+  }, [
+    config,
+    selectedSymbols,
+    armedSymbols,
+    maxConcurrentPositions,
+    lossPauseBySymbol,
+    consecutiveLossesBySymbol,
+    sessionStats,
+    ledger,
+    equityHistory,
+  ]);
 
   // Índice rápido de metadados de ativos (label, marketIsOpen)
   const assetMetaMap = useMemo(() => {
@@ -234,6 +272,23 @@ export function useApexHftDesk() {
     return Math.max(10, Number((base + sessionStats.sessionPnL).toFixed(2)));
   }, [mode, accountBalance.balance, sessionStats.sessionPnL]);
 
+  const getAssetLossPauseRule = useCallback(
+    (sym: string): AssetLossPauseRule => {
+      const existing = lossPauseBySymbol[sym];
+      if (existing) {
+        return {
+          enabled: Boolean(existing.enabled),
+          maxConsecutiveLosses: Math.max(1, Math.min(10, Math.round(existing.maxConsecutiveLosses) || 3)),
+        };
+      }
+      return {
+        enabled: config.maxConsecutiveLosses > 0,
+        maxConsecutiveLosses: Math.max(1, Math.min(10, Math.round(config.maxConsecutiveLosses) || 3)),
+      };
+    },
+    [lossPauseBySymbol, config.maxConsecutiveLosses]
+  );
+
   // Monta séries de ticks e calcula microestrutura + sinal para cada ativo monitorado
   const assetStates: ApexMonitoredAssetState[] = useMemo(() => {
     return selectedSymbols.map((sym) => {
@@ -245,8 +300,22 @@ export function useApexHftDesk() {
         series = botCandleData.slice(-120).map((c) => ({ epoch: c.epoch, price: c.close }));
       }
 
+      const lossPauseRule = getAssetLossPauseRule(sym);
+      const symConsecutiveLosses = consecutiveLossesBySymbol[sym] ?? 0;
+      const isPausedByLossStreak =
+        lossPauseRule.enabled && symConsecutiveLosses >= lossPauseRule.maxConsecutiveLosses;
+
+      const symConfig: ApexHftConfig = {
+        ...config,
+        maxConsecutiveLosses: lossPauseRule.enabled ? lossPauseRule.maxConsecutiveLosses : 0,
+      };
+      const symSession: ApexSessionStats = {
+        ...sessionStats,
+        consecutiveLosses: symConsecutiveLosses,
+      };
+
       const snap = analyzeMicrostructure(series, 120);
-      const dec = evaluateApexSignal(snap, config, sessionStats, effectiveBalance);
+      const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance);
       const openDemoEntry =
         ledger.find((e) => e.mode === 'DEMO_LIVE' && e.status === 'open' && e.symbol === sym) ?? null;
 
@@ -275,6 +344,9 @@ export function useApexHftDesk() {
         sessionTrades: symTrades,
         sessionWins: symWins,
         sessionPnL: Number(symPnL.toFixed(2)),
+        lossPauseRule,
+        consecutiveLosses: symConsecutiveLosses,
+        isPausedByLossStreak,
       };
     });
   }, [
@@ -290,12 +362,28 @@ export function useApexHftDesk() {
     assetMetaMap,
     armedSymbols,
     activeShadowPositions,
+    getAssetLossPauseRule,
+    consecutiveLossesBySymbol,
   ]);
 
   // Ativo focado no gráfico principal (pode ser um da watchlist ou outro selecionado no AssetSelectorV2)
   const focusedAssetState = useMemo(() => {
     const inRadar = assetStates.find((a) => a.symbol === activeSymbol);
     if (inRadar) return inRadar;
+
+    const sym = activeSymbol || '1HZ10V';
+    const lossPauseRule = getAssetLossPauseRule(sym);
+    const symConsecutiveLosses = consecutiveLossesBySymbol[sym] ?? 0;
+    const isPausedByLossStreak =
+      lossPauseRule.enabled && symConsecutiveLosses >= lossPauseRule.maxConsecutiveLosses;
+    const symConfig: ApexHftConfig = {
+      ...config,
+      maxConsecutiveLosses: lossPauseRule.enabled ? lossPauseRule.maxConsecutiveLosses : 0,
+    };
+    const symSession: ApexSessionStats = {
+      ...sessionStats,
+      consecutiveLosses: symConsecutiveLosses,
+    };
 
     const fallbackSeries: TickData[] =
       priceTicks.length >= 25
@@ -304,12 +392,12 @@ export function useApexHftDesk() {
           ? botCandleData.slice(-120).map((c) => ({ epoch: c.epoch, price: c.close }))
           : priceTicks;
     const snap = analyzeMicrostructure(fallbackSeries, 120);
-    const dec = evaluateApexSignal(snap, config, sessionStats, effectiveBalance);
+    const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance);
     const meta = activeSymbol ? assetMetaMap[activeSymbol] : undefined;
 
     return {
-      symbol: activeSymbol || '1HZ10V',
-      label: meta?.label || activeSymbol || '1HZ10V',
+      symbol: sym,
+      label: meta?.label || sym,
       marketIsOpen: meta?.marketIsOpen ?? true,
       isArmed: activeSymbol ? armedSymbols.includes(activeSymbol) : false,
       isFocused: true,
@@ -323,6 +411,9 @@ export function useApexHftDesk() {
       sessionTrades: 0,
       sessionWins: 0,
       sessionPnL: 0,
+      lossPauseRule,
+      consecutiveLosses: symConsecutiveLosses,
+      isPausedByLossStreak,
     };
   }, [
     assetStates,
@@ -336,7 +427,14 @@ export function useApexHftDesk() {
     armedSymbols,
     activeShadowPositions,
     ledger,
+    getAssetLossPauseRule,
+    consecutiveLossesBySymbol,
   ]);
+
+  const pausedByLossSymbols = useMemo(
+    () => assetStates.filter((a) => a.isPausedByLossStreak).map((a) => a.symbol),
+    [assetStates]
+  );
 
   const snapshot = focusedAssetState.snapshot;
   const decision = focusedAssetState.decision;
@@ -421,6 +519,68 @@ export function useApexHftDesk() {
     },
     [setActiveSymbol]
   );
+
+  const setAssetLossPauseRule = useCallback(
+    (symbol: string, patch: Partial<AssetLossPauseRule>) => {
+      setLossPauseBySymbol((prev) => {
+        const current = prev[symbol] ?? {
+          enabled: config.maxConsecutiveLosses > 0,
+          maxConsecutiveLosses: Math.max(1, Math.min(10, Math.round(config.maxConsecutiveLosses) || 3)),
+        };
+        const nextLimit =
+          patch.maxConsecutiveLosses !== undefined
+            ? Math.max(1, Math.min(10, Math.round(patch.maxConsecutiveLosses) || 1))
+            : current.maxConsecutiveLosses;
+        return {
+          ...prev,
+          [symbol]: {
+            enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
+            maxConsecutiveLosses: nextLimit,
+          },
+        };
+      });
+    },
+    [config.maxConsecutiveLosses]
+  );
+
+  const applyLossPauseToAll = useCallback(
+    (patch: Partial<AssetLossPauseRule>) => {
+      setLossPauseBySymbol((prev) => {
+        const next = { ...prev };
+        for (const sym of selectedSymbols) {
+          const current = next[sym] ?? {
+            enabled: config.maxConsecutiveLosses > 0,
+            maxConsecutiveLosses: Math.max(1, Math.min(10, Math.round(config.maxConsecutiveLosses) || 3)),
+          };
+          next[sym] = {
+            enabled: patch.enabled !== undefined ? patch.enabled : current.enabled,
+            maxConsecutiveLosses:
+              patch.maxConsecutiveLosses !== undefined
+                ? Math.max(1, Math.min(10, Math.round(patch.maxConsecutiveLosses) || 1))
+                : current.maxConsecutiveLosses,
+          };
+        }
+        return next;
+      });
+      if (patch.maxConsecutiveLosses !== undefined) {
+        const clamped = Math.max(1, Math.min(10, Math.round(patch.maxConsecutiveLosses) || 3));
+        setConfig((prev) => ({ ...prev, maxConsecutiveLosses: clamped }));
+      }
+    },
+    [selectedSymbols, config.maxConsecutiveLosses]
+  );
+
+  const resumeAssetFromLossPause = useCallback((symbol: string) => {
+    setConsecutiveLossesBySymbol((prev) => ({ ...prev, [symbol]: 0 }));
+    setLastGuardBlock(null);
+    setStatusMessage(`Pausa por prejuízo sequencial removida em ${symbol}. Ativo liberado para operar.`);
+  }, []);
+
+  const resumeAllFromLossPause = useCallback(() => {
+    setConsecutiveLossesBySymbol({});
+    setLastGuardBlock(null);
+    setStatusMessage('Todas as pausas por prejuízo sequencial foram liberadas.');
+  }, []);
 
   // Troca segura de modo: DEMO_LIVE exige estritamente accountType === 'demo'
   const setMode = useCallback(
@@ -514,6 +674,17 @@ export function useApexHftDesk() {
         };
       });
 
+      setConsecutiveLossesBySymbol((prev) => {
+        const nextCount = won ? 0 : (prev[entry.symbol] ?? 0) + 1;
+        const rule = getAssetLossPauseRule(entry.symbol);
+        if (!won && rule.enabled && nextCount >= rule.maxConsecutiveLosses) {
+          setStatusMessage(
+            `Pausa por prejuízo sequencial acionada em ${entry.symbol} (${nextCount}/${rule.maxConsecutiveLosses} perdas). Demais ativos seguem ativos.`
+          );
+        }
+        return { ...prev, [entry.symbol]: nextCount };
+      });
+
       setEquityHistory((prev) => {
         const lastEq = prev[prev.length - 1]?.equity ?? 0;
         const nextEq = Number((lastEq + pnl).toFixed(2));
@@ -528,7 +699,7 @@ export function useApexHftDesk() {
         ];
       });
     }
-  }, [operationsLog, ledger, config.payoutPct, decision.hwmFloor]);
+  }, [operationsLog, ledger, config.payoutPct, decision.hwmFloor, getAssetLossPauseRule]);
 
   // Loop reativo Multi-Ativo: processa novos ticks de TODOS os ativos simultaneamente
   useEffect(() => {
@@ -543,6 +714,8 @@ export function useApexHftDesk() {
     };
     let sessionDirty = false;
     let shadowMapDirty = false;
+    let lossStreakDirty = false;
+    const workingLossStreaks: Record<string, number> = { ...consecutiveLossesBySymbol };
     const nextShadowMap: Record<string, ActiveShadowPosition> = {
       ...openShadowPositionsRef.current,
     };
@@ -628,13 +801,26 @@ export function useApexHftDesk() {
           sessionDirty = true;
           newEquityDeltas.push(pnl);
 
-          setStatusMessage(
-            won
-              ? `Shadow WIN (+$${pnl.toFixed(2)}) em ${sym} (${openShadow.strategyLabel}).`
-              : draw
-                ? `Shadow EMPATE ($0.00) em ${sym}.`
-                : `Shadow LOSS (-$${Math.abs(pnl).toFixed(2)}) em ${sym}. Stake reduzido.`
-          );
+          if (!draw) {
+            const nextSymLoss = won ? 0 : (workingLossStreaks[sym] ?? 0) + 1;
+            workingLossStreaks[sym] = nextSymLoss;
+            lossStreakDirty = true;
+
+            const symRule = getAssetLossPauseRule(sym);
+            if (!won && symRule.enabled && nextSymLoss >= symRule.maxConsecutiveLosses) {
+              setStatusMessage(
+                `Pausa por prejuízo sequencial ativada em ${sym} (${nextSymLoss}/${symRule.maxConsecutiveLosses} perdas). Demais ativos continuam operando.`
+              );
+            } else {
+              setStatusMessage(
+                won
+                  ? `Shadow WIN (+$${pnl.toFixed(2)}) em ${sym} (${openShadow.strategyLabel}).`
+                  : `Shadow LOSS (-$${Math.abs(pnl).toFixed(2)}) em ${sym}. Stake reduzido.`
+              );
+            }
+          } else {
+            setStatusMessage(`Shadow EMPATE ($0.00) em ${sym}.`);
+          }
         }
         continue;
       }
@@ -642,18 +828,33 @@ export function useApexHftDesk() {
       // 2) Se este ativo não está armado para operar, apenas monitora
       if (!armedSymbols.includes(sym)) continue;
 
+      // 2b) Verifica pausa por prejuízo sequencial INDIVIDUAL deste ativo
+      const symLossRule = getAssetLossPauseRule(sym);
+      const symLossCount = workingLossStreaks[sym] ?? 0;
+      if (symLossRule.enabled && symLossCount >= symLossRule.maxConsecutiveLosses) {
+        continue;
+      }
+
       // Verifica se já há posição Demo aberta ou em submissão neste ativo
       const hasOpenDemoOnSymbol =
         inFlightDemoSymbolsRef.current.has(sym) ||
         ledger.some((l) => l.mode === 'DEMO_LIVE' && l.status === 'open' && l.symbol === sym);
       if (hasOpenDemoOnSymbol) continue;
 
-      // Analisa o sinal atualizado para este símbolo
+      // Analisa o sinal atualizado para este símbolo com sua regra individual de perdas
+      const symConfig: ApexHftConfig = {
+        ...config,
+        maxConsecutiveLosses: symLossRule.enabled ? symLossRule.maxConsecutiveLosses : 0,
+      };
+      const symSession: ApexSessionStats = {
+        ...workingSession,
+        consecutiveLosses: symLossCount,
+      };
       const symSnapshot = analyzeMicrostructure(symTicks.slice(-120), 120);
       const symDecision = evaluateApexSignal(
         symSnapshot,
-        config,
-        workingSession,
+        symConfig,
+        symSession,
         effectiveBalance
       );
 
@@ -671,14 +872,16 @@ export function useApexHftDesk() {
           ? Object.keys(nextShadowMap).length
           : openDemoCount + inFlightDemoSymbolsRef.current.size;
 
+      // A pausa por perdas seguidas é controlada individualmente por ativo acima;
+      // aqui o guard global continua protegendo stop-loss diário, meta, banca, exposição e latência.
       const safety = evaluatePreTradeSafety({
         stake: symDecision.recommendedStake,
         accountBalance: effectiveBalance,
         dailyPnL: workingSession.sessionPnL,
         dailyLossLimit: config.dailyLossLimit,
         dailyProfitTarget: config.dailyProfitTarget,
-        consecutiveLosses: workingSession.consecutiveLosses,
-        maxConsecutiveLosses: config.maxConsecutiveLosses,
+        consecutiveLosses: 0,
+        maxConsecutiveLosses: 0,
         openPositionsCount: openCount,
         maxOpenPositions: maxConcurrentPositions,
         latestDataEpochSec: latestTick.epoch,
@@ -845,6 +1048,10 @@ export function useApexHftDesk() {
       setSessionStats(workingSession);
     }
 
+    if (lossStreakDirty) {
+      setConsecutiveLossesBySymbol(workingLossStreaks);
+    }
+
     if (newEquityDeltas.length > 0) {
       setEquityHistory((prev) => {
         let runningEq = prev[prev.length - 1]?.equity ?? 0;
@@ -877,6 +1084,8 @@ export function useApexHftDesk() {
     accountType,
     executeTrade,
     decision.hwmFloor,
+    consecutiveLossesBySymbol,
+    getAssetLossPauseRule,
   ]);
 
   const toggleRunning = useCallback(() => {
@@ -918,6 +1127,7 @@ export function useApexHftDesk() {
     setIsRunning(false);
     openShadowPositionsRef.current = {};
     setActiveShadowPositions({});
+    setConsecutiveLossesBySymbol({});
     setLastGuardBlock(null);
     setSessionStats(createEmptyApexSessionStats());
     setLedger([]);
@@ -1050,6 +1260,12 @@ export function useApexHftDesk() {
     focusSymbol,
     assetStates,
     focusedAssetState,
+    lossPauseBySymbol,
+    pausedByLossSymbols,
+    setAssetLossPauseRule,
+    applyLossPauseToAll,
+    resumeAssetFromLossPause,
+    resumeAllFromLossPause,
     activeShadowPositions,
     totalOpenPositionsCount,
     backtestResult,

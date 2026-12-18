@@ -37,9 +37,9 @@ const StatusIcon = ({ status, serviceName, errorMsg, icon: CustomIcon }: { statu
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div className={cn("flex items-center gap-1.5", colorClass)}>
+        <div className={cn("inline-flex items-center gap-1.5 whitespace-nowrap shrink-0", colorClass)}>
           {icon}
-          <span className="text-sm font-medium">{serviceName}</span>
+          <span className="text-xs font-medium leading-none">{serviceName}</span>
         </div>
       </TooltipTrigger>
       <TooltipContent>
@@ -108,7 +108,7 @@ export function ApiStatusIndicatorV2() {
 
   return (
     <TooltipProvider>
-      <div className="flex items-center justify-center gap-4 rounded-lg border bg-card p-2 px-4 shadow-sm">
+      <div className="inline-flex flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-lg border border-border/80 bg-background px-3 py-1.5 min-h-[36px]">
         <StatusIcon 
             status={derivStatus} 
             serviceName="Corretora" 
@@ -119,20 +119,20 @@ export function ApiStatusIndicatorV2() {
         <StatusIcon 
             status={iaLocalStatus} 
             serviceName="IA Local" 
-            icon={<Laptop className="h-4 w-4" />}
+            icon={<Laptop className="h-3.5 w-3.5 shrink-0" />}
         />
 
         {/* Mostra a saúde da IA Cloud (Gemini) que é usada nos chats e insights */}
         <StatusIcon 
             status={iaCloudStatus} 
             serviceName="IA Cloud" 
-            icon={<Cloud className="h-4 w-4" />}
+            icon={<Cloud className="h-3.5 w-3.5 shrink-0" />}
         />
 
         <Tooltip>
             <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-7 w-7" onClick={runAllChecks}>
-                    <RefreshCw className={cn("h-4 w-4", isChecking && "animate-spin")} />
+                <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" onClick={runAllChecks}>
+                    <RefreshCw className={cn("h-3.5 w-3.5", isChecking && "animate-spin")} />
                 </Button>
             </TooltipTrigger>
             <TooltipContent>

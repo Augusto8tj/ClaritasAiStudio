@@ -96,7 +96,8 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
     ],
     nextRecommendedRoutes: ['/backtesting', '/volatility-analysis', '/status'],
     tips: [
-      { alvoId: 'apex-hft-header', label: 'Cabeçalho, Ativo e Kill-Switch', description: 'Escolha o ativo em foco, conecte à Deriv e controle Iniciar/Pausar ou Kill-Switch imediato.' },
+      { alvoId: 'apex-hft-header', label: 'Cabeçalho, Ativo e Kill-Switch', description: 'Escolha o ativo em foco, conecte à Deriv e controle Pausa Perdas, Iniciar/Pausar ou Kill-Switch imediato.' },
+      { alvoId: 'apex-hft-loss-pause', label: 'Pausa por Prejuízo Sequencial (Por Ativo)', description: 'Ative/desative e defina individualmente por ativo quantas perdas seguidas pausam apenas aquele ativo sem parar os demais.' },
       { alvoId: 'apex-hft-kpis', label: 'Faixa de KPIs Globais', description: 'Mostra P&L global, piso HWM, acerto vs Wilson 95%, operações simultâneas abertas e regime do ativo em foco.' },
       { alvoId: 'apex-hft-radar', label: 'Radar Multi-Ativo Simultâneo', description: 'Adicione até 8 ativos, ative ou silencie cada um individualmente e acompanhe sinais/posições paralelas em tempo real.' },
       { alvoId: 'apex-hft-telemetry', label: 'Telemetria & 5 Portões Pré-Ordem', description: 'Exibe VR(2/4/8), OFI, Z-Stretch, Vol-of-Vol, os 5 portões do ativo em foco e a curva de equity.' },

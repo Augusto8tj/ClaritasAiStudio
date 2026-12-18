@@ -16,11 +16,13 @@ import {
   History,
   Layers,
   Lock,
+  Minus,
   OctagonX,
   Pause,
   Play,
   Plus,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   XCircle,
@@ -127,6 +129,11 @@ function ApexHftWorkspace() {
     focusSymbol,
     assetStates,
     focusedAssetState,
+    pausedByLossSymbols,
+    setAssetLossPauseRule,
+    applyLossPauseToAll,
+    resumeAssetFromLossPause,
+    resumeAllFromLossPause,
     activeShadowPositions,
     totalOpenPositionsCount,
     backtestResult,
@@ -143,6 +150,12 @@ function ApexHftWorkspace() {
   const [ledgerSymbolScope, setLedgerSymbolScope] = useState<'all' | 'focused'>('all');
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [addAssetOpen, setAddAssetOpen] = useState(false);
+  const [lossPauseOpen, setLossPauseOpen] = useState(false);
+
+  const enabledLossPauseCount = useMemo(
+    () => assetStates.filter((a) => a.lossPauseRule.enabled).length,
+    [assetStates]
+  );
 
   const winRate =
     sessionStats.totalTrades > 0 ? sessionStats.wins / sessionStats.totalTrades : 0;
@@ -199,102 +212,271 @@ function ApexHftWorkspace() {
 
   return (
     <div className="max-w-[1440px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-5">
-      {/* Cabeçalho Institucional */}
+      {/* Cabeçalho Institucional — Layout em 2 Faixas Alinhadas e Responsivas */}
       <header
         data-tip="apex-hft-header"
-        className="flex flex-col xl:flex-row xl:items-center justify-between gap-3.5 sm:gap-4 pb-4 border-b border-border/80"
+        className="rounded-2xl border border-border/80 bg-card/85 backdrop-blur-sm p-4 sm:p-5 space-y-4 shadow-sm"
       >
-        <div className="space-y-1 min-w-0">
-          <p className="text-[11px] sm:text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span>Suíte Quant Oficial</span>
-            <span>·</span>
-            <span>Radar Multi-Ativo &amp; Convexidade HFT</span>
-            <span>·</span>
-            <span className="font-mono tabular-nums">{dataSourceLabel}</span>
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
-              Apex HFT Desk
-            </h1>
-            {isRunning && isConnected && (
+        {/* Faixa 1: Identidade do Desk + Ações Primárias de Execução */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              <span className="truncate">Suíte Quant Oficial</span>
+              <span className="h-3 w-px bg-border shrink-0" aria-hidden="true" />
+              <span className="truncate">Convexidade HFT Multi-Ativo</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline text-foreground leading-none">
+                Apex HFT Desk
+              </h1>
               <span
                 role="status"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400"
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-tight',
+                  isRunning && isConnected
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-border bg-muted/50 text-muted-foreground'
+                )}
               >
-                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                {mode === 'SHADOW' ? 'Shadow Multi-Ativo' : 'Demo Live Multi-Ativo'}
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full shrink-0',
+                    isRunning && isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-muted-foreground/60'
+                  )}
+                />
+                {isRunning && isConnected
+                  ? mode === 'SHADOW'
+                    ? 'Shadow Ativo'
+                    : 'Demo Live Ativo'
+                  : 'Em Standby'}
               </span>
-            )}
-          </div>
-        </div>
-
-        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full xl:w-auto shrink-0">
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-            <div className="flex-1 sm:flex-none min-w-0">
-              <AssetSelectorV2
-                selectedAsset={activeSymbol || ''}
-                onAssetChange={(asset) => setActiveSymbol(asset)}
-                assetGroups={assetGroups}
-                isAssetsLoading={isAssetsLoading}
-              />
-            </div>
-            {activeSymbol && !isFocusedInRadar && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => addMonitoredSymbol(activeSymbol)}
-                className="h-10 sm:h-9 text-xs whitespace-nowrap shrink-0"
-                title={`Adicionar ${activeSymbol} ao Radar Multi-Ativo`}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Fixar no Radar
-              </Button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">
-            <div className="flex items-center gap-2">
-              <ApiStatusIndicatorV2 />
-
-              <ToggleGroup
-                type="single"
-                value={accountType}
-                onValueChange={(v) => {
-                  if (v === 'demo' || v === 'real') setAccountType(v);
-                }}
-                size="sm"
-                aria-label="Conta Deriv"
-                className="border border-border rounded-lg p-0.5 bg-card"
-              >
-                <ToggleGroupItem value="demo" className="text-xs px-2.5 h-8">
-                  Demo
-                </ToggleGroupItem>
-                <ToggleGroupItem value="real" className="text-xs px-2.5 h-8">
-                  Real
-                </ToggleGroupItem>
-              </ToggleGroup>
             </div>
 
-            <div className="text-right pl-1">
-              <p className="text-[10px] sm:text-[11px] text-muted-foreground leading-none">
-                {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
-              </p>
-              <p className="text-sm font-semibold font-mono tabular-nums text-foreground mt-0.5 sm:mt-1">
-                {effectiveBalance !== null
-                  ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                  : '—'}
-              </p>
-            </div>
+            <p className="text-xs text-muted-foreground font-mono tabular-nums truncate">
+              {dataSourceLabel}
+            </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 lg:shrink-0">
+            {/* Controle de Pausa por Prejuízo Sequencial (Por Ativo) */}
+            <Popover open={lossPauseOpen} onOpenChange={setLossPauseOpen}>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-tip="apex-hft-loss-pause"
+                  className={cn(
+                    'col-span-2 sm:col-span-1 h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center',
+                    pausedByLossSymbols.length > 0 &&
+                      'border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300'
+                  )}
+                  title="Configurar pausa automática por prejuízo sequencial para cada ativo"
+                >
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                  <span>Pausa Perdas</span>
+                  <span
+                    className={cn(
+                      'rounded px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold leading-none',
+                      pausedByLossSymbols.length > 0
+                        ? 'bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                        : enabledLossPauseCount > 0
+                          ? 'bg-muted text-foreground'
+                          : 'bg-muted text-muted-foreground'
+                    )}
+                  >
+                    {pausedByLossSymbols.length > 0
+                      ? `${pausedByLossSymbols.length} pausado${pausedByLossSymbols.length > 1 ? 's' : ''}`
+                      : enabledLossPauseCount > 0
+                        ? `${enabledLossPauseCount}/${selectedSymbols.length}`
+                        : 'Off'}
+                  </span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-[min(94vw,420px)] p-0" align="end">
+                <div className="p-3.5 border-b border-border space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <ShieldAlert className="h-4 w-4 text-primary shrink-0" />
+                      <h3 className="text-sm font-semibold font-headline text-foreground truncate">
+                        Pausa por Prejuízo Sequencial
+                      </h3>
+                    </div>
+                    {pausedByLossSymbols.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={resumeAllFromLossPause}
+                        className="h-7 px-2 text-[11px] shrink-0"
+                      >
+                        <RotateCcw className="h-3 w-3 mr-1" />
+                        Retomar Todos
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-snug">
+                    Defina por ativo quantas perdas seguidas pausam apenas aquele ativo, sem interromper os demais.
+                  </p>
+                </div>
+
+                {/* Atalhos rápidos em lote */}
+                <div className="px-3.5 py-2.5 bg-muted/30 border-b border-border flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-muted-foreground">Aplicar a todos:</span>
+                    {[2, 3, 5].map((presetLimit) => (
+                      <Button
+                        key={presetLimit}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          applyLossPauseToAll({ enabled: true, maxConsecutiveLosses: presetLimit })
+                        }
+                        className="h-6 px-2 text-[11px] font-mono tabular-nums"
+                      >
+                        {presetLimit}x
+                      </Button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => applyLossPauseToAll({ enabled: true })}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      Ligar todos
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => applyLossPauseToAll({ enabled: false })}
+                      className="h-6 px-2 text-[11px] text-muted-foreground"
+                    >
+                      Desligar
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Lista individual por ativo monitorado */}
+                <div className="max-h-[300px] overflow-y-auto divide-y divide-border">
+                  {assetStates.map((item) => (
+                    <div
+                      key={`loss-pause-${item.symbol}`}
+                      className={cn(
+                        'px-3.5 py-2.5 flex items-center justify-between gap-3',
+                        item.isPausedByLossStreak && 'bg-amber-500/[0.06]'
+                      )}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Switch
+                          checked={item.lossPauseRule.enabled}
+                          onCheckedChange={(checked) =>
+                            setAssetLossPauseRule(item.symbol, { enabled: checked })
+                          }
+                          aria-label={`Ativar pausa por prejuízo sequencial em ${item.symbol}`}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-foreground truncate">
+                              {item.label}
+                            </span>
+                            <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+                              {item.symbol}
+                            </span>
+                          </div>
+                          <p
+                            className={cn(
+                              'text-[11px] font-mono tabular-nums leading-tight mt-0.5',
+                              item.isPausedByLossStreak
+                                ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {!item.lossPauseRule.enabled
+                              ? 'Pausa desativada'
+                              : item.isPausedByLossStreak
+                                ? `PAUSADO · ${item.consecutiveLosses}/${item.lossPauseRule.maxConsecutiveLosses} perdas`
+                                : `Perdas seguidas: ${item.consecutiveLosses}/${item.lossPauseRule.maxConsecutiveLosses}`}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.isPausedByLossStreak && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => resumeAssetFromLossPause(item.symbol)}
+                            className="h-7 px-2 text-[11px]"
+                          >
+                            Retomar
+                          </Button>
+                        )}
+                        <div
+                          className={cn(
+                            'inline-flex items-center rounded-md border border-border bg-background',
+                            !item.lossPauseRule.enabled && 'opacity-45 pointer-events-none'
+                          )}
+                        >
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            onClick={() =>
+                              setAssetLossPauseRule(item.symbol, {
+                                maxConsecutiveLosses: Math.max(
+                                  1,
+                                  item.lossPauseRule.maxConsecutiveLosses - 1
+                                ),
+                              })
+                            }
+                            disabled={item.lossPauseRule.maxConsecutiveLosses <= 1}
+                            className="h-7 w-7 rounded-none rounded-l-md"
+                            aria-label={`Diminuir limite de perdas de ${item.symbol}`}
+                          >
+                            <Minus className="h-3 w-3" />
+                          </Button>
+                          <span className="w-7 text-center font-mono tabular-nums text-xs font-semibold text-foreground">
+                            {item.lossPauseRule.maxConsecutiveLosses}
+                          </span>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            onClick={() =>
+                              setAssetLossPauseRule(item.symbol, {
+                                maxConsecutiveLosses: Math.min(
+                                  10,
+                                  item.lossPauseRule.maxConsecutiveLosses + 1
+                                ),
+                              })
+                            }
+                            disabled={item.lossPauseRule.maxConsecutiveLosses >= 10}
+                            className="h-7 w-7 rounded-none rounded-r-md"
+                            aria-label={`Aumentar limite de perdas de ${item.symbol}`}
+                          >
+                            <Plus className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+
             <Button
               type="button"
               size="sm"
               onClick={toggleRunning}
               disabled={!isConnected || selectedSymbols.length === 0}
-              className="h-10 sm:h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
+              className="h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
               variant={isRunning ? 'secondary' : 'default'}
             >
               {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
@@ -311,12 +493,78 @@ function ApexHftWorkspace() {
               variant="destructive"
               onClick={emergencyStop}
               disabled={!isRunning && totalOpenPositionsCount === 0}
-              className="h-10 sm:h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
+              className="h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
               title="Parada imediata do motor e cancelamento das posições Shadow abertas"
             >
               <OctagonX className="h-4 w-4" />
               Kill-Switch
             </Button>
+          </div>
+        </div>
+
+        {/* Faixa 2: Seletor de Ativo + Conexão + Conta + Banca (Mesma Linha de Base h-9) */}
+        <div className="pt-3.5 border-t border-border/70 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0 w-full xl:w-auto">
+            <div className="flex-1 xl:flex-none xl:w-[250px] min-w-0">
+              <AssetSelectorV2
+                selectedAsset={activeSymbol || ''}
+                onAssetChange={(asset) => setActiveSymbol(asset)}
+                assetGroups={assetGroups}
+                isAssetsLoading={isAssetsLoading}
+                className="w-full sm:w-full h-9 text-xs"
+              />
+            </div>
+            {activeSymbol && !isFocusedInRadar && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => addMonitoredSymbol(activeSymbol)}
+                className="h-9 text-xs whitespace-nowrap shrink-0"
+                title={`Adicionar ${activeSymbol} ao Radar Multi-Ativo`}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Fixar no Radar
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between xl:justify-end gap-2 w-full xl:w-auto">
+            <div className="flex items-center justify-center sm:justify-start">
+              <ApiStatusIndicatorV2 />
+            </div>
+
+            <div className="flex items-center justify-between sm:justify-end gap-2">
+              <ToggleGroup
+                type="single"
+                value={accountType}
+                onValueChange={(v) => {
+                  if (v === 'demo' || v === 'real') setAccountType(v);
+                }}
+                size="sm"
+                aria-label="Conta Deriv"
+                className="h-9 border border-border rounded-lg p-1 bg-background shrink-0"
+              >
+                <ToggleGroupItem value="demo" className="text-xs px-2.5 h-7">
+                  Demo
+                </ToggleGroupItem>
+                <ToggleGroupItem value="real" className="text-xs px-2.5 h-7">
+                  Real
+                </ToggleGroupItem>
+              </ToggleGroup>
+
+              <div className="inline-flex items-center gap-2 h-9 px-3 rounded-lg border border-border/80 bg-muted/40 shrink-0">
+                <span className="text-[11px] text-muted-foreground whitespace-nowrap">
+                  {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
+                </span>
+                <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+                <span className="text-xs sm:text-sm font-semibold font-mono tabular-nums text-foreground whitespace-nowrap">
+                  {effectiveBalance !== null
+                    ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—'}
+                </span>
+              </div>
+            </div>
           </div>
         </div>
       </header>
@@ -336,13 +584,15 @@ function ApexHftWorkspace() {
       <section
         aria-label="Indicadores da sessão Apex HFT"
         data-tip="apex-hft-kpis"
-        className="bg-card border border-border rounded-xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border"
+        className="bg-border border border-border rounded-xl overflow-hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px"
       >
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">P&amp;L Global ({mode === 'SHADOW' ? 'Shadow' : 'Demo'})</p>
+        <div className="bg-card p-4 flex flex-col justify-between gap-1.5 min-w-0">
+          <p className="text-xs text-muted-foreground truncate">
+            P&amp;L Global ({mode === 'SHADOW' ? 'Shadow' : 'Demo'})
+          </p>
           <p
             className={cn(
-              'text-2xl font-bold font-mono tabular-nums tracking-tight',
+              'text-2xl font-bold font-mono tabular-nums tracking-tight leading-8',
               sessionStats.sessionPnL > 0
                 ? 'text-emerald-600 dark:text-emerald-400'
                 : sessionStats.sessionPnL < 0
@@ -352,7 +602,7 @@ function ApexHftWorkspace() {
           >
             {formatSignedUsd(sessionStats.sessionPnL)}
           </p>
-          <p className="text-xs text-muted-foreground font-mono tabular-nums">
+          <p className="text-xs text-muted-foreground font-mono tabular-nums truncate">
             Pico {formatSignedUsd(sessionStats.peakPnL)} ·{' '}
             {decision.hwmFloor !== null
               ? `Piso HWM ${formatSignedUsd(decision.hwmFloor)}`
@@ -360,35 +610,35 @@ function ApexHftWorkspace() {
           </p>
         </div>
 
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Acerto Global &amp; Wilson 95%</p>
-          <p className="text-2xl font-bold font-mono tabular-nums tracking-tight text-foreground">
+        <div className="bg-card p-4 flex flex-col justify-between gap-1.5 min-w-0">
+          <p className="text-xs text-muted-foreground truncate">Acerto Global &amp; Wilson 95%</p>
+          <p className="text-2xl font-bold font-mono tabular-nums tracking-tight leading-8 text-foreground">
             {sessionStats.totalTrades > 0 ? formatPct(winRate) : '—'}
           </p>
-          <p className="text-xs text-muted-foreground font-mono tabular-nums">
+          <p className="text-xs text-muted-foreground font-mono tabular-nums truncate">
             {sessionStats.wins}W / {sessionStats.losses}L · Wilson {formatPct(decision.wilsonLower95)} · BE{' '}
             {formatPct(decision.breakevenWinProb)}
           </p>
         </div>
 
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Operações Simultâneas</p>
-          <p className="text-2xl font-bold font-mono tabular-nums tracking-tight text-foreground">
+        <div className="bg-card p-4 flex flex-col justify-between gap-1.5 min-w-0">
+          <p className="text-xs text-muted-foreground truncate">Operações Simultâneas</p>
+          <p className="text-2xl font-bold font-mono tabular-nums tracking-tight leading-8 text-foreground">
             {totalOpenPositionsCount} / {maxConcurrentPositions}
           </p>
           <p className="text-xs text-muted-foreground font-mono tabular-nums truncate">
-            {armedSymbols.length} de {selectedSymbols.length} ativos armados · Stake ${decision.recommendedStake.toFixed(2)} ({decision.stakeMultiplier.toFixed(2)}x)
+            {armedSymbols.length}/{selectedSymbols.length} armados · Stake ${decision.recommendedStake.toFixed(2)} ({decision.stakeMultiplier.toFixed(2)}x)
           </p>
         </div>
 
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">
+        <div className="bg-card p-4 flex flex-col justify-between gap-1.5 min-w-0">
+          <p className="text-xs text-muted-foreground truncate">
             Foco Atual · <span className="font-mono text-foreground">{focusedAssetState.symbol}</span>
           </p>
-          <p className={cn('text-lg font-bold font-headline tracking-tight truncate', regimeColorClass)}>
+          <p className={cn('text-lg font-bold font-headline tracking-tight leading-8 truncate', regimeColorClass)}>
             {snapshot.regimeLabel}
           </p>
-          <p className="text-xs text-muted-foreground font-mono tabular-nums">
+          <p className="text-xs text-muted-foreground font-mono tabular-nums truncate">
             VR4 {snapshot.vr4.toFixed(2)} · ρ1 {snapshot.lag1Autocorr.toFixed(2)} · OFI {snapshot.ofiScore >= 0 ? '+' : ''}
             {snapshot.ofiScore.toFixed(2)} · Vol {snapshot.volRatio.toFixed(2)}x
           </p>
@@ -567,21 +817,42 @@ function ApexHftWorkspace() {
                     <span className="font-mono text-foreground block">
                       OFI {item.snapshot.ofiScore >= 0 ? '+' : ''}{item.snapshot.ofiScore.toFixed(2)} · Z {item.snapshot.zStretch >= 0 ? '+' : ''}{item.snapshot.zStretch.toFixed(2)}σ
                     </span>
-                    <span className="font-mono truncate block text-muted-foreground">
-                      {item.openShadowPosition
-                        ? `Shadow ${item.openShadowPosition.direction} (${item.openShadowPosition.ticksRemaining}t)`
-                        : activePos
-                          ? `Demo ${activePos.direction} ($${activePos.stake.toFixed(2)})`
-                          : !item.isArmed
-                            ? 'Silenciado'
-                            : item.decision.direction === 'HOLD'
-                              ? 'HOLD'
-                              : `${item.decision.direction} +${(item.decision.netExpectedValuePerDollar * 100).toFixed(1)}%`}
+                    <span
+                      className={cn(
+                        'font-mono truncate block',
+                        item.isPausedByLossStreak
+                          ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                          : 'text-muted-foreground'
+                      )}
+                    >
+                      {item.isPausedByLossStreak
+                        ? `Pausado (${item.consecutiveLosses}/${item.lossPauseRule.maxConsecutiveLosses} perdas)`
+                        : item.openShadowPosition
+                          ? `Shadow ${item.openShadowPosition.direction} (${item.openShadowPosition.ticksRemaining}t)`
+                          : activePos
+                            ? `Demo ${activePos.direction} ($${activePos.stake.toFixed(2)})`
+                            : !item.isArmed
+                              ? 'Silenciado'
+                              : item.decision.direction === 'HOLD'
+                                ? 'HOLD'
+                                : `${item.decision.direction} +${(item.decision.netExpectedValuePerDollar * 100).toFixed(1)}%`}
                     </span>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-end gap-2">
+                  {item.isPausedByLossStreak && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => resumeAssetFromLossPause(item.symbol)}
+                      className="h-8 text-xs text-amber-800 dark:text-amber-300"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Retomar
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -697,7 +968,27 @@ function ApexHftWorkspace() {
                       </span>
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
-                      {item.openShadowPosition ? (
+                      {item.isPausedByLossStreak ? (
+                        <div className="flex items-center gap-2">
+                          <div className="font-mono tabular-nums">
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">
+                              Pausado ({item.consecutiveLosses}/{item.lossPauseRule.maxConsecutiveLosses} perdas)
+                            </span>
+                            <span className="block text-[11px] text-muted-foreground">
+                              Trava sequencial individual
+                            </span>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => resumeAssetFromLossPause(item.symbol)}
+                            className="h-6 px-2 text-[11px]"
+                          >
+                            Retomar
+                          </Button>
+                        </div>
+                      ) : item.openShadowPosition ? (
                         <div className="font-mono tabular-nums">
                           <span
                             className={cn(
@@ -726,7 +1017,14 @@ function ApexHftWorkspace() {
                       ) : !item.isArmed ? (
                         <span className="text-muted-foreground">Silenciado (apenas radar)</span>
                       ) : item.decision.direction === 'HOLD' ? (
-                        <span className="text-muted-foreground font-mono">HOLD · Sem gate</span>
+                        <div className="font-mono tabular-nums">
+                          <span className="text-muted-foreground">HOLD · Sem gate</span>
+                          {item.lossPauseRule.enabled && (
+                            <span className="block text-[11px] text-muted-foreground/80">
+                              Pausa: {item.consecutiveLosses}/{item.lossPauseRule.maxConsecutiveLosses} perdas
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <div className="font-mono tabular-nums">
                           <span

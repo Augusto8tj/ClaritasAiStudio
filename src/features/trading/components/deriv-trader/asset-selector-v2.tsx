@@ -28,6 +28,7 @@ interface AssetSelectorProps {
   onAssetChange: (value: string) => void;
   assetGroups: { label: string, options: Asset[] }[];
   isAssetsLoading: boolean;
+  className?: string;
 }
 
 const marketFilters = [
@@ -48,7 +49,7 @@ const formatMinDuration = (duration: string): string => {
     return duration;
 };
 
-export function AssetSelectorV2({ selectedAsset, onAssetChange, assetGroups, isAssetsLoading }: AssetSelectorProps) {
+export function AssetSelectorV2({ selectedAsset, onAssetChange, assetGroups, isAssetsLoading, className }: AssetSelectorProps) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('all');
   const [marketStatusFilter, setMarketStatusFilter] = useState('all');
@@ -133,7 +134,7 @@ export function AssetSelectorV2({ selectedAsset, onAssetChange, assetGroups, isA
 
 
   if (isAssetsLoading) {
-    return <Skeleton className="w-full sm:w-[280px] h-10" />;
+    return <Skeleton className={cn("w-full sm:w-[280px] h-10", className)} />;
   }
 
   return (
@@ -143,7 +144,7 @@ export function AssetSelectorV2({ selectedAsset, onAssetChange, assetGroups, isA
           variant="outline"
           role="combobox"
           aria-expanded={open}
-          className="w-full sm:w-[280px] justify-between"
+          className={cn("w-full sm:w-[280px] justify-between", className)}
         >
           <span className="truncate">{selectedAssetLabel}</span>
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />

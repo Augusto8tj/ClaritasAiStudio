@@ -516,7 +516,9 @@ export function evaluateApexSignal(
     passed: sessionRiskOk,
     detail: hwmLocked
       ? `Lucro protegido no piso $${hwmFloor?.toFixed(2)}`
-      : `Perdas seguidas: ${session.consecutiveLosses}/${config.maxConsecutiveLosses}`,
+      : config.maxConsecutiveLosses <= 0
+        ? 'Pausa por perdas desativada neste ativo'
+        : `Perdas seguidas: ${session.consecutiveLosses}/${config.maxConsecutiveLosses}`,
   });
 
   // Cálculo do stake assimétrico (Anti-Martingale limitado em vitórias; corte em perdas)
