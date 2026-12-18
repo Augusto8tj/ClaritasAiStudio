@@ -149,10 +149,10 @@ export function OfflineIndicator() {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg border border-amber-600/40 bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg"
+      className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4 left-3 right-3 sm:right-auto sm:left-4 z-40 flex items-center gap-2 rounded-xl border border-amber-600/40 bg-amber-600 px-3.5 py-2 text-xs font-medium text-white shadow-lg"
     >
       <WifiOff className="h-3.5 w-3.5 shrink-0" />
-      <span>Modo Offline — dados em cache ativos até reconectar.</span>
+      <span className="truncate">Modo Offline — dados em cache ativos até reconectar.</span>
     </div>
   );
 }

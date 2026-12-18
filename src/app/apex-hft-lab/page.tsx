@@ -198,22 +198,22 @@ function ApexHftWorkspace() {
           : 'text-muted-foreground';
 
   return (
-    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5">
+    <div className="max-w-[1440px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-5">
       {/* Cabeçalho Institucional */}
       <header
         data-tip="apex-hft-header"
-        className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-4 border-b border-border/80"
+        className="flex flex-col xl:flex-row xl:items-center justify-between gap-3.5 sm:gap-4 pb-4 border-b border-border/80"
       >
         <div className="space-y-1 min-w-0">
-          <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <p className="text-[11px] sm:text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span>Suíte Quant Oficial</span>
             <span>·</span>
             <span>Radar Multi-Ativo &amp; Convexidade HFT</span>
             <span>·</span>
             <span className="font-mono tabular-nums">{dataSourceLabel}</span>
           </p>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
               Apex HFT Desk
             </h1>
             {isRunning && isConnected && (
@@ -228,21 +228,23 @@ function ApexHftWorkspace() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-1.5">
-            <AssetSelectorV2
-              selectedAsset={activeSymbol || ''}
-              onAssetChange={(asset) => setActiveSymbol(asset)}
-              assetGroups={assetGroups}
-              isAssetsLoading={isAssetsLoading}
-            />
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full xl:w-auto shrink-0">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="flex-1 sm:flex-none min-w-0">
+              <AssetSelectorV2
+                selectedAsset={activeSymbol || ''}
+                onAssetChange={(asset) => setActiveSymbol(asset)}
+                assetGroups={assetGroups}
+                isAssetsLoading={isAssetsLoading}
+              />
+            </div>
             {activeSymbol && !isFocusedInRadar && (
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
                 onClick={() => addMonitoredSymbol(activeSymbol)}
-                className="h-9 text-xs whitespace-nowrap"
+                className="h-10 sm:h-9 text-xs whitespace-nowrap shrink-0"
                 title={`Adicionar ${activeSymbol} ao Radar Multi-Ativo`}
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -251,52 +253,56 @@ function ApexHftWorkspace() {
             )}
           </div>
 
-          <ApiStatusIndicatorV2 />
+          <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">
+            <div className="flex items-center gap-2">
+              <ApiStatusIndicatorV2 />
 
-          <ToggleGroup
-            type="single"
-            value={accountType}
-            onValueChange={(v) => {
-              if (v === 'demo' || v === 'real') setAccountType(v);
-            }}
-            size="sm"
-            aria-label="Conta Deriv"
-            className="border border-border rounded-lg p-0.5 bg-card"
-          >
-            <ToggleGroupItem value="demo" className="text-xs px-2.5 h-8">
-              Demo
-            </ToggleGroupItem>
-            <ToggleGroupItem value="real" className="text-xs px-2.5 h-8">
-              Real
-            </ToggleGroupItem>
-          </ToggleGroup>
+              <ToggleGroup
+                type="single"
+                value={accountType}
+                onValueChange={(v) => {
+                  if (v === 'demo' || v === 'real') setAccountType(v);
+                }}
+                size="sm"
+                aria-label="Conta Deriv"
+                className="border border-border rounded-lg p-0.5 bg-card"
+              >
+                <ToggleGroupItem value="demo" className="text-xs px-2.5 h-8">
+                  Demo
+                </ToggleGroupItem>
+                <ToggleGroupItem value="real" className="text-xs px-2.5 h-8">
+                  Real
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
 
-          <div className="hidden sm:block text-right pl-1">
-            <p className="text-[11px] text-muted-foreground leading-none">
-              {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
-            </p>
-            <p className="text-sm font-semibold font-mono tabular-nums text-foreground mt-1">
-              {effectiveBalance !== null
-                ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                : '—'}
-            </p>
+            <div className="text-right pl-1">
+              <p className="text-[10px] sm:text-[11px] text-muted-foreground leading-none">
+                {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
+              </p>
+              <p className="text-sm font-semibold font-mono tabular-nums text-foreground mt-0.5 sm:mt-1">
+                {effectiveBalance !== null
+                  ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                  : '—'}
+              </p>
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto">
             <Button
               type="button"
               size="sm"
               onClick={toggleRunning}
               disabled={!isConnected || selectedSymbols.length === 0}
-              className="whitespace-nowrap shrink-0"
+              className="h-10 sm:h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
               variant={isRunning ? 'secondary' : 'default'}
             >
               {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
               {isRunning
-                ? 'Pausar Motor'
+                ? 'Pausar'
                 : mode === 'SHADOW'
-                  ? `Iniciar Shadow (${armedSymbols.length})`
-                  : `Iniciar Demo (${armedSymbols.length})`}
+                  ? `Shadow (${armedSymbols.length})`
+                  : `Demo (${armedSymbols.length})`}
             </Button>
 
             <Button
@@ -305,7 +311,7 @@ function ApexHftWorkspace() {
               variant="destructive"
               onClick={emergencyStop}
               disabled={!isRunning && totalOpenPositionsCount === 0}
-              className="whitespace-nowrap shrink-0"
+              className="h-10 sm:h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
               title="Parada imediata do motor e cancelamento das posições Shadow abertas"
             >
               <OctagonX className="h-4 w-4" />
@@ -435,7 +441,7 @@ function ApexHftWorkspace() {
                   Adicionar Ativo
                 </Button>
               </PopoverTrigger>
-              <PopoverContent className="w-[320px] p-0" align="end">
+              <PopoverContent className="w-[min(92vw,320px)] p-0" align="end">
                 <Command>
                   <CommandInput placeholder="Buscar ativo Deriv (ex: R_100, 1HZ50V, BTC)..." />
                   <CommandList>
@@ -481,7 +487,130 @@ function ApexHftWorkspace() {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Cartões táteis para celular (iPhones / smartphones) */}
+        <div className="sm:hidden divide-y divide-border">
+          {assetStates.map((item) => {
+            const activePos = item.openShadowPosition || item.openDemoEntry;
+            const assetRegimeColor =
+              item.snapshot.regime === 'TREND_PERSISTENT'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : item.snapshot.regime === 'MEAN_REVERTING'
+                  ? 'text-primary'
+                  : item.snapshot.regime === 'VOL_SHOCK'
+                    ? 'text-destructive'
+                    : 'text-muted-foreground';
+
+            return (
+              <div
+                key={`mobile-${item.symbol}`}
+                className={cn(
+                  'p-3.5 space-y-2.5 transition-colors',
+                  item.isFocused && 'bg-primary/[0.04]'
+                )}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Switch
+                      checked={item.isArmed}
+                      onCheckedChange={() => toggleSymbolArmed(item.symbol)}
+                      aria-label={`Armar execução em ${item.symbol}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => focusSymbol(item.symbol)}
+                      className="text-left min-w-0"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-semibold text-foreground truncate">
+                          {item.label}
+                        </span>
+                        {item.isFocused && (
+                          <span className="text-[10px] font-medium text-primary shrink-0">Em foco</span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[11px] text-muted-foreground block">
+                        {item.symbol} · {item.tickCount} ticks {!item.marketIsOpen ? '· Fechado' : ''}
+                      </span>
+                    </button>
+                  </div>
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <p className="text-sm font-semibold text-foreground">
+                      {item.snapshot.lastPrice > 0 ? item.snapshot.lastPrice.toFixed(4) : '—'}
+                    </p>
+                    <p
+                      className={cn(
+                        'text-[11px] font-semibold',
+                        item.sessionPnL > 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : item.sessionPnL < 0
+                            ? 'text-destructive'
+                            : 'text-muted-foreground'
+                      )}
+                    >
+                      {item.sessionTrades > 0 ? `${formatSignedUsd(item.sessionPnL)} (${item.sessionTrades})` : '0 trades'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 rounded-lg bg-muted/35 p-2 text-[11px]">
+                  <div>
+                    <span className="text-muted-foreground block text-[10px]">Regime</span>
+                    <span className={cn('font-semibold block truncate', assetRegimeColor)}>
+                      {item.snapshot.regimeLabel}
+                    </span>
+                    <span className="font-mono text-muted-foreground">
+                      VR4 {item.snapshot.vr4.toFixed(2)} · ρ1 {item.snapshot.lag1Autocorr.toFixed(2)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground block text-[10px]">OFI · Sinal</span>
+                    <span className="font-mono text-foreground block">
+                      OFI {item.snapshot.ofiScore >= 0 ? '+' : ''}{item.snapshot.ofiScore.toFixed(2)} · Z {item.snapshot.zStretch >= 0 ? '+' : ''}{item.snapshot.zStretch.toFixed(2)}σ
+                    </span>
+                    <span className="font-mono truncate block text-muted-foreground">
+                      {item.openShadowPosition
+                        ? `Shadow ${item.openShadowPosition.direction} (${item.openShadowPosition.ticksRemaining}t)`
+                        : activePos
+                          ? `Demo ${activePos.direction} ($${activePos.stake.toFixed(2)})`
+                          : !item.isArmed
+                            ? 'Silenciado'
+                            : item.decision.direction === 'HOLD'
+                              ? 'HOLD'
+                              : `${item.decision.direction} +${(item.decision.netExpectedValuePerDollar * 100).toFixed(1)}%`}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={item.isFocused ? 'secondary' : 'outline'}
+                    onClick={() => focusSymbol(item.symbol)}
+                    className="h-8 text-xs flex-1"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {item.isFocused ? 'No Gráfico' : 'Ver Gráfico'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={selectedSymbols.length <= 1}
+                    onClick={() => removeMonitoredSymbol(item.symbol)}
+                    className="h-8 px-2.5 text-xs text-muted-foreground hover:text-destructive"
+                    aria-label={`Remover ${item.symbol} do radar`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Tabela institucional para tablet e desktop */}
+        <div className="hidden sm:block overflow-x-auto touch-scroll-x">
           <table className="w-full text-xs">
             <thead>
               <tr className="border-b border-border text-muted-foreground text-left bg-muted/30">
@@ -1419,63 +1548,35 @@ function ApexHftWorkspace() {
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground text-left bg-muted/30">
-                  <th className="py-2.5 px-4 font-medium">Hora</th>
-                  <th className="py-2.5 px-3 font-medium">Modo</th>
-                  <th className="py-2.5 px-3 font-medium">Ativo</th>
-                  <th className="py-2.5 px-3 font-medium">Direção</th>
-                  <th className="py-2.5 px-3 font-medium">Estratégia</th>
-                  <th className="py-2.5 px-3 font-medium text-right">EV Est.</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Stake</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Entrada → Saída</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Resultado</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {filteredLedger.map((row) => (
-                  <tr key={row.id} className="hover:bg-accent/40 transition-colors">
-                    <td className="py-2.5 px-4 font-mono tabular-nums text-muted-foreground whitespace-nowrap">
-                      {new Date(row.timestamp).toLocaleTimeString('pt-BR', { hour12: false })}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap text-muted-foreground">
-                      {row.mode === 'SHADOW' ? 'Shadow' : 'Demo'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-medium text-foreground whitespace-nowrap">
+          <>
+            {/* Mobile compact execution cards */}
+            <div className="sm:hidden divide-y divide-border">
+              {filteredLedger.map((row) => (
+                <div key={row.id} className="px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <button
                         type="button"
                         onClick={() => focusSymbol(row.symbol)}
-                        className="hover:text-primary hover:underline"
+                        className="font-mono text-xs font-semibold text-foreground hover:text-primary"
                       >
                         {row.symbol}
                       </button>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-semibold whitespace-nowrap">
                       <span
-                        className={
+                        className={cn(
+                          'font-mono text-[11px] font-bold px-1.5 py-0.5 rounded bg-muted',
                           row.direction === 'CALL'
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-destructive'
-                        }
+                        )}
                       >
                         {row.direction}
                       </span>
-                    </td>
-                    <td className="py-2.5 px-3 text-foreground whitespace-nowrap">
-                      {row.strategyLabel}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-muted-foreground whitespace-nowrap">
-                      +{(row.evAtEntry * 100).toFixed(2)}%
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-foreground whitespace-nowrap">
-                      ${row.stake.toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-muted-foreground whitespace-nowrap">
-                      {row.entryPrice.toFixed(4)} → {row.exitPrice !== undefined ? row.exitPrice.toFixed(4) : '…'}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono tabular-nums font-semibold text-right whitespace-nowrap">
+                      <span className="text-[11px] text-muted-foreground">
+                        {row.mode === 'SHADOW' ? 'Shadow' : 'Demo'}
+                      </span>
+                    </div>
+                    <span className="font-mono tabular-nums text-xs font-semibold shrink-0">
                       {row.status === 'open' ? (
                         <span className="text-primary">Em curso</span>
                       ) : row.status === 'won' ? (
@@ -1487,12 +1588,100 @@ function ApexHftWorkspace() {
                       ) : (
                         <span className="text-destructive">{formatSignedUsd(row.pnl)}</span>
                       )}
-                    </td>
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span className="truncate">{row.strategyLabel}</span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      Stake ${row.stake.toFixed(2)} · EV +{(row.evAtEntry * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-muted-foreground">
+                    <span>{new Date(row.timestamp).toLocaleTimeString('pt-BR', { hour12: false })}</span>
+                    <span>
+                      {row.entryPrice.toFixed(4)} → {row.exitPrice !== undefined ? row.exitPrice.toFixed(4) : '…'}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop table */}
+            <div className="hidden sm:block overflow-x-auto touch-scroll-x">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-muted-foreground text-left bg-muted/30">
+                    <th className="py-2.5 px-4 font-medium">Hora</th>
+                    <th className="py-2.5 px-3 font-medium">Modo</th>
+                    <th className="py-2.5 px-3 font-medium">Ativo</th>
+                    <th className="py-2.5 px-3 font-medium">Direção</th>
+                    <th className="py-2.5 px-3 font-medium">Estratégia</th>
+                    <th className="py-2.5 px-3 font-medium text-right">EV Est.</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Stake</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Entrada → Saída</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Resultado</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {filteredLedger.map((row) => (
+                    <tr key={row.id} className="hover:bg-accent/40 transition-colors">
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                        {new Date(row.timestamp).toLocaleTimeString('pt-BR', { hour12: false })}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-muted-foreground">
+                        {row.mode === 'SHADOW' ? 'Shadow' : 'Demo'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-medium text-foreground whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => focusSymbol(row.symbol)}
+                          className="hover:text-primary hover:underline"
+                        >
+                          {row.symbol}
+                        </button>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-semibold whitespace-nowrap">
+                        <span
+                          className={
+                            row.direction === 'CALL'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-destructive'
+                          }
+                        >
+                          {row.direction}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-foreground whitespace-nowrap">
+                        {row.strategyLabel}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-muted-foreground whitespace-nowrap">
+                        +{(row.evAtEntry * 100).toFixed(2)}%
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-foreground whitespace-nowrap">
+                        ${row.stake.toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums text-right text-muted-foreground whitespace-nowrap">
+                        {row.entryPrice.toFixed(4)} → {row.exitPrice !== undefined ? row.exitPrice.toFixed(4) : '…'}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums font-semibold text-right whitespace-nowrap">
+                        {row.status === 'open' ? (
+                          <span className="text-primary">Em curso</span>
+                        ) : row.status === 'won' ? (
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            {formatSignedUsd(row.pnl)}
+                          </span>
+                        ) : row.status === 'draw' ? (
+                          <span className="text-muted-foreground">$0.00</span>
+                        ) : (
+                          <span className="text-destructive">{formatSignedUsd(row.pnl)}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

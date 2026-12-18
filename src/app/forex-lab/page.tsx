@@ -120,12 +120,12 @@ function ForexLabContent() {
                 <Card data-tip="forex-import-files">
                     <CardHeader className="pb-2"><CardTitle className="text-sm">1a) Arquivos (forexsb FSB/MetaTrader, Dukascopy, HistData; .csv ou .zip)</CardTitle></CardHeader>
                     <CardContent className="space-y-2">
-                        <input type="file" multiple accept=".csv,.zip,.txt" className="text-xs w-full" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
+                        <input type="file" multiple accept=".csv,.zip,.txt" className="text-xs w-full max-w-full" onChange={e => setFiles(Array.from(e.target.files ?? []))} />
                         <p className="text-[11px] text-muted-foreground">O par é lido do nome do arquivo (ex.: EURUSD_2026-06.csv, DAT_ASCII_EURUSD_M1_2026.zip).</p>
-                        <div className="flex items-center gap-2">
-                            <Label className="text-xs shrink-0">Horas para somar e chegar em UTC</Label>
-                            <Input value={tz} onChange={e => setTz(e.target.value)} className="h-7 w-16 text-xs" />
-                            <span className="text-[11px] text-muted-foreground">forexsb (GMT) 0 · Dukascopy 0 · HistData +5 · MetaTrader: fuso da corretora</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Label className="text-xs shrink-0">Horas para UTC</Label>
+                            <Input value={tz} onChange={e => setTz(e.target.value)} className="h-8 sm:h-7 w-20 sm:w-16 text-xs" />
+                            <span className="text-[11px] text-muted-foreground">forexsb (GMT) 0 · Dukascopy 0 · HistData +5</span>
                         </div>
                         <label className="flex items-center gap-2 text-xs"><Checkbox checked={fillGaps} onCheckedChange={v => setFillGaps(v === true)} /> Preencher buracos de até 5 min (velas planas)</label>
                         <Button size="sm" className="w-full" disabled={lab.busy || files.length === 0} onClick={() => lab.loadFiles(files, { tzOffsetHours: Number(tz) || 0, fillGaps })}>
@@ -175,26 +175,28 @@ function ForexLabContent() {
             <Card data-tip="forex-config-generate" className="border-sky-300">
                 <CardHeader className="pb-2"><CardTitle className="text-sm">2) Configurar e gerar</CardTitle></CardHeader>
                 <CardContent className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         <div>
                             <Label className="text-xs">Referência</Label>
-                            <select className="w-full border rounded h-8 text-xs" value={refKey} onChange={e => setRefKey(e.target.value)}>
+                            <select className="w-full border rounded-md h-9 sm:h-8 px-2 bg-background text-xs" value={refKey} onChange={e => setRefKey(e.target.value)}>
                                 <option value={USD_INDEX}>Índice do USD (cesta sem o alvo)</option>
                                 {pairs.map(p => <option key={p} value={p}>{p}</option>)}
                             </select>
                         </div>
                         <div>
                             <Label className="text-xs">Alvo</Label>
-                            <select className="w-full border rounded h-8 text-xs" value={effectiveTarget} onChange={e => setTarget(e.target.value)}>
+                            <select className="w-full border rounded-md h-9 sm:h-8 px-2 bg-background text-xs" value={effectiveTarget} onChange={e => setTarget(e.target.value)}>
                                 {pairs.map(p => <option key={p} value={p}>{p}</option>)}
                             </select>
                         </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                        <Label className="text-xs shrink-0">Duração do Rise/Fall a sondar (min)</Label>
-                        <Input value={durationMin} onChange={e => setDurationMin(e.target.value)} className="h-7 w-16 text-xs" />
-                        <Button size="sm" variant="outline" disabled={lab.busy || !lab.isConnected || !effectiveTarget} onClick={() => lab.runProbes(effectiveTarget, Number(durationMin) || 15)}>
-                            Sondar payout e custo do Multiplier (sem comprar)
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <div className="flex items-center gap-2">
+                            <Label className="text-xs shrink-0">Duração a sondar (min)</Label>
+                            <Input value={durationMin} onChange={e => setDurationMin(e.target.value)} className="h-8 sm:h-7 w-20 sm:w-16 text-xs" />
+                        </div>
+                        <Button size="sm" variant="outline" className="w-full sm:w-auto" disabled={lab.busy || !lab.isConnected || !effectiveTarget} onClick={() => lab.runProbes(effectiveTarget, Number(durationMin) || 15)}>
+                            Sondar payout e Multiplier
                         </Button>
                     </div>
                     <label className="flex items-center gap-2 text-xs"><Checkbox checked={exclRoll} onCheckedChange={v => setExclRoll(v === true)} /> Excluir a virada de 17h NY (spread explode; recomendado)</label>
@@ -222,9 +224,9 @@ function ForexLabContent() {
                     <CardDescription className="text-xs">Pares x durações x lados (CALL, PUT, CALLE, PUTE) + dump bruto do contracts_for. Repita em horários diferentes (o payout varia).</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
-                        <div><Label className="text-xs">Pares</Label><Input value={sweepPairs} onChange={e => setSweepPairs(e.target.value)} className="h-7 text-xs" /></div>
-                        <div><Label className="text-xs">Durações (min)</Label><Input value={sweepDurs} onChange={e => setSweepDurs(e.target.value)} className="h-7 text-xs" /></div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div><Label className="text-xs">Pares</Label><Input value={sweepPairs} onChange={e => setSweepPairs(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
+                        <div><Label className="text-xs">Durações (min)</Label><Input value={sweepDurs} onChange={e => setSweepDurs(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
                     </div>
                     <Button size="sm" variant="outline" className="w-full" disabled={lab.busy || !lab.isConnected}
                         onClick={() => lab.runSweep(sweepPairs.split(/[,\s]+/).map(x => x.trim().toUpperCase().replace(/^FRX/, '')).filter(Boolean), sweepDurs.split(/[,\s]+/).map(Number).filter(n => n > 0))}>
@@ -240,11 +242,11 @@ function ForexLabContent() {
                     <CardDescription className="text-xs">Use p = taxa de acerto de uma regra CONFIRMADA e o payout medido do lado apostado. Sem regra confirmada, p=50% mostra o custo da casa.</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2">
-                    <div className="grid grid-cols-4 gap-2">
-                        <div><Label className="text-xs">p (%)</Label><Input value={bkP} onChange={e => setBkP(e.target.value)} className="h-7 text-xs" /></div>
-                        <div><Label className="text-xs">Payout (%)</Label><Input value={bkPay} onChange={e => setBkPay(e.target.value)} className="h-7 text-xs" /></div>
-                        <div><Label className="text-xs">Banca</Label><Input value={bkBank} onChange={e => setBkBank(e.target.value)} className="h-7 text-xs" /></div>
-                        <div><Label className="text-xs">Stake base</Label><Input value={bkStake} onChange={e => setBkStake(e.target.value)} className="h-7 text-xs" /></div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div><Label className="text-xs">p (%)</Label><Input value={bkP} onChange={e => setBkP(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
+                        <div><Label className="text-xs">Payout (%)</Label><Input value={bkPay} onChange={e => setBkPay(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
+                        <div><Label className="text-xs">Banca</Label><Input value={bkBank} onChange={e => setBkBank(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
+                        <div><Label className="text-xs">Stake base</Label><Input value={bkStake} onChange={e => setBkStake(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
                     </div>
                     <Button size="sm" variant="outline" className="w-full" onClick={() => lab.runBankroll({ p: num(bkP, 50) / 100, payoutPct: num(bkPay, 89), bankroll: num(bkBank, 100), baseStake: num(bkStake, 1) })}>Simular banca</Button>
                     <ReportBox text={lab.bankrollText} file="simulador-banca.txt" h="h-48" />
@@ -255,14 +257,14 @@ function ForexLabContent() {
                     <CardDescription className="text-xs">A cada 5 min (seg–sex, 08–16 UTC) grava o payout CALL/PUT de 15 e 30 min e o spot. A aba precisa ficar aberta e conectada; baixe o CSV de tempos em tempos. Hipótese única: apostar no lado de maior payout (diferença ≥ 10 pp) tem EV &gt; 0. Só analise com N ≥ 300 eventos.</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2">
-                    <div className="flex items-end gap-2">
-                        <div className="flex-1"><Label className="text-xs">Pares (1–2 por vez)</Label><Input value={skewPairs} onChange={e => setSkewPairs(e.target.value)} className="h-7 text-xs" /></div>
+                    <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                        <div className="flex-1"><Label className="text-xs">Pares (1–2 por vez)</Label><Input value={skewPairs} onChange={e => setSkewPairs(e.target.value)} className="h-8 sm:h-7 text-xs" /></div>
                         {!skew.running
-                            ? <Button size="sm" disabled={!skew.isConnected} onClick={() => skew.start(skewPairs.split(/[,\s]+/).map(x => x.trim().toUpperCase().replace(/^FRX/, '')).filter(Boolean).slice(0, 2))}>Iniciar coleta</Button>
-                            : <Button size="sm" variant="destructive" onClick={() => skew.stop()}>Parar</Button>}
+                            ? <Button size="sm" className="w-full sm:w-auto" disabled={!skew.isConnected} onClick={() => skew.start(skewPairs.split(/[,\s]+/).map(x => x.trim().toUpperCase().replace(/^FRX/, '')).filter(Boolean).slice(0, 2))}>Iniciar coleta</Button>
+                            : <Button size="sm" variant="destructive" className="w-full sm:w-auto" onClick={() => skew.stop()}>Parar</Button>}
                     </div>
                     <p className="text-[11px] text-muted-foreground">Amostras gravadas: {skew.samples.length} · {skew.running ? 'coletando' : 'parado'} · {skew.isConnected ? 'conectado' : 'sem conexão'}</p>
-                    {skew.log.length > 0 && <pre className="text-[10px] font-mono bg-muted rounded p-1 whitespace-pre-wrap">{skew.log.join('\n')}</pre>}
+                    {skew.log.length > 0 && <pre className="text-[10px] font-mono bg-muted rounded p-1 whitespace-pre-wrap overflow-x-auto">{skew.log.join('\n')}</pre>}
                     <div className="flex flex-wrap gap-2 items-center">
                         <Button size="sm" variant="outline" onClick={() => {
                             const url = URL.createObjectURL(new Blob([skew.csv()], { type: 'text/csv;charset=utf-8' }));
@@ -272,7 +274,7 @@ function ForexLabContent() {
                             document.body.appendChild(a); a.click(); document.body.removeChild(a);
                             setTimeout(() => URL.revokeObjectURL(url), 1000);
                         }}>Baixar CSV</Button>
-                        <input type="file" accept=".csv" className="text-xs" onChange={async e => {
+                        <input type="file" accept=".csv" className="text-xs max-w-full" onChange={async e => {
                             const f = e.target.files?.[0];
                             if (f) {
                                 try {

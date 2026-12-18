@@ -23,7 +23,7 @@ import {
 } from '@/services/gasApi';
 import { clearAllUserLocalCaches, syncAllUserData } from '@/services/gasStore';
 
-export type InactivityOption = 10 | 15 | 20 | 30;
+export type InactivityOption = 0 | 10 | 15 | 20 | 30;
 
 const INACTIVITY_KEY = 'claritas_inactivity_min_v1';
 
@@ -88,8 +88,10 @@ const AuthContext = createContext<AuthContextType>({
 
 function readSavedInactivity(): InactivityOption {
   if (typeof window === 'undefined') return 15;
-  const raw = Number(window.localStorage.getItem(INACTIVITY_KEY));
-  if (raw === 10 || raw === 15 || raw === 20 || raw === 30) return raw;
+  const rawStr = window.localStorage.getItem(INACTIVITY_KEY);
+  if (rawStr === null) return 15;
+  const raw = Number(rawStr);
+  if (raw === 0 || raw === 10 || raw === 15 || raw === 20 || raw === 30) return raw;
   return 15;
 }
 
@@ -161,6 +163,11 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   useEffect(() => {
     if (!user || isLocked) return;
 
+    if (inactivityMinutes === 0) {
+      setRemainingSeconds(0);
+      return;
+    }
+
     lastActivityRef.current = Date.now();
     setRemainingSeconds(inactivityMinRef.current * 60);
 
@@ -178,6 +185,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     events.forEach((ev) => window.addEventListener(ev, resetActivity, { passive: true }));
 
     const interval = setInterval(() => {
+      if (inactivityMinRef.current === 0) return;
       const elapsedSec = Math.floor((Date.now() - lastActivityRef.current) / 1000);
       const totalSec = inactivityMinRef.current * 60;
       const left = Math.max(0, totalSec - elapsedSec);

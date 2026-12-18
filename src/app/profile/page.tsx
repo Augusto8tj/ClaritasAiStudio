@@ -113,9 +113,9 @@ export default function ProfilePage() {
   if (!user) return null;
 
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">Perfil</h1>
+    <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6 max-w-4xl mx-auto">
+      <div className="flex items-center justify-between gap-2">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline">Perfil</h1>
         <Badge variant={user.nivel === 'ADMIN' ? 'default' : 'secondary'}>
           Perfil: {user.nivel}
         </Badge>
@@ -128,8 +128,8 @@ export default function ProfilePage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
-          <div className="flex items-center space-x-4">
-            <Avatar className="h-24 w-24">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+            <Avatar className="h-20 w-20 sm:h-24 sm:w-24">
               {user.photoURL ? (
                 <AvatarImage src={user.photoURL} alt={user.displayName || 'Usuário'} />
               ) : null}
@@ -141,6 +141,7 @@ export default function ProfilePage() {
               variant="outline"
               onClick={() => fileInputRef.current?.click()}
               disabled={isUploading}
+              className="h-10 w-full sm:w-auto"
             >
               {isUploading ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -187,7 +188,7 @@ export default function ProfilePage() {
                   )}
                 />
               </div>
-              <Button type="submit" disabled={loading}>
+              <Button type="submit" disabled={loading} className="h-10 w-full sm:w-auto">
                 {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                 Salvar Alterações
               </Button>

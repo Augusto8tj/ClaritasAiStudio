@@ -3,7 +3,10 @@ import { ChatInterfaceInsights } from "@/features/financials/components/chat/cha
 
 export default function ChatInsightsPage() {
   return (
-    <div data-tip="chat-insights-panel" className="flex-1 space-y-4 p-4 sm:p-8 pt-6 h-[calc(100vh-4rem)]">
+    <div
+      data-tip="chat-insights-panel"
+      className="flex-1 p-2 sm:p-6 md:p-8 h-[calc(100dvh-7.75rem-env(safe-area-inset-bottom))] md:h-[calc(100dvh-3.75rem)]"
+    >
       <ChatInterfaceInsights />
     </div>
   );

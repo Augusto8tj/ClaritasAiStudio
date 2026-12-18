@@ -198,7 +198,7 @@ function TerminalV3Content() {
     };
 
     return (
-        <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6 bg-background min-h-screen text-foreground">
+        <div className="flex-1 space-y-5 sm:space-y-6 px-3.5 sm:px-8 py-4 sm:py-6 bg-background min-h-[100dvh] text-foreground">
             <AlertDialog open={!!pendingConfirm} onOpenChange={(open) => { if (!open) setPendingConfirm(null); }}>
                 <AlertDialogContent>
                     <AlertDialogHeader>
@@ -230,18 +230,18 @@ function TerminalV3Content() {
 
             {/* RADAR DE OPORTUNIDADES V3 */}
             <Card data-tip="quant-v3-radar" className="bg-purple-500/5 border-purple-500/20 shadow-sm overflow-hidden">
-                <CardHeader className="py-3 px-6 bg-purple-500/10 border-b border-purple-500/20 flex flex-row items-center justify-between space-y-0">
+                <CardHeader className="py-3 px-4 sm:px-6 bg-purple-500/10 border-b border-purple-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2 space-y-0">
                     <CardTitle className="text-xs font-bold uppercase tracking-widest flex items-center gap-2 text-purple-700">
-                        <Radar className="h-4 w-4 animate-spin-slow" /> Radar de Oportunidades V3
+                        <Radar className="h-4 w-4 animate-spin-slow shrink-0" /> Radar de Oportunidades V3
                     </CardTitle>
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-4">
                         <Popover open={isSelectorOpen} onOpenChange={setIsSelectorOpen}>
                             <PopoverTrigger asChild>
-                                <Button variant="outline" size="sm" className="h-7 text-[10px] uppercase font-bold border-purple-200">
+                                <Button variant="outline" size="sm" className="h-8 sm:h-7 text-[10px] uppercase font-bold border-purple-200">
                                     Monitorar Ativos <ChevronsUpDown className="ml-2 h-3 w-3" />
                                 </Button>
                             </PopoverTrigger>
-                            <PopoverContent className="w-[300px] p-0" align="end">
+                            <PopoverContent className="w-[min(92vw,300px)] p-0" align="end">
                                 <Command>
                                     <CommandInput placeholder="Filtrar ativos..." />
                                     <CommandList>
@@ -342,14 +342,14 @@ function TerminalV3Content() {
             </Card>
 
             {/* HEADER CANÔNICO V3 */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-6">
-                <div className="flex items-center gap-3">
-                    <div className="bg-purple-500/10 p-2 rounded-xl border border-purple-500/20 shadow-sm">
-                        <TestTube className="h-8 w-8 text-purple-600 animate-pulse" />
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-5 sm:pb-6">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                    <div className="bg-purple-500/10 p-2 rounded-xl border border-purple-500/20 shadow-sm shrink-0">
+                        <TestTube className="h-6 w-6 sm:h-8 sm:w-8 text-purple-600 animate-pulse" />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold tracking-tight font-headline text-purple-700">Quant Lab V3.9.6</h1>
-                        <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                        <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline text-purple-700 truncate">Quant Lab V3.9.6</h1>
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1">
                              <Badge variant="secondary" className="font-mono text-xs flex items-center gap-1.5">
                                 <Coins className="h-3 w-3"/> Saldo: {accountBalance.loading ? '...' : formatCurrency(accountBalance.balance || 0)}
                              </Badge>
@@ -362,7 +362,7 @@ function TerminalV3Content() {
                         </div>
                     </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-4">
                     <AssetSelector 
                         selectedAsset={activeSymbol || ''} 
                         onAssetChange={setActiveSymbol} 
@@ -866,7 +866,7 @@ function TerminalV3Content() {
                                                 <ChevronsUpDown className="ml-2 h-3 w-3 shrink-0 opacity-50" />
                                             </Button>
                                         </PopoverTrigger>
-                                        <PopoverContent className="w-[300px] p-0" align="end">
+                                        <PopoverContent className="w-[min(92vw,300px)] p-0" align="end">
                                             <Command>
                                                 <CommandInput placeholder="Buscar ativos (Forex, Cripto...)" />
                                                 <CommandList>

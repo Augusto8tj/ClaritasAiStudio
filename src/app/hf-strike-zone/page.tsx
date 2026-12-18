@@ -158,20 +158,20 @@ function PageContent() {
 
 
   return (
-    <div className="max-w-7xl mx-auto space-y-6 p-4 sm:p-8 pt-6">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="max-w-7xl mx-auto space-y-5 sm:space-y-6 px-3.5 sm:px-8 py-4 sm:py-6">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight font-headline">⚡ HF Strike Zone</h1>
-          <p className="text-sm text-muted-foreground mt-1">Trading de Alta Frequência com Consenso de IA.</p>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline">⚡ HF Strike Zone</h1>
+          <p className="text-xs sm:text-sm text-muted-foreground mt-1">Trading de Alta Frequência com Consenso de IA.</p>
         </div>
-        <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
-            <div className="flex justify-center"><AssetSelector selectedAsset={activeSymbol || ''} onAssetChange={asset => setActiveSymbol(asset)} assetGroups={assetGroups} isAssetsLoading={isAssetsLoading}/></div>
-            <div className="flex justify-center"><ApiStatusIndicator /></div>
-            <div className="flex items-center justify-center md:justify-end gap-4">
+        <div className="flex flex-wrap items-center justify-between md:justify-end gap-2.5 sm:gap-4">
+            <AssetSelector selectedAsset={activeSymbol || ''} onAssetChange={asset => setActiveSymbol(asset)} assetGroups={assetGroups} isAssetsLoading={isAssetsLoading}/>
+            <ApiStatusIndicator />
+            <div className="flex items-center gap-3">
                 <ToggleGroup type="single" value={accountType} onValueChange={(value: any) => value && setAccountType(value)}><ToggleGroupItem value="demo">Demo</ToggleGroupItem><ToggleGroupItem value="real">Real</ToggleGroupItem></ToggleGroup>
                 <div className="text-right">
                     {accountBalance.loading || isConnecting ? <div className="space-y-1"><Skeleton className="h-4 w-16" /><Skeleton className="h-5 w-24" /></div> : 
-                    accountBalance.balance !== null ? <div><p className="text-xs text-muted-foreground capitalize">Saldo ({accountType})</p><p className="text-lg font-bold">{new Intl.NumberFormat('en-US',{style:'currency',currency:accountBalance.currency || 'USD'}).format(accountBalance.balance)}</p></div> : null}
+                    accountBalance.balance !== null ? <div><p className="text-xs text-muted-foreground capitalize">Saldo ({accountType})</p><p className="text-base sm:text-lg font-bold">{new Intl.NumberFormat('en-US',{style:'currency',currency:accountBalance.currency || 'USD'}).format(accountBalance.balance)}</p></div> : null}
                 </div>
             </div>
         </div>

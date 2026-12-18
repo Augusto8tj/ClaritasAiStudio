@@ -207,13 +207,18 @@ export function FloatingTips({
   const isFirst = activeIndex === 0;
   const isLast = activeIndex === steps.length - 1;
   const cardWidth = Math.min(CARD_WIDTH, Math.max(260, viewport.width - VIEWPORT_MARGIN * 2));
+  const bottomReserve = viewport.width < 768 ? 82 : VIEWPORT_MARGIN;
 
-  // Calcula posição do balão flutuante evitando sair da viewport
+  // Calcula posição do balão flutuante evitando sair da viewport e respeitando a bottom bar no mobile
   let cardLeft = Math.round((viewport.width - cardWidth) / 2);
-  let cardTop = Math.max(VIEWPORT_MARGIN, Math.round(viewport.height - CARD_ESTIMATED_HEIGHT - 28));
+  let cardTop = Math.max(
+    VIEWPORT_MARGIN,
+    Math.round(viewport.height - CARD_ESTIMATED_HEIGHT - Math.max(28, bottomReserve))
+  );
 
   if (targetRect) {
-    const spaceBelow = viewport.height - (targetRect.top + targetRect.height + SPOTLIGHT_PADDING);
+    const spaceBelow =
+      viewport.height - bottomReserve - (targetRect.top + targetRect.height + SPOTLIGHT_PADDING);
     const spaceAbove = targetRect.top - SPOTLIGHT_PADDING;
 
     if (spaceBelow >= CARD_ESTIMATED_HEIGHT + 16) {
@@ -223,7 +228,7 @@ export function FloatingTips({
     } else {
       cardTop = Math.max(
         VIEWPORT_MARGIN,
-        Math.min(viewport.height - CARD_ESTIMATED_HEIGHT - VIEWPORT_MARGIN, targetRect.top + 16)
+        Math.min(viewport.height - CARD_ESTIMATED_HEIGHT - bottomReserve, targetRect.top + 16)
       );
     }
 

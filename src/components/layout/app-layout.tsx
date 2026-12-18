@@ -293,9 +293,9 @@ function MobileSidebar() {
     <Sheet open={openMobile} onOpenChange={setOpenMobile}>
       <SheetContent
         side="left"
-        className="w-[17.5rem] bg-card p-0 text-foreground flex flex-col border-r border-border [&>button]:hidden"
+        className="w-[min(86vw,18.5rem)] bg-card p-0 text-foreground flex flex-col border-r border-border [&>button]:hidden"
       >
-        <SheetHeader className="h-14 px-4 flex flex-row items-center border-b border-border/80 space-y-0">
+        <SheetHeader className="min-h-14 pt-safe px-4 py-3 flex flex-row items-center justify-between border-b border-border/80 space-y-0">
           <SheetTitle className="sr-only">Menu de Navegação</SheetTitle>
           <Link href="/" onClick={() => setOpenMobile(false)} className="flex items-center gap-2.5">
             <Logo className="w-7 h-7 text-primary shrink-0" />
@@ -303,12 +303,91 @@ function MobileSidebar() {
               Claritas
             </span>
           </Link>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setOpenMobile(false)}
+            className="h-9 px-2.5 text-xs text-muted-foreground"
+          >
+            Fechar
+          </Button>
         </SheetHeader>
-        <div className="flex-1 overflow-y-auto pt-2">
+        <div className="flex-1 overflow-y-auto pt-2 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
           <MainNav onNavigate={() => setOpenMobile(false)} />
         </div>
       </SheetContent>
     </Sheet>
+  );
+}
+
+const mobileBottomTabs: {
+  href?: string;
+  label: string;
+  icon: LucideIcon;
+  action?: "menu";
+}[] = [
+  { href: "/", label: "Painel", icon: LayoutDashboard },
+  { href: "/apex-hft-lab", label: "Apex HFT", icon: Gauge },
+  { href: "/backtesting", label: "Backtest", icon: FlaskConical },
+  { href: "/chat-insights", label: "Chat IA", icon: Sparkles },
+  { label: "Menu", icon: Layers, action: "menu" },
+];
+
+function MobileBottomNav() {
+  const pathname = usePathname();
+  const { setOpenMobile, openMobile } = useSidebar();
+
+  return (
+    <nav
+      aria-label="Navegação rápida mobile"
+      className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-border/80 bg-card/95 backdrop-blur-md pb-safe"
+    >
+      <div className="grid grid-cols-5 items-center h-[3.75rem] px-1">
+        {mobileBottomTabs.map((tab) => {
+          const Icon = tab.icon;
+          if (tab.action === "menu") {
+            return (
+              <button
+                key="mobile-menu-trigger"
+                type="button"
+                onClick={() => setOpenMobile(true)}
+                className={cn(
+                  "flex flex-col items-center justify-center min-h-[44px] rounded-xl gap-0.5 transition-colors active:scale-95",
+                  openMobile ? "text-primary" : "text-muted-foreground hover:text-foreground"
+                )}
+                aria-label="Abrir menu completo"
+              >
+                <Icon className="h-5 w-5" />
+                <span className="text-[10px] font-medium leading-none tracking-tight">
+                  {tab.label}
+                </span>
+              </button>
+            );
+          }
+
+          const active = pathname === tab.href;
+          return (
+            <Link
+              key={tab.href}
+              href={tab.href!}
+              className={cn(
+                "relative flex flex-col items-center justify-center min-h-[44px] rounded-xl gap-0.5 transition-colors active:scale-95",
+                active ? "text-primary font-semibold" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {active && (
+                <span className="absolute top-1 h-1 w-5 rounded-full bg-primary" />
+              )}
+              <Icon className={cn("h-5 w-5", active && "stroke-[2.3]")} />
+              <span className="text-[10px] leading-none tracking-tight truncate max-w-full px-0.5">
+                {tab.label}
+              </span>
+            </Link>
+          );
+        })}
+      </div>
+    </nav>
   );
 }
 
@@ -372,7 +451,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   if (isAuthRoute) {
     return (
       <AuthGuard>
-        <main className="min-h-screen bg-background">{children}</main>
+        <main className="min-h-[100dvh] bg-background pt-safe pb-safe">{children}</main>
       </AuthGuard>
     );
   }
@@ -381,42 +460,47 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
     <AuthGuard>
       <SidebarProvider>
         {isMobile ? <MobileSidebar /> : <DesktopSidebar />}
-        <SidebarInset className="bg-background min-h-screen">
-          <header className="sticky top-0 z-20 flex items-center justify-between h-14 px-4 sm:px-6 bg-background/85 backdrop-blur-md border-b border-border/80 gap-4">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <SidebarTrigger className="md:hidden shrink-0" />
-              <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm min-w-0">
-                <span className="hidden sm:inline text-muted-foreground whitespace-nowrap">
-                  {pageSection}
-                </span>
-                <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
-                <span className="font-semibold font-headline text-foreground truncate">
-                  {pageTitle}
-                </span>
-              </nav>
-            </div>
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <PWAInstallButton />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                data-tip="header-theme-toggle"
-                onClick={toggleDarkMode}
-                className="h-9 w-9 text-muted-foreground hover:text-foreground"
-                aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
-                title={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
-              >
-                {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-              </Button>
-              <div data-tip="header-security-bar">
-                <SessionSecurityBar />
+        <SidebarInset className="bg-background min-h-[100dvh] min-w-0 overflow-x-clip">
+          <header className="sticky top-0 z-20 pt-safe bg-background/90 backdrop-blur-md border-b border-border/80">
+            <div className="flex items-center justify-between h-14 px-3 sm:px-6 gap-2 sm:gap-4">
+              <div className="flex items-center gap-2 min-w-0">
+                <SidebarTrigger className="md:hidden shrink-0 h-10 w-10" />
+                <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm min-w-0">
+                  <span className="hidden sm:inline text-muted-foreground whitespace-nowrap">
+                    {pageSection}
+                  </span>
+                  <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
+                  <span className="font-semibold font-headline text-foreground truncate text-sm sm:text-base">
+                    {pageTitle}
+                  </span>
+                </nav>
               </div>
-              <UserNav />
+              <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+                <PWAInstallButton />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  data-tip="header-theme-toggle"
+                  onClick={toggleDarkMode}
+                  className="h-9 w-9 text-muted-foreground hover:text-foreground shrink-0"
+                  aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+                  title={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
+                >
+                  {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+                </Button>
+                <div data-tip="header-security-bar">
+                  <SessionSecurityBar />
+                </div>
+                <UserNav />
+              </div>
             </div>
           </header>
-          <main className="flex-1">{children}</main>
+          <main className="flex-1 min-w-0 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-0">
+            {children}
+          </main>
         </SidebarInset>
+        <MobileBottomNav />
         <OfflineIndicator />
         <SuporteIAWidget />
       </SidebarProvider>

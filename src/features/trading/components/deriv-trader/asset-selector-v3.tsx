@@ -149,7 +149,7 @@ export function AssetSelectorV3({ selectedAsset, onAssetChange, assetGroups, isA
           <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-full sm:w-[380px] p-0">
+      <PopoverContent className="w-[min(94vw,380px)] p-0">
         <Command>
           <CommandInput placeholder="Pesquisar ativo..." />
            <div className="p-2 border-b space-y-2">

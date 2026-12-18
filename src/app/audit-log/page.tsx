@@ -171,22 +171,22 @@ export default function AuditLogPage() {
 
 
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+    <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
       <div className="flex items-center justify-between space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline">
           Arquivo de Auditoria
         </h1>
       </div>
-      <p className="text-muted-foreground">
+      <p className="text-sm text-muted-foreground">
         Consulte e filtre o histórico de decisões de cada versão do Cérebro Quantitativo.
       </p>
 
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as any)} className="space-y-4">
-        <TabsList data-tip="audit-tabs" className="grid w-full grid-cols-4">
+        <TabsList data-tip="audit-tabs" className="grid w-full grid-cols-2 sm:grid-cols-4 h-auto gap-1">
           <TabsTrigger value="v1">Trader V1</TabsTrigger>
           <TabsTrigger value="v2">Trader V2.5</TabsTrigger>
-          <TabsTrigger value="v3">Trader V3 (IA Lab)</TabsTrigger>
-          <TabsTrigger value="predictive" className="flex items-center gap-2"><BrainCircuit className="h-4 w-4" />Preditivo</TabsTrigger>
+          <TabsTrigger value="v3">Trader V3 (IA)</TabsTrigger>
+          <TabsTrigger value="predictive" className="flex items-center gap-1.5"><BrainCircuit className="h-3.5 w-3.5 shrink-0" />Preditivo</TabsTrigger>
         </TabsList>
       
         <Card data-tip="audit-filters">

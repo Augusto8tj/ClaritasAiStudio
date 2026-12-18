@@ -265,27 +265,27 @@ const ChangelogContent = () => {
 
 export default function HelpPage() {
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+    <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6 max-w-5xl mx-auto">
       <div className="flex items-center justify-between space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline">
           Central de Ajuda
         </h1>
       </div>
-      <p className="text-muted-foreground">
+      <p className="text-sm text-muted-foreground">
         Encontre respostas para suas perguntas sobre o Claritas Copilot.
       </p>
 
       <Card>
         <CardHeader>
-          <CardTitle className="font-headline">Guia Completo do Aplicativo</CardTitle>
+          <CardTitle className="font-headline text-lg sm:text-xl">Guia Completo do Aplicativo</CardTitle>
         </CardHeader>
         <CardContent>
           <Accordion type="single" collapsible className="w-full">
             <AccordionItem value="item-1">
-              <AccordionTrigger className="text-lg font-semibold">
+              <AccordionTrigger className="text-left text-base sm:text-lg font-semibold">
                 Visão Geral e Autenticação
               </AccordionTrigger>
-              <AccordionContent className="text-base leading-relaxed space-y-2">
+              <AccordionContent className="text-sm sm:text-base leading-relaxed space-y-2">
                 <p>O Claritas Copilot é seu assistente financeiro pessoal, projetado para ajudá-lo a ter uma visão clara de suas finanças. O acesso é protegido por <strong>autenticação via Firebase</strong>: crie uma conta ou faça login para acessar seus dados de forma segura em qualquer dispositivo. Você também pode gerenciar seu nome e foto na página de <strong>Perfil</strong>.</p>
                  <p className="pt-2"><strong>Nota sobre os Dados:</strong> O módulo de finanças pessoais funciona com os seus dados reais, guardados de forma segura no Firebase. O módulo de trading (Deriv Trader) conecta-se a dados reais ou de demonstração da corretora Deriv.</p>
               </AccordionContent>

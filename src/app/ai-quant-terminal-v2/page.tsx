@@ -124,14 +124,14 @@ function TerminalContentV2() {
     }, [lastDecision]);
 
     return (
-        <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6 bg-background min-h-screen text-foreground">
+        <div className="flex-1 space-y-5 sm:space-y-6 px-3.5 sm:px-8 py-4 sm:py-6 bg-background min-h-[100dvh] text-foreground">
             {/* GLOBAL OPPORTUNITY RADAR */}
             <Card className="bg-primary/5 border-primary/20 shadow-sm overflow-hidden">
-                <CardHeader className="py-3 px-6 bg-primary/10 border-b border-primary/20 flex flex-row items-center justify-between space-y-0">
+                <CardHeader className="py-3 px-4 sm:px-6 bg-primary/10 border-b border-primary/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2 space-y-0">
                     <CardTitle className="text-xs font-bold uppercase tracking-widest flex items-center gap-2 text-primary">
-                        <Radar className="h-4 w-4 animate-spin-slow" /> Radar de Oportunidades Estocásticas
+                        <Radar className="h-4 w-4 animate-spin-slow shrink-0" /> Radar de Oportunidades Estocásticas
                     </CardTitle>
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center gap-3 sm:gap-4">
                         <div className="flex items-center gap-2">
                              <Label htmlFor="shadow-mode" className="text-[10px] font-bold uppercase text-muted-foreground flex items-center gap-1">
                                 <Ghost className="h-3 w-3" /> Modo Sombra
@@ -141,14 +141,14 @@ function TerminalContentV2() {
                         <Badge variant="outline" className="text-[9px] border-primary/30 text-primary uppercase">Scan Ativo</Badge>
                     </div>
                 </CardHeader>
-                <CardContent className="p-4">
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                <CardContent className="p-3 sm:p-4">
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 sm:gap-4">
                         {Object.values(radarStatus).map((asset: any) => (
                             <div 
                                 key={asset.symbol} 
                                 onClick={() => setActiveSymbol(asset.symbol)}
                                 className={cn(
-                                    "p-3 rounded-lg border transition-all cursor-pointer group hover:scale-105",
+                                    "p-2.5 sm:p-3 rounded-lg border transition-all cursor-pointer group sm:hover:scale-105",
                                     asset.symbol === activeSymbol ? "bg-primary border-primary text-primary-foreground shadow-md" : "bg-card border-border hover:border-primary/50",
                                     asset.isQualified && asset.symbol !== activeSymbol && "animate-pulse border-green-500 bg-green-50/10"
                                 )}
@@ -175,14 +175,14 @@ function TerminalContentV2() {
             </Card>
 
             {/* HEADER E SELECTOR */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-6">
-                <div className="flex items-center gap-3">
-                    <div className="bg-primary/10 p-2 rounded-xl border border-primary/20 shadow-sm">
-                        <BrainCircuit className="h-8 w-8 text-primary animate-pulse" />
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 border-b border-border pb-4 sm:pb-6">
+                <div className="flex items-center gap-3 min-w-0">
+                    <div className="bg-primary/10 p-2 rounded-xl border border-primary/20 shadow-sm shrink-0">
+                        <BrainCircuit className="h-6 w-6 sm:h-8 sm:w-8 text-primary animate-pulse" />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold tracking-tight font-headline">Terminal Quant Radar V2.6</h1>
-                        <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                        <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline">Terminal Quant Radar V2.6</h1>
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1">
                              <Badge variant="secondary" className="font-mono text-xs flex items-center gap-1.5">
                                 <Coins className="h-3 w-3"/> Saldo: {accountBalance.loading ? '...' : formatCurrency(accountBalance.balance || 0)}
                              </Badge>
@@ -194,7 +194,7 @@ function TerminalContentV2() {
                         </div>
                     </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-4">
                     <ToggleGroup 
                         type="single" 
                         value={accountType} 
@@ -202,8 +202,8 @@ function TerminalContentV2() {
                         className="bg-muted p-1 rounded-lg border border-border"
                         disabled={isAutoMode}
                     >
-                        <ToggleGroupItem value="demo" className="text-[10px] h-7 px-3 data-[state=on]:bg-background data-[state=on]:shadow-sm">Demo</ToggleGroupItem>
-                        <ToggleGroupItem value="real" className="text-[10px] h-7 px-3 data-[state=on]:bg-background data-[state=on]:shadow-sm">Real</ToggleGroupItem>
+                        <ToggleGroupItem value="demo" className="text-[10px] h-8 px-3 data-[state=on]:bg-background data-[state=on]:shadow-sm">Demo</ToggleGroupItem>
+                        <ToggleGroupItem value="real" className="text-[10px] h-8 px-3 data-[state=on]:bg-background data-[state=on]:shadow-sm">Real</ToggleGroupItem>
                     </ToggleGroup>
                     <AssetSelector 
                         selectedAsset={activeSymbol || ''} 

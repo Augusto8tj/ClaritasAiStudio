@@ -61,17 +61,17 @@ const platforms = [
 function DerivPlatformsPageContent() {
   // A lógica de conexão desnecessária foi removida.
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+    <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
       <div className="flex items-center justify-between space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight font-headline">
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline">
           Plataformas
         </h1>
       </div>
-      <p className="text-muted-foreground">
+      <p className="text-sm sm:text-base text-muted-foreground">
         Explore as plataformas de negociação da Deriv para operar Opções, Multiplicadores e CFDs.
       </p>
 
-      <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-4 sm:gap-6 md:grid-cols-2 lg:grid-cols-3">
         {platforms.map((platform) => (
           <Card key={platform.title} className="flex flex-col">
             <CardHeader className="flex flex-row items-start gap-4 space-y-0">

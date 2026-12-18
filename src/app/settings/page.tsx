@@ -23,7 +23,7 @@ import { VersionHistoryCard } from '@/components/versioning/version-history-dial
 export default function SettingsPage() {
   return (
     <DerivApiProviderV2>
-      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+      <div className="max-w-6xl mx-auto px-3.5 sm:px-8 py-4 sm:py-8 space-y-5 sm:space-y-6">
         <header className="space-y-1">
           <p className="text-xs text-muted-foreground">
             Sistema · Credenciais, Persistência e Preferências
@@ -36,17 +36,17 @@ export default function SettingsPage() {
           </p>
         </header>
 
-        <Tabs defaultValue="integrations" className="space-y-6">
-          <TabsList data-tip="settings-tabs" className="grid w-full sm:w-auto sm:inline-grid grid-cols-3 h-auto">
-            <TabsTrigger value="integrations" className="gap-2 py-2">
+        <Tabs defaultValue="integrations" className="space-y-5 sm:space-y-6">
+          <TabsList data-tip="settings-tabs" className="flex w-full sm:w-auto sm:inline-grid sm:grid-cols-3 h-auto justify-start overflow-x-auto no-scrollbar">
+            <TabsTrigger value="integrations" className="gap-1.5 sm:gap-2 py-2 flex-1 sm:flex-none">
               <KeyRound className="h-4 w-4 shrink-0" />
               <span>Integrações & IA</span>
             </TabsTrigger>
-            <TabsTrigger value="storage" className="gap-2 py-2">
+            <TabsTrigger value="storage" className="gap-1.5 sm:gap-2 py-2 flex-1 sm:flex-none">
               <Database className="h-4 w-4 shrink-0" />
               <span>Planilha & Backup</span>
             </TabsTrigger>
-            <TabsTrigger value="appearance" className="gap-2 py-2">
+            <TabsTrigger value="appearance" className="gap-1.5 sm:gap-2 py-2 flex-1 sm:flex-none">
               <Palette className="h-4 w-4 shrink-0" />
               <span>Aparência</span>
             </TabsTrigger>

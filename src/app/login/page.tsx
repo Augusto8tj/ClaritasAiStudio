@@ -4,7 +4,7 @@ import { Logo } from "@/components/icons";
 
 export default function LoginPage() {
   return (
-    <div className="min-h-screen grid lg:grid-cols-12 bg-background">
+    <div className="min-h-[100dvh] grid lg:grid-cols-12 bg-background">
       <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between p-10 bg-slate-950 text-slate-100 border-r border-slate-800/80 relative overflow-hidden">
         <div
           aria-hidden="true"

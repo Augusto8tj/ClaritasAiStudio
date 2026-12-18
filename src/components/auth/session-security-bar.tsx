@@ -8,6 +8,7 @@ import {
   Cloud,
   CloudOff,
   Clock,
+  Infinity as InfinityIcon,
   KeyRound,
   Loader2,
   Lock,
@@ -42,7 +43,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 
-const INACTIVITY_OPTIONS: InactivityOption[] = [10, 15, 20, 30];
+const INACTIVITY_OPTIONS: InactivityOption[] = [10, 15, 20, 30, 0];
 
 function formatCountdown(totalSeconds: number): string {
   const m = Math.floor(totalSeconds / 60);
@@ -91,7 +92,8 @@ export function SessionSecurityBar() {
 
   if (!user) return null;
 
-  const isWarning = remainingSeconds <= 60 && remainingSeconds > 0;
+  const isIndefinite = inactivityMinutes === 0;
+  const isWarning = !isIndefinite && remainingSeconds <= 60 && remainingSeconds > 0;
 
   const handleRetrySync = async () => {
     setRetrying(true);
@@ -172,17 +174,18 @@ export function SessionSecurityBar() {
 
   return (
     <>
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-1 sm:gap-2">
         {/* Alerta de troca de senha provisória */}
         {needsPasswordChange && (
           <Button
             variant="outline"
             size="sm"
             onClick={() => setChangePwdOpen(true)}
-            className="h-8 text-xs border-amber-500/50 text-amber-700 dark:text-amber-400"
+            className="h-9 sm:h-8 px-2 sm:px-2.5 text-xs border-amber-500/50 text-amber-700 dark:text-amber-400"
+            title="Trocar Senha Provisória"
           >
-            <KeyRound className="mr-1.5 h-3.5 w-3.5" />
-            Trocar Senha Provisória
+            <KeyRound className="h-3.5 w-3.5 sm:mr-1.5" />
+            <span className="hidden md:inline">Trocar Senha Provisória</span>
           </Button>
         )}
 
@@ -193,15 +196,15 @@ export function SessionSecurityBar() {
             size="sm"
             onClick={handleRetrySync}
             disabled={retrying}
-            className="h-8 text-xs"
+            className="h-9 sm:h-8 px-2 sm:px-2.5 text-xs"
             title={syncState.lastError || 'Erro ao salvar na Planilha Google'}
           >
             {retrying ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 sm:mr-1.5 animate-spin" />
             ) : (
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              <RefreshCw className="h-3.5 w-3.5 sm:mr-1.5" />
             )}
-            Sincronizar / Salvar na Nuvem
+            <span className="hidden sm:inline">Sincronizar</span>
             {syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}
           </Button>
         ) : syncState.mode === 'syncing' ? (
@@ -230,24 +233,32 @@ export function SessionSecurityBar() {
           </div>
         )}
 
-        {/* Contador regressivo discreto de inatividade (10 / 15 / 20 / 30 min) */}
+        {/* Contador regressivo discreto de inatividade (10 / 15 / 20 / 30 min / Indefinido) */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="sm"
               className={cn(
-                'h-8 px-2 text-xs font-mono',
+                'h-9 sm:h-8 px-2 text-xs font-mono',
                 isWarning && 'bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
               )}
-              title="Tempo restante até bloqueio automático por inatividade"
+              title={
+                isIndefinite
+                  ? 'Bloqueio automático por inatividade desativado (tempo indefinido)'
+                  : 'Tempo restante até bloqueio automático por inatividade'
+              }
             >
-              {isWarning ? (
-                <AlertTriangle className="mr-1.5 h-3.5 w-3.5" />
+              {isIndefinite ? (
+                <InfinityIcon className="h-4 w-4 sm:h-3.5 sm:w-3.5 sm:mr-1.5 text-muted-foreground" />
+              ) : isWarning ? (
+                <AlertTriangle className="h-3.5 w-3.5 mr-1 sm:mr-1.5" />
               ) : (
-                <Clock className="mr-1.5 h-3.5 w-3.5 text-muted-foreground" />
+                <Clock className="h-3.5 w-3.5 mr-1 sm:mr-1.5 text-muted-foreground" />
               )}
-              <span>{formatCountdown(remainingSeconds)}</span>
+              <span className={cn(isIndefinite && 'hidden sm:inline')}>
+                {isIndefinite ? 'Indefinido' : formatCountdown(remainingSeconds)}
+              </span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-52">
@@ -261,7 +272,7 @@ export function SessionSecurityBar() {
                 onClick={() => setInactivityMinutes(opt)}
                 className="cursor-pointer flex justify-between text-xs"
               >
-                <span>{opt} minutos</span>
+                <span>{opt === 0 ? 'Tempo indefinido' : `${opt} minutos`}</span>
                 {inactivityMinutes === opt && <span className="font-bold text-primary">Ativo</span>}
               </DropdownMenuItem>
             ))}

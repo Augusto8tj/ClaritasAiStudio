@@ -145,11 +145,11 @@ const DerivTraderV3Core = () => {
                 <CouncilDashboardV3 councilState={robotCouncil} />
                 <CouncilAutopilotInterfaceV3 {...robotCouncil} />
                 <Tabs defaultValue="arena" className="w-full">
-                    <TabsList className="grid w-full grid-cols-4">
-                        <TabsTrigger value="arena"><Swords className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="auditoria"><Bot className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="evolucao"><Dna className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="debug"><BrainCircuit className="w-4 h-4" /></TabsTrigger>
+                    <TabsList className="flex w-full overflow-x-auto no-scrollbar justify-start gap-1 h-auto">
+                        <TabsTrigger value="arena" className="flex-1 min-w-[72px] gap-1 text-xs py-2"><Swords className="w-3.5 h-3.5 shrink-0" />Arena</TabsTrigger>
+                        <TabsTrigger value="auditoria" className="flex-1 min-w-[78px] gap-1 text-xs py-2"><Bot className="w-3.5 h-3.5 shrink-0" />Logs</TabsTrigger>
+                        <TabsTrigger value="evolucao" className="flex-1 min-w-[82px] gap-1 text-xs py-2"><Dna className="w-3.5 h-3.5 shrink-0" />Evolução</TabsTrigger>
+                        <TabsTrigger value="debug" className="flex-1 min-w-[74px] gap-1 text-xs py-2"><BrainCircuit className="w-3.5 h-3.5 shrink-0" />Debug</TabsTrigger>
                     </TabsList>
                     <TabsContent value="arena" className="mt-4"><TradingDeskV2 councilState={robotCouncil as any} /></TabsContent>
                     <TabsContent value="auditoria" className="mt-4 space-y-4">
@@ -209,7 +209,7 @@ const PageContent = () => {
 
     return (
         <FormProvider {...form}>
-            <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+            <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
                 <Header />
                 <IsolatedMarketChart />
                 <DerivTraderV3Core />

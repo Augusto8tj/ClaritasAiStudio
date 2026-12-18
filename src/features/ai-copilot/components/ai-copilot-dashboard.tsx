@@ -128,17 +128,17 @@ export function AICopilotDashboard() {
                         <p className="text-muted-foreground text-sm">Seu consultor quantitativo e financeiro em tempo real.</p>
                     </div>
                 </div>
-                <div className="flex gap-2">
-                    <Button variant="outline" size="sm" onClick={generateDashboardInsights} disabled={isGeneratingInsights}>
+                <div className="flex gap-2 w-full md:w-auto">
+                    <Button variant="outline" size="sm" className="w-full md:w-auto h-10 md:h-9" onClick={generateDashboardInsights} disabled={isGeneratingInsights}>
                         {isGeneratingInsights ? <Loader2 className="h-4 w-4 animate-spin mr-2"/> : <Sparkles className="h-4 w-4 mr-2" />}
                         Recalibrar Insights
                     </Button>
                 </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6">
                 {/* LEFT: STRATEGIC INSIGHTS */}
-                <div className="lg:col-span-1 space-y-6">
+                <div className="lg:col-span-1 space-y-5 sm:space-y-6">
                     <Card className="shadow-sm border-primary/10">
                         <CardHeader className="pb-3">
                             <CardTitle className="text-sm font-bold uppercase tracking-widest text-muted-foreground flex items-center gap-2">
@@ -195,7 +195,7 @@ export function AICopilotDashboard() {
 
                 {/* RIGHT: INTERACTIVE COPILOT CHAT */}
                 <div className="lg:col-span-2">
-                    <Card className="h-[600px] flex flex-col shadow-lg border-primary/20 relative overflow-hidden">
+                    <Card className="h-[min(68dvh,540px)] sm:h-[600px] flex flex-col shadow-lg border-primary/20 relative overflow-hidden">
                         <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-primary via-accent to-primary" />
                         <CardHeader className="py-4 border-b bg-muted/5">
                             <div className="flex items-center justify-between">

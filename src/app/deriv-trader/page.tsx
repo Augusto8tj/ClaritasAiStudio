@@ -160,14 +160,14 @@ function MainContentV1() {
                 <CouncilAutopilotInterfaceV1 {...robotCouncil} />
                 
                 <Tabs defaultValue="arena" className="w-full">
-                    <TabsList className="grid w-full grid-cols-7">
-                        <TabsTrigger value="arena"><Swords className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="memoria"><Brain className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="analise"><BrainCircuit className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="auditoria"><Bot className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="logs"><Archive className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="fame"><Trophy className="w-4 h-4" /></TabsTrigger>
-                        <TabsTrigger value="evolucao"><Dna className="w-4 h-4" /></TabsTrigger>
+                    <TabsList className="flex w-full overflow-x-auto no-scrollbar justify-start gap-1 h-auto">
+                        <TabsTrigger value="arena" className="gap-1.5 text-xs py-2"><Swords className="w-3.5 h-3.5 shrink-0" />Arena</TabsTrigger>
+                        <TabsTrigger value="memoria" className="gap-1.5 text-xs py-2"><Brain className="w-3.5 h-3.5 shrink-0" />Memória</TabsTrigger>
+                        <TabsTrigger value="analise" className="gap-1.5 text-xs py-2"><BrainCircuit className="w-3.5 h-3.5 shrink-0" />IA</TabsTrigger>
+                        <TabsTrigger value="auditoria" className="gap-1.5 text-xs py-2"><Bot className="w-3.5 h-3.5 shrink-0" />Audit.</TabsTrigger>
+                        <TabsTrigger value="logs" className="gap-1.5 text-xs py-2"><Archive className="w-3.5 h-3.5 shrink-0" />Logs</TabsTrigger>
+                        <TabsTrigger value="fame" className="gap-1.5 text-xs py-2"><Trophy className="w-3.5 h-3.5 shrink-0" />Fama</TabsTrigger>
+                        <TabsTrigger value="evolucao" className="gap-1.5 text-xs py-2"><Dna className="w-3.5 h-3.5 shrink-0" />Evol.</TabsTrigger>
                     </TabsList>
                     <TabsContent value="arena" className="mt-4"><TradingDesk {...robotCouncil} /></TabsContent>
                     <TabsContent value="memoria" className="mt-4">
@@ -231,7 +231,7 @@ function MainContentV1() {
 
 function DerivTraderPageContent() {
     return (
-        <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+        <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
             <HeaderV1 />
             <IsolatedMarketChartV1 />
             <MainContentV1 />

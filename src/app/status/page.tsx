@@ -203,17 +203,17 @@ function StatusPageContent() {
     };
 
     return (
-        <div className="min-h-screen bg-[#0E1116] text-[#E6EDF3] p-4 sm:p-8 font-body">
-            <div className="max-w-4xl mx-auto space-y-8">
+        <div className="min-h-[100dvh] bg-[#0E1116] text-[#E6EDF3] px-3.5 sm:px-8 py-5 sm:py-8 font-body">
+            <div className="max-w-4xl mx-auto space-y-6 sm:space-y-8">
                 
-                <div className="flex items-center justify-between border-b border-[#30363D] pb-6">
-                    <div className="flex items-center gap-4">
-                        <div className="bg-[#238636]/10 p-3 rounded-xl">
-                            <Activity className="h-8 w-8 text-[#3FB950]" />
+                <div className="flex items-center justify-between border-b border-[#30363D] pb-4 sm:pb-6">
+                    <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                        <div className="bg-[#238636]/10 p-2.5 sm:p-3 rounded-xl shrink-0">
+                            <Activity className="h-6 w-6 sm:h-8 sm:w-8 text-[#3FB950]" />
                         </div>
-                        <div>
-                            <h1 className="text-2xl font-bold tracking-tight">System Operational Status</h1>
-                            <p className="text-[#8B949E] text-sm font-mono mt-1">Ref: {hookVersion}</p>
+                        <div className="min-w-0">
+                            <h1 className="text-xl sm:text-2xl font-bold tracking-tight truncate">System Operational Status</h1>
+                            <p className="text-[#8B949E] text-xs sm:text-sm font-mono mt-0.5 truncate">Ref: {hookVersion}</p>
                         </div>
                     </div>
                 </div>
@@ -304,18 +304,18 @@ function StatusPageContent() {
                                 <span className="text-xs font-bold uppercase text-[#E6EDF3] flex items-center gap-2">
                                     <Search className="h-3 w-3" /> Sandbox: Testar novo fluxo OTP
                                 </span>
-                                <div className="flex gap-2">
+                                <div className="flex flex-col sm:flex-row gap-2">
                                     <Input 
                                         type="password"
                                         placeholder="Seu token de API..."
-                                        className="font-mono bg-[#0D1117] border-[#30363D] text-[#3FB950] h-9"
+                                        className="font-mono bg-[#0D1117] border-[#30363D] text-[#3FB950] h-10 sm:h-9"
                                         value={testToken}
                                         onChange={(e) => setTestToken(e.target.value)}
                                     />
                                     <Button 
                                         size="sm" 
                                         variant="outline" 
-                                        className="h-9 border-[#30363D] hover:bg-[#21262d]"
+                                        className="h-10 sm:h-9 w-full sm:w-auto border-[#30363D] hover:bg-[#21262d]"
                                         onClick={handleTestToken}
                                         disabled={isTestingToken}
                                     >
@@ -323,15 +323,15 @@ function StatusPageContent() {
                                     </Button>
                                 </div>
                                 {testResult && (
-                                    <div className={cn("mt-2 p-3 rounded-md text-xs flex items-center justify-between", 
+                                    <div className={cn("mt-2 p-3 rounded-md text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2", 
                                         testResult.success ? "bg-[#238636]/10 border border-[#238636]/30 text-[#3FB950]" : "bg-[#f85149]/10 border border-[#f85149]/30 text-[#F85149]"
                                     )}>
-                                        <div className="flex items-center gap-2">
-                                            {testResult.success ? <ShieldCheck className="h-4 w-4" /> : <AlertCircle className="h-4 w-4" />}
-                                            <span>{testResult.msg} {testResult.assets ? `(${testResult.assets} ativos)` : ''}</span>
+                                        <div className="flex items-center gap-2 min-w-0">
+                                            {testResult.success ? <ShieldCheck className="h-4 w-4 shrink-0" /> : <AlertCircle className="h-4 w-4 shrink-0" />}
+                                            <span className="break-words">{testResult.msg} {testResult.assets ? `(${testResult.assets} ativos)` : ''}</span>
                                         </div>
                                         {testResult.success && (
-                                            <Button size="sm" className="bg-[#238636] hover:bg-[#2ea043] text-white h-7" onClick={applyTestedToken}>
+                                            <Button size="sm" className="bg-[#238636] hover:bg-[#2ea043] text-white h-8 sm:h-7 w-full sm:w-auto" onClick={applyTestedToken}>
                                                 APLICAR
                                             </Button>
                                         )}

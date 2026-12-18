@@ -109,6 +109,10 @@ const GLOBAL_FALLBACK_SUGGESTIONS: Record<SuggestionTheme, HelpQuickSuggestion[]
   ],
 };
 
+function getBottomReserve(vw: number): number {
+  return vw < 768 ? 78 : VIEWPORT_MARGIN;
+}
+
 function clampPoint(
   x: number,
   y: number,
@@ -117,8 +121,9 @@ function clampPoint(
   vw: number,
   vh: number
 ): Point {
+  const bottomReserve = getBottomReserve(vw);
   const maxX = Math.max(VIEWPORT_MARGIN, vw - elWidth - VIEWPORT_MARGIN);
-  const maxY = Math.max(VIEWPORT_MARGIN, vh - elHeight - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, vh - elHeight - bottomReserve);
   return {
     x: Math.round(Math.min(maxX, Math.max(VIEWPORT_MARGIN, x))),
     y: Math.round(Math.min(maxY, Math.max(VIEWPORT_MARGIN, y))),
@@ -126,8 +131,12 @@ function clampPoint(
 }
 
 function getWindowDimensions(vw: number, vh: number) {
-  const width = Math.min(436, Math.max(296, vw - 16));
-  const height = Math.min(640, Math.max(410, vh - 28));
+  const isMobile = vw < 768;
+  const width = isMobile
+    ? Math.max(296, vw - 16)
+    : Math.min(436, Math.max(296, vw - 16));
+  const maxHeight = isMobile ? vh - 96 : vh - 28;
+  const height = Math.min(640, Math.max(340, maxHeight));
   return { width, height };
 }
 
@@ -264,7 +273,8 @@ export function SuporteIAWidget() {
     const vh = window.innerHeight;
     setViewport({ width: vw, height: vh });
 
-    const defaultBtn = clampPoint(vw - BTN_EST_WIDTH - 20, vh - BTN_EST_HEIGHT - 20, BTN_EST_WIDTH, BTN_EST_HEIGHT, vw, vh);
+    const bottomPad = vw < 768 ? 82 : 20;
+    const defaultBtn = clampPoint(vw - BTN_EST_WIDTH - 16, vh - BTN_EST_HEIGHT - bottomPad, BTN_EST_WIDTH, BTN_EST_HEIGHT, vw, vh);
     const savedBtn = readStoredPoint(STORAGE_KEY_BTN_POS);
     setBtnPos(
       savedBtn
@@ -273,7 +283,7 @@ export function SuporteIAWidget() {
     );
 
     const dims = getWindowDimensions(vw, vh);
-    const defaultWin = clampPoint(vw - dims.width - 20, vh - dims.height - 20, dims.width, dims.height, vw, vh);
+    const defaultWin = clampPoint(vw - dims.width - (vw < 768 ? 8 : 20), vh - dims.height - bottomPad, dims.width, dims.height, vw, vh);
     const savedWin = readStoredPoint(STORAGE_KEY_WIN_POS);
     setWinPos(
       savedWin
@@ -391,8 +401,9 @@ export function SuporteIAWidget() {
     const btnH = btnRef.current?.offsetHeight || BTN_EST_HEIGHT;
     const dims = getWindowDimensions(vw, vh);
 
-    const defBtn = clampPoint(vw - btnW - 20, vh - btnH - 20, btnW, btnH, vw, vh);
-    const defWin = clampPoint(vw - dims.width - 20, vh - dims.height - 20, dims.width, dims.height, vw, vh);
+    const bottomPad = vw < 768 ? 82 : 20;
+    const defBtn = clampPoint(vw - btnW - 16, vh - btnH - bottomPad, btnW, btnH, vw, vh);
+    const defWin = clampPoint(vw - dims.width - (vw < 768 ? 8 : 20), vh - dims.height - bottomPad, dims.width, dims.height, vw, vh);
 
     setBtnPos(defBtn);
     setWinPos(defWin);
@@ -771,7 +782,7 @@ export function SuporteIAWidget() {
                 variant="ghost"
                 size="icon"
                 onClick={handleResetPositions}
-                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
                 title="Restaurar posição padrão"
                 aria-label="Restaurar posição padrão"
               >
@@ -783,7 +794,7 @@ export function SuporteIAWidget() {
                 size="icon"
                 onClick={handleClearHistory}
                 disabled={messages.length === 0}
-                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
                 title="Limpar histórico"
                 aria-label="Limpar histórico"
               >
@@ -794,7 +805,7 @@ export function SuporteIAWidget() {
                 variant="ghost"
                 size="icon"
                 onClick={() => setIsOpen(false)}
-                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
                 title="Fechar Ajuda IA"
                 aria-label="Fechar Ajuda IA"
               >

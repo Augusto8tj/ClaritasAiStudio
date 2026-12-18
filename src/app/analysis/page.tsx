@@ -14,8 +14,8 @@ import { Button } from "@/components/ui/button";
 
 export default function AnalysisPage() {
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
-      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="max-w-7xl mx-auto px-3.5 sm:px-8 py-4 sm:py-8 space-y-5 sm:space-y-6">
+      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4">
         <div className="space-y-1">
           <p className="text-xs text-muted-foreground">
             Finanças · Fluxo de Caixa & Categorias
@@ -27,7 +27,7 @@ export default function AnalysisPage() {
             Distribuição de gastos por categoria e extrato completo de lançamentos do ciclo.
           </p>
         </div>
-        <Button asChild size="sm" variant="outline" className="shrink-0" data-tip="analysis-add-cta">
+        <Button asChild size="sm" variant="outline" className="h-10 sm:h-9 w-full sm:w-auto shrink-0" data-tip="analysis-add-cta">
           <Link href="/chat-insights">
             <Sparkles className="h-4 w-4" />
             Adicionar via Chat Claritas

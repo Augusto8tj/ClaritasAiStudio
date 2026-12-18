@@ -82,19 +82,19 @@ function TerminalContent() {
     };
 
     return (
-        <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6 bg-background min-h-screen text-foreground transition-colors duration-300">
+        <div className="flex-1 space-y-5 sm:space-y-6 px-3.5 sm:px-8 py-4 sm:py-6 bg-background min-h-[100dvh] text-foreground transition-colors duration-300">
             {/* HEADER E SELECTOR */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-6">
-                <div className="flex items-center gap-3">
-                    <div className="bg-primary/10 p-2 rounded-xl border border-primary/20 shadow-sm">
-                        <BrainCircuit className="h-8 w-8 text-primary animate-pulse" />
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 border-b border-border pb-4 sm:pb-6">
+                <div className="flex items-center gap-3 min-w-0">
+                    <div className="bg-primary/10 p-2 rounded-xl border border-primary/20 shadow-sm shrink-0">
+                        <BrainCircuit className="h-6 w-6 sm:h-8 sm:w-8 text-primary animate-pulse" />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold tracking-tight font-headline">Terminal Quant Neuro-Adaptativo</h1>
-                        <p className="text-muted-foreground text-sm font-mono">Ollama CIO: {quant.config.model}</p>
+                    <div className="min-w-0">
+                        <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline truncate">Terminal Quant Neuro-Adaptativo</h1>
+                        <p className="text-muted-foreground text-xs sm:text-sm font-mono truncate">Ollama CIO: {quant.config.model}</p>
                     </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-4">
                     <AssetSelector 
                         selectedAsset={activeSymbol || ''} 
                         onAssetChange={setActiveSymbol} 

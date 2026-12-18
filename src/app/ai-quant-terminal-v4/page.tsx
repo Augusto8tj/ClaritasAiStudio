@@ -173,22 +173,22 @@ function CryptoLabContent() {
     };
 
     return (
-        <div className="flex-1 space-y-6 p-4 sm:p-8 pt-6 bg-background min-h-screen text-foreground">
+        <div className="flex-1 space-y-5 sm:space-y-6 px-3.5 sm:px-8 py-4 sm:py-6 bg-background min-h-[100dvh] text-foreground">
             
             {/* RADAR DE GRAVIDADE BITCOIN V5 */}
             <Card className="bg-orange-500/5 border-orange-500/20 shadow-sm overflow-hidden">
-                <CardHeader className="py-3 px-6 bg-orange-500/10 border-b border-orange-500/20 flex flex-row items-center justify-between space-y-0">
+                <CardHeader className="py-3 px-4 sm:px-6 bg-orange-500/10 border-b border-orange-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2 space-y-0">
                     <CardTitle className="text-xs font-bold uppercase tracking-widest flex items-center gap-2 text-orange-700">
-                        <Radar className="h-4 w-4 animate-spin-slow" /> Radar de Gravidade Bitcoin V5 (Supreme)
+                        <Radar className="h-4 w-4 animate-spin-slow shrink-0" /> Radar de Gravidade Bitcoin V5
                     </CardTitle>
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-4">
                         <Popover open={isSelectorOpen} onOpenChange={setIsSelectorOpen}>
                             <PopoverTrigger asChild>
-                                <Button variant="outline" size="sm" className="h-7 text-[10px] uppercase font-bold border-orange-200">
+                                <Button variant="outline" size="sm" className="h-8 sm:h-7 text-[10px] uppercase font-bold border-orange-200">
                                     Selecionar Ativos <ChevronsUpDown className="ml-2 h-4 w-4" />
                                 </Button>
                             </PopoverTrigger>
-                            <PopoverContent className="w-[300px] p-0" align="end">
+                            <PopoverContent className="w-[min(92vw,300px)] p-0" align="end">
                                 <Command>
                                     <CommandInput placeholder="Filtrar criptos..." />
                                     <CommandList>
@@ -298,14 +298,14 @@ function CryptoLabContent() {
             </Card>
 
             {/* HEADER CANÔNICO V5 */}
-            <div data-tip="crypto-v4-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-6">
-                <div className="flex items-center gap-3">
-                    <div className="bg-orange-500/10 p-2 rounded-xl border border-orange-500/20 shadow-sm">
-                        <Zap className="h-8 w-8 text-orange-600 animate-pulse" />
+            <div data-tip="crypto-v4-header" className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-5 sm:pb-6">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                    <div className="bg-orange-500/10 p-2 rounded-xl border border-orange-500/20 shadow-sm shrink-0">
+                        <Zap className="h-6 w-6 sm:h-8 sm:w-8 text-orange-600 animate-pulse" />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold tracking-tight font-headline text-orange-700">Crypto Lab V4.2 (Supreme)</h1>
-                        <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                        <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline text-orange-700 truncate">Crypto Lab V4.2 (Supreme)</h1>
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1">
                              <Badge variant="outline" className="font-mono text-xs flex items-center gap-1.5">
                                 <Wallet className="h-3 w-3"/> P&L: {formatCurrency(sessionStats.pnl)}
                              </Badge>
@@ -320,7 +320,7 @@ function CryptoLabContent() {
                         </div>
                     </div>
                 </div>
-                <div className="flex wrap items-center gap-4">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-4">
                     <ToggleGroup 
                         type="single" 
                         value={accountType} 

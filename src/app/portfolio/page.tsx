@@ -52,7 +52,7 @@ function PortfolioContent() {
   }, [allUniqueOperations]);
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+    <div className="max-w-7xl mx-auto px-3.5 sm:px-8 py-4 sm:py-8 space-y-5 sm:space-y-6">
       <header className="space-y-1">
         <p className="text-xs text-muted-foreground">
           Finanças · Snapshot Local · {allOpenPositions.length} posição(ões) aberta(s)

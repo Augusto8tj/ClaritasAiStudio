@@ -52,8 +52,8 @@ export default function GoalsPage() {
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
-      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+    <div className="max-w-7xl mx-auto px-3.5 sm:px-8 py-4 sm:py-8 space-y-5 sm:space-y-6">
+      <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 sm:gap-4">
         <div className="space-y-1">
           <p className="text-xs text-muted-foreground">
             Finanças · Objetivos de Longo Prazo
@@ -65,19 +65,19 @@ export default function GoalsPage() {
             Defina objetivos claros e acompanhe o progresso acumulado de cada reserva.
           </p>
         </div>
-        <div className="shrink-0" data-tip="goals-add-btn">
+        <div className="w-full sm:w-auto shrink-0 [&>button]:w-full sm:[&>button]:w-auto" data-tip="goals-add-btn">
           <AddGoalDialog onGoalAdded={handleGoalAdded} />
         </div>
       </header>
 
       {loading ? (
-        <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid gap-4 sm:gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
             <CardSkeleton key={i} />
           ))}
         </div>
       ) : goals.length === 0 ? (
-        <div className="surface-panel flex flex-col items-center justify-center text-center p-12 min-h-[280px] space-y-3">
+        <div className="surface-panel flex flex-col items-center justify-center text-center p-6 sm:p-12 min-h-[240px] sm:min-h-[280px] space-y-3">
           <Target className="h-9 w-9 text-muted-foreground/60" />
           <h3 className="text-base font-semibold font-headline text-foreground">
             Nenhuma meta cadastrada
@@ -90,7 +90,7 @@ export default function GoalsPage() {
           </div>
         </div>
       ) : (
-        <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid gap-4 sm:gap-6 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {goals.map((goal) => (
             <GoalCard key={goal.id} goal={goal} onGoalDeleted={handleGoalDeleted} />
           ))}

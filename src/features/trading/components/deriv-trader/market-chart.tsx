@@ -989,23 +989,23 @@ export function MarketChart({
 
   return (
     <div 
-        className="w-full rounded-xl p-4 relative flex flex-col aspect-video min-h-[400px]"
+        className="w-full rounded-xl p-2.5 sm:p-4 relative flex flex-col sm:aspect-video min-h-[300px] sm:min-h-[400px]"
         style={{ backgroundColor: colors.bg }}
         ref={containerRef}
     >
-      <div className="flex flex-wrap items-center justify-between gap-y-2 mb-2">
-        <div className="flex items-center gap-3">
-          <h2 className="text-xl font-bold" style={{ color: colors.text }}>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
+          <h2 className="text-base sm:text-xl font-bold truncate" style={{ color: colors.text }}>
             {activeSymbol}
           </h2>
            <div
-            className="flex items-center gap-2"
+            className="flex items-center gap-1.5 sm:gap-2"
             style={{ color: isPositive ? colors.bull : colors.bear }}
           >
-            <span className="font-semibold text-lg">
+            <span className="font-semibold text-sm sm:text-lg tabular-nums">
               {lastPrice > 0 ? lastPrice.toFixed(4) : '...'}
             </span>
-            <div className="text-xs font-mono flex items-center">
+            <div className="text-[11px] sm:text-xs font-mono flex items-center">
               {isPositive ? (
                 <TrendingUp size={14} />
               ) : (
@@ -1017,10 +1017,10 @@ export function MarketChart({
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="h-9 gap-1.5">
+              <Button variant="outline" size="sm" className="h-9 gap-1.5 px-2.5 sm:px-3 text-xs">
                 <Settings size={14} /> Indicadores
               </Button>
             </DropdownMenuTrigger>

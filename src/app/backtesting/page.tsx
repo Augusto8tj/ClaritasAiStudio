@@ -7,7 +7,7 @@ import { ApiStatusIndicatorV2 } from "@/features/trading/components/deriv-trader
 export default function BacktestingPage() {
   return (
     <DerivApiProviderV2>
-      <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+      <div className="max-w-7xl mx-auto px-3.5 sm:px-8 py-4 sm:py-8 space-y-5 sm:space-y-6">
         <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">

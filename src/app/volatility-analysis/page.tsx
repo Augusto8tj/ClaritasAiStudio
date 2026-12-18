@@ -750,7 +750,7 @@ function PageContent() {
   }, [autopilot.kellyStake, form]);
 
   return (
-    <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+    <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
       <Header />
       <IsolatedMarketChart />
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">

@@ -124,20 +124,20 @@ export function ChatInterfaceInsights() {
   }, [messages]);
 
   return (
-    <Card className="h-full flex flex-col border-none shadow-none bg-transparent">
-      <div className="p-4 border-b flex items-center justify-between bg-card rounded-t-lg">
-          <div className="flex items-center gap-3">
-              <div className="bg-primary/10 p-2 rounded-lg">
-                  <Logo className="h-6 w-6 text-primary" />
+    <Card className="h-full flex flex-col border sm:border-none shadow-none bg-transparent overflow-hidden">
+      <div className="p-3 sm:p-4 border-b flex items-center justify-between gap-2 bg-card rounded-t-lg">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <div className="bg-primary/10 p-1.5 sm:p-2 rounded-lg shrink-0">
+                  <Logo className="h-5 w-5 sm:h-6 sm:w-6 text-primary" />
               </div>
-              <div>
-                  <h3 className="font-bold text-sm">Claritas Assistant</h3>
-                  <p className="text-[10px] text-muted-foreground uppercase tracking-widest font-bold">Inteligência Multimodal</p>
+              <div className="min-w-0">
+                  <h3 className="font-bold text-sm truncate">Claritas Assistant</h3>
+                  <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold truncate">Inteligência Multimodal</p>
               </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
                <Select value={provider} onValueChange={changeProvider as any}>
-                  <SelectTrigger className="w-[140px] h-8 text-xs">
+                  <SelectTrigger className="w-[124px] sm:w-[140px] h-9 sm:h-8 text-xs">
                       <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -148,35 +148,35 @@ export function ChatInterfaceInsights() {
           </div>
       </div>
 
-      <ScrollArea className="flex-1 p-6 bg-muted/20" viewportRef={viewportRef}>
-        <div className="space-y-6 max-w-3xl mx-auto">
+      <ScrollArea className="flex-1 p-3 sm:p-6 bg-muted/20" viewportRef={viewportRef}>
+        <div className="space-y-4 sm:space-y-6 max-w-3xl mx-auto">
           {messages.length === 0 && (
-            <div className="text-center text-muted-foreground pt-12">
-              <div className="bg-primary/5 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 border border-primary/10">
-                <Sparkles className="h-8 w-8 text-primary/40" />
+            <div className="text-center text-muted-foreground pt-6 sm:pt-12">
+              <div className="bg-primary/5 w-14 h-14 sm:w-16 sm:h-16 rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4 border border-primary/10">
+                <Sparkles className="h-7 w-7 sm:h-8 sm:w-8 text-primary/40" />
               </div>
-              <p className="font-bold text-lg text-foreground">Como posso ajudar hoje?</p>
-              <p className="text-sm px-8">Pergunte sobre seus gastos, metas ou peça uma análise de mercado usando {provider === 'gemini' ? 'o motor Gemini 2.5' : 'sua IA local'}.</p>
+              <p className="font-bold text-base sm:text-lg text-foreground">Como posso ajudar hoje?</p>
+              <p className="text-xs sm:text-sm px-2 sm:px-8 mt-1">Pergunte sobre seus gastos, metas ou peça uma análise de mercado usando {provider === 'gemini' ? 'o motor Gemini 2.5' : 'sua IA local'}.</p>
             </div>
           )}
           {messages.map((message, index) => (
             <div
               key={index}
               className={cn(
-                "flex items-start gap-4",
+                "flex items-start gap-2.5 sm:gap-4",
                 (message.role === "assistant" || message.role === "model") ? "justify-start" : "justify-end"
               )}
             >
               {(message.role === "assistant" || message.role === "model") && (
-                <Avatar className="h-8 w-8 border border-primary/20 shrink-0">
+                <Avatar className="h-7 w-7 sm:h-8 sm:w-8 border border-primary/20 shrink-0">
                   <AvatarFallback className="bg-primary/10">
-                    <Logo className="h-4 w-4 text-primary" />
+                    <Logo className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-primary" />
                   </AvatarFallback>
                 </Avatar>
               )}
               <div
                 className={cn(
-                  "max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-sm",
+                  "max-w-[88%] sm:max-w-[85%] rounded-2xl px-3.5 py-2.5 sm:px-4 sm:py-3 text-sm shadow-sm break-words",
                   (message.role === "assistant" || message.role === "model")
                     ? "bg-card border text-foreground rounded-tl-none"
                     : "bg-primary text-primary-foreground rounded-tr-none"
@@ -185,17 +185,17 @@ export function ChatInterfaceInsights() {
                 <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
               </div>
                {message.role === "user" && (
-                <Avatar className="h-8 w-8 border shrink-0">
+                <Avatar className="h-7 w-7 sm:h-8 sm:w-8 border shrink-0">
                     <AvatarFallback className="bg-muted text-muted-foreground text-[10px] font-bold">EU</AvatarFallback>
                 </Avatar>
               )}
             </div>
           ))}
           {loading && (
-             <div className="flex items-start gap-4">
-                 <Avatar className="h-8 w-8 border border-primary/20 animate-pulse">
+             <div className="flex items-start gap-2.5 sm:gap-4">
+                 <Avatar className="h-7 w-7 sm:h-8 sm:w-8 border border-primary/20 animate-pulse">
                   <AvatarFallback className="bg-primary/10">
-                    <Logo className="h-4 w-4 text-primary" />
+                    <Logo className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-primary" />
                   </AvatarFallback>
                 </Avatar>
                 <div className="bg-card border rounded-2xl rounded-tl-none px-4 py-3 shadow-sm">
@@ -209,7 +209,7 @@ export function ChatInterfaceInsights() {
           )}
         </div>
       </ScrollArea>
-      <div className="p-4 bg-card rounded-b-lg border-t">
+      <div className="p-3 sm:p-4 bg-card rounded-b-lg border-t">
         <Form {...form}>
           <form
             onSubmit={form.handleSubmit(onSubmit)}
@@ -223,7 +223,7 @@ export function ChatInterfaceInsights() {
                   <FormControl>
                     <Input
                       placeholder={provider === 'gemini' ? "Pergunte à Claritas..." : "Comando para IA Local..."}
-                      className="bg-muted/50 border-none focus-visible:ring-1 focus-visible:ring-primary h-11 px-4 rounded-xl"
+                      className="bg-muted/50 border-none focus-visible:ring-1 focus-visible:ring-primary h-11 px-3.5 sm:px-4 rounded-xl"
                       {...field}
                       disabled={loading}
                     />
@@ -231,13 +231,13 @@ export function ChatInterfaceInsights() {
                 </FormItem>
               )}
             />
-            <Button type="submit" size="icon" disabled={loading} className="h-11 w-11 rounded-xl shadow-md">
+            <Button type="submit" size="icon" disabled={loading} className="h-11 w-11 shrink-0 rounded-xl shadow-md">
               <CornerDownLeft className="h-5 w-5" />
               <span className="sr-only">Enviar mensagem</span>
             </Button>
           </form>
         </Form>
-        <p className="text-[9px] text-center text-muted-foreground mt-3 uppercase tracking-widest font-bold">
+        <p className="text-[9px] text-center text-muted-foreground mt-2 sm:mt-3 uppercase tracking-widest font-bold">
             Powered by {provider === 'gemini' ? 'Gemini 2.5 Flash' : 'Ollama Local Studio'}
         </p>
       </div>

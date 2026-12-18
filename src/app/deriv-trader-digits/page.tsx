@@ -123,8 +123,8 @@ function CurrentPriceDisplay() {
                 <CardDescription>O último preço recebido para o ativo selecionado.</CardDescription>
             </CardHeader>
             <CardContent>
-                <div className="flex items-baseline justify-center">
-                    <p className="text-5xl font-bold font-mono text-foreground">
+                <div className="flex items-baseline justify-center overflow-hidden">
+                    <p className="text-4xl sm:text-5xl font-bold font-mono text-foreground truncate">
                         {priceString.slice(0, -1)}
                         <span className="text-primary">{priceString.slice(-1)}</span>
                     </p>
@@ -155,7 +155,7 @@ function DerivTraderPageContentDigits() {
     const robotCouncil = useRobotCouncilDigits(activeSymbol, priceTicks, activeAsset, stakeValue);
     
     return (
-        <div className="flex-1 space-y-4 p-4 sm:p-8 pt-6">
+        <div className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
             <HeaderDigits />
              <Alert className="bg-primary/5 border-primary/10">
                 <BrainCircuit className="h-4 w-4 text-primary" />
