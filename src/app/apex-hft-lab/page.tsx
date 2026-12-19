@@ -10,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   Flame,
   Gauge,
@@ -61,6 +62,8 @@ import {
   type ApexExecutionMode,
 } from '@/features/trading/hooks/use-apex-hft-desk';
 import type { ApexProfile } from '@/features/trading/services/apex-hft-engine';
+import { ApexAutopsyPanel } from '@/features/trading/components/apex-hft/apex-autopsy-panel';
+import { ApexExecutionDiagnostics } from '@/features/trading/components/apex-hft/apex-execution-diagnostics';
 import { cn } from '@/lib/utils';
 
 function formatSignedUsd(value: number): string {
@@ -122,6 +125,10 @@ function ApexHftWorkspace() {
     armedSymbols,
     maxConcurrentPositions,
     setMaxConcurrentPositions,
+    correlationGuardEnabled,
+    setCorrelationGuardEnabled,
+    studyGranularity,
+    setStudyGranularity,
     addMonitoredSymbol,
     removeMonitoredSymbol,
     toggleSymbolArmed,
@@ -134,6 +141,10 @@ function ApexHftWorkspace() {
     applyLossPauseToAll,
     resumeAssetFromLossPause,
     resumeAllFromLossPause,
+    setAssetStrategyEnabled,
+    isProbingPayouts,
+    probePayoutForSymbols,
+    focusedExecutionMetrics,
     activeShadowPositions,
     totalOpenPositionsCount,
     backtestResult,
@@ -143,6 +154,20 @@ function ApexHftWorkspace() {
     backtestError,
     runInstantBacktest,
     runAllBacktests,
+    autoRegulationEnabled,
+    toggleAutoRegulation,
+    focusedLearningProfile,
+    activeAdaptiveAssetsCount,
+    isStudying,
+    studyProgressLabel,
+    studyError,
+    runAdaptiveStudy,
+    runAllAdaptiveStudies,
+    revertAssetLearningToBaseline,
+    resetAssetLearning,
+    resetAllLearning,
+    exportLedgerCsv,
+    exportAutopsiesJson,
   } = useApexHftDesk();
 
   const [telemetryView, setTelemetryView] = useState<'micro' | 'equity'>('micro');
@@ -1292,6 +1317,18 @@ function ApexHftWorkspace() {
                     <strong className="text-foreground">Diagnóstico ao vivo:</strong> {decision.rationale}
                   </p>
                 </div>
+
+                <ApexExecutionDiagnostics
+                  symbol={focusedAssetState.symbol}
+                  manualPayoutPct={config.payoutPct}
+                  probedPayout={focusedAssetState.probedPayout}
+                  isProbingPayouts={isProbingPayouts}
+                  onProbePayouts={() => void probePayoutForSymbols()}
+                  executionMetrics={focusedExecutionMetrics}
+                  vetoFunnel={focusedAssetState.vetoFunnel}
+                  maxPeerCorrelation={focusedAssetState.maxPeerCorrelation}
+                  isConnected={isConnected}
+                />
               </div>
             ) : (
               <div className="p-4">
@@ -1574,6 +1611,22 @@ function ApexHftWorkspace() {
                     onCheckedChange={(checked) => updateConfig('hwmLockEnabled', checked)}
                   />
                 </div>
+
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <Label htmlFor="apex-corr" className="text-xs font-medium text-foreground">
+                      Trava de Correlação Cruzada
+                    </Label>
+                    <p className="text-[11px] text-muted-foreground">
+                      Evita empilhar entradas na mesma direção em ativos correlacionados (≥ 72%).
+                    </p>
+                  </div>
+                  <Switch
+                    id="apex-corr"
+                    checked={correlationGuardEnabled}
+                    onCheckedChange={setCorrelationGuardEnabled}
+                  />
+                </div>
               </div>
 
               <div className="pt-2 border-t border-border flex items-center justify-between text-xs font-mono tabular-nums">
@@ -1594,10 +1647,26 @@ function ApexHftWorkspace() {
               <div className="flex items-center gap-2">
                 <History className="h-4 w-4 text-primary shrink-0" />
                 <h2 className="text-sm font-semibold font-headline text-foreground">
-                  Replay Histórico (1.200 velas)
+                  Replay Histórico ({studyGranularity === 'ticks' ? 'Ticks Reais' : '1.200 velas 1m'})
                 </h2>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ToggleGroup
+                  type="single"
+                  value={studyGranularity}
+                  onValueChange={(v) => {
+                    if (v === 'ticks' || v === '1m') setStudyGranularity(v);
+                  }}
+                  size="sm"
+                  className="border border-border rounded-md p-0.5"
+                >
+                  <ToggleGroupItem value="ticks" className="h-6 px-2 text-[11px]">
+                    Ticks
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="1m" className="h-6 px-2 text-[11px]">
+                    1m
+                  </ToggleGroupItem>
+                </ToggleGroup>
                 <Button
                   type="button"
                   size="sm"
@@ -1619,6 +1688,16 @@ function ApexHftWorkspace() {
                   className="h-7 text-xs whitespace-nowrap"
                 >
                   {isBacktesting ? backtestProgressLabel || 'Testando...' : `Todos (${selectedSymbols.length})`}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="default"
+                  onClick={() => runAdaptiveStudy(focusedAssetState.symbol)}
+                  disabled={isStudying || !isConnected}
+                  className="h-7 text-xs whitespace-nowrap"
+                >
+                  {isStudying ? studyProgressLabel || 'Estudando...' : 'Estudar 70/30'}
                 </Button>
               </div>
             </div>
@@ -1668,7 +1747,8 @@ function ApexHftWorkspace() {
                 <div className="space-y-3">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-foreground">
-                      {backtestResult.symbol} · {backtestResult.barsAnalyzed} velas 1m
+                      {backtestResult.symbol} · {backtestResult.barsAnalyzed}{' '}
+                      {backtestResult.sourceGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'}
                     </span>
                     <span
                       className={cn(
@@ -1770,6 +1850,30 @@ function ApexHftWorkspace() {
         </div>
       </div>
 
+      {/* Laboratório de Autópsia & Auto-Regulação (70/30 Walk-Forward) */}
+      <ApexAutopsyPanel
+        symbol={focusedAssetState.symbol}
+        baseProfile={config.profile}
+        learningProfile={focusedLearningProfile}
+        autoRegulationEnabled={autoRegulationEnabled}
+        onToggleAutoRegulation={toggleAutoRegulation}
+        studyGranularity={studyGranularity}
+        onChangeStudyGranularity={setStudyGranularity}
+        onToggleStrategy={setAssetStrategyEnabled}
+        onRunStudy={(sym) => void runAdaptiveStudy(sym)}
+        onRunAllStudies={() => void runAllAdaptiveStudies()}
+        onRevertToBaseline={revertAssetLearningToBaseline}
+        onResetAssetLearning={resetAssetLearning}
+        onResetAllLearning={resetAllLearning}
+        onExportJson={exportAutopsiesJson}
+        isStudying={isStudying}
+        studyProgressLabel={studyProgressLabel}
+        studyError={studyError}
+        isConnected={isConnected}
+        watchedCount={selectedSymbols.length}
+        activeAdaptiveAssetsCount={activeAdaptiveAssetsCount}
+      />
+
       {/* Livro de Execuções da Sessão */}
       <section
         data-tip="apex-hft-ledger"
@@ -1825,6 +1929,23 @@ function ApexHftWorkspace() {
                 Abertos
               </ToggleGroupItem>
             </ToggleGroup>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={exportLedgerCsv}
+              disabled={ledger.length === 0}
+              className="h-8 text-xs"
+            >
+              <Download className="h-3.5 w-3.5" />
+              CSV
+            </Button>
+
+            <Button type="button" size="sm" variant="outline" onClick={exportLedgerCsv} disabled={ledger.length === 0} className="h-8 text-xs">
+              <Download className="h-3.5 w-3.5" />
+              CSV
+            </Button>
 
             <Button type="button" size="sm" variant="outline" onClick={handleCopySummary} className="h-8 text-xs">
               {copiedSummary ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}

@@ -22,6 +22,35 @@ export type ApexDirection = 'CALL' | 'PUT' | 'HOLD';
 
 export type ApexProfile = 'balanced' | 'aggressive';
 
+export type ApexVetoCode =
+  | 'NONE'
+  | 'WARMUP'
+  | 'RISK_LIMIT'
+  | 'HWM_LOCKED'
+  | 'VOL_SHOCK'
+  | 'REGIME_NOISE'
+  | 'REGIME_EDGE'
+  | 'STRATEGY_DISABLED'
+  | 'OVERSTRETCH'
+  | 'OFI_WEAK'
+  | 'NO_EXHAUSTION'
+  | 'LOW_EV'
+  | 'CORRELATION_GUARD'
+  | 'LOSS_PAUSE'
+  | 'EXPOSURE_CAP';
+
+export interface ApexStrategyToggle {
+  IMPULSE_CONTINUATION: boolean;
+  SNAPBACK_REVERSION: boolean;
+}
+
+export interface ApexSignalOptions {
+  enabledStrategies?: Partial<ApexStrategyToggle>;
+  empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
+  payoutPctOverride?: number;
+  conservativePrior?: boolean;
+}
+
 export interface ApexHftConfig {
   baseStake: number;
   payoutPct: number; // ex.: 92 significa lucro de 0.92 * stake no ganho
@@ -104,6 +133,58 @@ export interface ApexSignalDecision {
   gates: ApexGateCheck[];
   rationale: string;
   vetoReason: string | null;
+  vetoCode?: ApexVetoCode;
+}
+
+export interface ApexAdaptiveOffsets {
+  ofiMinOffset: number;
+  zTrendMinOffset: number;
+  zTrendMaxOffset: number;
+  zRevertMinOffset: number;
+  volRatioMaxOffset: number;
+  vrEdgeMinOffset: number;
+}
+
+export interface ApexEntryFingerprint {
+  vr2: number;
+  vr4: number;
+  vr8: number;
+  lag1Autocorr: number;
+  ofiScore: number;
+  zStretch: number;
+  volRatio: number;
+  signEntropy: number;
+  regime: ApexRegime;
+  strategy: Exclude<ApexStrategyId, 'NONE'>;
+  direction: 'CALL' | 'PUT';
+  evAtEntry: number;
+  durationTicks: number;
+}
+
+export type ApexVetoCode =
+  | 'NONE'
+  | 'WARMUP'
+  | 'RISK_HWM'
+  | 'VOL_SHOCK'
+  | 'REGIME_NOISE'
+  | 'VR_MARGINAL'
+  | 'STRATEGY_DISABLED'
+  | 'OVERSTRETCH'
+  | 'OFI_WEAK'
+  | 'NO_EXHAUSTION'
+  | 'LOW_EV'
+  | 'CORRELATION';
+
+export interface ApexStrategyToggle {
+  IMPULSE_CONTINUATION: boolean;
+  SNAPBACK_REVERSION: boolean;
+}
+
+export interface ApexSignalOptions {
+  enabledStrategies?: Partial<ApexStrategyToggle>;
+  empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
+  payoutPctOverride?: number;
+  conservativePrior?: boolean;
 }
 
 export interface ApexBacktestTrade {
@@ -117,6 +198,12 @@ export interface ApexBacktestTrade {
   stake: number;
   pnl: number;
   won: boolean;
+  draw?: boolean;
+  /** Excursão máxima favorável (bps >= 0) durante a janela do contrato */
+  mfeBps?: number;
+  /** Excursão máxima adversa (bps >= 0) durante a janela do contrato */
+  maeBps?: number;
+  fingerprint?: ApexEntryFingerprint;
 }
 
 export interface ApexRegimeBreakdown {
@@ -130,10 +217,12 @@ export interface ApexRegimeBreakdown {
 
 export interface ApexBacktestResult {
   symbol: string;
+  sourceGranularity?: 'ticks' | '1m';
   barsAnalyzed: number;
   totalTrades: number;
   wins: number;
   losses: number;
+  draws?: number;
   winRate: number;
   wilsonLower95: number;
   breakevenWinRate: number;
@@ -282,6 +371,90 @@ function computeStd(values: number[]): number {
     ss += d * d;
   }
   return Math.sqrt(ss / (n - 1));
+}
+
+/**
+ * Correlação linear de Pearson entre os retornos alinhados de duas séries de ticks.
+ * Usada pelo Guardião de Correlação Cruzada para impedir exposição duplicada.
+ */
+export function computeReturnCorrelation(
+  seriesA: TickData[],
+  seriesB: TickData[],
+  maxPoints = 60
+): number {
+  const cleanA = seriesA
+    .filter((pt) => Number.isFinite(pt.price) && pt.price > 0)
+    .slice(-maxPoints);
+  const cleanB = seriesB
+    .filter((pt) => Number.isFinite(pt.price) && pt.price > 0)
+    .slice(-maxPoints);
+
+  const len = Math.min(cleanA.length, cleanB.length);
+  if (len < 16) return 0;
+
+  const tailA = cleanA.slice(-len);
+  const tailB = cleanB.slice(-len);
+
+  const retA: number[] = [];
+  const retB: number[] = [];
+  for (let i = 1; i < len; i++) {
+    retA.push(Math.log(tailA[i].price / tailA[i - 1].price));
+    retB.push(Math.log(tailB[i].price / tailB[i - 1].price));
+  }
+
+  const n = retA.length;
+  if (n < 15) return 0;
+
+  let sumA = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i++) {
+    sumA += retA[i];
+    sumB += retB[i];
+  }
+  const meanA = sumA / n;
+  const meanB = sumB / n;
+
+  let cov = 0;
+  let varA = 0;
+  let varB = 0;
+  for (let i = 0; i < n; i++) {
+    const da = retA[i] - meanA;
+    const db = retB[i] - meanB;
+    cov += da * db;
+    varA += da * da;
+    varB += db * db;
+  }
+
+  const denom = Math.sqrt(varA * varB);
+  if (denom <= 1e-18) return 0;
+  return Number(Math.max(-1, Math.min(1, cov / denom)).toFixed(3));
+}
+
+/**
+ * Calcula MFE (Maximum Favorable Excursion) e MAE (Maximum Adverse Excursion)
+ * em basis points (bps) ao longo do trajeto do contrato até a expiração.
+ */
+export function computePathExcursionsBps(
+  entryPrice: number,
+  direction: 'CALL' | 'PUT',
+  pathPrices: number[]
+): { mfeBps: number; maeBps: number } {
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || pathPrices.length === 0) {
+    return { mfeBps: 0, maeBps: 0 };
+  }
+  const sign = direction === 'CALL' ? 1 : -1;
+  let mfe = 0;
+  let mae = 0;
+  for (const p of pathPrices) {
+    if (!Number.isFinite(p) || p <= 0) continue;
+    const bps = ((p - entryPrice) / entryPrice) * 10000 * sign;
+    if (bps > mfe) mfe = bps;
+    if (bps < mae) mae = bps;
+  }
+  return {
+    mfeBps: Number(mfe.toFixed(2)),
+    maeBps: Number(mae.toFixed(2)),
+  };
 }
 
 function computeOFIWindow(returns: number[], endIdx: number, windowLen: number): number {
@@ -445,20 +618,132 @@ export function computeHwmFloor(
   return Number((peakPnL * 0.5).toFixed(2));
 }
 
+export function buildEntryFingerprint(
+  snapshot: MicrostructureSnapshot,
+  strategy: Exclude<ApexStrategyId, 'NONE'>,
+  direction: 'CALL' | 'PUT',
+  evAtEntry: number,
+  durationTicks: number
+): ApexEntryFingerprint {
+  return {
+    vr2: snapshot.vr2,
+    vr4: snapshot.vr4,
+    vr8: snapshot.vr8,
+    lag1Autocorr: snapshot.lag1Autocorr,
+    ofiScore: snapshot.ofiScore,
+    zStretch: snapshot.zStretch,
+    volRatio: snapshot.volRatio,
+    signEntropy: snapshot.signEntropy,
+    regime: snapshot.regime,
+    strategy,
+    direction,
+    evAtEntry,
+    durationTicks,
+  };
+}
+
+function clampVal(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Correlação de Pearson entre os retornos alinhados de duas séries de ticks/fechamentos.
+ * Retorna valor em [-1, +1] (ou 0 se amostra insuficiente).
+ */
+export function computeReturnCorrelation(
+  seriesA: TickData[],
+  seriesB: TickData[],
+  maxPoints = 60
+): number {
+  const len = Math.min(seriesA.length, seriesB.length, maxPoints);
+  if (len < 16) return 0;
+
+  const a = seriesA.slice(-len);
+  const b = seriesB.slice(-len);
+  const retA: number[] = [];
+  const retB: number[] = [];
+  for (let i = 1; i < len; i++) {
+    if (a[i - 1].price > 0 && a[i].price > 0 && b[i - 1].price > 0 && b[i].price > 0) {
+      retA.push(Math.log(a[i].price / a[i - 1].price));
+      retB.push(Math.log(b[i].price / b[i - 1].price));
+    }
+  }
+  const n = retA.length;
+  if (n < 12) return 0;
+
+  let sumA = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i++) {
+    sumA += retA[i];
+    sumB += retB[i];
+  }
+  const meanA = sumA / n;
+  const meanB = sumB / n;
+
+  let num = 0;
+  let denA = 0;
+  let denB = 0;
+  for (let i = 0; i < n; i++) {
+    const da = retA[i] - meanA;
+    const db = retB[i] - meanB;
+    num += da * db;
+    denA += da * da;
+    denB += db * db;
+  }
+  const denom = Math.sqrt(denA * denB);
+  if (denom <= 1e-18) return 0;
+  return Number(Math.max(-1, Math.min(1, num / denom)).toFixed(3));
+}
+
+/**
+ * Calcula excursão máxima favorável e adversa (em bps >= 0) ao longo do caminho de preços.
+ */
+export function computePathExcursionsBps(
+  entryPrice: number,
+  direction: 'CALL' | 'PUT',
+  pathPrices: number[]
+): { mfeBps: number; maeBps: number } {
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || pathPrices.length === 0) {
+    return { mfeBps: 0, maeBps: 0 };
+  }
+  const sign = direction === 'CALL' ? 1 : -1;
+  let best = 0;
+  let worst = 0;
+  for (const p of pathPrices) {
+    if (!Number.isFinite(p)) continue;
+    const signedBps = ((p - entryPrice) / entryPrice) * 10000 * sign;
+    if (signedBps > best) best = signedBps;
+    if (signedBps < worst) worst = signedBps;
+  }
+  return {
+    mfeBps: Number(best.toFixed(2)),
+    maeBps: Number(Math.abs(worst).toFixed(2)),
+  };
+}
+
 /**
  * Camadas 2 e 3: Avalia sinal direcional, expectativa líquida (EV) e stake assimétrico Anti-Martingale.
+ * Aceita offsets adaptativos opcionais e opções de payout real / prior empírico / estratégias ativas.
  */
 export function evaluateApexSignal(
   snapshot: MicrostructureSnapshot,
   config: ApexHftConfig,
   session: ApexSessionStats,
-  accountBalance: number | null
+  accountBalance: number | null,
+  adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
+  options?: ApexSignalOptions
 ): ApexSignalDecision {
+  const effectivePayoutPct =
+    options?.payoutPctOverride && Number.isFinite(options.payoutPctOverride) && options.payoutPctOverride >= 40
+      ? options.payoutPctOverride
+      : config.payoutPct;
   const effectivePayoutRate = Math.max(
     0.1,
-    (config.payoutPct - config.latencyDragPct) / 100
+    (effectivePayoutPct - config.latencyDragPct) / 100
   );
   const breakevenWinProb = 1 / (1 + effectivePayoutRate);
+  const impulseEnabled = options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true;
+  const snapbackEnabled = options?.enabledStrategies?.SNAPBACK_REVERSION ?? true;
 
   const hwmFloor = computeHwmFloor(
     session.peakPnL,
@@ -467,11 +752,37 @@ export function evaluateApexSignal(
   );
   const hwmLocked = hwmFloor !== null && session.sessionPnL <= hwmFloor;
 
-  // Thresholds por perfil (equilibrado vs arrojado)
-  const ofiMin = config.profile === 'aggressive' ? 0.38 : 0.48;
-  const zTrendMin = config.profile === 'aggressive' ? 0.55 : 0.75;
-  const zTrendMax = config.profile === 'aggressive' ? 2.55 : 2.25;
-  const zRevertMin = config.profile === 'aggressive' ? 1.65 : 1.95;
+  // Thresholds por perfil (equilibrado vs arrojado) + offsets adaptativos limitados
+  const baseOfiMin = config.profile === 'aggressive' ? 0.38 : 0.48;
+  const baseZTrendMin = config.profile === 'aggressive' ? 0.55 : 0.75;
+  const baseZTrendMax = config.profile === 'aggressive' ? 2.55 : 2.25;
+  const baseZRevertMin = config.profile === 'aggressive' ? 1.65 : 1.95;
+  const baseVolMax = 2.15;
+
+  const ofiMinOffset = clampVal(adaptiveOffsets?.ofiMinOffset ?? 0, -0.08, 0.16);
+  const zTrendMinOffset = clampVal(adaptiveOffsets?.zTrendMinOffset ?? 0, -0.1, 0.25);
+  const zTrendMaxOffset = clampVal(adaptiveOffsets?.zTrendMaxOffset ?? 0, -0.45, 0.15);
+  const zRevertMinOffset = clampVal(adaptiveOffsets?.zRevertMinOffset ?? 0, -0.15, 0.55);
+  const volRatioMaxOffset = clampVal(adaptiveOffsets?.volRatioMaxOffset ?? 0, -0.45, 0.1);
+  const vrEdgeMinOffset = clampVal(adaptiveOffsets?.vrEdgeMinOffset ?? 0, -0.02, 0.08);
+
+  const ofiMin = Number(clampVal(baseOfiMin + ofiMinOffset, 0.28, 0.76).toFixed(3));
+  const zTrendMin = Number(clampVal(baseZTrendMin + zTrendMinOffset, 0.4, 1.35).toFixed(3));
+  const zTrendMax = Number(
+    clampVal(baseZTrendMax + zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.45), 3.0).toFixed(3)
+  );
+  const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.4, 2.85).toFixed(3));
+  const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.45, 2.35).toFixed(2));
+  const vrTrendFloor = Number(clampVal(1.12 + vrEdgeMinOffset, 1.08, 1.26).toFixed(3));
+  const vrRevertCeiling = Number(clampVal(0.88 - vrEdgeMinOffset, 0.74, 0.92).toFixed(3));
+
+  const adaptiveActive =
+    Math.abs(ofiMinOffset) > 0.001 ||
+    Math.abs(zTrendMinOffset) > 0.001 ||
+    Math.abs(zTrendMaxOffset) > 0.001 ||
+    Math.abs(zRevertMinOffset) > 0.001 ||
+    Math.abs(volRatioMaxOffset) > 0.001 ||
+    Math.abs(vrEdgeMinOffset) > 0.001;
 
   const gates: ApexGateCheck[] = [];
 
@@ -484,23 +795,35 @@ export function evaluateApexSignal(
     detail: `${snapshot.sampleSize}/30 ticks`,
   });
 
-  // Gate 2: Trava de Regime (Anti-Ruído e Anti-Choque)
+  // Gate 2: Trava de Regime (Anti-Ruído e Anti-Choque) com seletividade VR4 adaptativa
+  const regimeMatchesVrEdge =
+    (snapshot.regime === 'TREND_PERSISTENT' && snapshot.vr4 >= vrTrendFloor) ||
+    (snapshot.regime === 'MEAN_REVERTING' && snapshot.vr4 <= vrRevertCeiling);
   const regimeTradable =
-    snapshot.regime === 'TREND_PERSISTENT' || snapshot.regime === 'MEAN_REVERTING';
+    (snapshot.regime === 'TREND_PERSISTENT' || snapshot.regime === 'MEAN_REVERTING') &&
+    regimeMatchesVrEdge;
   gates.push({
     id: 'regime',
-    label: 'Filtro de Regime (VR4/ρ1)',
+    label: adaptiveActive ? 'Filtro de Regime (Adapt.)' : 'Filtro de Regime (VR4/ρ1)',
     passed: regimeTradable,
-    detail: `${snapshot.regimeLabel} · VR4 ${snapshot.vr4.toFixed(2)}`,
+    detail: `${snapshot.regimeLabel} · VR4 ${snapshot.vr4.toFixed(2)}${
+      adaptiveActive
+        ? snapshot.regime === 'TREND_PERSISTENT'
+          ? ` (mín ${vrTrendFloor.toFixed(2)})`
+          : snapshot.regime === 'MEAN_REVERTING'
+            ? ` (máx ${vrRevertCeiling.toFixed(2)})`
+            : ''
+        : ''
+    }`,
   });
 
   // Gate 3: Vol-of-Vol sob controle
-  const volOk = snapshot.volRatio <= 2.15;
+  const volOk = snapshot.volRatio <= volMax;
   gates.push({
     id: 'vol',
     label: 'Estabilidade Vol-of-Vol',
     passed: volOk,
-    detail: `${snapshot.volRatio.toFixed(2)}x (limite 2.15x)`,
+    detail: `${snapshot.volRatio.toFixed(2)}x (limite ${volMax.toFixed(2)}x)`,
   });
 
   // Gate 4: Trava HWM & Limites de Sessão
@@ -549,59 +872,92 @@ export function evaluateApexSignal(
   let strategy: ApexStrategyId = 'NONE';
   let structuralEdgeBoost = 0;
   let vetoReason: string | null = null;
+  let vetoCode: ApexVetoCode = 'NONE';
   let rationale = snapshot.regimeReason;
 
   if (!warmupOk) {
+    vetoCode = 'WARMUP';
     vetoReason = 'Amostra de ticks abaixo do mínimo estatístico (30 ticks).';
   } else if (!sessionRiskOk) {
+    vetoCode = 'RISK_HWM';
     vetoReason = hwmLocked
       ? `Trava High-Water-Mark acionada (P&L $${session.sessionPnL.toFixed(2)} <= piso $${hwmFloor?.toFixed(2)}).`
       : 'Limite de risco diário ou circuit breaker de perdas consecutivas atingido.';
   } else if (!volOk) {
-    vetoReason = `Choque de volatilidade (${snapshot.volRatio.toFixed(2)}x) bloqueia execução HFT.`;
+    vetoCode = 'VOL_SHOCK';
+    vetoReason = `Choque de volatilidade (${snapshot.volRatio.toFixed(2)}x > ${volMax.toFixed(2)}x) bloqueia execução HFT.`;
+  } else if (snapshot.regime === 'TREND_PERSISTENT' && !regimeMatchesVrEdge) {
+    vetoCode = 'VR_MARGINAL';
+    vetoReason = `Persistência marginal (VR4=${snapshot.vr4.toFixed(2)} < ${vrTrendFloor.toFixed(2)}) filtrada pela auto-regulação.`;
+  } else if (snapshot.regime === 'MEAN_REVERTING' && !regimeMatchesVrEdge) {
+    vetoCode = 'VR_MARGINAL';
+    vetoReason = `Reversão marginal (VR4=${snapshot.vr4.toFixed(2)} > ${vrRevertCeiling.toFixed(2)}) filtrada pela auto-regulação.`;
   } else if (snapshot.regime === 'TREND_PERSISTENT') {
     strategy = 'IMPULSE_CONTINUATION';
-    const absOfi = Math.abs(snapshot.ofiScore);
-    const absZ = Math.abs(snapshot.zStretch);
-    const aligned = Math.sign(snapshot.ofiScore) === Math.sign(snapshot.zStretch);
-    const entropyOk = snapshot.signEntropy <= 0.99;
-
-    if (absOfi >= ofiMin && absZ >= zTrendMin && absZ <= zTrendMax && aligned && entropyOk) {
-      direction = snapshot.ofiScore > 0 ? 'CALL' : 'PUT';
-      const vrExcess = Math.min(0.4, Math.max(0, snapshot.vr4 - 1.12));
-      structuralEdgeBoost = Math.min(0.065, 0.02 + vrExcess * 0.08 + (absOfi - ofiMin) * 0.05);
-      rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}.`;
-    } else if (absZ > zTrendMax) {
-      vetoReason = `Impulso já esticado demais (|Z|=${absZ.toFixed(2)} > ${zTrendMax}) — entrada tardia vetada.`;
+    if (!impulseEnabled) {
+      vetoCode = 'STRATEGY_DISABLED';
+      vetoReason = 'Estratégia Continuação de Impulso desativada para este ativo.';
     } else {
-      vetoReason = `Tendência detectada, aguardando alinhamento OFI (>= ${ofiMin}) e elasticidade saudável.`;
+      const absOfi = Math.abs(snapshot.ofiScore);
+      const absZ = Math.abs(snapshot.zStretch);
+      const aligned = Math.sign(snapshot.ofiScore) === Math.sign(snapshot.zStretch);
+      const entropyOk = snapshot.signEntropy <= 0.99;
+
+      if (absOfi >= ofiMin && absZ >= zTrendMin && absZ <= zTrendMax && aligned && entropyOk) {
+        direction = snapshot.ofiScore > 0 ? 'CALL' : 'PUT';
+        const vrExcess = Math.min(0.4, Math.max(0, snapshot.vr4 - 1.12));
+        structuralEdgeBoost = options?.conservativePrior
+          ? Math.min(0.032, 0.008 + vrExcess * 0.04 + (absOfi - ofiMin) * 0.025)
+          : Math.min(0.065, 0.02 + vrExcess * 0.08 + (absOfi - ofiMin) * 0.05);
+        rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}.`;
+      } else if (absZ > zTrendMax) {
+        vetoCode = 'OVERSTRETCH';
+        vetoReason = `Impulso já esticado demais (|Z|=${absZ.toFixed(2)} > ${zTrendMax}) — entrada tardia vetada.`;
+      } else {
+        vetoCode = 'OFI_WEAK';
+        vetoReason = `Tendência detectada, aguardando alinhamento OFI (>= ${ofiMin}) e |Z| em [${zTrendMin}, ${zTrendMax}].`;
+      }
     }
   } else if (snapshot.regime === 'MEAN_REVERTING') {
     strategy = 'SNAPBACK_REVERSION';
-    const absZ = Math.abs(snapshot.zStretch);
-    // Exaustão: OFI está perdendo força na direção do esticamento (ou já virou)
-    const decelerating =
-      (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.08) ||
-      (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.08);
-
-    if (absZ >= zRevertMin && decelerating) {
-      direction = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
-      const vrDeficit = Math.min(0.35, Math.max(0, 0.88 - snapshot.vr4));
-      structuralEdgeBoost = Math.min(0.065, 0.022 + vrDeficit * 0.09 + (absZ - zRevertMin) * 0.02);
-      rationale = `Snapback elástico validado: VR4=${snapshot.vr4.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)} com desaceleração de fluxo.`;
+    if (!snapbackEnabled) {
+      vetoCode = 'STRATEGY_DISABLED';
+      vetoReason = 'Estratégia Snapback Reversivo desativada para este ativo.';
     } else {
-      vetoReason = `Regime reversivo ativo, aguardando esticamento |Z| >= ${zRevertMin} com exaustão de fluxo.`;
+      const absZ = Math.abs(snapshot.zStretch);
+      const decelerating =
+        (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.08) ||
+        (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.08);
+
+      if (absZ >= zRevertMin && decelerating) {
+        direction = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
+        const vrDeficit = Math.min(0.35, Math.max(0, 0.88 - snapshot.vr4));
+        structuralEdgeBoost = options?.conservativePrior
+          ? Math.min(0.032, 0.009 + vrDeficit * 0.045 + (absZ - zRevertMin) * 0.01)
+          : Math.min(0.065, 0.022 + vrDeficit * 0.09 + (absZ - zRevertMin) * 0.02);
+        rationale = `Snapback elástico validado: VR4=${snapshot.vr4.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)} com desaceleração de fluxo.`;
+      } else {
+        vetoCode = 'NO_EXHAUSTION';
+        vetoReason = `Regime reversivo ativo, aguardando esticamento |Z| >= ${zRevertMin} com exaustão de fluxo.`;
+      }
     }
   } else {
+    vetoCode = 'REGIME_NOISE';
     vetoReason = snapshot.regimeReason;
   }
 
-  // Encolhimento Bayesiano Empírico (prior centrado no breakeven + peso M=20)
-  // Se a estratégia já tem histórico negativo na sessão, o EV empírico penaliza automaticamente!
+  // Encolhimento Bayesiano Empírico:
+  // Quando há prior empírico do Replay/OOS para o ativo/estratégia, ancora nele (muito mais honesto);
+  // caso contrário usa prior centrado no breakeven + boost estrutural.
   const priorWeight = 20;
   const stratBucket =
     strategy !== 'NONE' ? session.strategyStats[strategy] : { wins: 0, total: 0, pnl: 0 };
-  const priorMean = Math.min(0.62, breakevenWinProb + structuralEdgeBoost);
+  const empiricalPrior =
+    strategy !== 'NONE' ? options?.empiricalPriorByStrategy?.[strategy] : undefined;
+  const priorMean =
+    empiricalPrior !== undefined && Number.isFinite(empiricalPrior)
+      ? Math.max(0.38, Math.min(0.66, empiricalPrior * 0.8 + (breakevenWinProb + structuralEdgeBoost * 0.5) * 0.2))
+      : Math.min(0.62, breakevenWinProb + structuralEdgeBoost);
   const estimatedWinProb =
     direction === 'HOLD'
       ? breakevenWinProb
@@ -615,7 +971,7 @@ export function evaluateApexSignal(
   const evPositive = direction !== 'HOLD' && netExpectedValuePerDollar > 0.005;
   gates.push({
     id: 'ev',
-    label: 'Expectativa Líquida (EV > 0)',
+    label: empiricalPrior !== undefined ? 'EV Líquido (Prior Empírico)' : 'Expectativa Líquida (EV > 0)',
     passed: evPositive,
     detail:
       direction === 'HOLD'
@@ -624,6 +980,7 @@ export function evaluateApexSignal(
   });
 
   if (direction !== 'HOLD' && !evPositive) {
+    vetoCode = 'LOW_EV';
     vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%) após ajuste empírico e latência.`;
     direction = 'HOLD';
   }
@@ -651,31 +1008,41 @@ export function evaluateApexSignal(
     gates,
     rationale: vetoReason ?? rationale,
     vetoReason,
+    vetoCode: direction === 'HOLD' ? vetoCode : 'NONE',
   };
 }
 
 /**
- * Camada 4: Replay histórico determinístico sobre velas reais da Deriv
- * usando exatamente o mesmo motor de microestrutura + gestão assimétrica.
+ * Motor interno compartilhado de replay determinístico (suporta ticks reais ou fechamentos de velas 1m).
  */
-export function runApexMicroBacktest(
+export function runApexSeriesBacktest(
   symbol: string,
-  candles: CandleData[],
+  rawSeries: TickData[],
+  sourceGranularity: 'ticks' | '1m',
   config: ApexHftConfig,
-  initialBankroll = 500
+  initialBankroll = 500,
+  adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
+  signalOptions?: ApexSignalOptions
 ): ApexBacktestResult {
+  const effectivePayoutPct =
+    signalOptions?.payoutPctOverride &&
+    Number.isFinite(signalOptions.payoutPctOverride) &&
+    signalOptions.payoutPctOverride >= 40
+      ? signalOptions.payoutPctOverride
+      : config.payoutPct;
   const effectivePayoutRate = Math.max(
     0.1,
-    (config.payoutPct - config.latencyDragPct) / 100
+    (effectivePayoutPct - config.latencyDragPct) / 100
   );
   const breakevenWinRate = 1 / (1 + effectivePayoutRate);
 
-  const series: TickData[] = candles
-    .filter((c) => Number.isFinite(c.close) && c.close > 0)
-    .map((c) => ({ epoch: c.epoch, price: c.close }));
+  const series: TickData[] = rawSeries.filter(
+    (pt) => Number.isFinite(pt.price) && pt.price > 0 && Number.isFinite(pt.epoch)
+  );
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
   const lookback = 80;
+  const resetStride = sourceGranularity === 'ticks' ? 600 : 240;
   const session = createEmptyApexSessionStats();
   const trades: ApexBacktestTrade[] = [];
   const equityCurve: Array<{ tradeIndex: number; equity: number; drawdown: number }> = [
@@ -697,10 +1064,8 @@ export function runApexMicroBacktest(
   let grossProfit = 0;
   let grossLoss = 0;
 
-  // Replay sem sobreposição (non-overlapping trades)
-  // Resetamos travas diárias virtuais a cada 240 barras (~4h em M1) para testar resiliência em múltiplas sessões.
   for (let i = lookback; i < series.length - horizon; i++) {
-    if ((i - lookback) % 240 === 0 && i > lookback) {
+    if ((i - lookback) % resetStride === 0 && i > lookback) {
       session.sessionPnL = 0;
       session.peakPnL = 0;
       session.consecutiveLosses = 0;
@@ -709,7 +1074,14 @@ export function runApexMicroBacktest(
 
     const windowSlice = series.slice(i - lookback, i + 1);
     const snap = analyzeMicrostructure(windowSlice, lookback + 1);
-    const decision = evaluateApexSignal(snap, config, session, bankroll);
+    const decision = evaluateApexSignal(
+      snap,
+      config,
+      session,
+      bankroll,
+      adaptiveOffsets,
+      signalOptions
+    );
 
     if (decision.direction === 'HOLD' || decision.strategy === 'NONE') {
       continue;
@@ -717,6 +1089,16 @@ export function runApexMicroBacktest(
 
     const entryPrice = series[i].price;
     const exitPrice = series[i + horizon].price;
+    const pathPrices: number[] = [];
+    for (let step = 1; step <= horizon; step++) {
+      pathPrices.push(series[i + step].price);
+    }
+    const { mfeBps, maeBps } = computePathExcursionsBps(
+      entryPrice,
+      decision.direction,
+      pathPrices
+    );
+
     const won =
       decision.direction === 'CALL' ? exitPrice > entryPrice : exitPrice < entryPrice;
     const draw = exitPrice === entryPrice;
@@ -769,6 +1151,16 @@ export function runApexMicroBacktest(
       stake: decision.recommendedStake,
       pnl,
       won,
+      draw,
+      mfeBps,
+      maeBps,
+      fingerprint: buildEntryFingerprint(
+        snap,
+        decision.strategy,
+        decision.direction,
+        decision.netExpectedValuePerDollar,
+        horizon
+      ),
     });
 
     equityCurve.push({
@@ -777,15 +1169,16 @@ export function runApexMicroBacktest(
       drawdown: dd,
     });
 
-    // Avança o cursor após o fechamento do contrato (sem sobreposição)
     i += horizon;
   }
 
   const totalTrades = trades.length;
   const wins = trades.filter((t) => t.won).length;
-  const losses = totalTrades - wins;
-  const winRate = totalTrades > 0 ? wins / totalTrades : 0;
-  const wilsonLower95 = computeWilsonLowerBound(wins, totalTrades);
+  const draws = trades.filter((t) => t.draw).length;
+  const losses = totalTrades - wins - draws;
+  const decisiveTrades = wins + losses;
+  const winRate = decisiveTrades > 0 ? wins / decisiveTrades : 0;
+  const wilsonLower95 = computeWilsonLowerBound(wins, decisiveTrades);
   const profitFactor =
     grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 9.99 : 0;
   const expectancyPerTrade =
@@ -816,10 +1209,12 @@ export function runApexMicroBacktest(
 
   return {
     symbol,
+    sourceGranularity,
     barsAnalyzed: series.length,
     totalTrades,
     wins,
     losses,
+    draws,
     winRate,
     wilsonLower95,
     breakevenWinRate,
@@ -833,4 +1228,51 @@ export function runApexMicroBacktest(
     equityCurve,
     recentTrades: trades.slice(-40).reverse(),
   };
+}
+
+/**
+ * Camada 4a: Replay histórico determinístico sobre velas 1m reais da Deriv.
+ */
+export function runApexMicroBacktest(
+  symbol: string,
+  candles: CandleData[],
+  config: ApexHftConfig,
+  initialBankroll = 500,
+  adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
+  signalOptions?: ApexSignalOptions
+): ApexBacktestResult {
+  const series: TickData[] = candles
+    .filter((c) => Number.isFinite(c.close) && c.close > 0)
+    .map((c) => ({ epoch: c.epoch, price: c.close }));
+  return runApexSeriesBacktest(
+    symbol,
+    series,
+    '1m',
+    config,
+    initialBankroll,
+    adaptiveOffsets,
+    signalOptions
+  );
+}
+
+/**
+ * Camada 4b: Replay histórico fiel em escala de ticks reais (mesma escala da execução ao vivo).
+ */
+export function runApexTickBacktest(
+  symbol: string,
+  ticks: TickData[],
+  config: ApexHftConfig,
+  initialBankroll = 500,
+  adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
+  signalOptions?: ApexSignalOptions
+): ApexBacktestResult {
+  return runApexSeriesBacktest(
+    symbol,
+    ticks,
+    'ticks',
+    config,
+    initialBankroll,
+    adaptiveOffsets,
+    signalOptions
+  );
 }

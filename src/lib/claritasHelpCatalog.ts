@@ -103,6 +103,7 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
       { alvoId: 'apex-hft-telemetry', label: 'Telemetria & 5 Portões Pré-Ordem', description: 'Exibe VR(2/4/8), OFI, Z-Stretch, Vol-of-Vol, os 5 portões do ativo em foco e a curva de equity.' },
       { alvoId: 'apex-hft-controls', label: 'Mesa de Risco & Convexidade', description: 'Configure Shadow vs Demo Live, Máx. Simultâneas, perfil Equilibrado/Arrojado, stake, stop/meta, Anti-Martingale e HWM.' },
       { alvoId: 'apex-hft-backtest', label: 'Replay Histórico Individual ou em Lote', description: 'Testa 1.200 velas 1m no ativo focado ou em todos os ativos do radar de uma só vez.' },
+      { alvoId: 'apex-hft-autopsy', label: 'Laboratório de Autópsia & Auto-Regulação', description: 'Estuda os motivos reais de lucros e prejuízos, ajusta limiares em corredores seguros e só promove calibrações de lote que vencem 30% de velas inéditas (anti-overfitting).' },
       { alvoId: 'apex-hft-ledger', label: 'Livro de Execuções', description: 'Registra todas as operações multi-ativo com filtros por ativo/status e cópia rápida do resumo.' },
     ],
     quickSuggestions: [
