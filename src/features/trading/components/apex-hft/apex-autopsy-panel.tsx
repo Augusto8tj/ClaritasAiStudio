@@ -8,6 +8,7 @@ import {
   BrainCircuit,
   CheckCircle2,
   Download,
+  FileBarChart2,
   FlaskConical,
   RotateCcw,
   ShieldCheck,
@@ -20,29 +21,48 @@ import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import {
   ADAPTIVE_OFFSET_BOUNDS,
+  buildProfitLossDiagnosticReport,
+  computePortfolioAllocationFactor,
   getEffectiveThresholds,
   hasActiveAdaptiveOffsets,
   type ApexAssetLearningProfile,
   type ApexBucketStats,
   type ApexCauseStat,
 } from '@/features/trading/services/apex-adaptive-engine';
-import type { ApexStudyGranularity } from '@/features/trading/hooks/use-apex-hft-desk';
 import type {
-  ApexAdaptiveOffsets,
-  ApexProfile,
-  ApexStrategyToggle,
+  ApexMonitoredAssetState,
+  ApexRecalibrationIntervalMin,
+  ApexStudyGranularity,
+} from '@/features/trading/hooks/use-apex-hft-desk';
+import {
+  classifyApexAssetClass,
+  getUtcSessionLabel,
+  type ApexAdaptiveOffsets,
+  type ApexProfile,
+  type ApexStrategyToggle,
+  type ApexUtcSession,
 } from '@/features/trading/services/apex-hft-engine';
+import { ApexDiagnosticReportModal } from '@/features/trading/components/apex-hft/apex-diagnostic-report-modal';
 import { cn } from '@/lib/utils';
 
 interface ApexAutopsyPanelProps {
   symbol: string;
   baseProfile: ApexProfile;
   learningProfile: ApexAssetLearningProfile;
+  radarSymbols: string[];
+  assetStates: ApexMonitoredAssetState[];
+  learningProfilesBySymbol: Record<string, ApexAssetLearningProfile>;
+  onFocusSymbol: (symbol: string) => void;
   autoRegulationEnabled: boolean;
   onToggleAutoRegulation: (enabled: boolean) => void;
   studyGranularity: ApexStudyGranularity;
   onChangeStudyGranularity: (g: ApexStudyGranularity) => void;
   onToggleStrategy: (symbol: string, strategy: keyof ApexStrategyToggle, enabled: boolean) => void;
+  onToggleBlockedUtcSession: (symbol: string, session: ApexUtcSession) => void;
+  portfolioAllocationEnabled: boolean;
+  sessionFilterEnabled: boolean;
+  autoRecalibrationIntervalMin: ApexRecalibrationIntervalMin;
+  lastAutoRecalibrationAt: string | null;
   onRunStudy: (symbol: string) => void;
   onRunAllStudies: () => void;
   onRevertToBaseline: (symbol: string) => void;
@@ -57,20 +77,27 @@ interface ApexAutopsyPanelProps {
   activeAdaptiveAssetsCount: number;
 }
 
-function fmtUsd(value: number): string {
-  const abs = Math.abs(value).toFixed(2);
-  if (value > 0) return `+$${abs}`;
-  if (value < 0) return `-$${abs}`;
+function fmtUsd(value: number | undefined | null): string {
+  const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const abs = Math.abs(safe).toFixed(2);
+  if (safe > 0) return `+$${abs}`;
+  if (safe < 0) return `-$${abs}`;
   return `$${abs}`;
 }
 
-function fmtDelta(value: number, digits = 3): string {
-  if (Math.abs(value) < 0.0005) return '0';
-  return `${value > 0 ? '+' : ''}${value.toFixed(digits)}`;
+function fmtDelta(value: number | undefined | null, digits = 3): string {
+  const safe = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  if (Math.abs(safe) < 0.0005) return '0';
+  return `${safe > 0 ? '+' : ''}${safe.toFixed(digits)}`;
 }
 
-function fmtPct(ratio: number): string {
-  return `${(ratio * 100).toFixed(1)}%`;
+function fmtPct(ratio: number | undefined | null): string {
+  const safe = typeof ratio === 'number' && Number.isFinite(ratio) ? ratio : 0;
+  return `${(safe * 100).toFixed(1)}%`;
+}
+
+function fmtFixed(value: number | undefined | null, digits: number, fallback = '—'): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback;
 }
 
 function BucketRow({ label, stats }: { label: string; stats: ApexBucketStats }) {
@@ -108,11 +135,20 @@ export function ApexAutopsyPanel({
   symbol,
   baseProfile,
   learningProfile,
+  radarSymbols,
+  assetStates,
+  learningProfilesBySymbol,
+  onFocusSymbol,
   autoRegulationEnabled,
   onToggleAutoRegulation,
   studyGranularity,
   onChangeStudyGranularity,
   onToggleStrategy,
+  onToggleBlockedUtcSession,
+  portfolioAllocationEnabled,
+  sessionFilterEnabled,
+  autoRecalibrationIntervalMin,
+  lastAutoRecalibrationAt,
   onRunStudy,
   onRunAllStudies,
   onRevertToBaseline,
@@ -127,6 +163,8 @@ export function ApexAutopsyPanel({
   activeAdaptiveAssetsCount,
 }: ApexAutopsyPanelProps) {
   const [insightTab, setInsightTab] = useState<'causes' | 'buckets'>('causes');
+  const [labScope, setLabScope] = useState<'radar' | 'focused'>('radar');
+  const [reportOpen, setReportOpen] = useState(false);
   const [feedFilter, setFeedFilter] = useState<'all' | 'live' | 'lost' | 'won'>('all');
 
   const offsetsActive = hasActiveAdaptiveOffsets(learningProfile.offsets);
@@ -141,29 +179,97 @@ export function ApexAutopsyPanel({
 
   const study = learningProfile.lastStudy;
   const drift = learningProfile.driftAssessment;
+  const focusedAssetClass = classifyApexAssetClass(symbol);
+  const focusedAlloc = useMemo(
+    () => computePortfolioAllocationFactor(learningProfile, portfolioAllocationEnabled),
+    [learningProfile, portfolioAllocationEnabled]
+  );
 
-  const { winCauses, lossCauses, maxCauseCount } = useMemo(() => {
-    const all = Object.values(learningProfile.causeStats) as ApexCauseStat[];
-    const wins = all
-      .filter((c) => c.polarity === 'WIN' && c.count > 0)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 4);
-    const losses = all
-      .filter((c) => c.polarity === 'LOSS' && c.count > 0)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5);
-    const maxCount = Math.max(1, ...wins.map((w) => w.count), ...losses.map((l) => l.count));
-    return { winCauses: wins, lossCauses: losses, maxCauseCount: maxCount };
-  }, [learningProfile.causeStats]);
+  const radarSummaryReport = useMemo(
+    () =>
+      buildProfitLossDiagnosticReport(radarSymbols, learningProfilesBySymbol, {
+        scopeSymbol: labScope === 'focused' ? symbol : null,
+        sourceFilter: 'ALL',
+      }),
+    [radarSymbols, learningProfilesBySymbol, labScope, symbol]
+  );
+
+  const radarOosRows = useMemo(() => {
+    return radarSymbols.map((sym) => {
+      const prof = learningProfilesBySymbol[sym];
+      const alloc = computePortfolioAllocationFactor(prof, portfolioAllocationEnabled);
+      return {
+        symbol: sym,
+        status: prof?.status ?? 'BASELINE',
+        study: prof?.lastStudy ?? null,
+        totalAutopsies: prof?.totalAutopsies ?? 0,
+        optimalDurationTicks: prof?.optimalDurationTicks,
+        portfolioScore: alloc.portfolioScore,
+        allocationMultiplier: alloc.allocationMultiplier,
+      };
+    });
+  }, [radarSymbols, learningProfilesBySymbol, portfolioAllocationEnabled]);
+
+  const studiedRadarCount = useMemo(
+    () => radarOosRows.filter((r) => r.study !== null).length,
+    [radarOosRows]
+  );
+
+  const radarTotalAutopsies = useMemo(
+    () => radarOosRows.reduce((sum, r) => sum + r.totalAutopsies, 0),
+    [radarOosRows]
+  );
+
+  const { winCauses, lossCauses, maxCauseCount, activeBuckets, diagnosticTotalAutopsies } =
+    useMemo(() => {
+      const wins = radarSummaryReport.winCauses
+        .filter((c) => c.count > 0)
+        .slice(0, 5)
+        .map<ApexCauseStat>((c) => ({
+          id: c.id,
+          label: c.label,
+          polarity: 'WIN',
+          count: c.count,
+          pnl: c.totalPnL,
+        }));
+      const losses = radarSummaryReport.lossCauses
+        .filter((c) => c.count > 0)
+        .slice(0, 6)
+        .map<ApexCauseStat>((c) => ({
+          id: c.id,
+          label: c.label,
+          polarity: 'LOSS',
+          count: c.count,
+          pnl: c.totalPnL,
+        }));
+      const maxCount = Math.max(1, ...wins.map((w) => w.count), ...losses.map((l) => l.count));
+      return {
+        winCauses: wins,
+        lossCauses: losses,
+        maxCauseCount: maxCount,
+        activeBuckets: radarSummaryReport.featureBuckets,
+        diagnosticTotalAutopsies: radarSummaryReport.totalAutopsies,
+      };
+    }, [radarSummaryReport]);
+
+  const scopedAutopsies = useMemo(() => {
+    if (labScope === 'focused') {
+      return learningProfile.recentAutopsies;
+    }
+    const merged = radarSymbols.flatMap(
+      (sym) => learningProfilesBySymbol[sym]?.recentAutopsies ?? []
+    );
+    return merged.sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 80);
+  }, [labScope, learningProfile.recentAutopsies, radarSymbols, learningProfilesBySymbol]);
 
   const filteredAutopsies = useMemo(() => {
-    return learningProfile.recentAutopsies.filter((item) => {
+    return scopedAutopsies.filter((item) => {
       if (feedFilter === 'live') return item.source === 'LIVE';
       if (feedFilter === 'lost') return item.outcome === 'LOST';
       if (feedFilter === 'won') return item.outcome === 'WON';
       return true;
     });
-  }, [learningProfile.recentAutopsies, feedFilter]);
+  }, [scopedAutopsies, feedFilter]);
 
   const offsetCards: Array<{
     key: keyof ApexAdaptiveOffsets;
@@ -215,20 +321,36 @@ export function ApexAutopsyPanel({
             <BrainCircuit className="h-4 w-4 text-primary shrink-0" />
             <h2 className="text-sm font-semibold font-headline text-foreground">
               Laboratório de Autópsia &amp; Auto-Regulação ·{' '}
-              <span className="font-mono">{symbol}</span>
+              <span className="font-mono">
+                {labScope === 'radar' ? `Todo o Radar (${watchedCount})` : symbol}
+              </span>
             </h2>
             <span className={cn('text-xs font-mono font-semibold', statusMeta.className)}>
-              {statusMeta.label}
+              {labScope === 'radar'
+                ? `${activeAdaptiveAssetsCount}/${watchedCount} calibrado(s)`
+                : statusMeta.label}
             </span>
           </div>
           <p className="text-xs text-muted-foreground leading-snug">
-            Disseca MFE/MAE, causas-raiz e priors empíricos em{' '}
-            {studyGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'}. Promoções exigem prova OOS
-            (30% inéditos) e controle Holm-Bonferroni.
+            Escopo padrão: estudo 70/30 e auto-regulação sobre todos os {watchedCount} ativos do
+            Radar em {studyGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'} com Holm-Bonferroni
+            global. Parâmetros em foco:{' '}
+            <span className="font-mono text-foreground">{symbol}</span>.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setReportOpen(true)}
+            className="h-8 text-xs whitespace-nowrap"
+          >
+            <FileBarChart2 className="h-3.5 w-3.5" />
+            Relatório Completo
+          </Button>
+
           <ToggleGroup
             type="single"
             value={studyGranularity}
@@ -265,25 +387,27 @@ export function ApexAutopsyPanel({
             type="button"
             size="sm"
             variant="default"
-            onClick={() => onRunStudy(symbol)}
-            disabled={isStudying || !isConnected}
+            onClick={onRunAllStudies}
+            disabled={isStudying || !isConnected || watchedCount === 0}
             className="h-8 text-xs whitespace-nowrap"
           >
             <FlaskConical className="h-3.5 w-3.5" />
-            {isStudying && studyProgressLabel?.includes(symbol)
-              ? studyProgressLabel
-              : `Estudar ${symbol}`}
+            {isStudying
+              ? studyProgressLabel || 'Estudando Radar...'
+              : `Estudar Todos (${watchedCount})`}
           </Button>
 
           <Button
             type="button"
             size="sm"
             variant="outline"
-            onClick={onRunAllStudies}
-            disabled={isStudying || !isConnected || watchedCount === 0}
+            onClick={() => onRunStudy(symbol)}
+            disabled={isStudying || !isConnected}
             className="h-8 text-xs whitespace-nowrap"
           >
-            {isStudying ? studyProgressLabel || 'Estudando...' : `Todos (${watchedCount})`}
+            {isStudying && studyProgressLabel?.includes(symbol)
+              ? studyProgressLabel
+              : `Só ${symbol}`}
           </Button>
 
           <Button
@@ -330,11 +454,37 @@ export function ApexAutopsyPanel({
           </div>
         )}
 
-        {/* Chaves Independentes de Estratégia por Ativo */}
+        {/* Chaves Independentes de Estratégia, Horizonte & Alocação por Ativo */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2">
-          <span className="text-xs font-medium text-foreground">
-            Estratégias Habilitadas em <span className="font-mono">{symbol}</span>
-          </span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span className="font-medium text-foreground">
+              Perfil <span className="font-mono">{symbol}</span>
+            </span>
+            <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+              Expiração:{' '}
+              <strong className="text-foreground">
+                {learningProfile.optimalDurationTicks ? `${learningProfile.optimalDurationTicks}t (OOS)` : 'Global'}
+              </strong>
+            </span>
+            <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+              Peso OOS:{' '}
+              <strong className="text-foreground">
+                {focusedAlloc.allocationMultiplier.toFixed(2)}x (Score {focusedAlloc.portfolioScore})
+              </strong>
+            </span>
+            {autoRecalibrationIntervalMin > 0 && (
+              <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+                Rolling: {autoRecalibrationIntervalMin}m
+                {lastAutoRecalibrationAt
+                  ? ` · últ. ${new Date(lastAutoRecalibrationAt).toLocaleTimeString('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    })}`
+                  : ''}
+              </span>
+            )}
+          </div>
           <div className="flex flex-wrap items-center gap-4">
             <div className="flex items-center gap-2">
               <Switch
@@ -373,10 +523,12 @@ export function ApexAutopsyPanel({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-foreground">
-              Limiares Efetivos ({autoRegulationEnabled ? 'Auto-Regulação Ativa' : 'Modo Observação'})
+              Limiares Efetivos de <span className="font-mono">{symbol}</span> (
+              {autoRegulationEnabled ? 'Auto-Regulação Ativa' : 'Modo Observação'})
             </span>
             <span className="font-mono tabular-nums text-muted-foreground">
-              {learningProfile.totalAutopsies} autópsia(s) · {activeAdaptiveAssetsCount} ativo(s) calibrado(s)
+              Radar: {radarTotalAutopsies} autópsia(s) · {activeAdaptiveAssetsCount}/{watchedCount}{' '}
+              ativo(s) calibrado(s)
             </span>
           </div>
 
@@ -410,32 +562,161 @@ export function ApexAutopsyPanel({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Validação Walk-Forward 70/30 */}
           <div className="lg:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-3.5 py-2.5 border-b border-border bg-muted/30 flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <ShieldCheck className="h-3.5 w-3.5 text-primary shrink-0" />
                 <h3 className="text-xs font-semibold text-foreground truncate">
                   Prova Real Fora da Amostra (30% Inéditas)
                 </h3>
               </div>
-              {study && (
-                <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
-                  {study.inSampleBars} / {study.outOfSampleBars}{' '}
-                  {study.granularity === 'ticks' ? 'ticks' : 'velas'}
-                </span>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {labScope === 'focused' && study && (
+                  <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                    {study.inSampleBars} / {study.outOfSampleBars}{' '}
+                    {study.granularity === 'ticks' ? 'ticks' : 'velas'}
+                  </span>
+                )}
+                <ToggleGroup
+                  type="single"
+                  value={labScope}
+                  onValueChange={(v) => {
+                    if (v === 'radar' || v === 'focused') setLabScope(v);
+                  }}
+                  size="sm"
+                  className="border border-border rounded-md p-0.5 bg-background"
+                >
+                  <ToggleGroupItem value="radar" className="h-6 px-2 text-[11px] whitespace-nowrap">
+                    Radar ({radarSymbols.length})
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="focused"
+                    className="h-6 px-2 text-[11px] font-mono whitespace-nowrap"
+                  >
+                    {symbol}
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </div>
             </div>
 
             <div className="p-3.5 space-y-3 flex-1">
-              {!study ? (
+              {labScope === 'radar' ? (
+                studiedRadarCount === 0 ? (
+                  <div className="h-full flex flex-col justify-center space-y-2 py-4">
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      Clique em{' '}
+                      <strong className="text-foreground">Estudar Todos ({watchedCount})</strong>{' '}
+                      para dissecar lucros e prejuízos nos 70% iniciais de todos os ativos do Radar
+                      e validar os ajustes nos 30% finais com correção Holm-Bonferroni global.
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Recomendação: use <strong className="text-foreground">Ticks Reais</strong>{' '}
+                      para espelhar a mesma granularidade da execução ao vivo.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>
+                        {studiedRadarCount}/{radarSymbols.length} ativo(s) estudado(s) · clique em
+                        uma linha para detalhar Baseline vs Auto-Ajustado
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto border border-border rounded-lg">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="border-b border-border bg-muted/20 text-[11px] text-muted-foreground">
+                            <th className="py-1.5 px-2.5 text-left font-medium">Ativo</th>
+                            <th className="py-1.5 px-2 text-left font-medium">Veredito OOS</th>
+                            <th className="py-1.5 px-2 text-right font-medium">Ticks · Peso</th>
+                            <th className="py-1.5 px-2 text-right font-medium">Trades · WR</th>
+                            <th className="py-1.5 px-2 text-right font-medium">Holm</th>
+                            <th className="py-1.5 px-2.5 text-right font-medium">P&amp;L OOS</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border font-mono tabular-nums">
+                          {radarOosRows.map((row) => {
+                            const s = row.study;
+                            const holmVal =
+                              s?.batchHolmAdjustedPValue ?? s?.holmAdjustedPValue;
+                            const oosPnL = s
+                              ? s.promoted
+                                ? s.adaptiveOOS.netPnL
+                                : s.baselineOOS.netPnL
+                              : 0;
+                            const oosTrades = s
+                              ? s.promoted
+                                ? s.adaptiveOOS.totalTrades
+                                : s.baselineOOS.totalTrades
+                              : 0;
+                            const oosWr = s
+                              ? s.promoted
+                                ? s.adaptiveOOS.winRate
+                                : s.baselineOOS.winRate
+                              : 0;
+                            return (
+                              <tr
+                                key={row.symbol}
+                                onClick={() => {
+                                  onFocusSymbol(row.symbol);
+                                  setLabScope('focused');
+                                }}
+                                className={cn(
+                                  'cursor-pointer transition-colors hover:bg-accent/50',
+                                  row.symbol === symbol && 'bg-primary/[0.04]'
+                                )}
+                              >
+                                <td className="py-1.5 px-2.5 font-semibold text-foreground whitespace-nowrap">
+                                  {row.symbol}
+                                </td>
+                                <td className="py-1.5 px-2 font-sans whitespace-nowrap">
+                                  {!s ? (
+                                    <span className="text-muted-foreground">Pendente</span>
+                                  ) : s.promoted ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                      Promovido
+                                      {s.autoDisabledStrategy ? ' (Ablação)' : ''}
+                                    </span>
+                                  ) : (
+                                    <span className="text-muted-foreground">Baseline</span>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
+                                  {row.optimalDurationTicks ? `${row.optimalDurationTicks}t` : 'Glob'} ·{' '}
+                                  <span className="text-foreground">{row.allocationMultiplier.toFixed(2)}x</span>
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-foreground whitespace-nowrap">
+                                  {s ? `${oosTrades}t · ${fmtPct(oosWr)}` : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
+                                  {s ? fmtFixed(holmVal, 3) : '—'}
+                                </td>
+                                <td
+                                  className={cn(
+                                    'py-1.5 px-2.5 text-right font-semibold whitespace-nowrap',
+                                    !s
+                                      ? 'text-muted-foreground'
+                                      : oosPnL >= 0
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-destructive'
+                                  )}
+                                >
+                                  {s ? fmtUsd(oosPnL) : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )
+              ) : !study ? (
                 <div className="h-full flex flex-col justify-center space-y-2 py-4">
                   <p className="text-xs text-muted-foreground leading-relaxed">
-                    Clique em <strong className="text-foreground">Estudar {symbol}</strong> para
-                    dissecar lucros e prejuízos nos 70% iniciais e validar o ajuste nos 30% finais
-                    com correção Holm-Bonferroni.
-                  </p>
-                  <p className="text-[11px] text-muted-foreground">
-                    Recomendação: use <strong className="text-foreground">Ticks Reais</strong> para
-                    espelhar a mesma granularidade da execução ao vivo.
+                    <strong className="text-foreground">{symbol}</strong> ainda não foi estudado.
+                    Clique em <strong className="text-foreground">Estudar Todos ({watchedCount})</strong>{' '}
+                    ou <strong className="text-foreground">Só {symbol}</strong> para rodar o
+                    Walk-Forward 70/30.
                   </p>
                 </div>
               ) : (
@@ -462,6 +743,15 @@ export function ApexAutopsyPanel({
                         : 'Baseline Mantido (Trava Anti-Overfitting)'}
                     </div>
                     <p>{study.promotionReason}</p>
+                    {study.promoted && study.autoDisabledStrategy && (
+                      <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                        Ablação automática aplicada:{' '}
+                        {study.autoDisabledStrategy === 'IMPULSE_CONTINUATION'
+                          ? 'Impulso desativado neste ativo'
+                          : 'Snapback desativado neste ativo'}{' '}
+                        por desempenho superior OOS.
+                      </p>
+                    )}
                   </div>
 
                   <div className="overflow-x-auto border border-border rounded-lg">
@@ -490,10 +780,10 @@ export function ApexAutopsyPanel({
                             Profit Factor
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground">
-                            {study.baselineOOS.profitFactor.toFixed(2)}
+                            {fmtFixed(study.baselineOOS?.profitFactor, 2)}
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground font-semibold">
-                            {study.adaptiveOOS.profitFactor.toFixed(2)}
+                            {fmtFixed(study.adaptiveOOS?.profitFactor, 2)}
                           </td>
                         </tr>
                         <tr>
@@ -501,10 +791,10 @@ export function ApexAutopsyPanel({
                             Expectância/trade
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground">
-                            {fmtUsd(study.baselineOOS.expectancyPerTrade)}
+                            {fmtUsd(study.baselineOOS?.expectancyPerTrade)}
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground font-semibold">
-                            {fmtUsd(study.adaptiveOOS.expectancyPerTrade)}
+                            {fmtUsd(study.adaptiveOOS?.expectancyPerTrade)}
                           </td>
                         </tr>
                         <tr>
@@ -512,23 +802,44 @@ export function ApexAutopsyPanel({
                             Drawdown Máx.
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground">
-                            -${study.baselineOOS.maxDrawdown.toFixed(2)}
+                            -${fmtFixed(study.baselineOOS?.maxDrawdown, 2, '0.00')}
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground font-semibold">
-                            -${study.adaptiveOOS.maxDrawdown.toFixed(2)}
+                            -${fmtFixed(study.adaptiveOOS?.maxDrawdown, 2, '0.00')}
                           </td>
                         </tr>
                         <tr>
                           <td className="py-1.5 px-2.5 font-sans text-muted-foreground">
-                            p-valor / Holm ({study.multipleTestsCount}x)
+                            p-valor / Holm ({study.multipleTestsCount ?? 10}x)
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-muted-foreground">
-                            {study.binomialPValue.toFixed(3)}
+                            {fmtFixed(study.binomialPValue, 3)}
                           </td>
                           <td className="py-1.5 px-2.5 text-right text-foreground font-semibold">
-                            {study.holmAdjustedPValue.toFixed(3)}
+                            {fmtFixed(study.holmAdjustedPValue, 3)}
                           </td>
                         </tr>
+                        {typeof study.batchHolmAdjustedPValue === 'number' &&
+                          typeof study.batchMultipleTestsCount === 'number' && (
+                            <tr>
+                              <td className="py-1.5 px-2.5 font-sans text-muted-foreground">
+                                Holm Lote Radar ({study.batchMultipleTestsCount}x)
+                              </td>
+                              <td className="py-1.5 px-2.5 text-right text-muted-foreground">
+                                α=0.25
+                              </td>
+                              <td
+                                className={cn(
+                                  'py-1.5 px-2.5 text-right font-semibold',
+                                  study.batchHolmAdjustedPValue <= 0.25
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                )}
+                              >
+                                {fmtFixed(study.batchHolmAdjustedPValue, 3)}
+                              </td>
+                            </tr>
+                          )}
                         <tr>
                           <td className="py-1.5 px-2.5 font-sans text-muted-foreground">
                             P&amp;L Líquido
@@ -564,39 +875,91 @@ export function ApexAutopsyPanel({
 
           {/* Diagnóstico Win/Loss */}
           <div className="lg:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Activity className="h-3.5 w-3.5 text-primary shrink-0" />
                 <h3 className="text-xs font-semibold text-foreground truncate">
                   Diagnóstico de Lucros &amp; Prejuízos
                 </h3>
+                <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
+                  {diagnosticTotalAutopsies}t
+                </span>
               </div>
-              <ToggleGroup
-                type="single"
-                value={insightTab}
-                onValueChange={(v) => {
-                  if (v === 'causes' || v === 'buckets') setInsightTab(v);
-                }}
-                size="sm"
-                className="border border-border rounded-md p-0.5 bg-background"
-              >
-                <ToggleGroupItem value="causes" className="h-6 px-2 text-[11px]">
-                  Causas
-                </ToggleGroupItem>
-                <ToggleGroupItem value="buckets" className="h-6 px-2 text-[11px]">
-                  Faixas
-                </ToggleGroupItem>
-              </ToggleGroup>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <ToggleGroup
+                  type="single"
+                  value={labScope}
+                  onValueChange={(v) => {
+                    if (v === 'focused' || v === 'radar') setLabScope(v);
+                  }}
+                  size="sm"
+                  className="border border-border rounded-md p-0.5 bg-background"
+                >
+                  <ToggleGroupItem value="radar" className="h-6 px-2 text-[11px] whitespace-nowrap">
+                    Radar ({radarSymbols.length})
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="focused"
+                    className="h-6 px-2 text-[11px] font-mono whitespace-nowrap"
+                  >
+                    {symbol}
+                  </ToggleGroupItem>
+                </ToggleGroup>
+
+                <ToggleGroup
+                  type="single"
+                  value={insightTab}
+                  onValueChange={(v) => {
+                    if (v === 'causes' || v === 'buckets') setInsightTab(v);
+                  }}
+                  size="sm"
+                  className="border border-border rounded-md p-0.5 bg-background"
+                >
+                  <ToggleGroupItem value="causes" className="h-6 px-2 text-[11px]">
+                    Causas
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="buckets" className="h-6 px-2 text-[11px]">
+                    Faixas
+                  </ToggleGroupItem>
+                </ToggleGroup>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setReportOpen(true)}
+                  className="h-6 px-2 text-[11px] text-primary hover:text-primary whitespace-nowrap"
+                >
+                  Abrir Relatório
+                </Button>
+              </div>
             </div>
 
             <div className="p-3.5 flex-1">
-              {learningProfile.totalAutopsies === 0 ? (
-                <p className="text-xs text-muted-foreground leading-relaxed py-6">
-                  Ainda não há autópsias registradas para{' '}
-                  <strong className="text-foreground">{symbol}</strong>. Execute o estudo 70/30 ou
-                  finalize operações em Shadow/Demo para ver exatamente quais fatores geraram lucro
-                  ou prejuízo.
-                </p>
+              {diagnosticTotalAutopsies === 0 ? (
+                <div className="py-5 space-y-2.5">
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    Ainda não há autópsias registradas em{' '}
+                    <strong className="text-foreground">
+                      {labScope === 'radar'
+                        ? `Todo o Radar (${radarSymbols.length} ativos)`
+                        : symbol}
+                    </strong>
+                    . Clique em <strong className="text-foreground">Estudar Todos ({watchedCount})</strong>{' '}
+                    ou finalize operações em Shadow/Demo para ver exatamente quais fatores geraram
+                    lucro ou prejuízo.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setReportOpen(true)}
+                    className="h-7 text-[11px]"
+                  >
+                    <FileBarChart2 className="h-3 w-3" />
+                    Abrir Relatório &amp; Catálogo de Motivos
+                  </Button>
+                </div>
               ) : insightTab === 'causes' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-2">
@@ -669,15 +1032,15 @@ export function ApexAutopsyPanel({
                     </p>
                     <BucketRow
                       label="Fraco (<0.48)"
-                      stats={learningProfile.featureBuckets.ofiBand.fraco}
+                      stats={activeBuckets.ofiBand.fraco}
                     />
                     <BucketRow
                       label="Moderado (0.48–0.62)"
-                      stats={learningProfile.featureBuckets.ofiBand.moderado}
+                      stats={activeBuckets.ofiBand.moderado}
                     />
                     <BucketRow
                       label="Forte (≥0.62)"
-                      stats={learningProfile.featureBuckets.ofiBand.forte}
+                      stats={activeBuckets.ofiBand.forte}
                     />
                   </div>
                   <div className="border border-border rounded-lg divide-y divide-border overflow-hidden">
@@ -686,15 +1049,15 @@ export function ApexAutopsyPanel({
                     </p>
                     <BucketRow
                       label="Curto (<1.1σ)"
-                      stats={learningProfile.featureBuckets.zBand.curto}
+                      stats={activeBuckets.zBand.curto}
                     />
                     <BucketRow
                       label="Ótimo (1.1–2.0σ)"
-                      stats={learningProfile.featureBuckets.zBand.otimo}
+                      stats={activeBuckets.zBand.otimo}
                     />
                     <BucketRow
                       label="Esticado (≥2.0σ)"
-                      stats={learningProfile.featureBuckets.zBand.esticado}
+                      stats={activeBuckets.zBand.esticado}
                     />
                   </div>
                   <div className="border border-border rounded-lg divide-y divide-border overflow-hidden">
@@ -703,15 +1066,15 @@ export function ApexAutopsyPanel({
                     </p>
                     <BucketRow
                       label="Calmo (<0.9x)"
-                      stats={learningProfile.featureBuckets.volBand.calmo}
+                      stats={activeBuckets.volBand.calmo}
                     />
                     <BucketRow
                       label="Normal (0.9–1.4x)"
-                      stats={learningProfile.featureBuckets.volBand.normal}
+                      stats={activeBuckets.volBand.normal}
                     />
                     <BucketRow
                       label="Elevado (≥1.4x)"
-                      stats={learningProfile.featureBuckets.volBand.elevado}
+                      stats={activeBuckets.volBand.elevado}
                     />
                   </div>
                   <div className="border border-border rounded-lg divide-y divide-border overflow-hidden">
@@ -720,12 +1083,90 @@ export function ApexAutopsyPanel({
                     </p>
                     <BucketRow
                       label="Impulso"
-                      stats={learningProfile.featureBuckets.strategy.IMPULSE_CONTINUATION}
+                      stats={activeBuckets.strategy.IMPULSE_CONTINUATION}
                     />
                     <BucketRow
                       label="Snapback"
-                      stats={learningProfile.featureBuckets.strategy.SNAPBACK_REVERSION}
+                      stats={activeBuckets.strategy.SNAPBACK_REVERSION}
                     />
+                  </div>
+                  <div className="sm:col-span-2 border border-border rounded-lg divide-y divide-border overflow-hidden">
+                    <div className="px-3 py-1.5 bg-muted/20 flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-muted-foreground">
+                        Janelas Horárias UTC (00–23h)
+                      </p>
+                      <span className="text-[10px] text-muted-foreground">
+                        {focusedAssetClass === 'SYNTHETIC'
+                          ? `${symbol}: sintético 24/7 (sem bloqueio UTC)`
+                          : sessionFilterEnabled
+                            ? `Clique para bloquear/liberar janela em ${symbol}`
+                            : 'Filtro UTC desativado na Mesa de Risco'}
+                      </span>
+                    </div>
+                    {(['ASIA', 'LONDON', 'NY_OVERLAP', 'OFF_HOURS'] as ApexUtcSession[]).map(
+                      (sess) => {
+                        const stats = activeBuckets.utcSession?.[sess] ?? {
+                          wins: 0,
+                          total: 0,
+                          pnl: 0,
+                        };
+                        const isBlocked =
+                          focusedAssetClass !== 'SYNTHETIC' &&
+                          (learningProfile.blockedUtcSessions ?? []).includes(sess);
+                        const wr = stats.total > 0 ? stats.wins / stats.total : 0;
+                        return (
+                          <div
+                            key={sess}
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={cn(
+                                  'font-medium truncate',
+                                  isBlocked ? 'line-through text-muted-foreground' : 'text-foreground'
+                                )}
+                              >
+                                {getUtcSessionLabel(sess)}
+                              </span>
+                              <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
+                                {stats.total}t
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                              <span className="text-muted-foreground w-12 text-right">
+                                {stats.total > 0 ? fmtPct(wr) : '—'}
+                              </span>
+                              <span
+                                className={cn(
+                                  'w-16 text-right font-semibold',
+                                  stats.total === 0
+                                    ? 'text-muted-foreground'
+                                    : stats.pnl >= 0
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-destructive'
+                                )}
+                              >
+                                {stats.total > 0 ? fmtUsd(stats.pnl) : '—'}
+                              </span>
+                              {focusedAssetClass !== 'SYNTHETIC' && (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleBlockedUtcSession(symbol, sess)}
+                                  className={cn(
+                                    'text-[10px] font-sans font-medium px-1.5 py-0.5 rounded border transition-colors whitespace-nowrap',
+                                    isBlocked
+                                      ? 'border-destructive/40 text-destructive hover:bg-destructive/10'
+                                      : 'border-border text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  {isBlocked ? 'Bloqueada' : 'Liberada'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }
+                    )}
                   </div>
                 </div>
               )}
@@ -733,12 +1174,16 @@ export function ApexAutopsyPanel({
           </div>
         </div>
 
-        {/* Diário de Autópsias Recentes */}
-        {learningProfile.recentAutopsies.length > 0 && (
+        {/* Diário de Autópsias Recentes (padrão: Todo o Radar) */}
+        {scopedAutopsies.length > 0 && (
           <div className="border border-border rounded-lg overflow-hidden">
             <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-foreground">
-                Diário de Autópsias ({filteredAutopsies.length})
+                Diário de Autópsias ·{' '}
+                <span className="font-mono">
+                  {labScope === 'radar' ? `Radar (${radarSymbols.length})` : symbol}
+                </span>{' '}
+                ({filteredAutopsies.length})
               </h3>
               <div className="flex flex-wrap items-center gap-2">
                 <ToggleGroup
@@ -806,9 +1251,16 @@ export function ApexAutopsyPanel({
                 </p>
               ) : (
                 filteredAutopsies.map((aut) => (
-                  <div key={aut.id} className="px-3.5 py-2.5 space-y-1 text-xs">
+                  <div key={`${aut.symbol}_${aut.id}`} className="px-3.5 py-2.5 space-y-1 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => onFocusSymbol(aut.symbol)}
+                          className="font-mono font-semibold text-[11px] text-foreground hover:text-primary hover:underline"
+                        >
+                          {aut.symbol}
+                        </button>
                         <span
                           className={cn(
                             'font-mono font-semibold text-[11px]',
@@ -831,9 +1283,12 @@ export function ApexAutopsyPanel({
                         </span>
                       </div>
                       <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
-                        VR4 {aut.fingerprint.vr4.toFixed(2)} · OFI {aut.fingerprint.ofiScore.toFixed(2)} · Z{' '}
-                        {aut.fingerprint.zStretch.toFixed(2)}
-                        {aut.mfeBps !== undefined && aut.maeBps !== undefined
+                        VR4 {fmtFixed(aut.fingerprint?.vr4, 2)} · OFI {fmtFixed(aut.fingerprint?.ofiScore, 2)} · Z{' '}
+                        {fmtFixed(aut.fingerprint?.zStretch, 2)}
+                        {typeof aut.mfeBps === 'number' &&
+                        Number.isFinite(aut.mfeBps) &&
+                        typeof aut.maeBps === 'number' &&
+                        Number.isFinite(aut.maeBps)
                           ? ` · MFE +${aut.mfeBps.toFixed(1)} / MAE ${aut.maeBps.toFixed(1)}bps`
                           : ''}
                       </span>
@@ -854,6 +1309,20 @@ export function ApexAutopsyPanel({
           </div>
         )}
       </div>
+
+      <ApexDiagnosticReportModal
+        open={reportOpen}
+        onOpenChange={setReportOpen}
+        focusedSymbol={symbol}
+        radarSymbols={radarSymbols}
+        assetStates={assetStates}
+        learningProfilesBySymbol={learningProfilesBySymbol}
+        onFocusSymbol={onFocusSymbol}
+        onRunStudy={onRunStudy}
+        onRunAllStudies={onRunAllStudies}
+        isStudying={isStudying}
+        isConnected={isConnected}
+      />
     </section>
   );
 }

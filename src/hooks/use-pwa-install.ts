@@ -75,6 +75,7 @@ export function usePWAInstall() {
         .register('/sw.js', { scope: '/' })
         .then((registration) => {
           setSwReady(true);
+          registration.update().catch(() => undefined);
           if (registration.waiting) {
             registration.waiting.postMessage({ type: 'SKIP_WAITING' });
           }

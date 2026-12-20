@@ -22,12 +22,17 @@ export type ApexDirection = 'CALL' | 'PUT' | 'HOLD';
 
 export type ApexProfile = 'balanced' | 'aggressive';
 
+export type ApexAssetClass = 'SYNTHETIC' | 'CRYPTO' | 'FOREX_COMMODITY';
+
+export type ApexUtcSession = 'ASIA' | 'LONDON' | 'NY_OVERLAP' | 'OFF_HOURS';
+
 export type ApexVetoCode =
   | 'NONE'
   | 'WARMUP'
   | 'RISK_LIMIT'
   | 'HWM_LOCKED'
   | 'VOL_SHOCK'
+  | 'SESSION_WINDOW'
   | 'REGIME_NOISE'
   | 'REGIME_EDGE'
   | 'STRATEGY_DISABLED'
@@ -37,18 +42,26 @@ export type ApexVetoCode =
   | 'LOW_EV'
   | 'CORRELATION_GUARD'
   | 'LOSS_PAUSE'
-  | 'EXPOSURE_CAP';
+  | 'EXPOSURE_CAP'
+  | 'UNSUPPORTED_CONTRACT';
 
 export interface ApexStrategyToggle {
   IMPULSE_CONTINUATION: boolean;
   SNAPBACK_REVERSION: boolean;
 }
 
+export type ApexDurationUnit = 't' | 's' | 'm';
+
 export interface ApexSignalOptions {
   enabledStrategies?: Partial<ApexStrategyToggle>;
   empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
   payoutPctOverride?: number;
+  latencyDragPctOverride?: number;
   conservativePrior?: boolean;
+  portfolioStakeMultiplier?: number;
+  blockedUtcSessions?: ApexUtcSession[];
+  assetClass?: ApexAssetClass;
+  sessionFilterEnabled?: boolean;
 }
 
 export interface ApexHftConfig {
@@ -133,7 +146,7 @@ export interface ApexSignalDecision {
   gates: ApexGateCheck[];
   rationale: string;
   vetoReason: string | null;
-  vetoCode?: ApexVetoCode;
+  vetoCode: ApexVetoCode;
 }
 
 export interface ApexAdaptiveOffsets {
@@ -159,32 +172,8 @@ export interface ApexEntryFingerprint {
   direction: 'CALL' | 'PUT';
   evAtEntry: number;
   durationTicks: number;
-}
-
-export type ApexVetoCode =
-  | 'NONE'
-  | 'WARMUP'
-  | 'RISK_HWM'
-  | 'VOL_SHOCK'
-  | 'REGIME_NOISE'
-  | 'VR_MARGINAL'
-  | 'STRATEGY_DISABLED'
-  | 'OVERSTRETCH'
-  | 'OFI_WEAK'
-  | 'NO_EXHAUSTION'
-  | 'LOW_EV'
-  | 'CORRELATION';
-
-export interface ApexStrategyToggle {
-  IMPULSE_CONTINUATION: boolean;
-  SNAPBACK_REVERSION: boolean;
-}
-
-export interface ApexSignalOptions {
-  enabledStrategies?: Partial<ApexStrategyToggle>;
-  empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
-  payoutPctOverride?: number;
-  conservativePrior?: boolean;
+  utcSession?: ApexUtcSession;
+  assetClass?: ApexAssetClass;
 }
 
 export interface ApexBacktestTrade {
@@ -201,7 +190,7 @@ export interface ApexBacktestTrade {
   draw?: boolean;
   /** Excursão máxima favorável (bps >= 0) durante a janela do contrato */
   mfeBps?: number;
-  /** Excursão máxima adversa (bps >= 0) durante a janela do contrato */
+  /** Excursão máxima adversa (bps <= 0) durante a janela do contrato */
   maeBps?: number;
   fingerprint?: ApexEntryFingerprint;
 }
@@ -217,7 +206,7 @@ export interface ApexRegimeBreakdown {
 
 export interface ApexBacktestResult {
   symbol: string;
-  sourceGranularity?: 'ticks' | '1m';
+  granularity?: 'ticks' | '1m';
   barsAnalyzed: number;
   totalTrades: number;
   wins: number;
@@ -618,12 +607,61 @@ export function computeHwmFloor(
   return Number((peakPnL * 0.5).toFixed(2));
 }
 
+export function classifyApexAssetClass(symbol: string): ApexAssetClass {
+  const s = (symbol || '').trim();
+  const upper = s.toUpperCase();
+  if (
+    s.startsWith('cry') ||
+    upper.startsWith('CRY') ||
+    upper.includes('BTC') ||
+    upper.includes('ETH') ||
+    upper.includes('SOLUSD') ||
+    upper.includes('LTCUSD') ||
+    upper.includes('XRPUSD')
+  ) {
+    return 'CRYPTO';
+  }
+  if (
+    s.startsWith('frx') ||
+    upper.startsWith('FRX') ||
+    upper.startsWith('WLD') ||
+    upper.startsWith('OTC_')
+  ) {
+    return 'FOREX_COMMODITY';
+  }
+  return 'SYNTHETIC';
+}
+
+export function getUtcSessionFromEpoch(epochSec: number): ApexUtcSession {
+  const safeEpoch =
+    Number.isFinite(epochSec) && epochSec > 0 ? epochSec : Math.floor(Date.now() / 1000);
+  const hour = new Date(safeEpoch * 1000).getUTCHours();
+  if (hour <= 6) return 'ASIA';
+  if (hour <= 12) return 'LONDON';
+  if (hour <= 17) return 'NY_OVERLAP';
+  return 'OFF_HOURS';
+}
+
+export function getUtcSessionLabel(session: ApexUtcSession): string {
+  switch (session) {
+    case 'ASIA':
+      return 'Ásia (00–06 UTC)';
+    case 'LONDON':
+      return 'Londres (07–12 UTC)';
+    case 'NY_OVERLAP':
+      return 'NY/Londres (13–17 UTC)';
+    case 'OFF_HOURS':
+      return 'Pós-NY (18–23 UTC)';
+  }
+}
+
 export function buildEntryFingerprint(
   snapshot: MicrostructureSnapshot,
   strategy: Exclude<ApexStrategyId, 'NONE'>,
   direction: 'CALL' | 'PUT',
   evAtEntry: number,
-  durationTicks: number
+  durationTicks: number,
+  symbol?: string
 ): ApexEntryFingerprint {
   return {
     vr2: snapshot.vr2,
@@ -639,86 +677,13 @@ export function buildEntryFingerprint(
     direction,
     evAtEntry,
     durationTicks,
+    utcSession: getUtcSessionFromEpoch(snapshot.lastEpoch),
+    assetClass: symbol ? classifyApexAssetClass(symbol) : undefined,
   };
 }
 
 function clampVal(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
-}
-
-/**
- * Correlação de Pearson entre os retornos alinhados de duas séries de ticks/fechamentos.
- * Retorna valor em [-1, +1] (ou 0 se amostra insuficiente).
- */
-export function computeReturnCorrelation(
-  seriesA: TickData[],
-  seriesB: TickData[],
-  maxPoints = 60
-): number {
-  const len = Math.min(seriesA.length, seriesB.length, maxPoints);
-  if (len < 16) return 0;
-
-  const a = seriesA.slice(-len);
-  const b = seriesB.slice(-len);
-  const retA: number[] = [];
-  const retB: number[] = [];
-  for (let i = 1; i < len; i++) {
-    if (a[i - 1].price > 0 && a[i].price > 0 && b[i - 1].price > 0 && b[i].price > 0) {
-      retA.push(Math.log(a[i].price / a[i - 1].price));
-      retB.push(Math.log(b[i].price / b[i - 1].price));
-    }
-  }
-  const n = retA.length;
-  if (n < 12) return 0;
-
-  let sumA = 0;
-  let sumB = 0;
-  for (let i = 0; i < n; i++) {
-    sumA += retA[i];
-    sumB += retB[i];
-  }
-  const meanA = sumA / n;
-  const meanB = sumB / n;
-
-  let num = 0;
-  let denA = 0;
-  let denB = 0;
-  for (let i = 0; i < n; i++) {
-    const da = retA[i] - meanA;
-    const db = retB[i] - meanB;
-    num += da * db;
-    denA += da * da;
-    denB += db * db;
-  }
-  const denom = Math.sqrt(denA * denB);
-  if (denom <= 1e-18) return 0;
-  return Number(Math.max(-1, Math.min(1, num / denom)).toFixed(3));
-}
-
-/**
- * Calcula excursão máxima favorável e adversa (em bps >= 0) ao longo do caminho de preços.
- */
-export function computePathExcursionsBps(
-  entryPrice: number,
-  direction: 'CALL' | 'PUT',
-  pathPrices: number[]
-): { mfeBps: number; maeBps: number } {
-  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || pathPrices.length === 0) {
-    return { mfeBps: 0, maeBps: 0 };
-  }
-  const sign = direction === 'CALL' ? 1 : -1;
-  let best = 0;
-  let worst = 0;
-  for (const p of pathPrices) {
-    if (!Number.isFinite(p)) continue;
-    const signedBps = ((p - entryPrice) / entryPrice) * 10000 * sign;
-    if (signedBps > best) best = signedBps;
-    if (signedBps < worst) worst = signedBps;
-  }
-  return {
-    mfeBps: Number(best.toFixed(2)),
-    maeBps: Number(Math.abs(worst).toFixed(2)),
-  };
 }
 
 /**
@@ -737,9 +702,15 @@ export function evaluateApexSignal(
     options?.payoutPctOverride && Number.isFinite(options.payoutPctOverride) && options.payoutPctOverride >= 40
       ? options.payoutPctOverride
       : config.payoutPct;
+  const effectiveLatencyDragPct =
+    options?.latencyDragPctOverride !== undefined &&
+    Number.isFinite(options.latencyDragPctOverride) &&
+    options.latencyDragPctOverride >= 0
+      ? clampVal(options.latencyDragPctOverride, 0.25, 16)
+      : config.latencyDragPct;
   const effectivePayoutRate = Math.max(
     0.1,
-    (effectivePayoutPct - config.latencyDragPct) / 100
+    (effectivePayoutPct - effectiveLatencyDragPct) / 100
   );
   const breakevenWinProb = 1 / (1 + effectivePayoutRate);
   const impulseEnabled = options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true;
@@ -844,15 +815,45 @@ export function evaluateApexSignal(
         : `Perdas seguidas: ${session.consecutiveLosses}/${config.maxConsecutiveLosses}`,
   });
 
-  // Cálculo do stake assimétrico (Anti-Martingale limitado em vitórias; corte em perdas)
-  let stakeMultiplier = 1.0;
-  if (session.consecutiveLosses >= 2) {
-    stakeMultiplier = 0.75;
-  } else if (config.allowAntiMartingale && session.consecutiveWins >= 1) {
-    if (session.consecutiveWins === 1) stakeMultiplier = 1.2;
-    else if (session.consecutiveWins === 2) stakeMultiplier = 1.4;
-    else stakeMultiplier = 1.6;
+  // Gate 4b: Filtro de Janela Horária UTC (exclusivo para Cripto & Forex/Commodities)
+  const currentUtcSession = getUtcSessionFromEpoch(snapshot.lastEpoch);
+  const appliesSessionFilter = Boolean(
+    options?.sessionFilterEnabled &&
+      options?.assetClass &&
+      options.assetClass !== 'SYNTHETIC' &&
+      (options.blockedUtcSessions?.length ?? 0) > 0
+  );
+  const sessionWindowOk =
+    !appliesSessionFilter || !options!.blockedUtcSessions!.includes(currentUtcSession);
+
+  if (appliesSessionFilter) {
+    gates.push({
+      id: 'session',
+      label: 'Sessão UTC (Cripto/Forex)',
+      passed: sessionWindowOk,
+      detail: sessionWindowOk
+        ? `${getUtcSessionLabel(currentUtcSession)} liberada`
+        : `${getUtcSessionLabel(currentUtcSession)} bloqueada pelo estudo`,
+    });
   }
+
+  // Cálculo do stake assimétrico (Anti-Martingale limitado em vitórias; corte em perdas)
+  // + Ponderação por Qualidade OOS de Portfólio (0.50x..1.25x)
+  let baseStreakMultiplier = 1.0;
+  if (session.consecutiveLosses >= 2) {
+    baseStreakMultiplier = 0.75;
+  } else if (config.allowAntiMartingale && session.consecutiveWins >= 1) {
+    if (session.consecutiveWins === 1) baseStreakMultiplier = 1.2;
+    else if (session.consecutiveWins === 2) baseStreakMultiplier = 1.4;
+    else baseStreakMultiplier = 1.6;
+  }
+
+  const portfolioMultiplier =
+    options?.portfolioStakeMultiplier !== undefined &&
+    Number.isFinite(options.portfolioStakeMultiplier)
+      ? clampVal(options.portfolioStakeMultiplier, 0.5, 1.25)
+      : 1.0;
+  const stakeMultiplier = Number((baseStreakMultiplier * portfolioMultiplier).toFixed(3));
 
   let rawStake = config.baseStake * stakeMultiplier;
   if (config.dailyLossLimit > 0) {
@@ -879,18 +880,21 @@ export function evaluateApexSignal(
     vetoCode = 'WARMUP';
     vetoReason = 'Amostra de ticks abaixo do mínimo estatístico (30 ticks).';
   } else if (!sessionRiskOk) {
-    vetoCode = 'RISK_HWM';
+    vetoCode = hwmLocked ? 'HWM_LOCKED' : 'RISK_LIMIT';
     vetoReason = hwmLocked
       ? `Trava High-Water-Mark acionada (P&L $${session.sessionPnL.toFixed(2)} <= piso $${hwmFloor?.toFixed(2)}).`
       : 'Limite de risco diário ou circuit breaker de perdas consecutivas atingido.';
+  } else if (!sessionWindowOk) {
+    vetoCode = 'SESSION_WINDOW';
+    vetoReason = `Janela ${getUtcSessionLabel(currentUtcSession)} bloqueada para este ativo (${options?.assetClass === 'CRYPTO' ? 'Cripto' : 'Forex/Commodities'}).`;
   } else if (!volOk) {
     vetoCode = 'VOL_SHOCK';
     vetoReason = `Choque de volatilidade (${snapshot.volRatio.toFixed(2)}x > ${volMax.toFixed(2)}x) bloqueia execução HFT.`;
   } else if (snapshot.regime === 'TREND_PERSISTENT' && !regimeMatchesVrEdge) {
-    vetoCode = 'VR_MARGINAL';
+    vetoCode = 'REGIME_EDGE';
     vetoReason = `Persistência marginal (VR4=${snapshot.vr4.toFixed(2)} < ${vrTrendFloor.toFixed(2)}) filtrada pela auto-regulação.`;
   } else if (snapshot.regime === 'MEAN_REVERTING' && !regimeMatchesVrEdge) {
-    vetoCode = 'VR_MARGINAL';
+    vetoCode = 'REGIME_EDGE';
     vetoReason = `Reversão marginal (VR4=${snapshot.vr4.toFixed(2)} > ${vrRevertCeiling.toFixed(2)}) filtrada pela auto-regulação.`;
   } else if (snapshot.regime === 'TREND_PERSISTENT') {
     strategy = 'IMPULSE_CONTINUATION';
@@ -967,21 +971,28 @@ export function evaluateApexSignal(
     (estimatedWinProb * effectivePayoutRate - (1 - estimatedWinProb)).toFixed(4)
   );
 
-  // Gate 5: EV Líquido Positivo após custo de latência/payout
+  // Gate 5: EV Líquido Positivo após custo de latência/slippage empírico e payout real
+  const hasEmpiricalDrag =
+    options?.latencyDragPctOverride !== undefined &&
+    Math.abs(effectiveLatencyDragPct - config.latencyDragPct) >= 0.15;
   const evPositive = direction !== 'HOLD' && netExpectedValuePerDollar > 0.005;
   gates.push({
     id: 'ev',
-    label: empiricalPrior !== undefined ? 'EV Líquido (Prior Empírico)' : 'Expectativa Líquida (EV > 0)',
+    label: hasEmpiricalDrag
+      ? 'EV Líquido (Drag Empírico)'
+      : empiricalPrior !== undefined
+        ? 'EV Líquido (Prior Empírico)'
+        : 'Expectativa Líquida (EV > 0)',
     passed: evPositive,
     detail:
       direction === 'HOLD'
-        ? 'Aguardando gatilho'
-        : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (BE ${(breakevenWinProb * 100).toFixed(1)}%)`,
+        ? `Aguardando gatilho · Drag ${effectiveLatencyDragPct.toFixed(1)}%`
+        : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (BE ${(breakevenWinProb * 100).toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%)`,
   });
 
   if (direction !== 'HOLD' && !evPositive) {
     vetoCode = 'LOW_EV';
-    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%) após ajuste empírico e latência.`;
+    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%) após ajuste empírico e drag ${effectiveLatencyDragPct.toFixed(1)}%.`;
     direction = 'HOLD';
   }
 
@@ -1018,21 +1029,33 @@ export function evaluateApexSignal(
 export function runApexSeriesBacktest(
   symbol: string,
   rawSeries: TickData[],
-  sourceGranularity: 'ticks' | '1m',
   config: ApexHftConfig,
   initialBankroll = 500,
   adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
-  signalOptions?: ApexSignalOptions
+  signalOptions?: ApexSignalOptions & { granularity?: 'ticks' | '1m'; horizonSeconds?: number }
 ): ApexBacktestResult {
+  const granularity = signalOptions?.granularity ?? '1m';
+  const horizonSeconds =
+    signalOptions?.horizonSeconds &&
+    Number.isFinite(signalOptions.horizonSeconds) &&
+    signalOptions.horizonSeconds > 0
+      ? Math.round(signalOptions.horizonSeconds)
+      : null;
   const effectivePayoutPct =
     signalOptions?.payoutPctOverride &&
     Number.isFinite(signalOptions.payoutPctOverride) &&
     signalOptions.payoutPctOverride >= 40
       ? signalOptions.payoutPctOverride
       : config.payoutPct;
+  const effectiveLatencyDragPct =
+    signalOptions?.latencyDragPctOverride !== undefined &&
+    Number.isFinite(signalOptions.latencyDragPctOverride) &&
+    signalOptions.latencyDragPctOverride >= 0
+      ? clampVal(signalOptions.latencyDragPctOverride, 0.25, 16)
+      : config.latencyDragPct;
   const effectivePayoutRate = Math.max(
     0.1,
-    (effectivePayoutPct - config.latencyDragPct) / 100
+    (effectivePayoutPct - effectiveLatencyDragPct) / 100
   );
   const breakevenWinRate = 1 / (1 + effectivePayoutRate);
 
@@ -1042,7 +1065,7 @@ export function runApexSeriesBacktest(
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
   const lookback = 80;
-  const resetStride = sourceGranularity === 'ticks' ? 600 : 240;
+  const resetStride = granularity === 'ticks' ? 600 : 240;
   const session = createEmptyApexSessionStats();
   const trades: ApexBacktestTrade[] = [];
   const equityCurve: Array<{ tradeIndex: number; equity: number; drawdown: number }> = [
@@ -1064,7 +1087,8 @@ export function runApexSeriesBacktest(
   let grossProfit = 0;
   let grossLoss = 0;
 
-  for (let i = lookback; i < series.length - horizon; i++) {
+  const lastStartIdx = horizonSeconds ? series.length - 2 : series.length - horizon - 1;
+  for (let i = lookback; i <= lastStartIdx; i++) {
     if ((i - lookback) % resetStride === 0 && i > lookback) {
       session.sessionPnL = 0;
       session.peakPnL = 0;
@@ -1074,24 +1098,37 @@ export function runApexSeriesBacktest(
 
     const windowSlice = series.slice(i - lookback, i + 1);
     const snap = analyzeMicrostructure(windowSlice, lookback + 1);
+    const assetClass = signalOptions?.assetClass ?? classifyApexAssetClass(symbol);
     const decision = evaluateApexSignal(
       snap,
       config,
       session,
       bankroll,
       adaptiveOffsets,
-      signalOptions
+      { ...signalOptions, assetClass }
     );
 
     if (decision.direction === 'HOLD' || decision.strategy === 'NONE') {
       continue;
     }
 
+    let exitIdx = i + horizon;
+    if (horizonSeconds !== null) {
+      const targetEpoch = series[i].epoch + horizonSeconds;
+      let j = i + 1;
+      while (j < series.length && series[j].epoch < targetEpoch) {
+        j += 1;
+      }
+      if (j >= series.length) break;
+      exitIdx = j;
+    }
+    if (exitIdx >= series.length) break;
+
     const entryPrice = series[i].price;
-    const exitPrice = series[i + horizon].price;
+    const exitPrice = series[exitIdx].price;
     const pathPrices: number[] = [];
-    for (let step = 1; step <= horizon; step++) {
-      pathPrices.push(series[i + step].price);
+    for (let stepIdx = i + 1; stepIdx <= exitIdx; stepIdx++) {
+      pathPrices.push(series[stepIdx].price);
     }
     const { mfeBps, maeBps } = computePathExcursionsBps(
       entryPrice,
@@ -1159,7 +1196,8 @@ export function runApexSeriesBacktest(
         decision.strategy,
         decision.direction,
         decision.netExpectedValuePerDollar,
-        horizon
+        horizonSeconds ?? horizon,
+        symbol
       ),
     });
 
@@ -1169,7 +1207,7 @@ export function runApexSeriesBacktest(
       drawdown: dd,
     });
 
-    i += horizon;
+    i = exitIdx;
   }
 
   const totalTrades = trades.length;
@@ -1209,7 +1247,7 @@ export function runApexSeriesBacktest(
 
   return {
     symbol,
-    sourceGranularity,
+    granularity,
     barsAnalyzed: series.length,
     totalTrades,
     wins,
@@ -1239,7 +1277,7 @@ export function runApexMicroBacktest(
   config: ApexHftConfig,
   initialBankroll = 500,
   adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
-  signalOptions?: ApexSignalOptions
+  signalOptions?: ApexSignalOptions & { horizonSeconds?: number }
 ): ApexBacktestResult {
   const series: TickData[] = candles
     .filter((c) => Number.isFinite(c.close) && c.close > 0)
@@ -1247,11 +1285,10 @@ export function runApexMicroBacktest(
   return runApexSeriesBacktest(
     symbol,
     series,
-    '1m',
     config,
     initialBankroll,
     adaptiveOffsets,
-    signalOptions
+    { ...signalOptions, granularity: '1m' }
   );
 }
 
@@ -1264,15 +1301,550 @@ export function runApexTickBacktest(
   config: ApexHftConfig,
   initialBankroll = 500,
   adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
-  signalOptions?: ApexSignalOptions
+  signalOptions?: ApexSignalOptions & { horizonSeconds?: number }
 ): ApexBacktestResult {
   return runApexSeriesBacktest(
     symbol,
     ticks,
-    'ticks',
     config,
     initialBankroll,
     adaptiveOffsets,
-    signalOptions
+    { ...signalOptions, granularity: 'ticks' }
   );
+}
+
+/**
+ * Regras oficiais de contrato retornadas por `contracts_for` da Deriv para Rise/Fall (CALL/PUT).
+ * Suporta pré-validação multi-escala (Ticks `t`, Segundos `s` e Minutos `m`) antes de qualquer ordem.
+ */
+export interface ApexSymbolContractRules {
+  symbol: string;
+  supportsRiseFallTicks: boolean;
+  supportsRiseFallSeconds: boolean;
+  minTicks: number | null;
+  maxTicks: number | null;
+  minSeconds: number | null;
+  maxSeconds: number | null;
+  rejectedTickDurations: number[];
+  rejectedSecondDurations?: number[];
+  summary: string;
+  fetchedAt: string;
+}
+
+export interface ApexResolvedOrderDuration {
+  eligible: boolean;
+  duration: number;
+  durationUnit: ApexDurationUnit;
+  durationSecondsEstimate: number;
+  adjusted: boolean;
+  reason: string | null;
+}
+
+export function formatApexDuration(value: number, unit: ApexDurationUnit = 't'): string {
+  const safeVal = Math.max(1, Math.round(value || 1));
+  return `${safeVal}${unit}`;
+}
+
+export function formatSecondsAsDurationPair(
+  totalSeconds: number
+): { duration: number; durationUnit: 's' | 'm'; durationSecondsEstimate: number } {
+  const safeSec = Math.max(15, Math.round(totalSeconds));
+  if (safeSec >= 60 && safeSec % 60 === 0) {
+    return {
+      duration: Math.round(safeSec / 60),
+      durationUnit: 'm',
+      durationSecondsEstimate: safeSec,
+    };
+  }
+  return {
+    duration: safeSec,
+    durationUnit: 's',
+    durationSecondsEstimate: safeSec,
+  };
+}
+
+/**
+ * Retroalimentação empírica de latência WS e slippage real (bps adverso > 0) no Gate 5 (EV).
+ * Exige amostra mínima (>= 2 fills Demo) com encolhimento progressivo até 5 fills.
+ */
+export function computeEmpiricalLatencyDragPct(
+  baseLatencyDragPct: number,
+  avgLatencyMs: number | null | undefined,
+  avgSlippageBps: number | null | undefined,
+  demoSampleCount: number,
+  enabled = true
+): {
+  effectiveLatencyDragPct: number;
+  extraDragPct: number;
+  empiricalActive: boolean;
+} {
+  const safeBase = clampVal(Number.isFinite(baseLatencyDragPct) ? baseLatencyDragPct : 2.0, 0.25, 12.0);
+  if (!enabled || demoSampleCount < 2) {
+    return {
+      effectiveLatencyDragPct: Number(safeBase.toFixed(2)),
+      extraDragPct: 0,
+      empiricalActive: false,
+    };
+  }
+
+  const latMs = typeof avgLatencyMs === 'number' && Number.isFinite(avgLatencyMs) ? avgLatencyMs : 0;
+  const slipBps = typeof avgSlippageBps === 'number' && Number.isFinite(avgSlippageBps) ? avgSlippageBps : 0;
+
+  // Cada 100ms acima de 250ms soma +0.40% de drag (máx +4.0%)
+  const latencyPenalty = latMs > 250 ? Math.min(4.0, ((latMs - 250) / 100) * 0.4) : 0;
+  // Cada +1 bps de slippage adverso soma +0.65% de drag (máx +6.0%); favorável alivia no máx -0.5%
+  const slippagePenalty =
+    slipBps > 0 ? Math.min(6.0, slipBps * 0.65) : Math.max(-0.5, slipBps * 0.2);
+
+  const sampleWeight = Math.min(1, demoSampleCount / 5);
+  const rawExtra = (latencyPenalty + slippagePenalty) * sampleWeight;
+  const effective = clampVal(safeBase + rawExtra, 0.5, 14.0);
+
+  return {
+    effectiveLatencyDragPct: Number(effective.toFixed(2)),
+    extraDragPct: Number((effective - safeBase).toFixed(2)),
+    empiricalActive: true,
+  };
+}
+
+function parseDerivDurationString(
+  raw: unknown
+): { value: number; unit: 't' | 's' | 'm' | 'h' | 'd' } | null {
+  if (typeof raw !== 'string') return null;
+  const m = raw.trim().match(/^(\d+)([tsmhd])$/i);
+  if (!m) return null;
+  const value = Number.parseInt(m[1], 10);
+  const unit = m[2].toLowerCase() as 't' | 's' | 'm' | 'h' | 'd';
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return { value, unit };
+}
+
+function durationToSeconds(parsed: { value: number; unit: 't' | 's' | 'm' | 'h' | 'd' }): number | null {
+  switch (parsed.unit) {
+    case 's':
+      return parsed.value;
+    case 'm':
+      return parsed.value * 60;
+    case 'h':
+      return parsed.value * 3600;
+    case 'd':
+      return parsed.value * 86400;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Interpreta a resposta de `contracts_for` da Deriv e extrai regras exatas de Rise/Fall (CALL & PUT).
+ * Ignora contratos Higher/Lower com barreira fixa (`euro_non_atm`) para não confundir com Rise/Fall.
+ */
+export function parseDerivSymbolContractRules(
+  symbol: string,
+  contractsForResponse: unknown
+): ApexSymbolContractRules {
+  const fetchedAt = new Date().toISOString();
+  const rawObj = contractsForResponse as
+    | {
+        error?: { code?: string; message?: string };
+        contracts_for?: { available?: Array<Record<string, unknown>> };
+      }
+    | null
+    | undefined;
+
+  if (!rawObj || rawObj.error || !Array.isArray(rawObj.contracts_for?.available)) {
+    const errText = rawObj?.error?.message || 'Sem oferta Rise/Fall retornada pela Deriv';
+    return {
+      symbol,
+      supportsRiseFallTicks: false,
+      supportsRiseFallSeconds: false,
+      minTicks: null,
+      maxTicks: null,
+      minSeconds: null,
+      maxSeconds: null,
+      rejectedTickDurations: [],
+      rejectedSecondDurations: [],
+      summary: errText,
+      fetchedAt,
+    };
+  }
+
+  const available = rawObj.contracts_for.available;
+  const riseFall = available.filter((c) => {
+    const cType = String(c?.contract_type || '').toUpperCase();
+    if (cType !== 'CALL' && cType !== 'PUT') return false;
+    const category = String(c?.contract_category || '').toLowerCase();
+    const barrierCat = String(c?.barrier_category || '').toLowerCase();
+    if (barrierCat === 'euro_non_atm') return false;
+    if (category && category !== 'callput') return false;
+    return true;
+  });
+
+  let callMinT: number | null = null;
+  let callMaxT: number | null = null;
+  let putMinT: number | null = null;
+  let putMaxT: number | null = null;
+
+  let callMinS: number | null = null;
+  let callMaxS: number | null = null;
+  let putMinS: number | null = null;
+  let putMaxS: number | null = null;
+
+  for (const c of riseFall) {
+    const cType = String(c?.contract_type || '').toUpperCase();
+    const minP = parseDerivDurationString(c?.min_contract_duration);
+    const maxP = parseDerivDurationString(c?.max_contract_duration);
+    if (!minP || !maxP) continue;
+
+    if (minP.unit === 't') {
+      const localMinT = minP.value;
+      const localMaxT = maxP.unit === 't' ? maxP.value : 10;
+      if (cType === 'CALL') {
+        callMinT = callMinT === null ? localMinT : Math.min(callMinT, localMinT);
+        callMaxT = callMaxT === null ? localMaxT : Math.max(callMaxT, localMaxT);
+      } else if (cType === 'PUT') {
+        putMinT = putMinT === null ? localMinT : Math.min(putMinT, localMinT);
+        putMaxT = putMaxT === null ? localMaxT : Math.max(putMaxT, localMaxT);
+      }
+    }
+
+    const minSec = durationToSeconds(minP);
+    const maxSec = durationToSeconds(maxP);
+    if (minSec !== null && maxSec !== null && maxSec >= minSec) {
+      if (cType === 'CALL') {
+        callMinS = callMinS === null ? minSec : Math.min(callMinS, minSec);
+        callMaxS = callMaxS === null ? maxSec : Math.max(callMaxS, maxSec);
+      } else if (cType === 'PUT') {
+        putMinS = putMinS === null ? minSec : Math.min(putMinS, minSec);
+        putMaxS = putMaxS === null ? maxSec : Math.max(putMaxS, maxSec);
+      }
+    }
+  }
+
+  const hasBothTicks =
+    callMinT !== null && callMaxT !== null && putMinT !== null && putMaxT !== null;
+  const minTicks = hasBothTicks ? Math.max(callMinT!, putMinT!) : null;
+  const maxTicks = hasBothTicks ? Math.min(callMaxT!, putMaxT!) : null;
+  const supportsRiseFallTicks =
+    minTicks !== null && maxTicks !== null && minTicks <= maxTicks;
+
+  const hasBothSeconds =
+    callMinS !== null && callMaxS !== null && putMinS !== null && putMaxS !== null;
+  const minSeconds = hasBothSeconds ? Math.max(callMinS!, putMinS!) : null;
+  const maxSeconds = hasBothSeconds ? Math.min(callMaxS!, putMaxS!) : null;
+  const supportsRiseFallSeconds =
+    minSeconds !== null && maxSeconds !== null && minSeconds <= maxSeconds;
+
+  let summary = 'Sem Rise/Fall (CALL/PUT)';
+  if (supportsRiseFallTicks) {
+    summary = `${minTicks}–${maxTicks}t`;
+  } else if (supportsRiseFallSeconds && minSeconds !== null) {
+    const pair = formatSecondsAsDurationPair(minSeconds);
+    summary = `Escala tempo (mín. ${formatApexDuration(pair.duration, pair.durationUnit)})`;
+  }
+
+  return {
+    symbol,
+    supportsRiseFallTicks,
+    supportsRiseFallSeconds,
+    minTicks: supportsRiseFallTicks ? minTicks : null,
+    maxTicks: supportsRiseFallTicks ? maxTicks : null,
+    minSeconds: supportsRiseFallSeconds ? minSeconds : null,
+    maxSeconds: supportsRiseFallSeconds ? maxSeconds : null,
+    rejectedTickDurations: [],
+    rejectedSecondDurations: [],
+    summary,
+    fetchedAt,
+  };
+}
+
+/**
+ * Retorna os horizontes em segundos candidatos (ex.: [15, 30, 60] ou [60, 120, 180]) para ativos
+ * que a Deriv oferece em escala de tempo (`s`/`m`) em vez de ticks (`t`).
+ */
+export function getAllowedStudyTimeHorizonsSeconds(
+  rules: ApexSymbolContractRules | null | undefined
+): number[] {
+  if (!rules || !rules.supportsRiseFallSeconds || rules.minSeconds === null || rules.maxSeconds === null) {
+    return [];
+  }
+  const rejected = new Set(rules.rejectedSecondDurations || []);
+  const minS = Math.max(15, rules.minSeconds);
+  const maxS = Math.min(900, rules.maxSeconds);
+  if (minS > maxS) return [];
+
+  const baseCandidates =
+    minS < 60
+      ? [minS, Math.max(minS, 30), Math.max(minS, 60)]
+      : minS < 180
+        ? [minS, Math.min(maxS, minS * 2), Math.min(maxS, minS * 3)]
+        : [minS, Math.min(maxS, Math.round(minS * 1.5))];
+
+  return Array.from(
+    new Set(
+      baseCandidates
+        .map((s) => Math.max(minS, Math.min(maxS, Math.round(s))))
+        .filter((s) => s >= minS && s <= maxS && !rejected.has(s))
+    )
+  ).sort((a, b) => a - b);
+}
+
+/**
+ * Adapta a duração desejada (ticks ou segundos/minutos) às regras oficiais da Deriv.
+ * Quando um ativo não oferece ticks (ex.: Crash/Boom ou pares Forex/Cripto >= 15s/1m),
+ * alterna automaticamente para a escala legal de segundos (`s`) ou minutos (`m`).
+ */
+export function resolveAdaptiveDurationForSymbol(
+  desiredTicks: number,
+  rules: ApexSymbolContractRules | null | undefined,
+  preferredOverride?: { durationValue?: number; durationUnit?: ApexDurationUnit }
+): ApexResolvedOrderDuration {
+  const safeDesired = Math.max(1, Math.min(10, Math.round(desiredTicks || 5)));
+
+  if (!rules) {
+    if (
+      preferredOverride?.durationUnit &&
+      preferredOverride.durationUnit !== 't' &&
+      preferredOverride.durationValue &&
+      preferredOverride.durationValue >= 1
+    ) {
+      const secEst =
+        preferredOverride.durationUnit === 'm'
+          ? Math.round(preferredOverride.durationValue) * 60
+          : Math.round(preferredOverride.durationValue);
+      return {
+        eligible: true,
+        duration: Math.round(preferredOverride.durationValue),
+        durationUnit: preferredOverride.durationUnit,
+        durationSecondsEstimate: secEst,
+        adjusted: false,
+        reason: null,
+      };
+    }
+    return {
+      eligible: true,
+      duration: safeDesired,
+      durationUnit: 't',
+      durationSecondsEstimate: safeDesired,
+      adjusted: false,
+      reason: null,
+    };
+  }
+
+  // 1) Tenta resolver em Ticks (`t`) quando suportado pela Deriv
+  if (rules.supportsRiseFallTicks && rules.minTicks !== null && rules.maxTicks !== null) {
+    const targetTicks =
+      preferredOverride?.durationUnit === 't' &&
+      preferredOverride.durationValue &&
+      preferredOverride.durationValue >= 1
+        ? Math.round(preferredOverride.durationValue)
+        : safeDesired;
+    const rejected = new Set(rules.rejectedTickDurations || []);
+    const clamped = Math.max(rules.minTicks, Math.min(rules.maxTicks, targetTicks));
+
+    if (!rejected.has(clamped)) {
+      const adjusted = clamped !== targetTicks;
+      return {
+        eligible: true,
+        duration: clamped,
+        durationUnit: 't',
+        durationSecondsEstimate: clamped,
+        adjusted,
+        reason: adjusted
+          ? `Duração adaptada em ${rules.symbol}: ${targetTicks}t → ${clamped}t (regra Deriv ${rules.minTicks}–${rules.maxTicks}t).`
+          : null,
+      };
+    }
+
+    let bestCandidate: number | null = null;
+    let bestDist = Infinity;
+    for (let d = rules.minTicks; d <= rules.maxTicks; d++) {
+      if (rejected.has(d)) continue;
+      const dist = Math.abs(d - clamped);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestCandidate = d;
+      }
+    }
+    if (bestCandidate !== null) {
+      return {
+        eligible: true,
+        duration: bestCandidate,
+        durationUnit: 't',
+        durationSecondsEstimate: bestCandidate,
+        adjusted: bestCandidate !== targetTicks,
+        reason: `Duração adaptada em ${rules.symbol}: ${targetTicks}t → ${bestCandidate}t após restrição da Deriv.`,
+      };
+    }
+  }
+
+  // 2) Alterna automaticamente para Segundos (`s`) ou Minutos (`m`) (ex.: Crash/Boom >=15s, Forex/Cripto >=1m)
+  if (rules.supportsRiseFallSeconds && rules.minSeconds !== null && rules.maxSeconds !== null) {
+    const allowedSec = getAllowedStudyTimeHorizonsSeconds(rules);
+    if (allowedSec.length > 0) {
+      let desiredSec = allowedSec[0];
+      if (
+        preferredOverride?.durationValue &&
+        preferredOverride.durationUnit &&
+        preferredOverride.durationUnit !== 't'
+      ) {
+        const prefSec =
+          preferredOverride.durationUnit === 'm'
+            ? Math.round(preferredOverride.durationValue) * 60
+            : Math.round(preferredOverride.durationValue);
+        const rejectedSec = new Set(rules.rejectedSecondDurations || []);
+        const clampedSec = Math.max(rules.minSeconds, Math.min(rules.maxSeconds, prefSec));
+        desiredSec = !rejectedSec.has(clampedSec)
+          ? clampedSec
+          : allowedSec.reduce((best, cand) =>
+              Math.abs(cand - clampedSec) < Math.abs(best - clampedSec) ? cand : best
+            );
+      }
+      const pair = formatSecondsAsDurationPair(desiredSec);
+      return {
+        eligible: true,
+        duration: pair.duration,
+        durationUnit: pair.durationUnit,
+        durationSecondsEstimate: pair.durationSecondsEstimate,
+        adjusted: true,
+        reason: `${rules.symbol} adaptado automaticamente para escala de tempo (${formatApexDuration(pair.duration, pair.durationUnit)} · regra Deriv).`,
+      };
+    }
+  }
+
+  return {
+    eligible: false,
+    duration: safeDesired,
+    durationUnit: 't',
+    durationSecondsEstimate: safeDesired,
+    adjusted: false,
+    reason: `${rules.symbol} não oferece contrato Rise/Fall compatível na Deriv (${rules.summary}).`,
+  };
+}
+
+/**
+ * Retorna os horizontes candidatos em ticks (subset de [3, 5, 7] + base) estritamente aceitos pela Deriv.
+ */
+export function getAllowedStudyHorizons(
+  baseDurationTicks: number,
+  rules: ApexSymbolContractRules | null | undefined
+): number[] {
+  const safeBase = Math.max(1, Math.min(10, Math.round(baseDurationTicks || 5)));
+  if (!rules) {
+    return Array.from(new Set([safeBase, 3, 5, 7])).sort((a, b) => a - b);
+  }
+  if (!rules.supportsRiseFallTicks || rules.minTicks === null || rules.maxTicks === null) {
+    return [];
+  }
+  const rejected = new Set(rules.rejectedTickDurations || []);
+  const pool = [safeBase, 3, 5, 7]
+    .map((h) => Math.max(rules.minTicks!, Math.min(rules.maxTicks!, h)))
+    .filter((h) => !rejected.has(h));
+
+  const unique = Array.from(new Set(pool)).sort((a, b) => a - b);
+  if (unique.length > 0) return unique;
+
+  const fallback = resolveAdaptiveDurationForSymbol(safeBase, rules);
+  return fallback.eligible && fallback.durationUnit === 't' ? [fallback.duration] : [];
+}
+
+/**
+ * Aprende dinamicamente uma rejeição de duração/contrato devolvida pela Deriv (`executeTrade` ou `proposal`)
+ * tanto em ticks (`t`) quanto em segundos/minutos (`s`/`m`), permitindo fallback automático imediato.
+ */
+export function recordDurationRejectionOnRules(
+  existing: ApexSymbolContractRules | null | undefined,
+  symbol: string,
+  rejectedValue: number,
+  errorMessage: string,
+  rejectedUnit: ApexDurationUnit = 't'
+): ApexSymbolContractRules {
+  const msg = String(errorMessage || '');
+  const isContractUnsupported =
+    /offering of this contract|contract type is not|trading is not offered for this (market|symbol|contract)|not available for this/i.test(
+      msg
+    );
+  const isDurationRejected =
+    /duration|not offered for this duration|invalid duration/i.test(msg);
+
+  const base: ApexSymbolContractRules = existing ?? {
+    symbol,
+    supportsRiseFallTicks: !isContractUnsupported && rejectedUnit === 't',
+    supportsRiseFallSeconds: !isContractUnsupported && rejectedUnit !== 't',
+    minTicks: !isContractUnsupported && rejectedUnit === 't' ? 1 : null,
+    maxTicks: !isContractUnsupported && rejectedUnit === 't' ? 10 : null,
+    minSeconds: !isContractUnsupported && rejectedUnit !== 't' ? 15 : null,
+    maxSeconds: !isContractUnsupported && rejectedUnit !== 't' ? 3600 : null,
+    rejectedTickDurations: [],
+    rejectedSecondDurations: [],
+    summary: isContractUnsupported ? 'Sem Rise/Fall' : '1–10t',
+    fetchedAt: new Date().toISOString(),
+  };
+
+  if (isContractUnsupported) {
+    return {
+      ...base,
+      supportsRiseFallTicks: false,
+      supportsRiseFallSeconds: false,
+      minTicks: null,
+      maxTicks: null,
+      minSeconds: null,
+      maxSeconds: null,
+      summary: 'Contrato Rise/Fall indisponível',
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (!isDurationRejected) return base;
+
+  if (rejectedUnit === 't') {
+    const nextRejected = Array.from(
+      new Set([...(base.rejectedTickDurations || []), Math.round(rejectedValue)])
+    ).sort((a, b) => a - b);
+
+    let remainingValidTicks = false;
+    if (base.supportsRiseFallTicks && base.minTicks !== null && base.maxTicks !== null) {
+      for (let d = base.minTicks; d <= base.maxTicks; d++) {
+        if (!nextRejected.includes(d)) {
+          remainingValidTicks = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      ...base,
+      supportsRiseFallTicks: remainingValidTicks,
+      rejectedTickDurations: nextRejected,
+      summary: remainingValidTicks
+        ? `${base.minTicks}–${base.maxTicks}t (exceto ${nextRejected.join(',')}t)`
+        : base.supportsRiseFallSeconds && base.minSeconds !== null
+          ? `Escala tempo (mín. ${formatSecondsAsDurationPair(base.minSeconds).duration}${formatSecondsAsDurationPair(base.minSeconds).durationUnit})`
+          : 'Sem duração aceita',
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  const rejectedSec = rejectedUnit === 'm' ? Math.round(rejectedValue) * 60 : Math.round(rejectedValue);
+  const nextRejectedSec = Array.from(
+    new Set([...(base.rejectedSecondDurations || []), rejectedSec])
+  ).sort((a, b) => a - b);
+
+  const tempRules: ApexSymbolContractRules = {
+    ...base,
+    rejectedSecondDurations: nextRejectedSec,
+  };
+  const remainingSec = getAllowedStudyTimeHorizonsSeconds(tempRules);
+
+  return {
+    ...tempRules,
+    supportsRiseFallSeconds: remainingSec.length > 0,
+    summary:
+      remainingSec.length > 0
+        ? `Escala tempo (${remainingSec.map((s) => {
+            const p = formatSecondsAsDurationPair(s);
+            return formatApexDuration(p.duration, p.durationUnit);
+          }).join('/')})`
+        : 'Sem duração aceita',
+    fetchedAt: new Date().toISOString(),
+  };
 }

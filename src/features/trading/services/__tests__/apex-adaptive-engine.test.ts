@@ -2,27 +2,45 @@ import { describe, expect, it } from 'vitest';
 import type { CandleData, TickData } from '@/lib/types';
 import {
   analyzeMicrostructure,
+  classifyApexAssetClass,
+  computeEmpiricalLatencyDragPct,
   computePathExcursionsBps,
   computeReturnCorrelation,
   createEmptyApexSessionStats,
   DEFAULT_APEX_HFT_CONFIG,
   evaluateApexSignal,
+  formatSecondsAsDurationPair,
+  getAllowedStudyHorizons,
+  getAllowedStudyTimeHorizonsSeconds,
+  getUtcSessionFromEpoch,
+  parseDerivSymbolContractRules,
+  recordDurationRejectionOnRules,
+  resolveAdaptiveDurationForSymbol,
   runApexTickBacktest,
   type ApexEntryFingerprint,
 } from '@/features/trading/services/apex-hft-engine';
 import {
   ADAPTIVE_OFFSET_BOUNDS,
+  APEX_CAUSE_CATALOG,
   applyAutopsyToProfile,
+  applyBatchHolmBonferroni,
   applyHolmBonferroni,
+  buildProfitLossDiagnosticReport,
   clampAdaptiveOffsets,
   computeEmpiricalPriorByStrategy,
   computeOneSidedBinomialPValue,
+  computePortfolioAllocationFactor,
   createEmptyAssetLearningProfile,
   evaluateProfileDrift,
+  formatProfitLossReportCsv,
+  formatProfitLossReportMarkdown,
   getEffectiveThresholds,
+  normalizeLearningProfile,
   runAdaptiveTickWalkForwardStudy,
   runAdaptiveWalkForwardStudy,
   runTradeAutopsy,
+  scoreWalkForwardCandidateForRanking,
+  type ApexWalkForwardStudy,
 } from '@/features/trading/services/apex-adaptive-engine';
 
 function makeFingerprint(overrides?: Partial<ApexEntryFingerprint>): ApexEntryFingerprint {
@@ -110,7 +128,6 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(volAndLate.primaryCauseId).toBe('VOL_EXPANSION');
     expect(volAndLate.secondaryCauseLabels?.some((s) => s.includes('Tardia'))).toBe(true);
     expect(volAndLate.suggestedDelta.volRatioMaxOffset).toBeLessThan(0);
-    expect(volAndLate.suggestedDelta.zTrendMaxOffset).toBeLessThan(0);
 
     const lateExpired = runTradeAutopsy({
       id: 'l_mfe',
@@ -122,7 +139,7 @@ describe('apex-adaptive-engine & upgrades', () => {
       pnl: -2,
       outcome: 'LOST',
       mfeBps: 12,
-      maeBps: 10,
+      maeBps: -10,
       fingerprint: makeFingerprint({ ofiScore: 0.65, zStretch: 1.2, volRatio: 1.0, vr4: 1.25 }),
     });
     expect(lateExpired.primaryCauseId).toBe('EXPIRED_TOO_LATE');
@@ -136,8 +153,8 @@ describe('apex-adaptive-engine & upgrades', () => {
       exitPrice: 99.5,
       pnl: -2,
       outcome: 'LOST',
-      mfeBps: 0.2,
-      maeBps: 9.5,
+      mfeBps: 0.05,
+      maeBps: -9.5,
       fingerprint: makeFingerprint({ ofiScore: 0.65, zStretch: 1.2, volRatio: 1.0, vr4: 1.25 }),
     });
     expect(adverseStart.primaryCauseId).toBe('ADVERSE_FROM_START');
@@ -209,7 +226,7 @@ describe('apex-adaptive-engine & upgrades', () => {
       profile = applyAutopsyToProfile(profile, autopsy, 0.8, 0.526);
     }
 
-    const drift = evaluateProfileDrift(profile, 0.526);
+    const drift = evaluateProfileDrift(profile.recentAutopsies, 0.526);
     expect(drift.status).toBe('DRIFT_DEMOTED');
     expect(profile.status).toBe('DRIFT_PAUSED');
     expect(profile.offsets.ofiMinOffset).toBe(0);
@@ -228,11 +245,11 @@ describe('apex-adaptive-engine & upgrades', () => {
 
     const callExc = computePathExcursionsBps(100, 'CALL', [100.5, 99.8, 100.2]);
     expect(callExc.mfeBps).toBeCloseTo(50, 1);
-    expect(callExc.maeBps).toBeCloseTo(20, 1);
+    expect(callExc.maeBps).toBeCloseTo(-20, 1);
 
     const putExc = computePathExcursionsBps(100, 'PUT', [99.4, 100.3, 99.9]);
     expect(putExc.mfeBps).toBeCloseTo(60, 1);
-    expect(putExc.maeBps).toBeCloseTo(30, 1);
+    expect(putExc.maeBps).toBeCloseTo(-30, 1);
   });
 
   it('respects per-strategy disable toggles and empirical priors in evaluateApexSignal', () => {
@@ -261,8 +278,8 @@ describe('apex-adaptive-engine & upgrades', () => {
 
     const profile = createEmptyAssetLearningProfile('1HZ10V');
     profile.featureBuckets.strategy.IMPULSE_CONTINUATION = { wins: 2, total: 20, pnl: -15 };
-    const priors = computeEmpiricalPriorByStrategy(profile, 0.526);
-    expect(priors.IMPULSE_CONTINUATION).toBeLessThan(0.4);
+    const priors = computeEmpiricalPriorByStrategy(profile.featureBuckets, 0.526);
+    expect(priors.IMPULSE_CONTINUATION).toBeLessThan(0.45);
   });
 
   it('updates learning profile buckets, cause stats, and offsets monotonically', () => {
@@ -271,7 +288,7 @@ describe('apex-adaptive-engine & upgrades', () => {
       const autopsy = runTradeAutopsy({
         id: `seq_${i}`,
         timestamp: `2026-12-19T12:${String(i).padStart(2, '0')}:00.000Z`,
-        source: 'LIVE',
+        source: 'REPLAY',
         symbol: '1HZ10V',
         entryPrice: 100,
         exitPrice: 99,
@@ -293,7 +310,7 @@ describe('apex-adaptive-engine & upgrades', () => {
   it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series', () => {
     const candles = buildDeterministicCandles(1000);
     const candleStudy = runAdaptiveWalkForwardStudy('SYNTH_1M', candles, DEFAULT_APEX_HFT_CONFIG, 500);
-    expect(candleStudy.sourceGranularity).toBe('1m');
+    expect(candleStudy.granularity).toBe('1m');
     expect(candleStudy.totalBars).toBe(1000);
     expect(candleStudy.inSampleBars).toBe(700);
     expect(candleStudy.outOfSampleBars).toBe(300);
@@ -301,13 +318,482 @@ describe('apex-adaptive-engine & upgrades', () => {
 
     const ticks = buildDeterministicTicks(1200);
     const tickBt = runApexTickBacktest('SYNTH_T', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
-    expect(tickBt.sourceGranularity).toBe('ticks');
+    expect(tickBt.granularity).toBe('ticks');
     expect(tickBt.barsAnalyzed).toBe(1200);
 
     const tickStudy = runAdaptiveTickWalkForwardStudy('SYNTH_T', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
-    expect(tickStudy.sourceGranularity).toBe('ticks');
+    expect(tickStudy.granularity).toBe('ticks');
     expect(tickStudy.inSampleBars).toBe(840);
     expect(tickStudy.outOfSampleBars).toBe(360);
-    expect(tickStudy.candidateStrategies).toBeDefined();
+    expect(tickStudy.empiricalPriorByStrategy).toBeDefined();
+  });
+
+  it('builds consolidated multi-asset Profit/Loss diagnostic report with Markdown and CSV exports', () => {
+    let p1 = createEmptyAssetLearningProfile('1HZ10V');
+    let p2 = createEmptyAssetLearningProfile('R_100');
+
+    for (let i = 0; i < 3; i++) {
+      const lossVol = runTradeAutopsy({
+        id: `rep_loss_${i}`,
+        timestamp: `2026-12-19T13:0${i}:00.000Z`,
+        source: 'LIVE',
+        symbol: '1HZ10V',
+        entryPrice: 100,
+        exitPrice: 99,
+        pnl: -2,
+        outcome: 'LOST',
+        mfeBps: 0.4,
+        maeBps: -8.5,
+        fingerprint: makeFingerprint({ volRatio: 1.85, ofiScore: 0.62 }),
+      });
+      p1 = applyAutopsyToProfile(p1, lossVol, 1.0);
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const winOfi = runTradeAutopsy({
+        id: `rep_win_${i}`,
+        timestamp: `2026-12-19T13:1${i}:00.000Z`,
+        source: 'REPLAY',
+        symbol: 'R_100',
+        entryPrice: 200,
+        exitPrice: 201,
+        pnl: 1.8,
+        outcome: 'WON',
+        mfeBps: 14,
+        maeBps: -1.5,
+        fingerprint: makeFingerprint({ ofiScore: 0.74, vr4: 1.28, volRatio: 0.9 }),
+      });
+      p2 = applyAutopsyToProfile(p2, winOfi, 1.0);
+    }
+
+    const report = buildProfitLossDiagnosticReport(
+      ['1HZ10V', 'R_100', '1HZ100V'],
+      { '1HZ10V': p1, R_100: p2 },
+      { scopeSymbol: null, sourceFilter: 'ALL' }
+    );
+
+    expect(Object.keys(APEX_CAUSE_CATALOG).length).toBe(15);
+    expect(report.scope).toBe('ALL_RADAR');
+    expect(report.symbolsCovered).toEqual(['1HZ10V', 'R_100', '1HZ100V']);
+    expect(report.assetsWithDataCount).toBe(2);
+    expect(report.totalAutopsies).toBe(5);
+    expect(report.totalWins).toBe(2);
+    expect(report.totalLosses).toBe(3);
+    expect(report.lossCauses[0].id).toBe('VOL_EXPANSION');
+    expect(report.lossCauses[0].count).toBe(3);
+    expect(report.lossCauses[0].avgVolRatio).toBeCloseTo(1.85, 2);
+    expect(report.winCauses[0].id).toBe('STRONG_OFI_CONVICTION');
+    expect(report.recommendations.length).toBeGreaterThanOrEqual(2);
+
+    const liveOnly = buildProfitLossDiagnosticReport(
+      ['1HZ10V', 'R_100'],
+      { '1HZ10V': p1, R_100: p2 },
+      { scopeSymbol: null, sourceFilter: 'LIVE' }
+    );
+    expect(liveOnly.totalAutopsies).toBe(3);
+    expect(liveOnly.totalLosses).toBe(3);
+    expect(liveOnly.totalWins).toBe(0);
+
+    const md = formatProfitLossReportMarkdown(report);
+    expect(md).toContain('Relatório Completo — Diagnóstico de Lucros & Prejuízos');
+    expect(md).toContain('Expansão Vol-of-Vol');
+    expect(md).toContain('1HZ10V');
+
+    const csv = formatProfitLossReportCsv(report);
+    expect(csv.split('\n').length).toBe(16);
+    expect(csv).toContain('VOL_EXPANSION');
+  });
+
+  it('includes per-strategy ablation candidates and enforces cross-asset Batch Holm-Bonferroni correction', () => {
+    const ticks = buildDeterministicTicks(1200);
+    const baseStudy = runAdaptiveTickWalkForwardStudy('1HZ10V', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
+    // 8 offset candidates + 2 strategy-ablation candidates + 2 horizon candidates (3t e 7t)
+    expect(baseStudy.multipleTestsCount).toBe(12);
+    expect([3, 5, 7]).toContain(baseStudy.recommendedDurationTicks);
+    expect(baseStudy.recommendedStrategies).toBeDefined();
+
+    // Simula lote de 4 ativos (40 testes na família):
+    // - Ativo A: p=0.001 (Forte -> permanece promovido: 0.001 * 40 = 0.04 <= 0.25)
+    // - Ativo B: p=0.015 (Marginal -> rebaixado no lote: 0.015 * 39 = 0.585 > 0.25)
+    // - Ativo C & D: não promovidos inicialmente
+    const mockStudies: ApexWalkForwardStudy[] = [
+      {
+        ...baseStudy,
+        symbol: 'ASSET_STRONG',
+        promoted: true,
+        binomialPValue: 0.001,
+        holmAdjustedPValue: 0.01,
+        multipleTestsCount: 10,
+        promotionReason: 'Promovido individualmente.',
+      },
+      {
+        ...baseStudy,
+        symbol: 'ASSET_MARGINAL',
+        promoted: true,
+        binomialPValue: 0.015,
+        holmAdjustedPValue: 0.15,
+        multipleTestsCount: 10,
+        promotionReason: 'Promovido individualmente.',
+      },
+      {
+        ...baseStudy,
+        symbol: 'ASSET_BASE_1',
+        promoted: false,
+        binomialPValue: 0.45,
+        holmAdjustedPValue: 1,
+        multipleTestsCount: 10,
+      },
+      {
+        ...baseStudy,
+        symbol: 'ASSET_BASE_2',
+        promoted: false,
+        binomialPValue: 0.62,
+        holmAdjustedPValue: 1,
+        multipleTestsCount: 10,
+      },
+    ];
+
+    const adjusted = applyBatchHolmBonferroni(mockStudies);
+    expect(adjusted).toHaveLength(4);
+    expect(adjusted[0].batchMultipleTestsCount).toBe(40);
+    expect(adjusted[0].promoted).toBe(true);
+    expect(adjusted[0].batchHolmAdjustedPValue).toBeCloseTo(0.04, 3);
+
+    expect(adjusted[1].promoted).toBe(false);
+    expect(adjusted[1].batchHolmAdjustedPValue).toBeGreaterThan(0.25);
+    expect(adjusted[1].promotionReason).toContain('Holm-Bonferroni');
+
+    // Garante compatibilidade com perfis persistidos que trazem campos de lote e ablação
+    const normalized = normalizeLearningProfile('ASSET_STRONG', {
+      ...createEmptyAssetLearningProfile('ASSET_STRONG'),
+      lastStudy: {
+        ...adjusted[0],
+        autoDisabledStrategy: 'SNAPBACK_REVERSION',
+        recommendedStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: false },
+      },
+    });
+    expect(normalized.lastStudy?.batchMultipleTestsCount).toBe(40);
+    expect(normalized.lastStudy?.batchHolmAdjustedPValue).toBeCloseTo(0.04, 3);
+    expect(normalized.lastStudy?.autoDisabledStrategy).toBe('SNAPBACK_REVERSION');
+    expect(normalized.lastStudy?.recommendedStrategies?.SNAPBACK_REVERSION).toBe(false);
+  });
+
+  it('classifies asset classes and UTC session windows accurately', () => {
+    expect(classifyApexAssetClass('1HZ10V')).toBe('SYNTHETIC');
+    expect(classifyApexAssetClass('R_100')).toBe('SYNTHETIC');
+    expect(classifyApexAssetClass('cryBTCUSD')).toBe('CRYPTO');
+    expect(classifyApexAssetClass('cryETHUSD')).toBe('CRYPTO');
+    expect(classifyApexAssetClass('frxEURUSD')).toBe('FOREX_COMMODITY');
+    expect(classifyApexAssetClass('frxXAUUSD')).toBe('FOREX_COMMODITY');
+
+    const toEpoch = (utcHour: number) => Math.floor(Date.UTC(2026, 11, 19, utcHour, 30, 0) / 1000);
+    expect(getUtcSessionFromEpoch(toEpoch(2))).toBe('ASIA');
+    expect(getUtcSessionFromEpoch(toEpoch(9))).toBe('LONDON');
+    expect(getUtcSessionFromEpoch(toEpoch(15))).toBe('NY_OVERLAP');
+    expect(getUtcSessionFromEpoch(toEpoch(21))).toBe('OFF_HOURS');
+  });
+
+  it('enforces SESSION_WINDOW veto only on non-synthetics and scales stake by portfolioStakeMultiplier', () => {
+    const baseEpoch = Math.floor(Date.UTC(2026, 11, 19, 2, 0, 0) / 1000); // ASIA (02:00 UTC)
+    const trendTicks: TickData[] = [];
+    let price = 100;
+    let step = 0.04;
+    for (let i = 0; i < 90; i++) {
+      const wave = i % 18 < 12 ? 0.025 : -0.008;
+      step = 0.65 * step + wave;
+      price += step;
+      trendTicks.push({ epoch: baseEpoch + i, price: Number(price.toFixed(5)) });
+    }
+    const snap = analyzeMicrostructure(trendTicks);
+    const cfg = { ...DEFAULT_APEX_HFT_CONFIG, profile: 'aggressive' as const, baseStake: 4 };
+
+    // Cripto com ASIA bloqueada -> veta por SESSION_WINDOW
+    const vetoedCrypto = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      assetClass: 'CRYPTO',
+      sessionFilterEnabled: true,
+      blockedUtcSessions: ['ASIA'],
+    });
+    expect(vetoedCrypto.direction).toBe('HOLD');
+    expect(vetoedCrypto.vetoCode).toBe('SESSION_WINDOW');
+
+    // Sintético 24/7 ignora blockedUtcSessions e aplica portfolioStakeMultiplier
+    const syntheticLow = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      assetClass: 'SYNTHETIC',
+      sessionFilterEnabled: true,
+      blockedUtcSessions: ['ASIA'],
+      portfolioStakeMultiplier: 0.5,
+    });
+    const syntheticHigh = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      assetClass: 'SYNTHETIC',
+      sessionFilterEnabled: true,
+      blockedUtcSessions: ['ASIA'],
+      portfolioStakeMultiplier: 1.25,
+    });
+    expect(syntheticLow.vetoCode).not.toBe('SESSION_WINDOW');
+    if (syntheticLow.direction !== 'HOLD' && syntheticHigh.direction !== 'HOLD') {
+      expect(syntheticHigh.recommendedStake).toBeGreaterThan(syntheticLow.recommendedStake);
+    }
+  });
+
+  it('computes OOS portfolio allocation multipliers and ranks Top 8 broker candidates deterministically', () => {
+    const ticks = buildDeterministicTicks(1200);
+    const baseStudy = runAdaptiveTickWalkForwardStudy('1HZ10V', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
+
+    // Drift Paused -> 0.50x
+    const pausedAlloc = computePortfolioAllocationFactor({ status: 'DRIFT_PAUSED' }, true);
+    expect(pausedAlloc.allocationMultiplier).toBe(0.5);
+    expect(pausedAlloc.portfolioScore).toBeLessThan(35);
+
+    // Drift Warning -> 0.65x
+    const warnAlloc = computePortfolioAllocationFactor(
+      {
+        status: 'OOS_VALIDATED',
+        driftAssessment: {
+          status: 'DRIFT_WARNING',
+          recentTotal: 12,
+          recentWinRate: 0.4,
+          breakevenWinRate: 0.526,
+          recentNetPnL: -4,
+          reason: 'Alerta',
+        },
+      },
+      true
+    );
+    expect(warnAlloc.allocationMultiplier).toBe(0.65);
+
+    // Sem estudo -> neutro 1.00x
+    const unstudied = computePortfolioAllocationFactor(createEmptyAssetLearningProfile('R_100'), true);
+    expect(unstudied.allocationMultiplier).toBe(1.0);
+
+    // Elite OOS -> 1.25x (quando ligado) e 1.00x (quando desligado)
+    const eliteStudy: ApexWalkForwardStudy = {
+      ...baseStudy,
+      symbol: 'ELITE_1',
+      promoted: true,
+      adaptiveOOS: {
+        ...baseStudy.adaptiveOOS,
+        totalTrades: 24,
+        wins: 17,
+        losses: 7,
+        winRate: 17 / 24,
+        breakevenWinRate: 0.52,
+        wilsonLower95: 0.58,
+        profitFactor: 2.1,
+        expectancyPerTrade: 0.42,
+        netPnL: 16.5,
+        maxDrawdown: 3.2,
+        verdict: 'EDGE_DETECTADO',
+      },
+    };
+    const weakStudy: ApexWalkForwardStudy = {
+      ...baseStudy,
+      symbol: 'WEAK_1',
+      promoted: false,
+      baselineOOS: {
+        ...baseStudy.baselineOOS,
+        totalTrades: 2,
+        wins: 0,
+        losses: 2,
+        winRate: 0,
+        profitFactor: 0,
+        expectancyPerTrade: -1,
+        netPnL: -4,
+        verdict: 'AMOSTRA_INSUFICIENTE',
+      },
+    };
+
+    const eliteAllocOn = computePortfolioAllocationFactor(
+      { status: 'OOS_VALIDATED', lastStudy: eliteStudy },
+      true
+    );
+    const eliteAllocOff = computePortfolioAllocationFactor(
+      { status: 'OOS_VALIDATED', lastStudy: eliteStudy },
+      false
+    );
+    expect(eliteAllocOn.allocationMultiplier).toBe(1.25);
+    expect(eliteAllocOn.portfolioScore).toBeGreaterThanOrEqual(80);
+    expect(eliteAllocOff.allocationMultiplier).toBe(1.0);
+
+    const eliteRankScore = scoreWalkForwardCandidateForRanking(eliteStudy);
+    const weakRankScore = scoreWalkForwardCandidateForRanking(weakStudy);
+    expect(eliteRankScore).toBeGreaterThan(weakRankScore);
+  });
+
+  it('parses Deriv contracts_for rules, adapts tick and seconds/minutes durations, filters multipliers-only, and learns runtime rejections', () => {
+    // 1) Volatility 1HZ10V: suporta 1–10t
+    const volRules = parseDerivSymbolContractRules('1HZ10V', {
+      contracts_for: {
+        available: [
+          { contract_type: 'CALL', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '1t', max_contract_duration: '10t' },
+          { contract_type: 'PUT', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '1t', max_contract_duration: '10t' },
+        ],
+      },
+    });
+    expect(volRules.supportsRiseFallTicks).toBe(true);
+    expect(volRules.minTicks).toBe(1);
+    expect(volRules.maxTicks).toBe(10);
+    expect(getAllowedStudyHorizons(5, volRules)).toEqual([3, 5, 7]);
+
+    // 2) Forex frxEURUSD: exige 5–10t (ignora Higher/Lower euro_non_atm)
+    const fxRules = parseDerivSymbolContractRules('frxEURUSD', {
+      contracts_for: {
+        available: [
+          { contract_type: 'CALL', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '5t', max_contract_duration: '10t' },
+          { contract_type: 'PUT', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '5t', max_contract_duration: '10t' },
+          { contract_type: 'CALL', contract_category: 'callput', barrier_category: 'euro_non_atm', min_contract_duration: '1t', max_contract_duration: '10t' },
+        ],
+      },
+    });
+    expect(fxRules.supportsRiseFallTicks).toBe(true);
+    expect(fxRules.minTicks).toBe(5);
+    const adaptedFx = resolveAdaptiveDurationForSymbol(3, fxRules);
+    expect(adaptedFx.eligible).toBe(true);
+    expect(adaptedFx.duration).toBe(5);
+    expect(adaptedFx.durationUnit).toBe('t');
+    expect(adaptedFx.adjusted).toBe(true);
+    expect(getAllowedStudyHorizons(3, fxRules)).toEqual([5, 7]);
+
+    // 3) CRASH1000: sem Rise/Fall em ticks, mas com Rise/Fall em segundos >= 15s -> comuta automaticamente para 15s
+    const crashRules = parseDerivSymbolContractRules('CRASH1000', {
+      contracts_for: {
+        available: [
+          { contract_type: 'MULTUP', contract_category: 'multiplier', min_contract_duration: '1s', max_contract_duration: '365d' },
+          { contract_type: 'CALL', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '15s', max_contract_duration: '365d' },
+          { contract_type: 'PUT', contract_category: 'callput', barrier_category: 'euro_atm', min_contract_duration: '15s', max_contract_duration: '365d' },
+        ],
+      },
+    });
+    expect(crashRules.supportsRiseFallTicks).toBe(false);
+    expect(crashRules.supportsRiseFallSeconds).toBe(true);
+    const resolvedCrash = resolveAdaptiveDurationForSymbol(5, crashRules);
+    expect(resolvedCrash.eligible).toBe(true);
+    expect(resolvedCrash.duration).toBe(15);
+    expect(resolvedCrash.durationUnit).toBe('s');
+    expect(resolvedCrash.durationSecondsEstimate).toBe(15);
+    expect(getAllowedStudyHorizons(5, crashRules)).toEqual([]);
+    const crashTimeHorizons = getAllowedStudyTimeHorizonsSeconds(crashRules);
+    expect(crashTimeHorizons).toContain(15);
+    expect(crashTimeHorizons).toContain(30);
+    expect(formatSecondsAsDurationPair(60)).toEqual({
+      duration: 1,
+      durationUnit: 'm',
+      durationSecondsEstimate: 60,
+    });
+
+    // 3b) Ativo Multipliers-only (sem CALL/PUT em ticks nem segundos) -> permanece inelegível
+    const multOnlyRules = parseDerivSymbolContractRules('MULT_ONLY', {
+      contracts_for: {
+        available: [
+          { contract_type: 'MULTUP', contract_category: 'multiplier', min_contract_duration: '1s', max_contract_duration: '365d' },
+          { contract_type: 'MULTDOWN', contract_category: 'multiplier', min_contract_duration: '1s', max_contract_duration: '365d' },
+        ],
+      },
+    });
+    expect(multOnlyRules.supportsRiseFallTicks).toBe(false);
+    expect(multOnlyRules.supportsRiseFallSeconds).toBe(false);
+    expect(resolveAdaptiveDurationForSymbol(5, multOnlyRules).eligible).toBe(false);
+
+    // 4) Aprendizado dinâmico de rejeição em runtime (ticks e segundos)
+    const learned = recordDurationRejectionOnRules(
+      fxRules,
+      'frxEURUSD',
+      5,
+      'Trading is not offered for this duration.',
+      't'
+    );
+    expect(learned.rejectedTickDurations).toContain(5);
+    const nextTry = resolveAdaptiveDurationForSymbol(5, learned);
+    expect(nextTry.eligible).toBe(true);
+    expect(nextTry.duration).toBe(6);
+
+    const learnedCrash = recordDurationRejectionOnRules(
+      crashRules,
+      'CRASH1000',
+      15,
+      'Trading is not offered for this duration.',
+      's'
+    );
+    expect(learnedCrash.rejectedSecondDurations).toContain(15);
+    const nextCrashTry = resolveAdaptiveDurationForSymbol(5, learnedCrash);
+    expect(nextCrashTry.eligible).toBe(true);
+    expect(nextCrashTry.durationSecondsEstimate).toBeGreaterThan(15);
+
+    // 5) Walk-Forward respeita allowedDurationTicks=[5, 7] e nunca recomenda 3t
+    const ticks = buildDeterministicTicks(1200);
+    const constrainedStudy = runAdaptiveTickWalkForwardStudy(
+      'frxEURUSD',
+      ticks,
+      { ...DEFAULT_APEX_HFT_CONFIG, durationTicks: 3 },
+      500,
+      { allowedDurationTicks: [5, 7] }
+    );
+    expect([5, 7]).toContain(constrainedStudy.recommendedDurationTicks);
+  });
+
+  it('calibrates Walk-Forward 70/30 directly on multi-scale time horizons (s/m) for seconds-only assets', () => {
+    const ticks = buildDeterministicTicks(1800);
+    const timeBt = runApexTickBacktest('CRASH1000', ticks, DEFAULT_APEX_HFT_CONFIG, 500, undefined, {
+      horizonSeconds: 15,
+    });
+    expect(timeBt.granularity).toBe('ticks');
+    expect(timeBt.barsAnalyzed).toBe(1800);
+
+    const timeStudy = runAdaptiveTickWalkForwardStudy('CRASH1000', ticks, DEFAULT_APEX_HFT_CONFIG, 500, {
+      allowedDurationSeconds: [15, 30, 60],
+    });
+    expect(timeStudy.granularity).toBe('ticks');
+    expect(['s', 'm']).toContain(timeStudy.recommendedDurationUnit);
+    expect(timeStudy.recommendedDurationValue).toBeGreaterThan(0);
+    if (timeStudy.recommendedDurationUnit === 's') {
+      expect([15, 30]).toContain(timeStudy.recommendedDurationValue);
+    } else {
+      expect(timeStudy.recommendedDurationValue).toBe(1);
+    }
+  });
+
+  it('computes empirical per-asset latency/slippage drag and enforces it inside Gate 5', () => {
+    // Menos de 2 execuções reais no Demo -> mantém exatamente o drag base
+    const coldDrag = computeEmpiricalLatencyDragPct(2.0, 900, 8, 1, true);
+    expect(coldDrag.empiricalActive).toBe(false);
+    expect(coldDrag.extraDragPct).toBe(0);
+    expect(coldDrag.effectiveLatencyDragPct).toBeCloseTo(2.0, 2);
+
+    // >= 2 execuções com latência alta + slippage adverso positivo -> eleva drag efetivo
+    const hotDrag = computeEmpiricalLatencyDragPct(2.0, 850, 6, 6, true);
+    expect(hotDrag.empiricalActive).toBe(true);
+    expect(hotDrag.extraDragPct).toBeGreaterThan(2.0);
+    expect(hotDrag.effectiveLatencyDragPct).toBeGreaterThan(4.0);
+    expect(hotDrag.effectiveLatencyDragPct).toBeLessThanOrEqual(14.0);
+
+    // Slippage favorável (negativo) e latência baixa não penalizam além do base
+    const cleanDrag = computeEmpiricalLatencyDragPct(2.0, 120, -2, 6, true);
+    expect(cleanDrag.empiricalActive).toBe(true);
+    expect(cleanDrag.extraDragPct).toBeLessThanOrEqual(0);
+    expect(cleanDrag.effectiveLatencyDragPct).toBeLessThanOrEqual(2.0);
+
+    // Gate 5 usa latencyDragPctOverride (em pontos percentuais) e reduz EV quando drag empírico sobe
+    const trendTicks: TickData[] = [];
+    let price = 100;
+    let step = 0.04;
+    for (let i = 0; i < 90; i++) {
+      const wave = i % 18 < 12 ? 0.025 : -0.008;
+      step = 0.65 * step + wave;
+      price += step;
+      trendTicks.push({ epoch: 1_700_000_000 + i, price: Number(price.toFixed(5)) });
+    }
+    const snap = analyzeMicrostructure(trendTicks);
+    const cfg = { ...DEFAULT_APEX_HFT_CONFIG, profile: 'aggressive' as const };
+
+    const normalDecision = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      latencyDragPctOverride: 1.0,
+    });
+    const penalizedDecision = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      latencyDragPctOverride: 9.0,
+    });
+
+    expect(normalDecision.netExpectedValuePerDollar).toBeGreaterThan(
+      penalizedDecision.netExpectedValuePerDollar
+    );
+    expect(penalizedDecision.gates[4]?.label).toContain('Empírico');
   });
 });

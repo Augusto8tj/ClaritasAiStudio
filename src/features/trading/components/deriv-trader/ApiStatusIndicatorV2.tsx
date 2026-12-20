@@ -3,7 +3,6 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { useDerivApiV2 } from '@/features/trading/hooks/use-deriv-api-v2';
-import { checkGeminiConnection, checkOllamaConnection } from '@/app/actions';
 import { Button } from '@/components/ui/button';
 import { ShieldCheck, ShieldX, Loader2, RefreshCw, Laptop, Cloud } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -62,32 +61,46 @@ export function ApiStatusIndicatorV2() {
     setIaLocalStatus('loading');
     
     // 1. Check Gemini (Cloud)
-    const savedGeminiKey = localStorage.getItem('geminiApiKey');
-    const geminiRes = await checkGeminiConnection(savedGeminiKey || undefined);
-    setIaCloudStatus(geminiRes.success ? 'success' : 'error');
+    try {
+      const savedGeminiKey = localStorage.getItem('geminiApiKey');
+      const geminiResp = await fetch('/api/health/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'gemini', geminiKey: savedGeminiKey || undefined }),
+        cache: 'no-store',
+      });
+      const geminiRes = await geminiResp.json();
+      setIaCloudStatus(geminiRes?.success ? 'success' : 'error');
+    } catch {
+      setIaCloudStatus('error');
+    }
 
     // 2. Check Ollama (Local)
     const ollamaConfigRaw = localStorage.getItem('ollamaConfig');
-    if (ollamaConfigRaw) {
-        try {
-            const config = JSON.parse(ollamaConfigRaw) as OllamaConfig;
-            const ollamaRes = await checkOllamaConnection(config);
-            setIaLocalStatus(ollamaRes.success ? 'success' : 'error');
-        } catch (e) {
-            console.error('[ApiStatusIndicatorV2] Erro ao verificar Ollama:', e);
-            setIaLocalStatus('error');
-        }
-    } else {
-        // Fallback check for server-side OLLAMA_BASE_URL / OLLAMA_API_KEY secrets
-        const config = {
-            baseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || "",
-            apiKey: "",
-            model: "llama3",
-            temperature: 0.2,
-            keepAlive: "5m"
+    try {
+      let config: Partial<OllamaConfig>;
+      if (ollamaConfigRaw) {
+        config = JSON.parse(ollamaConfigRaw) as OllamaConfig;
+      } else {
+        config = {
+          baseUrl: process.env.NEXT_PUBLIC_OLLAMA_BASE_URL || '',
+          apiKey: '',
+          model: 'llama3',
+          temperature: 0.2,
+          keepAlive: '5m',
         };
-        const ollamaRes = await checkOllamaConnection(config);
-        setIaLocalStatus(ollamaRes.success ? 'success' : 'error');
+      }
+      const ollamaResp = await fetch('/api/health/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'ollama', ollamaConfig: config }),
+        cache: 'no-store',
+      });
+      const ollamaRes = await ollamaResp.json();
+      setIaLocalStatus(ollamaRes?.success ? 'success' : 'error');
+    } catch (e) {
+      console.error('[ApiStatusIndicatorV2] Erro ao verificar Ollama:', e);
+      setIaLocalStatus('error');
     }
   }, []);
 

@@ -16,6 +16,9 @@ interface ApexExecutionDiagnosticsProps {
   isConnected: boolean;
   onProbePayout: () => void;
   executionMetrics: ApexExecutionMetrics;
+  effectiveLatencyDragPct?: number;
+  empiricalDragExtraPct?: number;
+  empiricalDragActive?: boolean;
   maxCorrelationWithOpen: number;
   correlatedWithSymbol: string | null;
   correlationGuardEnabled: boolean;
@@ -37,6 +40,8 @@ const VETO_LABELS: Record<Exclude<ApexVetoCode, 'NONE'>, string> = {
   CORRELATION_GUARD: 'Correlação Cruzada',
   LOSS_PAUSE: 'Pausa Sequencial',
   EXPOSURE_CAP: 'Teto de Exposição',
+  SESSION_WINDOW: 'Janela UTC Bloqueada',
+  UNSUPPORTED_CONTRACT: 'Regra/Duração Deriv',
 };
 
 export function ApexExecutionDiagnostics({
@@ -47,6 +52,9 @@ export function ApexExecutionDiagnostics({
   isConnected,
   onProbePayout,
   executionMetrics,
+  effectiveLatencyDragPct,
+  empiricalDragExtraPct,
+  empiricalDragActive,
   maxCorrelationWithOpen,
   correlatedWithSymbol,
   correlationGuardEnabled,
@@ -110,12 +118,28 @@ export function ApexExecutionDiagnostics({
         </div>
 
         <div className="bg-card p-3 space-y-0.5">
-          <p className="text-[11px] text-muted-foreground">Latência Média WS</p>
+          <p className="text-[11px] text-muted-foreground">Latência WS · Drag Gate 5</p>
           <p className="font-mono tabular-nums text-sm font-semibold text-foreground">
             {executionMetrics.avgLatencyMs !== null ? `${executionMetrics.avgLatencyMs} ms` : '—'}
+            {effectiveLatencyDragPct !== undefined ? (
+              <span
+                className={cn(
+                  'ml-1.5 text-xs',
+                  empiricalDragActive && (empiricalDragExtraPct ?? 0) > 0.3
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-muted-foreground'
+                )}
+              >
+                · {effectiveLatencyDragPct.toFixed(1)}%
+              </span>
+            ) : null}
           </p>
           <p className="text-[11px] text-muted-foreground truncate">
-            {executionMetrics.demoTotal > 0 ? `${executionMetrics.demoTotal} ordens Demo` : 'Sem ordens Demo'}
+            {empiricalDragActive
+              ? `Empírico (${(empiricalDragExtraPct ?? 0) >= 0 ? '+' : ''}${(empiricalDragExtraPct ?? 0).toFixed(1)}% · ${executionMetrics.demoTotal} Demo)`
+              : executionMetrics.demoTotal > 0
+                ? `${executionMetrics.demoTotal} ordens Demo (mín. 2)`
+                : 'Drag base · sem ordens Demo'}
           </p>
         </div>
 

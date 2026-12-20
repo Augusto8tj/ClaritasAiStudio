@@ -7,19 +7,26 @@ import type { CandleData, TickData } from '@/lib/types';
 import {
   analyzeMicrostructure,
   buildEntryFingerprint,
+  classifyApexAssetClass,
   computePathExcursionsBps,
   computeWilsonLowerBound,
   createEmptyApexSessionStats,
   evaluateApexSignal,
+  formatApexDuration,
+  formatSecondsAsDurationPair,
+  getUtcSessionFromEpoch,
   runApexSeriesBacktest,
   type ApexAdaptiveOffsets,
+  type ApexAssetClass,
   type ApexBacktestResult,
+  type ApexDurationUnit,
   type ApexEntryFingerprint,
   type ApexHftConfig,
   type ApexProfile,
   type ApexRegime,
   type ApexStrategyId,
   type ApexStrategyToggle,
+  type ApexUtcSession,
 } from '@/features/trading/services/apex-hft-engine';
 
 export type ApexWinCauseId =
@@ -73,6 +80,7 @@ export interface ApexFeatureBuckets {
     elevado: ApexBucketStats;
   };
   strategy: Record<Exclude<ApexStrategyId, 'NONE'>, ApexBucketStats>;
+  utcSession: Record<ApexUtcSession, ApexBucketStats>;
 }
 
 export interface ApexAutopsyRecord {
@@ -122,6 +130,16 @@ export interface ApexWalkForwardStudy {
   binomialPValue: number;
   holmAdjustedPValue: number;
   multipleTestsCount: number;
+  batchHolmAdjustedPValue?: number;
+  batchMultipleTestsCount?: number;
+  recommendedStrategies?: ApexStrategyToggle;
+  autoDisabledStrategy?: Exclude<ApexStrategyId, 'NONE'> | null;
+  recommendedDurationTicks?: number;
+  recommendedDurationUnit?: ApexDurationUnit;
+  recommendedDurationValue?: number;
+  recommendedBlockedUtcSessions?: ApexUtcSession[];
+  portfolioScore?: number;
+  allocationMultiplier?: number;
   empiricalPriorByStrategy: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
   baselineIS: ApexBacktestResult;
   adaptiveIS: ApexBacktestResult;
@@ -139,6 +157,12 @@ export interface ApexAssetLearningProfile {
   status: 'BASELINE' | 'LEARNING_LIVE' | 'OOS_VALIDATED' | 'DRIFT_PAUSED';
   offsets: ApexAdaptiveOffsets;
   enabledStrategies: ApexStrategyToggle;
+  optimalDurationTicks?: number;
+  optimalDurationUnit?: ApexDurationUnit;
+  optimalDurationValue?: number;
+  blockedUtcSessions?: ApexUtcSession[];
+  portfolioScore?: number;
+  allocationMultiplier?: number;
   empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
   featureBuckets: ApexFeatureBuckets;
   causeStats: Record<string, ApexCauseStat>;
@@ -254,6 +278,12 @@ export function createEmptyFeatureBuckets(): ApexFeatureBuckets {
       IMPULSE_CONTINUATION: emptyBucket(),
       SNAPBACK_REVERSION: emptyBucket(),
     },
+    utcSession: {
+      ASIA: emptyBucket(),
+      LONDON: emptyBucket(),
+      NY_OVERLAP: emptyBucket(),
+      OFF_HOURS: emptyBucket(),
+    },
   };
 }
 
@@ -263,6 +293,10 @@ export function createEmptyAssetLearningProfile(symbol: string): ApexAssetLearni
     status: 'BASELINE',
     offsets: createEmptyAdaptiveOffsets(),
     enabledStrategies: createDefaultStrategyToggle(),
+    optimalDurationTicks: undefined,
+    blockedUtcSessions: [],
+    portfolioScore: 50,
+    allocationMultiplier: 1.0,
     empiricalPriorByStrategy: undefined,
     featureBuckets: createEmptyFeatureBuckets(),
     causeStats: {},
@@ -277,8 +311,123 @@ export function createEmptyAssetLearningProfile(symbol: string): ApexAssetLearni
   };
 }
 
+function normalizeWalkForwardStudy(
+  symbol: string,
+  raw?: Partial<ApexWalkForwardStudy> | null
+): ApexWalkForwardStudy | null {
+  if (!raw || typeof raw !== 'object' || !raw.baselineOOS || !raw.adaptiveOOS) {
+    return null;
+  }
+  const multipleTestsCount =
+    typeof raw.multipleTestsCount === 'number' &&
+    Number.isFinite(raw.multipleTestsCount) &&
+    raw.multipleTestsCount > 0
+      ? raw.multipleTestsCount
+      : 8;
+  const fallbackP =
+    raw.adaptiveIS &&
+    typeof raw.adaptiveIS.wins === 'number' &&
+    typeof raw.adaptiveIS.totalTrades === 'number' &&
+    typeof raw.adaptiveIS.breakevenWinRate === 'number'
+      ? computeOneSidedBinomialPValue(
+          raw.adaptiveIS.wins,
+          raw.adaptiveIS.totalTrades,
+          raw.adaptiveIS.breakevenWinRate
+        )
+      : 1;
+  const binomialPValue =
+    typeof raw.binomialPValue === 'number' && Number.isFinite(raw.binomialPValue)
+      ? raw.binomialPValue
+      : fallbackP;
+  const holmAdjustedPValue =
+    typeof raw.holmAdjustedPValue === 'number' && Number.isFinite(raw.holmAdjustedPValue)
+      ? raw.holmAdjustedPValue
+      : Math.min(1, binomialPValue * multipleTestsCount);
+
+  return {
+    symbol: raw.symbol ?? symbol,
+    granularity: raw.granularity === 'ticks' ? 'ticks' : '1m',
+    analyzedAt: raw.analyzedAt ?? new Date(0).toISOString(),
+    totalBars: typeof raw.totalBars === 'number' && Number.isFinite(raw.totalBars) ? raw.totalBars : 0,
+    inSampleBars:
+      typeof raw.inSampleBars === 'number' && Number.isFinite(raw.inSampleBars) ? raw.inSampleBars : 0,
+    outOfSampleBars:
+      typeof raw.outOfSampleBars === 'number' && Number.isFinite(raw.outOfSampleBars)
+        ? raw.outOfSampleBars
+        : 0,
+    promoted: Boolean(raw.promoted),
+    promotionReason: typeof raw.promotionReason === 'string' ? raw.promotionReason : '',
+    binomialPValue,
+    holmAdjustedPValue,
+    multipleTestsCount,
+    batchHolmAdjustedPValue:
+      typeof raw.batchHolmAdjustedPValue === 'number' &&
+      Number.isFinite(raw.batchHolmAdjustedPValue)
+        ? raw.batchHolmAdjustedPValue
+        : undefined,
+    batchMultipleTestsCount:
+      typeof raw.batchMultipleTestsCount === 'number' &&
+      Number.isFinite(raw.batchMultipleTestsCount)
+        ? raw.batchMultipleTestsCount
+        : undefined,
+    recommendedStrategies: raw.recommendedStrategies
+      ? {
+          IMPULSE_CONTINUATION: raw.recommendedStrategies.IMPULSE_CONTINUATION ?? true,
+          SNAPBACK_REVERSION: raw.recommendedStrategies.SNAPBACK_REVERSION ?? true,
+        }
+      : undefined,
+    autoDisabledStrategy: raw.autoDisabledStrategy ?? null,
+    recommendedDurationTicks:
+      typeof raw.recommendedDurationTicks === 'number' &&
+      Number.isFinite(raw.recommendedDurationTicks) &&
+      raw.recommendedDurationTicks >= 1
+        ? Math.round(raw.recommendedDurationTicks)
+        : undefined,
+    recommendedDurationUnit:
+      raw.recommendedDurationUnit === 't' ||
+      raw.recommendedDurationUnit === 's' ||
+      raw.recommendedDurationUnit === 'm'
+        ? raw.recommendedDurationUnit
+        : undefined,
+    recommendedDurationValue:
+      typeof raw.recommendedDurationValue === 'number' &&
+      Number.isFinite(raw.recommendedDurationValue) &&
+      raw.recommendedDurationValue >= 1
+        ? Math.round(raw.recommendedDurationValue)
+        : undefined,
+    recommendedBlockedUtcSessions: Array.isArray(raw.recommendedBlockedUtcSessions)
+      ? raw.recommendedBlockedUtcSessions
+      : [],
+    portfolioScore:
+      typeof raw.portfolioScore === 'number' && Number.isFinite(raw.portfolioScore)
+        ? Math.round(clamp(raw.portfolioScore, 0, 100))
+        : undefined,
+    allocationMultiplier:
+      typeof raw.allocationMultiplier === 'number' && Number.isFinite(raw.allocationMultiplier)
+        ? Number(clamp(raw.allocationMultiplier, 0.5, 1.25).toFixed(2))
+        : undefined,
+    empiricalPriorByStrategy: raw.empiricalPriorByStrategy ?? {},
+    baselineIS: raw.baselineIS ?? raw.baselineOOS,
+    adaptiveIS: raw.adaptiveIS ?? raw.adaptiveOOS,
+    baselineOOS: raw.baselineOOS,
+    adaptiveOOS: raw.adaptiveOOS,
+    candidateOffsets: clampAdaptiveOffsets(raw.candidateOffsets),
+    candidateLabel: typeof raw.candidateLabel === 'string' ? raw.candidateLabel : 'Baseline',
+    causeStats: raw.causeStats ?? {},
+    featureBuckets: {
+      ...createEmptyFeatureBuckets(),
+      ...(raw.featureBuckets ?? {}),
+      utcSession: {
+        ...createEmptyFeatureBuckets().utcSession,
+        ...(raw.featureBuckets?.utcSession ?? {}),
+      },
+    },
+    autopsiesSample: Array.isArray(raw.autopsiesSample) ? raw.autopsiesSample : [],
+  };
+}
+
 /**
- * Normaliza perfis persistidos antigos (v1) garantindo novos campos obrigatórios.
+ * Normaliza perfis persistidos antigos (v1/v2) garantindo novos campos obrigatórios.
  */
 export function normalizeLearningProfile(
   symbol: string,
@@ -287,7 +436,17 @@ export function normalizeLearningProfile(
   if (!raw || typeof raw !== 'object') {
     return createEmptyAssetLearningProfile(symbol);
   }
-  return {
+  const emptyBuckets = createEmptyFeatureBuckets();
+  const rawBuckets = raw.featureBuckets;
+  const featureBuckets: ApexFeatureBuckets = {
+    ofiBand: { ...emptyBuckets.ofiBand, ...(rawBuckets?.ofiBand ?? {}) },
+    zBand: { ...emptyBuckets.zBand, ...(rawBuckets?.zBand ?? {}) },
+    volBand: { ...emptyBuckets.volBand, ...(rawBuckets?.volBand ?? {}) },
+    strategy: { ...emptyBuckets.strategy, ...(rawBuckets?.strategy ?? {}) },
+    utcSession: { ...emptyBuckets.utcSession, ...(rawBuckets?.utcSession ?? {}) },
+  };
+  const normalizedStudy = normalizeWalkForwardStudy(symbol, raw.lastStudy);
+  const baseProfile: ApexAssetLearningProfile = {
     symbol,
     status:
       raw.status === 'OOS_VALIDATED' ||
@@ -300,25 +459,192 @@ export function normalizeLearningProfile(
       IMPULSE_CONTINUATION: raw.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
       SNAPBACK_REVERSION: raw.enabledStrategies?.SNAPBACK_REVERSION ?? true,
     },
+    optimalDurationTicks:
+      typeof raw.optimalDurationTicks === 'number' &&
+      Number.isFinite(raw.optimalDurationTicks) &&
+      raw.optimalDurationTicks >= 1
+        ? Math.round(raw.optimalDurationTicks)
+        : normalizedStudy?.recommendedDurationTicks,
+    optimalDurationUnit:
+      raw.optimalDurationUnit === 't' ||
+      raw.optimalDurationUnit === 's' ||
+      raw.optimalDurationUnit === 'm'
+        ? raw.optimalDurationUnit
+        : normalizedStudy?.recommendedDurationUnit,
+    optimalDurationValue:
+      typeof raw.optimalDurationValue === 'number' &&
+      Number.isFinite(raw.optimalDurationValue) &&
+      raw.optimalDurationValue >= 1
+        ? Math.round(raw.optimalDurationValue)
+        : normalizedStudy?.recommendedDurationValue,
+    blockedUtcSessions: Array.isArray(raw.blockedUtcSessions)
+      ? raw.blockedUtcSessions
+      : normalizedStudy?.recommendedBlockedUtcSessions ?? [],
+    portfolioScore:
+      typeof raw.portfolioScore === 'number' && Number.isFinite(raw.portfolioScore)
+        ? Math.round(clamp(raw.portfolioScore, 0, 100))
+        : normalizedStudy?.portfolioScore,
+    allocationMultiplier:
+      typeof raw.allocationMultiplier === 'number' && Number.isFinite(raw.allocationMultiplier)
+        ? Number(clamp(raw.allocationMultiplier, 0.5, 1.25).toFixed(2))
+        : normalizedStudy?.allocationMultiplier,
     empiricalPriorByStrategy: raw.empiricalPriorByStrategy,
-    featureBuckets: raw.featureBuckets ?? createEmptyFeatureBuckets(),
+    featureBuckets,
     causeStats: raw.causeStats ?? {},
     totalAutopsies: Number.isFinite(raw.totalAutopsies) ? (raw.totalAutopsies as number) : 0,
     wins: Number.isFinite(raw.wins) ? (raw.wins as number) : 0,
     losses: Number.isFinite(raw.losses) ? (raw.losses as number) : 0,
     draws: Number.isFinite(raw.draws) ? (raw.draws as number) : 0,
-    lastStudy: raw.lastStudy ?? null,
+    lastStudy: normalizedStudy,
     driftAssessment: raw.driftAssessment ?? null,
     recentAutopsies: Array.isArray(raw.recentAutopsies)
-      ? raw.recentAutopsies.map((a) => ({
-          ...a,
-          secondaryCauseLabels: Array.isArray(a.secondaryCauseLabels)
-            ? a.secondaryCauseLabels
-            : [],
-        }))
+      ? raw.recentAutopsies
+          .filter((a): a is ApexAutopsyRecord => Boolean(a && typeof a === 'object' && a.fingerprint))
+          .map((a) => ({
+            ...a,
+            secondaryCauseLabels: Array.isArray(a.secondaryCauseLabels)
+              ? a.secondaryCauseLabels
+              : [],
+          }))
       : [],
     updatedAt: raw.updatedAt ?? null,
   };
+
+  if (baseProfile.portfolioScore === undefined || baseProfile.allocationMultiplier === undefined) {
+    const computed = computePortfolioAllocationFactor(baseProfile, true);
+    baseProfile.portfolioScore = computed.portfolioScore;
+    baseProfile.allocationMultiplier = computed.allocationMultiplier;
+  }
+
+  return baseProfile;
+}
+
+export interface ApexPortfolioAllocationResult {
+  portfolioScore: number;
+  allocationMultiplier: number;
+  tierLabel: string;
+}
+
+/**
+ * Calcula o Score de Portfólio OOS (0..100) e o multiplicador automático de stake (0.50x..1.25x)
+ * combinando Profit Factor OOS, Expectativa OOS, limite inferior de Wilson, promoção Holm e ausência de drift.
+ */
+export function computePortfolioAllocationFactor(
+  profile: Partial<ApexAssetLearningProfile> | null | undefined,
+  enabled = true
+): ApexPortfolioAllocationResult {
+  if (
+    profile?.status === 'DRIFT_PAUSED' ||
+    profile?.driftAssessment?.status === 'DRIFT_DEMOTED'
+  ) {
+    return {
+      portfolioScore: 22,
+      allocationMultiplier: enabled ? 0.5 : 1.0,
+      tierLabel: 'Drift (0.50x)',
+    };
+  }
+
+  if (profile?.driftAssessment?.status === 'DRIFT_WARNING') {
+    return {
+      portfolioScore: 44,
+      allocationMultiplier: enabled ? 0.65 : 1.0,
+      tierLabel: 'Cautela (0.65x)',
+    };
+  }
+
+  const study = profile?.lastStudy;
+  if (!study) {
+    return {
+      portfolioScore: 50,
+      allocationMultiplier: 1.0,
+      tierLabel: 'Neutro (1.00x)',
+    };
+  }
+
+  const oos = study.promoted ? study.adaptiveOOS : study.baselineOOS;
+  const sampleScale = oos.totalTrades >= 6 ? 1 : Math.max(0.25, oos.totalTrades / 6);
+  const pfCapped = Math.min(2.6, Number.isFinite(oos.profitFactor) ? oos.profitFactor : 0);
+  const pfDelta = clamp((pfCapped - 1.0) * 30 * sampleScale, -24, 30);
+  const expDelta = clamp(oos.expectancyPerTrade * 24 * sampleScale, -16, 16);
+  const wilsonDelta = clamp((oos.wilsonLower95 - oos.breakevenWinRate) * 110 * sampleScale, -14, 14);
+  const promoBonus = study.promoted ? 8 : 0;
+  const lowSamplePenalty = oos.totalTrades < 5 ? -10 : 0;
+
+  const portfolioScore = Math.round(
+    clamp(48 + pfDelta + expDelta + wilsonDelta + promoBonus + lowSamplePenalty, 0, 100)
+  );
+
+  let rawMultiplier = 1.0;
+  let tierLabel = 'Neutro (1.00x)';
+
+  if (portfolioScore >= 80 && study.promoted && oos.profitFactor >= 1.3 && oos.totalTrades >= 5) {
+    rawMultiplier = 1.25;
+    tierLabel = 'Elite (1.25x)';
+  } else if (portfolioScore >= 68 && oos.profitFactor >= 1.12 && oos.totalTrades >= 5) {
+    rawMultiplier = 1.15;
+    tierLabel = 'Forte (1.15x)';
+  } else if (portfolioScore >= 58 && oos.profitFactor >= 1.0) {
+    rawMultiplier = 1.05;
+    tierLabel = 'Sólido (1.05x)';
+  } else if (portfolioScore >= 44) {
+    rawMultiplier = 1.0;
+    tierLabel = 'Neutro (1.00x)';
+  } else if (portfolioScore >= 32) {
+    rawMultiplier = 0.75;
+    tierLabel = 'Reduzido (0.75x)';
+  } else {
+    rawMultiplier = 0.5;
+    tierLabel = 'Defensivo (0.50x)';
+  }
+
+  return {
+    portfolioScore,
+    allocationMultiplier: enabled ? rawMultiplier : 1.0,
+    tierLabel: enabled ? tierLabel : 'Fixo (1.00x)',
+  };
+}
+
+/**
+ * Pontuação composta determinística para ranquear ativos no Scanner Top 8 da Corretora.
+ * Recompensa edge OOS real, Profit Factor, promoção Holm-Bonferroni e amostra consistente.
+ */
+export function scoreWalkForwardCandidateForRanking(study: ApexWalkForwardStudy): number {
+  const oos = study.promoted ? study.adaptiveOOS : study.baselineOOS;
+  const isRes = study.promoted ? study.adaptiveIS : study.baselineIS;
+  const alloc = computePortfolioAllocationFactor(
+    {
+      status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
+      lastStudy: study,
+    },
+    true
+  );
+
+  if (oos.totalTrades < 4) {
+    return Number((-60 + oos.totalTrades * 6 + clamp(oos.netPnL, -10, 10)).toFixed(2));
+  }
+
+  const pfScore = clamp(oos.profitFactor, 0, 3.0) * 14;
+  const pnlScore = clamp(oos.netPnL, -25, 45) * 0.75;
+  const wrEdge = clamp((oos.winRate - oos.breakevenWinRate) * 70, -18, 18);
+  const wilsonEdge = clamp((oos.wilsonLower95 - oos.breakevenWinRate) * 60, -12, 12);
+  const promoBonus = study.promoted ? 12 : 0;
+  const verdictBonus = oos.verdict === 'EDGE_DETECTADO' ? 10 : oos.verdict === 'SEM_EDGE_LIQUIDO' ? -4 : -8;
+  const isConsistency = clamp(Math.min(2.5, isRes.profitFactor) - 1.0, -0.5, 1.2) * 5;
+  const ddPenalty = clamp(oos.maxDrawdown, 0, 30) * 0.35;
+
+  return Number(
+    (
+      alloc.portfolioScore * 0.65 +
+      pfScore +
+      pnlScore +
+      wrEdge +
+      wilsonEdge +
+      promoBonus +
+      verdictBonus +
+      isConsistency -
+      ddPenalty
+    ).toFixed(2)
+  );
 }
 
 function logGamma(z: number): number {
@@ -751,6 +1077,12 @@ function updateBuckets(
   const volKey: keyof ApexFeatureBuckets['volBand'] =
     vol < 0.9 ? 'calmo' : vol < 1.4 ? 'normal' : 'elevado';
   const stratKey = autopsy.strategy;
+  const parsedEpochSec = Number.isFinite(Date.parse(autopsy.timestamp))
+    ? Math.floor(Date.parse(autopsy.timestamp) / 1000)
+    : Math.floor(Date.now() / 1000);
+  const utcSessionKey: ApexUtcSession =
+    autopsy.fingerprint.utcSession ?? getUtcSessionFromEpoch(parsedEpochSec);
+  const baseUtcBuckets = buckets.utcSession ?? createEmptyFeatureBuckets().utcSession;
 
   const bump = (b: ApexBucketStats): ApexBucketStats => ({
     wins: b.wins + (won ? 1 : 0),
@@ -774,6 +1106,10 @@ function updateBuckets(
     strategy: {
       ...buckets.strategy,
       [stratKey]: bump(buckets.strategy[stratKey]),
+    },
+    utcSession: {
+      ...baseUtcBuckets,
+      [utcSessionKey]: bump(baseUtcBuckets[utcSessionKey] ?? emptyBucket()),
     },
   };
 }
@@ -856,7 +1192,7 @@ export function applyAutopsyToProfile(
         ? 'LEARNING_LIVE'
         : 'BASELINE';
 
-  return {
+  const updatedProfile: ApexAssetLearningProfile = {
     ...profile,
     status: nextStatus,
     offsets: nextOffsets,
@@ -871,6 +1207,12 @@ export function applyAutopsyToProfile(
     recentAutopsies: nextRecentAutopsies,
     updatedAt: autopsy.timestamp,
   };
+  const alloc = computePortfolioAllocationFactor(updatedProfile, true);
+  return {
+    ...updatedProfile,
+    portfolioScore: alloc.portfolioScore,
+    allocationMultiplier: alloc.allocationMultiplier,
+  };
 }
 
 function collectAutopsiesFromSeries(
@@ -881,7 +1223,9 @@ function collectAutopsiesFromSeries(
   granularity: 'ticks' | '1m',
   offsets?: Partial<ApexAdaptiveOffsets>,
   enabledStrategies?: Partial<ApexStrategyToggle>,
-  payoutPctOverride?: number
+  payoutPctOverride?: number,
+  horizonSeconds?: number,
+  latencyDragPctOverride?: number
 ): {
   autopsies: ApexAutopsyRecord[];
   causeStats: Record<string, ApexCauseStat>;
@@ -892,9 +1236,17 @@ function collectAutopsiesFromSeries(
     payoutPctOverride !== undefined && Number.isFinite(payoutPctOverride)
       ? Math.max(20, Math.min(99, payoutPctOverride))
       : config.payoutPct;
-  const effectivePayoutRate = Math.max(0.1, (effectivePayoutPct - config.latencyDragPct) / 100);
+  const effectiveDragPct =
+    latencyDragPctOverride !== undefined && Number.isFinite(latencyDragPctOverride)
+      ? Math.max(0.25, Math.min(16, latencyDragPctOverride))
+      : config.latencyDragPct;
+  const effectivePayoutRate = Math.max(0.1, (effectivePayoutPct - effectiveDragPct) / 100);
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
+  const safeHorizonSec =
+    horizonSeconds && Number.isFinite(horizonSeconds) && horizonSeconds > 0
+      ? Math.round(horizonSeconds)
+      : null;
   const lookback = 80;
   const sessionResetInterval = granularity === 'ticks' ? 600 : 240;
   const session = createEmptyApexSessionStats();
@@ -905,7 +1257,8 @@ function collectAutopsiesFromSeries(
   let featureBuckets = createEmptyFeatureBuckets();
   let derivedOffsets = createEmptyAdaptiveOffsets();
 
-  for (let i = lookback; i < series.length - horizon; i++) {
+  const lastStartIdx = safeHorizonSec ? series.length - 2 : series.length - horizon - 1;
+  for (let i = lookback; i <= lastStartIdx; i++) {
     if ((i - lookback) % sessionResetInterval === 0 && i > lookback) {
       session.sessionPnL = 0;
       session.peakPnL = 0;
@@ -918,13 +1271,26 @@ function collectAutopsiesFromSeries(
     const decision = evaluateApexSignal(snap, config, session, bankroll, offsets, {
       enabledStrategies,
       payoutPctOverride,
+      latencyDragPctOverride,
     });
     if (decision.direction === 'HOLD' || decision.strategy === 'NONE') continue;
 
+    let exitIdx = i + horizon;
+    if (safeHorizonSec !== null) {
+      const targetEpoch = series[i].epoch + safeHorizonSec;
+      let j = i + 1;
+      while (j < series.length && series[j].epoch < targetEpoch) {
+        j += 1;
+      }
+      if (j >= series.length) break;
+      exitIdx = j;
+    }
+    if (exitIdx >= series.length) break;
+
     const entryPrice = series[i].price;
     const pathPrices: number[] = [];
-    for (let k = 1; k <= horizon; k++) {
-      pathPrices.push(series[i + k].price);
+    for (let stepIdx = i + 1; stepIdx <= exitIdx; stepIdx++) {
+      pathPrices.push(series[stepIdx].price);
     }
     const exitPrice = pathPrices[pathPrices.length - 1];
     const { mfeBps, maeBps } = computePathExcursionsBps(entryPrice, decision.direction, pathPrices);
@@ -963,7 +1329,8 @@ function collectAutopsiesFromSeries(
       decision.strategy,
       decision.direction,
       decision.netExpectedValuePerDollar,
-      horizon
+      safeHorizonSec ?? horizon,
+      symbol
     );
 
     const autopsy = runTradeAutopsy({
@@ -998,7 +1365,7 @@ function collectAutopsiesFromSeries(
         derivedOffsets.vrEdgeMinOffset + (autopsy.suggestedDelta.vrEdgeMinOffset ?? 0) * 0.65,
     });
 
-    i += horizon;
+    i = exitIdx;
   }
 
   return { autopsies, causeStats, featureBuckets, derivedOffsets };
@@ -1030,6 +1397,9 @@ export function runSeriesWalkForwardStudy(
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
     payoutPctOverride?: number;
+    latencyDragPctOverride?: number;
+    allowedDurationTicks?: number[];
+    allowedDurationSeconds?: number[];
   }
 ): ApexWalkForwardStudy {
   const cleanSeries = rawSeries.filter(
@@ -1045,16 +1415,54 @@ export function runSeriesWalkForwardStudy(
   const oosSliceStart = Math.max(0, splitIdx - 80);
   const outOfSampleSeries = cleanSeries.slice(oosSliceStart);
 
+  const allowedSecondsClean =
+    Array.isArray(options?.allowedDurationSeconds) && options.allowedDurationSeconds.length > 0
+      ? Array.from(
+          new Set(
+            options.allowedDurationSeconds
+              .map((s) => Math.max(15, Math.min(900, Math.round(s))))
+              .filter((s) => Number.isFinite(s) && s >= 15)
+          )
+        ).sort((a, b) => a - b)
+      : null;
+
+  const isTimeScaleMode = Boolean(allowedSecondsClean && allowedSecondsClean.length > 0);
+  const baseHorizonSeconds = isTimeScaleMode ? allowedSecondsClean![0] : undefined;
+
+  const allowedDurationsClean =
+    !isTimeScaleMode &&
+    Array.isArray(options?.allowedDurationTicks) &&
+    options.allowedDurationTicks.length > 0
+      ? Array.from(
+          new Set(
+            options.allowedDurationTicks
+              .map((d) => Math.max(1, Math.min(15, Math.round(d))))
+              .filter((d) => Number.isFinite(d) && d >= 1)
+          )
+        ).sort((a, b) => a - b)
+      : null;
+
+  const rawBaseDuration = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
+  const baseDuration = allowedDurationsClean
+    ? allowedDurationsClean.reduce((best, cand) =>
+        Math.abs(cand - rawBaseDuration) < Math.abs(best - rawBaseDuration) ? cand : best
+      )
+    : rawBaseDuration;
+  const effectiveConfig: ApexHftConfig =
+    baseDuration === config.durationTicks ? config : { ...config, durationTicks: baseDuration };
+
   const btOpts = {
     granularity,
     enabledStrategies: options?.enabledStrategies,
     payoutPctOverride: options?.payoutPctOverride,
+    latencyDragPctOverride: options?.latencyDragPctOverride,
+    horizonSeconds: baseHorizonSeconds,
   };
 
   const baselineIS = runApexSeriesBacktest(
     symbol,
     inSampleSeries,
-    config,
+    effectiveConfig,
     initialBankroll,
     undefined,
     btOpts
@@ -1062,7 +1470,7 @@ export function runSeriesWalkForwardStudy(
   const baselineOOS = runApexSeriesBacktest(
     symbol,
     outOfSampleSeries,
-    config,
+    effectiveConfig,
     initialBankroll,
     undefined,
     btOpts
@@ -1071,12 +1479,14 @@ export function runSeriesWalkForwardStudy(
   const isForensics = collectAutopsiesFromSeries(
     symbol,
     inSampleSeries,
-    config,
+    effectiveConfig,
     initialBankroll,
     granularity,
     undefined,
     options?.enabledStrategies,
-    options?.payoutPctOverride
+    options?.payoutPctOverride,
+    baseHorizonSeconds,
+    options?.latencyDragPctOverride
   );
 
   const empiricalPriorByStrategy = computeEmpiricalPriorByStrategy(
@@ -1086,15 +1496,64 @@ export function runSeriesWalkForwardStudy(
 
   const lossCounts = (id: ApexLossCauseId) => isForensics.causeStats[id]?.count ?? 0;
 
-  const candidates: Array<{ label: string; offsets: ApexAdaptiveOffsets }> = [
-    { label: 'Baseline Original', offsets: createEmptyAdaptiveOffsets() },
-    { label: 'Autópsia EWMA (IS)', offsets: isForensics.derivedOffsets },
+  const baseEnabled: ApexStrategyToggle = {
+    IMPULSE_CONTINUATION: options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
+    SNAPBACK_REVERSION: options?.enabledStrategies?.SNAPBACK_REVERSION ?? true,
+  };
+
+  const assetClass: ApexAssetClass = classifyApexAssetClass(symbol);
+
+  // Sessões UTC com desempenho consistentemente negativo no In-Sample (somente Cripto / Forex)
+  const recommendedBlockedUtcSessions: ApexUtcSession[] = [];
+  if (assetClass !== 'SYNTHETIC') {
+    const utcSessions: ApexUtcSession[] = ['ASIA', 'LONDON', 'NY_OVERLAP', 'OFF_HOURS'];
+    const scoredSessions = utcSessions.map((sess) => {
+      const b = isForensics.featureBuckets.utcSession[sess];
+      const wr = b.total > 0 ? b.wins / b.total : 1;
+      return { sess, total: b.total, pnl: b.pnl, wr };
+    });
+    const badSessions = scoredSessions.filter(
+      (s) => s.total >= 4 && s.pnl < 0 && s.wr < baselineIS.breakevenWinRate - 0.04
+    );
+    // Nunca bloqueia todas as 4 janelas (mantém ao menos a melhor sessão aberta)
+    if (badSessions.length > 0 && badSessions.length < utcSessions.length) {
+      for (const s of badSessions) {
+        recommendedBlockedUtcSessions.push(s.sess);
+      }
+    }
+  }
+
+  const candidates: Array<{
+    label: string;
+    offsets: ApexAdaptiveOffsets;
+    enabledStrategies: ApexStrategyToggle;
+    durationTicks: number;
+    horizonSeconds?: number;
+    blockedUtcSessions?: ApexUtcSession[];
+  }> = [
+    {
+      label: 'Baseline Original',
+      offsets: createEmptyAdaptiveOffsets(),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
+    },
+    {
+      label: 'Autópsia EWMA (IS)',
+      offsets: isForensics.derivedOffsets,
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
+    },
     {
       label: 'Filtro de Fluxo & Regime',
       offsets: clampAdaptiveOffsets({
         ofiMinOffset: 0.06,
         vrEdgeMinOffset: 0.03,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
     {
       label: 'Corte de Esticamento Tardio',
@@ -1103,6 +1562,9 @@ export function runSeriesWalkForwardStudy(
         zTrendMinOffset: 0.08,
         ofiMinOffset: 0.04,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
     {
       label: 'Exaustão Estrita (Snapback)',
@@ -1110,6 +1572,9 @@ export function runSeriesWalkForwardStudy(
         zRevertMinOffset: 0.25,
         vrEdgeMinOffset: 0.025,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
     {
       label: 'Blindagem Vol-of-Vol',
@@ -1117,6 +1582,9 @@ export function runSeriesWalkForwardStudy(
         volRatioMaxOffset: -0.3,
         vrEdgeMinOffset: 0.02,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
     {
       label: 'Seletividade Combinada',
@@ -1130,6 +1598,9 @@ export function runSeriesWalkForwardStudy(
             ? 0.04
             : 0.015,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
     {
       label: 'Relaxamento Controlado',
@@ -1138,8 +1609,68 @@ export function runSeriesWalkForwardStudy(
         zTrendMinOffset: -0.06,
         zRevertMinOffset: -0.1,
       }),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
     },
   ];
+
+  // Calibração independente automática por estratégia (ablação quando ambas estão ligadas)
+  if (baseEnabled.IMPULSE_CONTINUATION && baseEnabled.SNAPBACK_REVERSION) {
+    candidates.push(
+      {
+        label: 'Somente Impulso (Snapback OFF)',
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: false },
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      },
+      {
+        label: 'Somente Snapback (Impulso OFF)',
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: { IMPULSE_CONTINUATION: false, SNAPBACK_REVERSION: true },
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      }
+    );
+  }
+
+  // Otimização automática de horizonte de expiração (ticks OU segundos/minutos conforme regras oficiais da Deriv)
+  if (isTimeScaleMode && allowedSecondsClean) {
+    const timePool = allowedSecondsClean.filter((sec) => sec !== baseHorizonSeconds);
+    for (const sec of timePool) {
+      const pair = formatSecondsAsDurationPair(sec);
+      candidates.push({
+        label: `Horizonte ${formatApexDuration(pair.duration, pair.durationUnit)} (MFE/MAE)`,
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: baseEnabled,
+        durationTicks: baseDuration,
+        horizonSeconds: sec,
+      });
+    }
+  } else {
+    const horizonPool = (allowedDurationsClean ?? [3, 5, 7]).filter((h) => h !== baseDuration);
+    for (const h of horizonPool) {
+      candidates.push({
+        label: `Horizonte ${h} ticks (MFE/MAE)`,
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: baseEnabled,
+        durationTicks: h,
+      });
+    }
+  }
+
+  // Candidato com filtro de janela horária UTC para Cripto e Forex/Commodities
+  if (recommendedBlockedUtcSessions.length > 0) {
+    candidates.push({
+      label: `Filtro Sessão UTC (${recommendedBlockedUtcSessions.length} bloq.)`,
+      offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+      enabledStrategies: baseEnabled,
+      durationTicks: baseDuration,
+      horizonSeconds: baseHorizonSeconds,
+      blockedUtcSessions: recommendedBlockedUtcSessions,
+    });
+  }
 
   // Avalia candidatos somente no In-Sample (70%) e calcula p-valores para Holm-Bonferroni
   const candidateResults: ApexBacktestResult[] = [baselineIS];
@@ -1156,13 +1687,26 @@ export function runSeriesWalkForwardStudy(
   let bestISScore = scoreInSampleResult(baselineIS);
 
   for (let i = 1; i < candidates.length; i++) {
+    const cand = candidates[i];
+    const candConfig =
+      cand.durationTicks === baseDuration
+        ? effectiveConfig
+        : { ...effectiveConfig, durationTicks: cand.durationTicks };
+    const candBlocked = cand.blockedUtcSessions ?? [];
     const res = runApexSeriesBacktest(
       symbol,
       inSampleSeries,
-      config,
+      candConfig,
       initialBankroll,
-      candidates[i].offsets,
-      btOpts
+      cand.offsets,
+      {
+        ...btOpts,
+        horizonSeconds: cand.horizonSeconds,
+        enabledStrategies: cand.enabledStrategies,
+        assetClass,
+        blockedUtcSessions: candBlocked,
+        sessionFilterEnabled: candBlocked.length > 0,
+      }
     );
     candidateResults.push(res);
     rawPValues.push(
@@ -1181,20 +1725,49 @@ export function runSeriesWalkForwardStudy(
   const binomialPValue = rawPValues[bestCandidateIdx];
   const holmAdjustedPValue = holmAdjusted[bestCandidateIdx];
 
+  const strategyChanged =
+    bestCandidate.enabledStrategies.IMPULSE_CONTINUATION !== baseEnabled.IMPULSE_CONTINUATION ||
+    bestCandidate.enabledStrategies.SNAPBACK_REVERSION !== baseEnabled.SNAPBACK_REVERSION;
+  const horizonChanged = isTimeScaleMode
+    ? bestCandidate.horizonSeconds !== baseHorizonSeconds
+    : bestCandidate.durationTicks !== baseDuration;
+  const sessionsBlockedForCandidate =
+    bestCandidate.blockedUtcSessions && bestCandidate.blockedUtcSessions.length > 0
+      ? bestCandidate.blockedUtcSessions
+      : recommendedBlockedUtcSessions;
+  const sessionsChanged = sessionsBlockedForCandidate.length > 0 && assetClass !== 'SYNTHETIC';
+  const isDifferent =
+    hasActiveAdaptiveOffsets(bestCandidate.offsets) ||
+    strategyChanged ||
+    horizonChanged ||
+    Boolean(bestCandidate.blockedUtcSessions && bestCandidate.blockedUtcSessions.length > 0);
+
   // Prova Real às cegas no Out-of-Sample (30%)
-  const adaptiveOOS = hasActiveAdaptiveOffsets(bestCandidate.offsets)
+  const bestConfig =
+    bestCandidate.durationTicks === baseDuration
+      ? effectiveConfig
+      : { ...effectiveConfig, durationTicks: bestCandidate.durationTicks };
+  const adaptiveOOS = isDifferent
     ? runApexSeriesBacktest(
         symbol,
         outOfSampleSeries,
-        config,
+        bestConfig,
         initialBankroll,
         bestCandidate.offsets,
-        btOpts
+        {
+          ...btOpts,
+          horizonSeconds: bestCandidate.horizonSeconds,
+          enabledStrategies: bestCandidate.enabledStrategies,
+          assetClass,
+          blockedUtcSessions: bestCandidate.blockedUtcSessions ?? [],
+          sessionFilterEnabled: Boolean(
+            bestCandidate.blockedUtcSessions && bestCandidate.blockedUtcSessions.length > 0
+          ),
+        }
       )
     : baselineOOS;
 
-  // Portão Anti-Overfitting + Significância Holm-Bonferroni moderada
-  const isDifferent = hasActiveAdaptiveOffsets(bestCandidate.offsets);
+  // Portão Anti-Overfitting + Significância Holm-Bonferroni calibrada
   const enoughOOSTrades = adaptiveOOS.totalTrades >= 5;
   const ddSafe = adaptiveOOS.maxDrawdown <= baselineOOS.maxDrawdown * 1.15 + 2.5;
   const pnlBeat = adaptiveOOS.netPnL > baselineOOS.netPnL + 0.01;
@@ -1207,8 +1780,40 @@ export function runSeriesWalkForwardStudy(
     adaptiveOOS.netPnL >= baselineOOS.netPnL - 0.5;
 
   const oosBeat = pnlBeat || ddBeat || expBeat;
-  const holmOk = holmAdjustedPValue <= 0.35 || adaptiveOOS.wilsonLower95 >= adaptiveOOS.breakevenWinRate - 0.03;
+  const strongOosEdge =
+    adaptiveOOS.profitFactor >= 1.15 && adaptiveOOS.netPnL > baselineOOS.netPnL + 0.25;
+  const holmOk =
+    holmAdjustedPValue <= 0.40 ||
+    adaptiveOOS.wilsonLower95 >= adaptiveOOS.breakevenWinRate - 0.04 ||
+    strongOosEdge;
   const promoted = Boolean(isDifferent && enoughOOSTrades && ddSafe && oosBeat && holmOk);
+
+  const recommendedStrategies: ApexStrategyToggle = promoted
+    ? bestCandidate.enabledStrategies
+    : baseEnabled;
+  const autoDisabledStrategy: Exclude<ApexStrategyId, 'NONE'> | null =
+    promoted && !recommendedStrategies.SNAPBACK_REVERSION && baseEnabled.SNAPBACK_REVERSION
+      ? 'SNAPBACK_REVERSION'
+      : promoted && !recommendedStrategies.IMPULSE_CONTINUATION && baseEnabled.IMPULSE_CONTINUATION
+        ? 'IMPULSE_CONTINUATION'
+        : null;
+  const recommendedDurationTicks = promoted ? bestCandidate.durationTicks : baseDuration;
+
+  const chosenHorizonSeconds =
+    isTimeScaleMode
+      ? promoted && bestCandidate.horizonSeconds
+        ? bestCandidate.horizonSeconds
+        : baseHorizonSeconds!
+      : undefined;
+  const recommendedDurationPair: { duration: number; durationUnit: ApexDurationUnit } =
+    isTimeScaleMode && chosenHorizonSeconds
+      ? formatSecondsAsDurationPair(chosenHorizonSeconds)
+      : { duration: recommendedDurationTicks, durationUnit: 't' };
+  const recommendedDurationUnit: ApexDurationUnit = recommendedDurationPair.durationUnit;
+  const recommendedDurationValue: number = recommendedDurationPair.duration;
+
+  const finalBlockedUtcSessions: ApexUtcSession[] =
+    promoted && sessionsChanged ? sessionsBlockedForCandidate : [];
 
   let promotionReason = '';
   if (!isDifferent) {
@@ -1222,12 +1827,23 @@ export function runSeriesWalkForwardStudy(
     promotionReason = `Holm-Bonferroni: "${bestCandidate.label}" superou no OOS, mas p-valor ajustado (${holmAdjustedPValue.toFixed(2)}) entre ${candidates.length} testes ainda sugere risco de acaso.`;
   } else if (promoted) {
     const deltaPnL = adaptiveOOS.netPnL - baselineOOS.netPnL;
-    promotionReason = `Promovido: "${bestCandidate.label}" validou nas 30% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}).`;
+    const stratNote = autoDisabledStrategy
+      ? ` · Auto-desativado: ${autoDisabledStrategy === 'SNAPBACK_REVERSION' ? 'Snapback' : 'Impulso'}`
+      : '';
+    const horizonNote =
+      horizonChanged || isTimeScaleMode
+        ? ` · Expiração ótima: ${formatApexDuration(recommendedDurationValue, recommendedDurationUnit)}`
+        : '';
+    const sessionNote =
+      finalBlockedUtcSessions.length > 0
+        ? ` · UTC bloq.: ${finalBlockedUtcSessions.join('/')}`
+        : '';
+    promotionReason = `Promovido: "${bestCandidate.label}" validou nas 30% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}${horizonNote}${stratNote}${sessionNote}).`;
   } else {
     promotionReason = `Anti-overfitting: "${bestCandidate.label}" foi bem no treino (70%), mas não superou o Baseline nas 30% barras inéditas ($${adaptiveOOS.netPnL.toFixed(2)} vs $${baselineOOS.netPnL.toFixed(2)}). Baseline preservado.`;
   }
 
-  return {
+  const draftStudy: ApexWalkForwardStudy = {
     symbol,
     granularity,
     analyzedAt: new Date().toISOString(),
@@ -1239,6 +1855,12 @@ export function runSeriesWalkForwardStudy(
     binomialPValue,
     holmAdjustedPValue,
     multipleTestsCount: candidates.length,
+    recommendedStrategies,
+    autoDisabledStrategy,
+    recommendedDurationTicks,
+    recommendedDurationUnit,
+    recommendedDurationValue,
+    recommendedBlockedUtcSessions: finalBlockedUtcSessions,
     empiricalPriorByStrategy,
     baselineIS,
     adaptiveIS: bestISResult,
@@ -1250,6 +1872,92 @@ export function runSeriesWalkForwardStudy(
     featureBuckets: isForensics.featureBuckets,
     autopsiesSample: isForensics.autopsies.slice(-24).reverse(),
   };
+
+  const alloc = computePortfolioAllocationFactor(
+    {
+      status: promoted ? 'OOS_VALIDATED' : 'BASELINE',
+      lastStudy: draftStudy,
+    },
+    true
+  );
+
+  return {
+    ...draftStudy,
+    portfolioScore: alloc.portfolioScore,
+    allocationMultiplier: alloc.allocationMultiplier,
+  };
+}
+
+/**
+ * Aplica correção Holm-Bonferroni cruzada em lote sobre toda a família de testes
+ * (ex.: 12 candidatos × N ativos = M testes simultâneos) para barrar falsos positivos
+ * ao rodar o Estudo 70/30 sobre todo o Radar Multi-Ativo ou o Scanner Top 8.
+ */
+export function applyBatchHolmBonferroni(
+  studies: ApexWalkForwardStudy[]
+): ApexWalkForwardStudy[] {
+  if (studies.length <= 1) return studies;
+
+  const totalFamilyTests = studies.reduce(
+    (sum, s) => sum + Math.max(1, s.multipleTestsCount || 8),
+    0
+  );
+
+  // Ordena estudos pelos p-valores brutos crescentes (Holm step-down sobre a família completa M)
+  const indexed = studies
+    .map((study, idx) => ({
+      idx,
+      rawP: Number.isFinite(study.binomialPValue) ? study.binomialPValue : 1,
+      localTests: Math.max(1, study.multipleTestsCount || 8),
+    }))
+    .sort((a, b) => a.rawP - b.rawP);
+
+  const batchAdjusted = new Array<number>(studies.length).fill(1);
+  let remainingTests = totalFamilyTests;
+  let runningMax = 0;
+
+  for (const item of indexed) {
+    const candidateAdj = Math.min(1, item.rawP * Math.max(1, remainingTests));
+    runningMax = Math.max(runningMax, candidateAdj);
+    batchAdjusted[item.idx] = Number(runningMax.toFixed(4));
+    remainingTests = Math.max(1, remainingTests - item.localTests);
+  }
+
+  return studies.map((study, idx) => {
+    const batchP = batchAdjusted[idx];
+    const batchOk =
+      batchP <= 0.35 || study.adaptiveOOS.wilsonLower95 >= study.adaptiveOOS.breakevenWinRate - 0.025;
+
+    if (study.promoted && !batchOk) {
+      const demoted: ApexWalkForwardStudy = {
+        ...study,
+        promoted: false,
+        batchHolmAdjustedPValue: batchP,
+        batchMultipleTestsCount: totalFamilyTests,
+        candidateOffsets: createEmptyAdaptiveOffsets(),
+        candidateLabel: 'Baseline Original (Barrado no Lote)',
+        autoDisabledStrategy: null,
+        recommendedDurationTicks: undefined,
+        recommendedBlockedUtcSessions: [],
+        promotionReason: `Holm-Bonferroni em Lote (${totalFamilyTests} testes em ${studies.length} ativos): "${study.candidateLabel}" apresentou pHolm-lote ${batchP.toFixed(2)} — barrado contra falso positivo multi-ativo.`,
+      };
+      const alloc = computePortfolioAllocationFactor(
+        { status: 'BASELINE', lastStudy: demoted },
+        true
+      );
+      return {
+        ...demoted,
+        portfolioScore: alloc.portfolioScore,
+        allocationMultiplier: alloc.allocationMultiplier,
+      };
+    }
+
+    return {
+      ...study,
+      batchHolmAdjustedPValue: batchP,
+      batchMultipleTestsCount: totalFamilyTests,
+    };
+  });
 }
 
 /**
@@ -1263,6 +1971,9 @@ export function runAdaptiveWalkForwardStudy(
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
     payoutPctOverride?: number;
+    latencyDragPctOverride?: number;
+    allowedDurationTicks?: number[];
+    allowedDurationSeconds?: number[];
   }
 ): ApexWalkForwardStudy {
   const series: TickData[] = candles
@@ -1282,9 +1993,857 @@ export function runAdaptiveTickWalkForwardStudy(
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
     payoutPctOverride?: number;
+    latencyDragPctOverride?: number;
+    allowedDurationTicks?: number[];
+    allowedDurationSeconds?: number[];
   }
 ): ApexWalkForwardStudy {
   return runSeriesWalkForwardStudy(symbol, ticks, config, initialBankroll, 'ticks', options);
+}
+
+export interface ApexCauseCatalogEntry {
+  id: ApexCauseId;
+  label: string;
+  polarity: 'WIN' | 'LOSS' | 'DRAW';
+  triggerCondition: string;
+  marketMeaning: string;
+  dynamicAdjustment: string;
+  recommendedAction: string;
+  parameterTarget: keyof ApexAdaptiveOffsets | 'durationTicks' | 'none';
+}
+
+export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
+  STRONG_OFI_CONVICTION: {
+    id: 'STRONG_OFI_CONVICTION',
+    label: CAUSE_LABELS.STRONG_OFI_CONVICTION.label,
+    polarity: 'WIN',
+    triggerCondition: 'Impulso vencedor com |OFI| >= 0.62 e VR4 >= 1.18',
+    marketMeaning: 'Desequilíbrio direcional intenso aliado a persistência estatística clara sustentou o movimento até a expiração.',
+    dynamicAdjustment: 'Relaxa suavemente OFI Mín. (-0.005) para não sufocar setups de alta convicção.',
+    recommendedAction: 'Preservar faixa de |OFI| forte (>= 0.62) como âncora principal de qualidade nas entradas de Impulso.',
+    parameterTarget: 'ofiMinOffset',
+  },
+  ALIGNED_IMPULSE: {
+    id: 'ALIGNED_IMPULSE',
+    label: CAUSE_LABELS.ALIGNED_IMPULSE.label,
+    polarity: 'WIN',
+    triggerCondition: 'Impulso vencedor com |Z| em [0.85, 1.90] e Vol-of-Vol <= 1.35x',
+    marketMeaning: 'Entrada ocorreu na zona elástica saudável — nem cedo demais sem tração, nem tarde demais no topo/fundo.',
+    dynamicAdjustment: 'Amplia levemente |Z| Tend. Máx. (+0.01σ) mantendo margem segura contra esticamento.',
+    recommendedAction: 'Manter a janela central de |Z| entre 0.9σ e 1.9σ como padrão de calibração em ativos de tendência.',
+    parameterTarget: 'zTrendMaxOffset',
+  },
+  CLEAN_EXHAUSTION: {
+    id: 'CLEAN_EXHAUSTION',
+    label: CAUSE_LABELS.CLEAN_EXHAUSTION.label,
+    polarity: 'WIN',
+    triggerCondition: 'Snapback vencedor com |Z| >= 2.05 e VR4 <= 0.82',
+    marketMeaning: 'Regime anti-persistente genuíno combinado a desvio extremo devolveu o preço à média rapidamente.',
+    dynamicAdjustment: 'Ajusta suavemente |Z| Rev. Mín. (-0.01σ) quando a reversão limpa se confirma repetidamente.',
+    recommendedAction: 'Priorizar Snapback apenas em ativos onde VR4 opera abaixo de 0.85 com esticamento >= 2.0σ.',
+    parameterTarget: 'zRevertMinOffset',
+  },
+  CALM_REGIME_WIN: {
+    id: 'CALM_REGIME_WIN',
+    label: CAUSE_LABELS.CALM_REGIME_WIN.label,
+    polarity: 'WIN',
+    triggerCondition: 'Vitória em ambiente de volatilidade controlada (Vol-of-Vol <= 0.95x–1.0x)',
+    marketMeaning: 'Microestrutura estável reduziu o ruído de cauda e impediu reversões aleatórias nos últimos ticks.',
+    dynamicAdjustment: 'Mantém Vol-of-Vol Máx. estável (+0.005x) sem expor o motor a choques.',
+    recommendedAction: 'Usar a taxa de acerto da faixa Calma como referência para limitar operações em regimes agitados.',
+    parameterTarget: 'volRatioMaxOffset',
+  },
+  DISCIPLINED_EDGE_WIN: {
+    id: 'DISCIPLINED_EDGE_WIN',
+    label: CAUSE_LABELS.DISCIPLINED_EDGE_WIN.label,
+    polarity: 'WIN',
+    triggerCondition: 'Vitória com todos os portões validados e EV líquido positivo após custo de latência',
+    marketMeaning: 'Sinal estruturalmente equilibrado venceu sem depender de extremos isolados.',
+    dynamicAdjustment: 'Sem alteração nos limiares — confirma que a calibração atual está bem ajustada.',
+    recommendedAction: 'Monitorar consistência desse grupo em janela OOS; evita over-tuning desnecessário.',
+    parameterTarget: 'none',
+  },
+  VOL_EXPANSION: {
+    id: 'VOL_EXPANSION',
+    label: CAUSE_LABELS.VOL_EXPANSION.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda com Vol-of-Vol >= 1.55x na entrada',
+    marketMeaning: 'Aceleração súbita da volatilidade gerou ruído de curto prazo e stop-hunt antes do vencimento.',
+    dynamicAdjustment: 'Reduz automaticamente o teto Vol-of-Vol Máx. (-0.06x por ocorrência amortecida).',
+    recommendedAction: 'Se recorrente, endurecer o teto de Vol-of-Vol para <= 1.70x ou pausar o ativo durante choques.',
+    parameterTarget: 'volRatioMaxOffset',
+  },
+  LATE_OVERSTRETCH: {
+    id: 'LATE_OVERSTRETCH',
+    label: CAUSE_LABELS.LATE_OVERSTRETCH.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda em Impulso com |Z| >= 1.95σ na entrada',
+    marketMeaning: 'A entrada seguiu um impulso já esticado demais, pegando o pullback imediato logo após o pico.',
+    dynamicAdjustment: 'Reduz o limite superior |Z| Tend. Máx. (-0.045σ) para cortar entradas tardias.',
+    recommendedAction: 'Reduzir |Z| Tend. Máx. abaixo de 1.95σ nos ativos afetados ou migrar o perfil para Equilibrado.',
+    parameterTarget: 'zTrendMaxOffset',
+  },
+  WEAK_OFI_DRIFT: {
+    id: 'WEAK_OFI_DRIFT',
+    label: CAUSE_LABELS.WEAK_OFI_DRIFT.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda em Impulso com |OFI| < 0.54 na entrada',
+    marketMeaning: 'Pressão direcional de fluxo era fraca demais para sustentar a continuação pelos ticks do contrato.',
+    dynamicAdjustment: 'Eleva a exigência mínima OFI Mín. (+0.014) para filtrar fluxos rasos.',
+    recommendedAction: 'Exigir |OFI| >= 0.55–0.60 em Impulso; avaliar desativar Impulso se o ativo não sustenta fluxo.',
+    parameterTarget: 'ofiMinOffset',
+  },
+  FALSE_EXHAUSTION: {
+    id: 'FALSE_EXHAUSTION',
+    label: CAUSE_LABELS.FALSE_EXHAUSTION.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda em Snapback com |Z| < 2.20σ na entrada',
+    marketMeaning: 'O motor apostou contra o movimento cedo demais; o preço continuou esticando antes de reverter.',
+    dynamicAdjustment: 'Eleva |Z| Rev. Mín. (+0.05σ) para exigir esticamento mais extremo antes do snapback.',
+    recommendedAction: 'Subir o gatilho de Snapback para >= 2.20σ ou desativar Snapback em ativos persistentemente direcionais.',
+    parameterTarget: 'zRevertMinOffset',
+  },
+  EXPIRED_TOO_LATE: {
+    id: 'EXPIRED_TOO_LATE',
+    label: CAUSE_LABELS.EXPIRED_TOO_LATE.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda onde MFE >= +0.8 bps durante o contrato, mas virou negativo na expiração',
+    marketMeaning: 'A leitura direcional acertou o movimento inicial, porém o horizonte de expiração foi longo demais e devolveu o ganho.',
+    dynamicAdjustment: 'Endurece levemente Borda VR4 (+0.004) para exigir persistência mais durável.',
+    recommendedAction: 'Testar redução de Expiração (durationTicks) em 1–2 ticks (ex.: 5t -> 3t ou 4t) no Replay de Ticks Reais.',
+    parameterTarget: 'durationTicks',
+  },
+  ADVERSE_FROM_START: {
+    id: 'ADVERSE_FROM_START',
+    label: CAUSE_LABELS.ADVERSE_FROM_START.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda com MFE <= +0.1 bps e MAE <= -1.2 bps (contra desde o 1º tick)',
+    marketMeaning: 'O preço correu imediatamente contra a entrada, sugerindo atraso de gatilho, slippage ou falso rompimento.',
+    dynamicAdjustment: 'Endurece OFI Mín. (+0.010) e Borda VR4 (+0.004) para exigir confirmação mais limpa.',
+    recommendedAction: 'Conferir latência WS/slippage no painel de Execução Real e verificar se a estratégia está desalinhada com o ativo.',
+    parameterTarget: 'ofiMinOffset',
+  },
+  MARGINAL_REGIME: {
+    id: 'MARGINAL_REGIME',
+    label: CAUSE_LABELS.MARGINAL_REGIME.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda com margem VR4 < 0.06 além da fronteira de ruído (1.12 / 0.88)',
+    marketMeaning: 'O ativo estava muito próximo de passeio aleatório (VR4 ≈ 1.00), sem vantagem estrutural suficiente.',
+    dynamicAdjustment: 'Aumenta Borda VR4 (+0.008) afastando o motor da zona de ruído.',
+    recommendedAction: 'Elevar seletividade de VR4 ou priorizar ativos do Radar com VR4 mais distante de 1.00.',
+    parameterTarget: 'vrEdgeMinOffset',
+  },
+  NOISY_ENTROPY: {
+    id: 'NOISY_ENTROPY',
+    label: CAUSE_LABELS.NOISY_ENTROPY.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda com Entropia de Sinais >= 0.94 (disputa quase 50/50 de ticks)',
+    marketMeaning: 'Alternância caótica de ticks para cima e para baixo descaracterizou a direção esperada.',
+    dynamicAdjustment: 'Reforça Borda VR4 (+0.005) e OFI Mín. (+0.008) contra microestrutura ruidosa.',
+    recommendedAction: 'Evitar operar o ativo em janelas de entropia alta; usar Estudo 70/30 para validar se há edge líquido.',
+    parameterTarget: 'vrEdgeMinOffset',
+  },
+  COUNTER_DRIFT_EXPIRY: {
+    id: 'COUNTER_DRIFT_EXPIRY',
+    label: CAUSE_LABELS.COUNTER_DRIFT_EXPIRY.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda com todos os indicadores saudáveis, revertida por deriva aleatória normal',
+    marketMeaning: 'Variância estatística natural de contratos curtos — mesmo setups com edge positivo perdem ~40–45% das vezes.',
+    dynamicAdjustment: 'Sem ajuste automático (proteção anti-overfitting para não perseguir ruído).',
+    recommendedAction: 'Não endurecer filtros por causa deste motivo isolado; avaliar apenas se a taxa de acerto global cair abaixo do breakeven.',
+    parameterTarget: 'none',
+  },
+  TIE_SCRATCH: {
+    id: 'TIE_SCRATCH',
+    label: CAUSE_LABELS.TIE_SCRATCH.label,
+    polarity: 'DRAW',
+    triggerCondition: 'Preço de saída exatamente igual ao preço de entrada (P&L = $0.00)',
+    marketMeaning: 'Micro-oscilação terminou neutra no tick de expiração.',
+    dynamicAdjustment: 'Sem alteração nos offsets e sem contagem de perda sequencial.',
+    recommendedAction: 'Monitorar apenas se empates frequentes indicarem ativos com baixa granularidade de preço.',
+    parameterTarget: 'none',
+  },
+};
+
+export interface ApexCauseDiagnosticRow {
+  id: ApexCauseId;
+  label: string;
+  polarity: 'WIN' | 'LOSS' | 'DRAW';
+  triggerCondition: string;
+  marketMeaning: string;
+  dynamicAdjustment: string;
+  recommendedAction: string;
+  parameterTarget: ApexCauseCatalogEntry['parameterTarget'];
+  count: number;
+  liveCount: number;
+  replayCount: number;
+  shareWithinPolarityPct: number;
+  shareOfAllPct: number;
+  totalPnL: number;
+  avgPnL: number;
+  affectedSymbols: Array<{ symbol: string; count: number; pnl: number }>;
+  sampleSizeWithMetrics: number;
+  avgVr4: number | null;
+  avgAbsOfi: number | null;
+  avgAbsZ: number | null;
+  avgVolRatio: number | null;
+  avgMfeBps: number | null;
+  avgMaeBps: number | null;
+}
+
+export interface ApexAssetDiagnosticSummary {
+  symbol: string;
+  status: ApexAssetLearningProfile['status'];
+  totalAutopsies: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  netPnL: number;
+  topWinCause: { id: ApexCauseId; label: string; count: number; pnl: number } | null;
+  topLossCause: { id: ApexCauseId; label: string; count: number; pnl: number } | null;
+  activeOffsetsCount: number;
+  driftStatus: ApexDriftAssessment['status'] | null;
+  oosPromoted: boolean;
+  impulseEnabled: boolean;
+  snapbackEnabled: boolean;
+}
+
+export interface ApexDiagnosticRecommendation {
+  id: string;
+  priority: 'ALTA' | 'MEDIA' | 'MANTER';
+  title: string;
+  evidence: string;
+  action: string;
+  targetSymbol?: string;
+}
+
+export interface ApexProfitLossDiagnosticReport {
+  generatedAt: string;
+  scope: 'ALL_RADAR' | 'FOCUSED';
+  scopeLabel: string;
+  sourceFilter: 'ALL' | 'LIVE' | 'REPLAY';
+  symbolsCovered: string[];
+  assetsWithDataCount: number;
+  totalAutopsies: number;
+  totalWins: number;
+  totalLosses: number;
+  totalDraws: number;
+  overallWinRate: number;
+  grossProfit: number;
+  grossLoss: number;
+  netPnL: number;
+  profitFactor: number;
+  liveAutopsiesCount: number;
+  replayAutopsiesCount: number;
+  winCauses: ApexCauseDiagnosticRow[];
+  lossCauses: ApexCauseDiagnosticRow[];
+  drawCauses: ApexCauseDiagnosticRow[];
+  featureBuckets: ApexFeatureBuckets;
+  byAsset: ApexAssetDiagnosticSummary[];
+  recommendations: ApexDiagnosticRecommendation[];
+}
+
+function mergeBucketStats(a: ApexBucketStats, b: ApexBucketStats): ApexBucketStats {
+  return {
+    wins: a.wins + b.wins,
+    total: a.total + b.total,
+    pnl: Number((a.pnl + b.pnl).toFixed(2)),
+  };
+}
+
+function mergeFeatureBuckets(
+  a: ApexFeatureBuckets,
+  b: ApexFeatureBuckets
+): ApexFeatureBuckets {
+  const emptyUtc = createEmptyFeatureBuckets().utcSession;
+  const aUtc = a.utcSession ?? emptyUtc;
+  const bUtc = b.utcSession ?? emptyUtc;
+  return {
+    ofiBand: {
+      fraco: mergeBucketStats(a.ofiBand.fraco, b.ofiBand.fraco),
+      moderado: mergeBucketStats(a.ofiBand.moderado, b.ofiBand.moderado),
+      forte: mergeBucketStats(a.ofiBand.forte, b.ofiBand.forte),
+    },
+    zBand: {
+      curto: mergeBucketStats(a.zBand.curto, b.zBand.curto),
+      otimo: mergeBucketStats(a.zBand.otimo, b.zBand.otimo),
+      esticado: mergeBucketStats(a.zBand.esticado, b.zBand.esticado),
+    },
+    volBand: {
+      calmo: mergeBucketStats(a.volBand.calmo, b.volBand.calmo),
+      normal: mergeBucketStats(a.volBand.normal, b.volBand.normal),
+      elevado: mergeBucketStats(a.volBand.elevado, b.volBand.elevado),
+    },
+    strategy: {
+      IMPULSE_CONTINUATION: mergeBucketStats(
+        a.strategy.IMPULSE_CONTINUATION,
+        b.strategy.IMPULSE_CONTINUATION
+      ),
+      SNAPBACK_REVERSION: mergeBucketStats(
+        a.strategy.SNAPBACK_REVERSION,
+        b.strategy.SNAPBACK_REVERSION
+      ),
+    },
+    utcSession: {
+      ASIA: mergeBucketStats(aUtc.ASIA ?? emptyBucket(), bUtc.ASIA ?? emptyBucket()),
+      LONDON: mergeBucketStats(aUtc.LONDON ?? emptyBucket(), bUtc.LONDON ?? emptyBucket()),
+      NY_OVERLAP: mergeBucketStats(
+        aUtc.NY_OVERLAP ?? emptyBucket(),
+        bUtc.NY_OVERLAP ?? emptyBucket()
+      ),
+      OFF_HOURS: mergeBucketStats(
+        aUtc.OFF_HOURS ?? emptyBucket(),
+        bUtc.OFF_HOURS ?? emptyBucket()
+      ),
+    },
+  };
+}
+
+/**
+ * Constrói o Relatório Completo de Diagnóstico de Lucros & Prejuízos
+ * consolidando todos os ativos do Radar Multi-Ativo ou isolando um ativo específico.
+ */
+export function buildProfitLossDiagnosticReport(
+  radarSymbols: string[],
+  profilesBySymbol: Record<string, ApexAssetLearningProfile>,
+  options?: {
+    scopeSymbol?: string | null;
+    sourceFilter?: 'ALL' | 'LIVE' | 'REPLAY';
+  }
+): ApexProfitLossDiagnosticReport {
+  const sourceFilter = options?.sourceFilter ?? 'ALL';
+  const scopeSymbol = options?.scopeSymbol ?? null;
+  const scope: 'ALL_RADAR' | 'FOCUSED' = scopeSymbol ? 'FOCUSED' : 'ALL_RADAR';
+
+  const uniqueRadar = Array.from(new Set(radarSymbols.filter(Boolean)));
+  const symbolsCovered = scopeSymbol ? [scopeSymbol] : uniqueRadar;
+
+  const allCauseIds = Object.keys(APEX_CAUSE_CATALOG) as ApexCauseId[];
+
+  interface CauseAcc {
+    count: number;
+    pnl: number;
+    liveCount: number;
+    replayCount: number;
+    bySymbol: Record<string, { count: number; pnl: number }>;
+    sampleWithMetrics: number;
+    vr4Sum: number;
+    ofiSum: number;
+    zSum: number;
+    volSum: number;
+    mfeCount: number;
+    mfeSum: number;
+    maeCount: number;
+    maeSum: number;
+  }
+
+  const causeAccMap: Record<ApexCauseId, CauseAcc> = {} as Record<ApexCauseId, CauseAcc>;
+  for (const id of allCauseIds) {
+    causeAccMap[id] = {
+      count: 0,
+      pnl: 0,
+      liveCount: 0,
+      replayCount: 0,
+      bySymbol: {},
+      sampleWithMetrics: 0,
+      vr4Sum: 0,
+      ofiSum: 0,
+      zSum: 0,
+      volSum: 0,
+      mfeCount: 0,
+      mfeSum: 0,
+      maeCount: 0,
+      maeSum: 0,
+    };
+  }
+
+  let totalAutopsies = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  let totalDraws = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let liveAutopsiesCount = 0;
+  let replayAutopsiesCount = 0;
+  let assetsWithDataCount = 0;
+  let featureBuckets = createEmptyFeatureBuckets();
+  const byAsset: ApexAssetDiagnosticSummary[] = [];
+
+  for (const sym of symbolsCovered) {
+    const profile = normalizeLearningProfile(sym, profilesBySymbol[sym]);
+
+    // Deduplica autópsias detalhadas entre recentAutopsies e a amostra do último estudo
+    const seenIds = new Set<string>();
+    const detailedPool: ApexAutopsyRecord[] = [];
+    for (const item of [
+      ...profile.recentAutopsies,
+      ...(profile.lastStudy?.autopsiesSample ?? []),
+    ]) {
+      if (!item || !item.id || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      detailedPool.push(item);
+    }
+
+    const filteredDetailed =
+      sourceFilter === 'ALL'
+        ? detailedPool
+        : detailedPool.filter((a) => a.source === sourceFilter);
+
+    for (const aut of filteredDetailed) {
+      if (aut.source === 'LIVE') liveAutopsiesCount += 1;
+      else replayAutopsiesCount += 1;
+
+      const acc = causeAccMap[aut.primaryCauseId];
+      if (!acc) continue;
+      if (aut.source === 'LIVE') acc.liveCount += 1;
+      else acc.replayCount += 1;
+
+      if (aut.fingerprint) {
+        acc.sampleWithMetrics += 1;
+        acc.vr4Sum += aut.fingerprint.vr4;
+        acc.ofiSum += Math.abs(aut.fingerprint.ofiScore);
+        acc.zSum += Math.abs(aut.fingerprint.zStretch);
+        acc.volSum += aut.fingerprint.volRatio;
+      }
+      if (typeof aut.mfeBps === 'number' && Number.isFinite(aut.mfeBps)) {
+        acc.mfeCount += 1;
+        acc.mfeSum += aut.mfeBps;
+      }
+      if (typeof aut.maeBps === 'number' && Number.isFinite(aut.maeBps)) {
+        acc.maeCount += 1;
+        acc.maeSum += aut.maeBps;
+      }
+    }
+
+    let symTotal = 0;
+    let symWins = 0;
+    let symLosses = 0;
+    let symDraws = 0;
+    let symNetPnL = 0;
+    const symCauseCounts: Record<string, { id: ApexCauseId; label: string; polarity: 'WIN' | 'LOSS' | 'DRAW'; count: number; pnl: number }> = {};
+
+    if (sourceFilter === 'ALL') {
+      symTotal = profile.totalAutopsies;
+      symWins = profile.wins;
+      symLosses = profile.losses;
+      symDraws = profile.draws;
+      featureBuckets = mergeFeatureBuckets(featureBuckets, profile.featureBuckets);
+
+      for (const rawStat of Object.values(profile.causeStats)) {
+        if (!rawStat || rawStat.count <= 0) continue;
+        const acc = causeAccMap[rawStat.id];
+        if (!acc) continue;
+        acc.count += rawStat.count;
+        acc.pnl = Number((acc.pnl + rawStat.pnl).toFixed(2));
+        acc.bySymbol[sym] = {
+          count: (acc.bySymbol[sym]?.count ?? 0) + rawStat.count,
+          pnl: Number(((acc.bySymbol[sym]?.pnl ?? 0) + rawStat.pnl).toFixed(2)),
+        };
+        symNetPnL = Number((symNetPnL + rawStat.pnl).toFixed(2));
+        if (rawStat.pnl > 0) grossProfit += rawStat.pnl;
+        else if (rawStat.pnl < 0) grossLoss += Math.abs(rawStat.pnl);
+        symCauseCounts[rawStat.id] = {
+          id: rawStat.id,
+          label: rawStat.label,
+          polarity: rawStat.polarity,
+          count: rawStat.count,
+          pnl: rawStat.pnl,
+        };
+      }
+    } else {
+      for (const aut of filteredDetailed) {
+        symTotal += 1;
+        if (aut.outcome === 'WON') symWins += 1;
+        else if (aut.outcome === 'LOST') symLosses += 1;
+        else symDraws += 1;
+        symNetPnL = Number((symNetPnL + aut.pnl).toFixed(2));
+        if (aut.pnl > 0) grossProfit += aut.pnl;
+        else if (aut.pnl < 0) grossLoss += Math.abs(aut.pnl);
+        featureBuckets = updateBuckets(featureBuckets, aut);
+
+        const acc = causeAccMap[aut.primaryCauseId];
+        if (acc) {
+          acc.count += 1;
+          acc.pnl = Number((acc.pnl + aut.pnl).toFixed(2));
+          acc.bySymbol[sym] = {
+            count: (acc.bySymbol[sym]?.count ?? 0) + 1,
+            pnl: Number(((acc.bySymbol[sym]?.pnl ?? 0) + aut.pnl).toFixed(2)),
+          };
+        }
+
+        const meta = APEX_CAUSE_CATALOG[aut.primaryCauseId];
+        const prev = symCauseCounts[aut.primaryCauseId] ?? {
+          id: aut.primaryCauseId,
+          label: meta?.label ?? aut.primaryCauseLabel,
+          polarity: meta?.polarity ?? 'LOSS',
+          count: 0,
+          pnl: 0,
+        };
+        symCauseCounts[aut.primaryCauseId] = {
+          ...prev,
+          count: prev.count + 1,
+          pnl: Number((prev.pnl + aut.pnl).toFixed(2)),
+        };
+      }
+    }
+
+    if (symTotal > 0) assetsWithDataCount += 1;
+    totalAutopsies += symTotal;
+    totalWins += symWins;
+    totalLosses += symLosses;
+    totalDraws += symDraws;
+
+    const symCauses = Object.values(symCauseCounts);
+    const topWin =
+      symCauses
+        .filter((c) => c.polarity === 'WIN' && c.count > 0)
+        .sort((a, b) => b.count - a.count || b.pnl - a.pnl)[0] ?? null;
+    const topLoss =
+      symCauses
+        .filter((c) => c.polarity === 'LOSS' && c.count > 0)
+        .sort((a, b) => b.count - a.count || a.pnl - b.pnl)[0] ?? null;
+
+    const activeOffsetsCount = (
+      Object.keys(ADAPTIVE_OFFSET_BOUNDS) as Array<keyof ApexAdaptiveOffsets>
+    ).filter((k) => Math.abs(profile.offsets[k] ?? 0) >= 0.001).length;
+
+    const symDecisive = symWins + symLosses;
+    byAsset.push({
+      symbol: sym,
+      status: profile.status,
+      totalAutopsies: symTotal,
+      wins: symWins,
+      losses: symLosses,
+      draws: symDraws,
+      winRate: symDecisive > 0 ? symWins / symDecisive : 0,
+      netPnL: symNetPnL,
+      topWinCause: topWin
+        ? { id: topWin.id, label: topWin.label, count: topWin.count, pnl: topWin.pnl }
+        : null,
+      topLossCause: topLoss
+        ? { id: topLoss.id, label: topLoss.label, count: topLoss.count, pnl: topLoss.pnl }
+        : null,
+      activeOffsetsCount,
+      driftStatus: profile.driftAssessment?.status ?? null,
+      oosPromoted: Boolean(profile.lastStudy?.promoted),
+      impulseEnabled: profile.enabledStrategies.IMPULSE_CONTINUATION,
+      snapbackEnabled: profile.enabledStrategies.SNAPBACK_REVERSION,
+    });
+  }
+
+  byAsset.sort((a, b) => b.totalAutopsies - a.totalAutopsies || b.netPnL - a.netPnL);
+
+  const buildRow = (id: ApexCauseId, polarityTotal: number): ApexCauseDiagnosticRow => {
+    const meta = APEX_CAUSE_CATALOG[id];
+    const acc = causeAccMap[id];
+    const affectedSymbols = Object.entries(acc.bySymbol)
+      .map(([symbol, data]) => ({ symbol, count: data.count, pnl: data.pnl }))
+      .sort((a, b) => b.count - a.count || Math.abs(b.pnl) - Math.abs(a.pnl));
+
+    return {
+      id,
+      label: meta.label,
+      polarity: meta.polarity,
+      triggerCondition: meta.triggerCondition,
+      marketMeaning: meta.marketMeaning,
+      dynamicAdjustment: meta.dynamicAdjustment,
+      recommendedAction: meta.recommendedAction,
+      parameterTarget: meta.parameterTarget,
+      count: acc.count,
+      liveCount: acc.liveCount,
+      replayCount: acc.replayCount,
+      shareWithinPolarityPct: polarityTotal > 0 ? Number(((acc.count / polarityTotal) * 100).toFixed(1)) : 0,
+      shareOfAllPct: totalAutopsies > 0 ? Number(((acc.count / totalAutopsies) * 100).toFixed(1)) : 0,
+      totalPnL: acc.pnl,
+      avgPnL: acc.count > 0 ? Number((acc.pnl / acc.count).toFixed(2)) : 0,
+      affectedSymbols,
+      sampleSizeWithMetrics: acc.sampleWithMetrics,
+      avgVr4:
+        acc.sampleWithMetrics > 0 ? Number((acc.vr4Sum / acc.sampleWithMetrics).toFixed(2)) : null,
+      avgAbsOfi:
+        acc.sampleWithMetrics > 0 ? Number((acc.ofiSum / acc.sampleWithMetrics).toFixed(2)) : null,
+      avgAbsZ:
+        acc.sampleWithMetrics > 0 ? Number((acc.zSum / acc.sampleWithMetrics).toFixed(2)) : null,
+      avgVolRatio:
+        acc.sampleWithMetrics > 0 ? Number((acc.volSum / acc.sampleWithMetrics).toFixed(2)) : null,
+      avgMfeBps: acc.mfeCount > 0 ? Number((acc.mfeSum / acc.mfeCount).toFixed(1)) : null,
+      avgMaeBps: acc.maeCount > 0 ? Number((acc.maeSum / acc.maeCount).toFixed(1)) : null,
+    };
+  };
+
+  const winCauses = allCauseIds
+    .filter((id) => APEX_CAUSE_CATALOG[id].polarity === 'WIN')
+    .map((id) => buildRow(id, totalWins))
+    .sort((a, b) => b.count - a.count || b.totalPnL - a.totalPnL);
+
+  const lossCauses = allCauseIds
+    .filter((id) => APEX_CAUSE_CATALOG[id].polarity === 'LOSS')
+    .map((id) => buildRow(id, totalLosses))
+    .sort((a, b) => b.count - a.count || a.totalPnL - b.totalPnL);
+
+  const drawCauses = allCauseIds
+    .filter((id) => APEX_CAUSE_CATALOG[id].polarity === 'DRAW')
+    .map((id) => buildRow(id, totalDraws));
+
+  const decisiveTrades = totalWins + totalLosses;
+  const overallWinRate = decisiveTrades > 0 ? totalWins / decisiveTrades : 0;
+  const netPnL = Number((grossProfit - grossLoss).toFixed(2));
+  const profitFactor =
+    grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(2)) : grossProfit > 0 ? 9.99 : 0;
+
+  // Recomendações determinísticas baseadas nos dados reais
+  const recommendations: ApexDiagnosticRecommendation[] = [];
+
+  const topLossRow = lossCauses.find((c) => c.count > 0);
+  if (topLossRow && topLossRow.count >= 2) {
+    const topSym = topLossRow.affectedSymbols[0]?.symbol;
+    recommendations.push({
+      id: `rec_top_loss_${topLossRow.id}`,
+      priority: 'ALTA',
+      title: `Principal dreno de capital: ${topLossRow.label}`,
+      evidence: `${topLossRow.count} ocorrências (${topLossRow.shareWithinPolarityPct.toFixed(0)}% das perdas · ${topLossRow.totalPnL.toFixed(2)} USD${topSym ? ` · maior peso em ${topSym}` : ''}).`,
+      action: topLossRow.recommendedAction,
+      targetSymbol: topSym,
+    });
+  }
+
+  const expiredLate = lossCauses.find((c) => c.id === 'EXPIRED_TOO_LATE');
+  if (expiredLate && expiredLate.count >= 2 && expiredLate.id !== topLossRow?.id) {
+    const topSym = expiredLate.affectedSymbols[0]?.symbol;
+    recommendations.push({
+      id: 'rec_expired_late',
+      priority: 'ALTA',
+      title: 'Trades corretos revertendo antes da expiração',
+      evidence: `${expiredLate.count} perdas tiveram MFE positivo${expiredLate.avgMfeBps !== null ? ` (média +${expiredLate.avgMfeBps.toFixed(1)} bps)` : ''} antes de fechar negativas.`,
+      action: expiredLate.recommendedAction,
+      targetSymbol: topSym,
+    });
+  }
+
+  const volElev = featureBuckets.volBand.elevado;
+  if (volElev.total >= 5 && volElev.wins / volElev.total < 0.48) {
+    recommendations.push({
+      id: 'rec_high_vol_band',
+      priority: 'MEDIA',
+      title: 'Faixa Vol-of-Vol Elevado (>= 1.4x) com baixa eficiência',
+      evidence: `${volElev.wins}/${volElev.total} acertos (${((volElev.wins / volElev.total) * 100).toFixed(1)}% · ${volElev.pnl >= 0 ? '+' : ''}$${volElev.pnl.toFixed(2)}).`,
+      action: 'Reduza o teto de Vol-of-Vol via Estudo 70/30 ou mantenha a Auto-Regulação ativa para filtrar choques.',
+    });
+  }
+
+  const impulseBucket = featureBuckets.strategy.IMPULSE_CONTINUATION;
+  const snapBucket = featureBuckets.strategy.SNAPBACK_REVERSION;
+  if (impulseBucket.total >= 8 && impulseBucket.pnl < -2 && impulseBucket.wins / impulseBucket.total < 0.48) {
+    recommendations.push({
+      id: 'rec_impulse_drag',
+      priority: 'MEDIA',
+      title: 'Estratégia Impulso abaixo do ponto de equilíbrio',
+      evidence: `Impulso registra ${((impulseBucket.wins / impulseBucket.total) * 100).toFixed(1)}% em ${impulseBucket.total}t ($${impulseBucket.pnl.toFixed(2)}).`,
+      action: 'Desative "Impulso" individualmente nos ativos onde o prejuízo se concentra e valide novamente no Replay.',
+    });
+  }
+  if (snapBucket.total >= 8 && snapBucket.pnl < -2 && snapBucket.wins / snapBucket.total < 0.48) {
+    recommendations.push({
+      id: 'rec_snapback_drag',
+      priority: 'MEDIA',
+      title: 'Estratégia Snapback abaixo do ponto de equilíbrio',
+      evidence: `Snapback registra ${((snapBucket.wins / snapBucket.total) * 100).toFixed(1)}% em ${snapBucket.total}t ($${snapBucket.pnl.toFixed(2)}).`,
+      action: 'Desative "Snapback" nos ativos de tendência forte ou eleve |Z| Rev. Mín. via estudo OOS.',
+    });
+  }
+
+  const driftAssets = byAsset.filter((a) => a.status === 'DRIFT_PAUSED');
+  if (driftAssets.length > 0) {
+    recommendations.push({
+      id: 'rec_drift_assets',
+      priority: 'ALTA',
+      title: `${driftAssets.length} ativo(s) pausado(s) por Drift estatístico`,
+      evidence: `Ativos rebaixados ao Baseline: ${driftAssets.map((a) => a.symbol).join(', ')}.`,
+      action: 'Re-execute o Estudo 70/30 em "Ticks Reais" para validar se o regime atual ainda tem edge líquido.',
+      targetSymbol: driftAssets[0].symbol,
+    });
+  }
+
+  const topWinRow = winCauses.find((c) => c.count > 0);
+  if (topWinRow && topWinRow.count >= 2) {
+    recommendations.push({
+      id: `rec_top_win_${topWinRow.id}`,
+      priority: 'MANTER',
+      title: `Principal gerador de lucro: ${topWinRow.label}`,
+      evidence: `${topWinRow.count} vitórias (${topWinRow.shareWithinPolarityPct.toFixed(0)}% dos lucros · +$${topWinRow.totalPnL.toFixed(2)}).`,
+      action: topWinRow.recommendedAction,
+      targetSymbol: topWinRow.affectedSymbols[0]?.symbol,
+    });
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    scope,
+    scopeLabel: scope === 'ALL_RADAR' ? `Todo o Radar (${symbolsCovered.length} ativos)` : scopeSymbol!,
+    sourceFilter,
+    symbolsCovered,
+    assetsWithDataCount,
+    totalAutopsies,
+    totalWins,
+    totalLosses,
+    totalDraws,
+    overallWinRate,
+    grossProfit: Number(grossProfit.toFixed(2)),
+    grossLoss: Number(grossLoss.toFixed(2)),
+    netPnL,
+    profitFactor,
+    liveAutopsiesCount,
+    replayAutopsiesCount,
+    winCauses,
+    lossCauses,
+    drawCauses,
+    featureBuckets,
+    byAsset,
+    recommendations,
+  };
+}
+
+/**
+ * Formata o relatório completo de Diagnóstico de Lucros & Prejuízos em Markdown estruturado para estudo.
+ */
+export function formatProfitLossReportMarkdown(report: ApexProfitLossDiagnosticReport): string {
+  const fmtMoney = (v: number) => `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(2)}`;
+  const fmtOpt = (v: number | null, digits = 2, suffix = '') =>
+    v !== null && Number.isFinite(v) ? `${v.toFixed(digits)}${suffix}` : '—';
+
+  const lines: string[] = [
+    `# Relatório Completo — Diagnóstico de Lucros & Prejuízos (Apex HFT Desk)`,
+    ``,
+    `- **Gerado em:** ${new Date(report.generatedAt).toLocaleString('pt-BR')}`,
+    `- **Escopo:** ${report.scopeLabel}`,
+    `- **Origem dos Dados:** ${report.sourceFilter === 'ALL' ? 'Todas (Ao Vivo + Replay)' : report.sourceFilter === 'LIVE' ? 'Somente Ao Vivo' : 'Somente Replay'}`,
+    `- **Cobertura do Radar:** ${report.assetsWithDataCount}/${report.symbolsCovered.length} ativos com autópsias (${report.symbolsCovered.join(', ')})`,
+    ``,
+    `## 1. Resumo Executivo`,
+    `| Métrica | Valor |`,
+    `| --- | --- |`,
+    `| Total de Autópsias | ${report.totalAutopsies} (${report.totalWins}W / ${report.totalLosses}L / ${report.totalDraws}D) |`,
+    `| Taxa de Acerto | ${(report.overallWinRate * 100).toFixed(1)}% |`,
+    `| Lucro Bruto / Prejuízo Bruto | +$${report.grossProfit.toFixed(2)} / -$${report.grossLoss.toFixed(2)} |`,
+    `| P&L Líquido | ${fmtMoney(report.netPnL)} |`,
+    `| Profit Factor | ${report.profitFactor.toFixed(2)} |`,
+    ``,
+  ];
+
+  if (report.recommendations.length > 0) {
+    lines.push(`## 2. Recomendações de Ajuste Dinâmico`);
+    for (const rec of report.recommendations) {
+      lines.push(`- **[${rec.priority}] ${rec.title}**: ${rec.evidence} -> *Ação:* ${rec.action}`);
+    }
+    lines.push(``);
+  }
+
+  lines.push(`## 3. Motivos de Prejuízo (Análise Profunda)`);
+  const activeLosses = report.lossCauses.filter((c) => c.count > 0);
+  if (activeLosses.length === 0) {
+    lines.push(`Nenhuma perda registrada neste escopo.`);
+  } else {
+    lines.push(`| Motivo | Ocorr. | % Perdas | P&L Total | Média/Trade | VR4 | |OFI| | |Z| | Vol | MFE / MAE | Ativos Principais |`);
+    lines.push(`| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |`);
+    for (const row of activeLosses) {
+      const syms = row.affectedSymbols.slice(0, 3).map((s) => `${s.symbol}(${s.count})`).join(', ') || '—';
+      lines.push(
+        `| ${row.label} | ${row.count} | ${row.shareWithinPolarityPct.toFixed(1)}% | ${fmtMoney(row.totalPnL)} | ${fmtMoney(row.avgPnL)} | ${fmtOpt(row.avgVr4)} | ${fmtOpt(row.avgAbsOfi)} | ${fmtOpt(row.avgAbsZ)} | ${fmtOpt(row.avgVolRatio, 2, 'x')} | ${fmtOpt(row.avgMfeBps, 1)} / ${fmtOpt(row.avgMaeBps, 1)} bps | ${syms} |`
+      );
+    }
+    lines.push(``);
+    for (const row of activeLosses) {
+      lines.push(`### ${row.label} (${row.count}x · ${fmtMoney(row.totalPnL)})`);
+      lines.push(`- **Gatilho:** ${row.triggerCondition}`);
+      lines.push(`- **Leitura Microestrutural:** ${row.marketMeaning}`);
+      lines.push(`- **Ajuste Automático do Motor:** ${row.dynamicAdjustment}`);
+      lines.push(`- **Recomendação de Calibração:** ${row.recommendedAction}`);
+      lines.push(``);
+    }
+  }
+
+  lines.push(`## 4. Motivos de Lucro (O que Gera Edge)`);
+  const activeWins = report.winCauses.filter((c) => c.count > 0);
+  if (activeWins.length === 0) {
+    lines.push(`Nenhuma vitória registrada neste escopo.`);
+  } else {
+    lines.push(`| Motivo | Ocorr. | % Lucros | P&L Total | Média/Trade | VR4 | |OFI| | |Z| | Vol | Ativos Principais |`);
+    lines.push(`| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |`);
+    for (const row of activeWins) {
+      const syms = row.affectedSymbols.slice(0, 3).map((s) => `${s.symbol}(${s.count})`).join(', ') || '—';
+      lines.push(
+        `| ${row.label} | ${row.count} | ${row.shareWithinPolarityPct.toFixed(1)}% | ${fmtMoney(row.totalPnL)} | ${fmtMoney(row.avgPnL)} | ${fmtOpt(row.avgVr4)} | ${fmtOpt(row.avgAbsOfi)} | ${fmtOpt(row.avgAbsZ)} | ${fmtOpt(row.avgVolRatio, 2, 'x')} | ${syms} |`
+      );
+    }
+    lines.push(``);
+  }
+
+  lines.push(`## 5. Matriz por Ativo do Radar Multi-Ativo`);
+  lines.push(`| Ativo | Status | Autópsias | Acerto | P&L | Principal Lucro | Principal Prejuízo | Offsets Ativos |`);
+  lines.push(`| --- | --- | ---: | ---: | ---: | --- | --- | ---: |`);
+  for (const a of report.byAsset) {
+    lines.push(
+      `| ${a.symbol} | ${a.status} | ${a.totalAutopsies} (${a.wins}W/${a.losses}L) | ${a.totalAutopsies > 0 ? `${(a.winRate * 100).toFixed(1)}%` : '—'} | ${fmtMoney(a.netPnL)} | ${a.topWinCause ? `${a.topWinCause.label} (${a.topWinCause.count}x)` : '—'} | ${a.topLossCause ? `${a.topLossCause.label} (${a.topLossCause.count}x)` : '—'} | ${a.activeOffsetsCount}/6 |`
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Formata a tabela completa de motivos em CSV para análise externa em planilhas.
+ */
+export function formatProfitLossReportCsv(report: ApexProfitLossDiagnosticReport): string {
+  const esc = (v: string | number | null | undefined) => {
+    if (v === null || v === undefined) return '';
+    const s = String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+
+  const headers = [
+    'polaridade',
+    'cause_id',
+    'motivo',
+    'ocorrencias',
+    'pct_na_polaridade',
+    'pct_total',
+    'pnl_total_usd',
+    'pnl_medio_usd',
+    'vr4_medio',
+    'ofi_medio',
+    'z_medio',
+    'vol_ratio_medio',
+    'mfe_medio_bps',
+    'mae_medio_bps',
+    'ativos_afetados',
+    'gatilho',
+    'ajuste_automatico_motor',
+    'recomendacao',
+  ];
+
+  const rows = [...report.lossCauses, ...report.winCauses, ...report.drawCauses].map((r) => [
+    r.polarity,
+    r.id,
+    r.label,
+    r.count,
+    r.shareWithinPolarityPct,
+    r.shareOfAllPct,
+    r.totalPnL,
+    r.avgPnL,
+    r.avgVr4 ?? '',
+    r.avgAbsOfi ?? '',
+    r.avgAbsZ ?? '',
+    r.avgVolRatio ?? '',
+    r.avgMfeBps ?? '',
+    r.avgMaeBps ?? '',
+    r.affectedSymbols.map((s) => `${s.symbol}:${s.count}`).join('; '),
+    r.triggerCondition,
+    r.dynamicAdjustment,
+    r.recommendedAction,
+  ]);
+
+  return [headers.map(esc).join(','), ...rows.map((line) => line.map(esc).join(','))].join('\n');
 }
 
 export { computeWilsonLowerBound };

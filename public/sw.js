@@ -4,7 +4,7 @@
 // - Network-First para navegação HTML (com fallback offline elegante).
 // - Stale-While-Revalidate para ativos estáticos locais (/_next/static, ícones, fontes).
 
-const CACHE_VERSION = 'claritas-pwa-v1';
+const CACHE_VERSION = 'claritas-pwa-v2';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const PAGES_CACHE = `${CACHE_VERSION}-pages`;
 
@@ -115,10 +115,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Ignora qualquer domínio externo (Deriv WS, Google Fonts CDN, NVIDIA, etc.) e rotas de API internas
+  // Ignora qualquer domínio externo (Deriv WS, Google Fonts CDN, NVIDIA, etc.) e rotas internas/HMR
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
   if (url.pathname === '/sw.js') return;
+  if (url.pathname.startsWith('/_next/webpack-hmr')) return;
+  if (url.pathname.startsWith('/_next/static/development/')) return;
 
   // Navegação HTML: Network-First com fallback para cache da página ou página offline
   if (request.mode === 'navigate') {
@@ -145,12 +147,33 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Ativos estáticos locais: Stale-While-Revalidate
-  const isStaticAsset =
+  // Chunks Next.js / scripts / CSS: Network-First para evitar dessincronia de módulos após rebuild
+  const isCodeBundle =
     url.pathname.startsWith('/_next/static/') ||
-    /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|css|js|webmanifest)$/i.test(url.pathname);
+    /\.(?:js|mjs|css)$/i.test(url.pathname);
 
-  if (isStaticAsset) {
+  if (isCodeBundle) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy)).catch(() => undefined);
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cached = await caches.match(request);
+          return cached || Response.error();
+        })
+    );
+    return;
+  }
+
+  // Ícones, imagens, fontes e manifest: Stale-While-Revalidate
+  const isMediaAsset = /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|webmanifest)$/i.test(url.pathname);
+
+  if (isMediaAsset) {
     event.respondWith(
       caches.open(STATIC_CACHE).then(async (cache) => {
         const cached = await cache.match(request);

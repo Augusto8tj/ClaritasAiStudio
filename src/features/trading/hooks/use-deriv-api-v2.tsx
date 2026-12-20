@@ -4,7 +4,6 @@
 import { createContext, useContext, useState, useEffect, type ReactNode, useCallback, useRef, useMemo } from 'react';
 import type { TradeResult, Operation, OperationInitiator, DurationUnit, ChartType, TimePeriod, ChartData, CandleData, TradeAnnotation, TickData, DurationLimits, Asset } from '@/lib/types';
 import { useAuth } from '@/features/auth/hooks/use-auth';
-import { getDerivWebSocketUrl, getDerivServerEnvStatus } from '@/app/actions';
 import { useToast } from '@/hooks/use-toast';
 
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
@@ -114,6 +113,14 @@ export interface DerivApiContextTypeV2 {
   makeRequest: <T>(request: object, noResponse?: boolean) => Promise<T>;
   getContractsFor: (symbol: string) => Promise<any>;
   getProposal: (params: any) => Promise<any>;
+  getContractSnapshot: (contractId: number) => Promise<{
+    contractId: number;
+    isSold: boolean;
+    status: 'open' | 'won' | 'lost';
+    profit: number | null;
+    entrySpot: number | null;
+    exitSpot: number | null;
+  } | null>;
 }
 
 export const DerivApiContextV2 = createContext<DerivApiContextTypeV2 | undefined>(undefined);
@@ -238,6 +245,8 @@ export function useDerivApiV2State() {
   const recentlyCreatedContractsRef = useRef<Set<number>>(new Set());
   const activeSubscriptionIdRef = useRef<string | null>(null);
   const botSubscriptionIdRef = useRef<string | null>(null);
+  const historyQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const nextHistoryAllowedAtRef = useRef<number>(0);
 
   const activeToken = accountType === 'demo' ? demoToken : realToken;
   const hasServerSecretForAccount =
@@ -381,62 +390,159 @@ export function useDerivApiV2State() {
   }, []); 
 
   const getContractsFor = useCallback(async (symbol: string) => {
-    return makeRequest({ contracts_for: symbol });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res: any = await makeRequest({ contracts_for: symbol });
+      const errCode = String(res?.error?.code || '');
+      const errMsg = String(res?.error?.message || '');
+      if ((errCode === 'RateLimit' || /rate limit/i.test(errMsg)) && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1600));
+        continue;
+      }
+      return res;
+    }
+    return { error: { code: 'RateLimit', message: 'Rate limit em contracts_for' } };
   }, [makeRequest]);
 
   const getProposal = useCallback(async (params: any) => {
     return makeRequest({ proposal: 1, ...params });
   }, [makeRequest]);
 
+  const getContractSnapshot = useCallback(async (contractId: number) => {
+    if (!Number.isFinite(contractId) || contractId <= 0) return null;
+    try {
+      const resp: any = await makeRequest({
+        proposal_open_contract: 1,
+        contract_id: contractId,
+        subscribe: 0,
+      });
+      if (!resp || resp.error || !resp.proposal_open_contract) {
+        return null;
+      }
+      const poc = resp.proposal_open_contract;
+      const isSold = Boolean(poc.is_sold || poc.is_settled || poc.status === 'won' || poc.status === 'lost');
+      const rawProfit = poc.profit !== undefined && poc.profit !== null ? Number(poc.profit) : null;
+      const status: 'open' | 'won' | 'lost' =
+        poc.status === 'won' || (isSold && rawProfit !== null && rawProfit >= 0)
+          ? 'won'
+          : poc.status === 'lost' || (isSold && rawProfit !== null && rawProfit < 0)
+            ? 'lost'
+            : 'open';
+      return {
+        contractId,
+        isSold,
+        status,
+        profit: rawProfit !== null && Number.isFinite(rawProfit) ? rawProfit : null,
+        entrySpot:
+          poc.entry_spot !== undefined && Number.isFinite(Number(poc.entry_spot))
+            ? Number(poc.entry_spot)
+            : null,
+        exitSpot:
+          poc.exit_tick !== undefined && Number.isFinite(Number(poc.exit_tick))
+            ? Number(poc.exit_tick)
+            : poc.sell_spot !== undefined && Number.isFinite(Number(poc.sell_spot))
+              ? Number(poc.sell_spot)
+              : null,
+      };
+    } catch {
+      return null;
+    }
+  }, [makeRequest]);
+
     const getHistoricalData = useCallback(async (symbol: string, style: 'ticks' | 'candles', count: number, period?: TimePeriod, endEpoch?: number): Promise<ApiHistoricalData[]> => {
-        const ws = wsRef.current;
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-            return [];
-        }
+        const runTask = async (): Promise<ApiHistoricalData[]> => {
+            const ws = wsRef.current;
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                return [];
+            }
 
-        const request: any = {
-            ticks_history: symbol,
-            end: endEpoch ?? "latest",
-            count,
-            adjust_start_time: 1,
-            style: style,
+            const request: any = {
+                ticks_history: symbol,
+                end: endEpoch ?? "latest",
+                count: Math.min(5000, Math.max(1, Math.floor(count))),
+                adjust_start_time: 1,
+                style: style,
+            };
+
+            if (style === 'candles' && period) {
+                request.granularity = getGranularityForTimePeriod(period);
+            }
+
+            const MAX_RETRIES = 2;
+            const BASE_PACE_MS = 380;
+
+            for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+                    return [];
+                }
+
+                const waitMs = nextHistoryAllowedAtRef.current - Date.now();
+                if (waitMs > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, waitMs));
+                }
+
+                if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+                    return [];
+                }
+
+                nextHistoryAllowedAtRef.current = Date.now() + BASE_PACE_MS;
+
+                try {
+                    const response: any = await makeRequest(request);
+                    if (response?.error) {
+                        const errCode = String(response.error.code || '');
+                        const errMsg = String(response.error.message || '');
+                        const isRateLimited =
+                            errCode === 'RateLimit' || /rate limit/i.test(errMsg);
+
+                        if (isRateLimited && attempt < MAX_RETRIES) {
+                            const backoffMs = (attempt + 1) * 2400;
+                            nextHistoryAllowedAtRef.current = Date.now() + backoffMs;
+                            console.warn(
+                                `[getHistoricalData] Rate limit em ${symbol}; aguardando ${backoffMs}ms (tentativa ${attempt + 1}/${MAX_RETRIES}).`
+                            );
+                            continue;
+                        }
+
+                        console.warn(`[getHistoricalData] API notice for ${symbol}:`, errMsg || errCode);
+                        return [];
+                    }
+
+                    if (response?.history) {
+                        return response.history.times.map((time: number, index: number) => ({
+                            epoch: time,
+                            price: response.history.prices[index],
+                            volume: 1,
+                        }));
+                    }
+
+                    if (response?.candles) {
+                        return response.candles.map((candle: any) => ({
+                            epoch: candle.epoch,
+                            open: parseFloat(candle.open),
+                            high: parseFloat(candle.high),
+                            low: parseFloat(candle.low),
+                            close: parseFloat(candle.close),
+                            volume: candle.tick_count || 1
+                        }));
+                    }
+
+                    return [];
+                } catch (error: any) {
+                    console.warn('[getHistoricalData] Request warning:', error);
+                    return [];
+                }
+            }
+
+            return [];
         };
-        
-        if (style === 'candles' && period) {
-            request.granularity = getGranularityForTimePeriod(period);
-        }
-        
-        try {
-            const response: any = await makeRequest(request);
-            if (response.error) {
-              console.error(`[getHistoricalData] API Error for ${symbol}:`, response.error.message);
-              return [];
-            }
 
-            if (response.history) {
-                return response.history.times.map((time: number, index: number) => ({
-                    epoch: time,
-                    price: response.history.prices[index],
-                    volume: 1, 
-                }));
-            }
-        
-            if (response.candles) {
-                return response.candles.map((candle: any) => ({
-                    epoch: candle.epoch,
-                    open: parseFloat(candle.open),
-                    high: parseFloat(candle.high),
-                    low: parseFloat(candle.low),
-                    close: parseFloat(candle.close),
-                    volume: candle.tick_count || 1 
-                }));
-            }
-            
-            return [];
-        } catch (error: any) {
-            console.error('[getHistoricalData] Error:', error);
-            return [];
-        }
+        // Serializa chamadas ticks_history na fila global para evitar rajadas de RateLimit na Deriv
+        const chained = historyQueueRef.current.then(runTask, runTask);
+        historyQueueRef.current = chained.then(
+            () => undefined,
+            () => undefined
+        );
+        return chained;
     }, [makeRequest]);
 
     const subscribeToWatchedSymbols = useCallback(async (symbols: string[]) => {
@@ -869,9 +975,12 @@ export function useDerivApiV2State() {
       } catch (e) {
           console.error("Failed to access localStorage in V2:", e);
       } finally {
-          getDerivServerEnvStatus()
+          fetch('/api/deriv/ws-session', { cache: 'no-store' })
+            .then((res) => (res.ok ? res.json() : null))
             .then((status) => {
-              setServerDerivSecrets(status);
+              if (status && typeof status === 'object') {
+                setServerDerivSecrets(status);
+              }
             })
             .catch(() => undefined)
             .finally(() => {
@@ -903,7 +1012,31 @@ export function useDerivApiV2State() {
         setIsAssetsLoading(true);
 
         const accountId = ACCOUNT_IDS[accountType];
-        const otpResult = await getDerivWebSocketUrl(activeToken ? activeToken.trim() : '', accountId, accountType);
+        let otpResult: {
+          success: boolean;
+          url?: string;
+          error?: string;
+          resolvedAccountId?: string;
+          authMode?: 'otp' | 'classic';
+        };
+        try {
+          const resp = await fetch('/api/deriv/ws-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              token: activeToken ? activeToken.trim() : '',
+              accountId,
+              accountType,
+            }),
+            cache: 'no-store',
+          });
+          otpResult = await resp.json();
+        } catch (err) {
+          otpResult = {
+            success: false,
+            error: err instanceof Error ? err.message : 'Falha de rede ao obter URL segura (OTP).',
+          };
+        }
         
         if (isCancelled) return;
 
@@ -1288,8 +1421,8 @@ export function useDerivApiV2State() {
     connectionEvents, rawErrorCode, tokenSource, maskedToken, appId: DERIV_APP_ID, hookVersion: 'v2.5.0-otp',
     watchedSymbols, setWatchedSymbols, multiAssetCandles,
     watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks,
-    makeRequest, getContractsFor, getProposal
-  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal]);
+    makeRequest, getContractsFor, getProposal, getContractSnapshot
+  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal, getContractSnapshot]);
 
   return contextValue;
 }
