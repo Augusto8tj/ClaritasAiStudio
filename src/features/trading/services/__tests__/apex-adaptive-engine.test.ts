@@ -306,7 +306,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.status).toBe('LEARNING_LIVE');
     expect(profile.offsets.ofiMinOffset).toBe(ADAPTIVE_OFFSET_BOUNDS.ofiMinOffset.max);
     const eff = getEffectiveThresholds('balanced', profile.offsets);
-    expect(eff.ofiMin).toBeCloseTo(0.64, 2);
+    expect(eff.ofiMin).toBeCloseTo(0.72, 2);
   });
 
   it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series', () => {
@@ -563,9 +563,31 @@ describe('apex-adaptive-engine & upgrades', () => {
     );
     expect(warnAlloc.allocationMultiplier).toBe(0.65);
 
-    // Sem estudo -> neutro 1.00x
+    // Sem estudo -> defensivo 0.50x (nunca arrisca 2x mais que ativo estudado)
     const unstudied = computePortfolioAllocationFactor(createEmptyAssetLearningProfile('R_100'), true);
-    expect(unstudied.allocationMultiplier).toBe(1.0);
+    expect(unstudied.allocationMultiplier).toBe(0.5);
+
+    // Estudo NÃO promovido com poucos trades OOS (ex.: 2 trades 100%) continua travado em 0.50x (corrige stake invertida!)
+    const unpromotedHighScoreStudy: ApexWalkForwardStudy = {
+      ...baseStudy,
+      symbol: 'UNPROMOTED_NOISE',
+      promoted: false,
+      baselineOOS: {
+        ...baseStudy.baselineOOS,
+        totalTrades: 2,
+        wins: 2,
+        losses: 0,
+        winRate: 1,
+        profitFactor: 2.5,
+        expectancyPerTrade: 0.88,
+        netPnL: 1.76,
+      },
+    };
+    const unpromotedAlloc = computePortfolioAllocationFactor(
+      { status: 'BASELINE', lastStudy: unpromotedHighScoreStudy },
+      true
+    );
+    expect(unpromotedAlloc.allocationMultiplier).toBe(0.5);
 
     // Elite OOS -> 1.25x (quando ligado) e 1.00x (quando desligado)
     const eliteStudy: ApexWalkForwardStudy = {

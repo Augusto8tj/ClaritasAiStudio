@@ -227,8 +227,9 @@ function roundOffset(v: number): number {
 }
 
 export function createDefaultStrategyToggle(): ApexStrategyToggle {
+  // Rodada 4: Snapback Reversivo ativo por padrão; Impulso só ativa se promovido no Walk-Forward OOS (ou via toggle manual)
   return {
-    IMPULSE_CONTINUATION: true,
+    IMPULSE_CONTINUATION: false,
     SNAPBACK_REVERSION: true,
   };
 }
@@ -504,7 +505,7 @@ export function normalizeLearningProfile(
         : 'BASELINE',
     offsets: clampAdaptiveOffsets(raw.offsets),
     enabledStrategies: {
-      IMPULSE_CONTINUATION: raw.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
+      IMPULSE_CONTINUATION: raw.enabledStrategies?.IMPULSE_CONTINUATION ?? false,
       SNAPBACK_REVERSION: raw.enabledStrategies?.SNAPBACK_REVERSION ?? true,
     },
     enabledDirections: {
@@ -607,9 +608,9 @@ export function computePortfolioAllocationFactor(
   const study = profile?.lastStudy;
   if (!study) {
     return {
-      portfolioScore: 50,
-      allocationMultiplier: 1.0,
-      tierLabel: 'Neutro (1.00x)',
+      portfolioScore: 45,
+      allocationMultiplier: enabled ? 0.5 : 1.0,
+      tierLabel: enabled ? 'Sem Estudo (0.50x)' : 'Fixo (1.00x)',
     };
   }
 
@@ -626,28 +627,34 @@ export function computePortfolioAllocationFactor(
     clamp(48 + pfDelta + expDelta + wilsonDelta + promoBonus + lowSamplePenalty, 0, 100)
   );
 
-  let rawMultiplier = 1.0;
-  let tierLabel = 'Neutro (1.00x)';
+  let rawMultiplier = 0.5;
+  let tierLabel = 'Base OOS-Pendente (0.50x)';
 
-  // Multiplicadores > 1.0x são ESTRITAMENTE exclusivos de ativos promovidos no OOS (evita alavancar ruído)
-  if (study.promoted && portfolioScore >= 80 && oos.profitFactor >= 1.3 && oos.totalTrades >= 5) {
-    rawMultiplier = 1.25;
-    tierLabel = 'Elite (1.25x)';
-  } else if (study.promoted && portfolioScore >= 68 && oos.profitFactor >= 1.15 && oos.totalTrades >= 5) {
-    rawMultiplier = 1.15;
-    tierLabel = 'Forte (1.15x)';
-  } else if (study.promoted && portfolioScore >= 58 && oos.profitFactor >= 1.05 && oos.totalTrades >= 5) {
-    rawMultiplier = 1.05;
-    tierLabel = 'Sólido (1.05x)';
-  } else if (portfolioScore >= 46) {
-    rawMultiplier = 1.0;
-    tierLabel = study.promoted ? 'Neutro (1.00x)' : 'Base OOS-Pendente (1.00x)';
-  } else if (portfolioScore >= 34) {
-    rawMultiplier = 0.75;
-    tierLabel = 'Reduzido (0.75x)';
+  // Multiplicadores >= 1.0x são ESTRITAMENTE exclusivos de ativos promovidos no OOS com amostra real (>= 5 trades).
+  // Ativos não promovidos ou com amostra insuficiente ficam travados em 0.50x (evita stake invertida em ruído).
+  if (study.promoted && oos.totalTrades >= 5) {
+    if (portfolioScore >= 80 && oos.profitFactor >= 1.3) {
+      rawMultiplier = 1.25;
+      tierLabel = 'Elite (1.25x)';
+    } else if (portfolioScore >= 68 && oos.profitFactor >= 1.15) {
+      rawMultiplier = 1.15;
+      tierLabel = 'Forte (1.15x)';
+    } else if (portfolioScore >= 58 && oos.profitFactor >= 1.05) {
+      rawMultiplier = 1.05;
+      tierLabel = 'Sólido (1.05x)';
+    } else if (portfolioScore >= 46) {
+      rawMultiplier = 1.0;
+      tierLabel = 'Neutro OOS (1.00x)';
+    } else if (portfolioScore >= 34) {
+      rawMultiplier = 0.75;
+      tierLabel = 'Reduzido (0.75x)';
+    } else {
+      rawMultiplier = 0.5;
+      tierLabel = 'Defensivo (0.50x)';
+    }
   } else {
     rawMultiplier = 0.5;
-    tierLabel = 'Defensivo (0.50x)';
+    tierLabel = oos.totalTrades < 5 ? 'Amostra OOS Baixa (0.50x)' : 'OOS-Pendente (0.50x)';
   }
 
   return {
@@ -875,25 +882,40 @@ export function getEffectiveThresholds(
   offsets?: Partial<ApexAdaptiveOffsets>
 ) {
   const safe = clampAdaptiveOffsets(offsets);
-  const baseOfi = profile === 'aggressive' ? 0.38 : 0.48;
-  const baseZMin = profile === 'aggressive' ? 0.85 : 1.05;
-  const baseZMax = profile === 'aggressive' ? 2.55 : 2.25;
-  const baseZRev = profile === 'aggressive' ? 1.75 : 2.05;
-  const baseVol = 2.15;
+  const baseOfi = profile === 'aggressive' ? 0.46 : 0.56;
+  const baseZMin = profile === 'aggressive' ? 0.9 : 1.1;
+  const baseZMax = profile === 'aggressive' ? 2.45 : 2.15;
+  const baseZRev = profile === 'aggressive' ? 2.05 : 2.35;
+  const snapbackOfiMin = profile === 'aggressive' ? 0.25 : 0.35;
+  const snapbackOfiMax = profile === 'aggressive' ? 0.78 : 0.65;
+  const baseVol = profile === 'aggressive' ? 1.65 : 1.45;
+  const baseVrTrend = profile === 'aggressive' ? 1.14 : 1.18;
   const volMin = profile === 'aggressive' ? 0.78 : 0.85;
   const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
 
-  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.28, 0.76).toFixed(2));
-  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.65, 1.45).toFixed(2));
+  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.32, 0.78).toFixed(2));
+  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.7, 1.5).toFixed(2));
   const zTrendMax = Number(
     clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(2)
   );
-  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.5, 2.85).toFixed(2));
-  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.45, 2.35).toFixed(2));
-  const vrTrendFloor = Number(clamp(1.12 + safe.vrEdgeMinOffset, 1.08, 1.26).toFixed(2));
+  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.75, 2.95).toFixed(2));
+  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.85).toFixed(2));
+  const vrTrendFloor = Number(clamp(baseVrTrend + safe.vrEdgeMinOffset, 1.1, 1.3).toFixed(2));
   const vrRevertCeiling = Number(clamp(0.88 - safe.vrEdgeMinOffset, 0.74, 0.92).toFixed(2));
 
-  return { ofiMin, zTrendMin, zTrendMax, zRevertMin, volMin, volMax, entropyMax, vrTrendFloor, vrRevertCeiling };
+  return {
+    ofiMin,
+    zTrendMin,
+    zTrendMax,
+    zRevertMin,
+    snapbackOfiMin,
+    snapbackOfiMax,
+    volMin,
+    volMax,
+    entropyMax,
+    vrTrendFloor,
+    vrRevertCeiling,
+  };
 }
 
 function summarizeDelta(delta: Partial<ApexAdaptiveOffsets>): string {
@@ -1026,14 +1048,14 @@ export function runTradeAutopsy(params: {
       secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
     }
     if (fingerprint.volRatio < 0.85) secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
-    if (fingerprint.volRatio >= 1.55) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
+    if (fingerprint.volRatio >= 1.38) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
     }
-    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.54) {
+    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.58) {
       secondaryCauseLabels.push(CAUSE_LABELS.WEAK_OFI_DRIFT.label);
     }
-    if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.2) {
+    if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.45) {
       secondaryCauseLabels.push(CAUSE_LABELS.FALSE_EXHAUSTION.label);
     }
     if (
@@ -1065,22 +1087,22 @@ export function runTradeAutopsy(params: {
       primaryCauseId = 'COMPRESSED_VOL_TRAP';
       lesson = `Volatilidade comprimida (${fingerprint.volRatio.toFixed(2)}x < 0.85x) gerou amplitude insuficiente frente ao ruído e latência. Bloqueada pelo piso do Gate 3.`;
       suggestedDelta = {};
-    } else if (fingerprint.volRatio >= 1.55) {
+    } else if (fingerprint.volRatio >= 1.38) {
       primaryCauseId = 'VOL_EXPANSION';
       lesson = `Vol-of-Vol elevado (${fingerprint.volRatio.toFixed(2)}x) ampliou ruído de expiração. Teto de volatilidade levemente reduzido.`;
-      suggestedDelta = { volRatioMaxOffset: -0.06 };
+      suggestedDelta = { volRatioMaxOffset: -0.05 };
     } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
       primaryCauseId = 'LATE_OVERSTRETCH';
       lesson = `Entrada tardia com tendência já esticada (|Z|=${absZ.toFixed(2)}). Limite superior de |Z| ajustado para evitar topo/fundo.`;
       suggestedDelta = { zTrendMaxOffset: -0.045 };
-    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.54) {
+    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.58) {
       primaryCauseId = 'WEAK_OFI_DRIFT';
       lesson = `Fluxo OFI insuficiente (|OFI|=${absOfi.toFixed(2)}) não sustentou o impulso. Exigência mínima de OFI elevada.`;
       suggestedDelta = {
         ofiMinOffset: 0.014,
-        ...(absZ < 0.85 ? { zTrendMinOffset: 0.012 } : {}),
+        ...(absZ < 0.9 ? { zTrendMinOffset: 0.012 } : {}),
       };
-    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.2) {
+    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.45) {
       primaryCauseId = 'FALSE_EXHAUSTION';
       lesson = `Falsa exaustão: preço continuou esticando além de |Z|=${absZ.toFixed(2)}. Exigência de esticamento para snapback elevada.`;
       suggestedDelta = { zRevertMinOffset: 0.05 };
@@ -1386,22 +1408,22 @@ function collectAutopsiesFromSeries(
 } {
   const basePayoutPct =
     payoutPctOverride !== undefined && Number.isFinite(payoutPctOverride)
-      ? Math.max(20, Math.min(99, payoutPctOverride))
+      ? Math.max(3, Math.min(2000, payoutPctOverride))
       : config.payoutPct;
   const callPayoutPct =
     callPayoutPctOverride !== undefined && Number.isFinite(callPayoutPctOverride)
-      ? Math.max(20, Math.min(99, callPayoutPctOverride))
+      ? Math.max(3, Math.min(2000, callPayoutPctOverride))
       : basePayoutPct;
   const putPayoutPct =
     putPayoutPctOverride !== undefined && Number.isFinite(putPayoutPctOverride)
-      ? Math.max(20, Math.min(99, putPayoutPctOverride))
+      ? Math.max(3, Math.min(2000, putPayoutPctOverride))
       : basePayoutPct;
   const effectiveDragPct =
     latencyDragPctOverride !== undefined && Number.isFinite(latencyDragPctOverride)
       ? Math.max(0.25, Math.min(16, latencyDragPctOverride))
       : config.latencyDragPct;
-  const callPayoutRate = Math.max(0.1, (callPayoutPct - effectiveDragPct) / 100);
-  const putPayoutRate = Math.max(0.1, (putPayoutPct - effectiveDragPct) / 100);
+  const callPayoutRate = Math.max(0.05, (callPayoutPct - effectiveDragPct) / 100);
+  const putPayoutRate = Math.max(0.05, (putPayoutPct - effectiveDragPct) / 100);
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
   const safeHorizonSec =

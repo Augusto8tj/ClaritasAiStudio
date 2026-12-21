@@ -272,4 +272,75 @@ describe('apex-hft-engine', () => {
       exhaustedOfi.netExpectedValuePerDollar
     );
   });
+
+  it('enforces Round 4 precision calibration: Snapback |Z|>=2.35 & |OFI| climax band, Vol<=1.45x, EV>=3%, and Crash/Boom >115% payout guard', () => {
+    const snapbackSnap = {
+      sampleSize: 90,
+      lastPrice: 1000,
+      lastEpoch: 1_700_000_090,
+      vr2: 0.85,
+      vr4: 0.72,
+      vr8: 0.78,
+      lag1Autocorr: -0.18,
+      signEntropy: 0.96,
+      tickRatePerSec: 1.0,
+      ofiScore: 0.45,
+      ofiPrevScore: 0.48,
+      zStretch: 2.48,
+      volRatio: 1.05,
+      regime: 'MEAN_REVERTING' as const,
+      regimeLabel: 'Reversão Elástica',
+      regimeReason: 'Anti-persistência ativa',
+    };
+    const session = createEmptyApexSessionStats();
+
+    // 1) Snapback válido no sweet spot (|Z|=2.48, |OFI|=0.45, Vol=1.05x) -> PUT com EV >= 3%
+    const validSb = evaluateApexSignal(snapbackSnap, DEFAULT_APEX_HFT_CONFIG, session, 500);
+    expect(validSb.strategy).toBe('SNAPBACK_REVERSION');
+    expect(validSb.direction).toBe('PUT');
+    expect(validSb.netExpectedValuePerDollar).toBeGreaterThanOrEqual(0.03);
+
+    // 2) |Z| < 2.35 em balanced -> bloqueado por NO_EXHAUSTION (evita FALSE_EXHAUSTION)
+    const prematureZ = evaluateApexSignal(
+      { ...snapbackSnap, zStretch: 2.18 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(prematureZ.direction).toBe('HOLD');
+    expect(prematureZ.vetoCode).toBe('NO_EXHAUSTION');
+
+    // 3) |OFI| < 0.35 em Snapback -> bloqueado por OFI_WEAK (sem clímax de exaustão)
+    const weakOfiSb = evaluateApexSignal(
+      { ...snapbackSnap, ofiScore: 0.22, ofiPrevScore: 0.25 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(weakOfiSb.direction).toBe('HOLD');
+    expect(weakOfiSb.vetoCode).toBe('OFI_WEAK');
+
+    // 4) Vol-of-Vol > 1.45x -> bloqueado por VOL_SHOCK
+    const elevatedVol = evaluateApexSignal(
+      { ...snapbackSnap, volRatio: 1.52 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(elevatedVol.direction).toBe('HOLD');
+    expect(elevatedVol.vetoCode).toBe('VOL_SHOCK');
+
+    // 5) Crash/Boom spike com payout extremo (450%) -> bloqueado por LOW_PAYOUT e SEM EV falso (+200%)
+    const boomSpikeTrap = evaluateApexSignal(
+      snapbackSnap,
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { callPayoutPctOverride: 14.8, putPayoutPctOverride: 450 }
+    );
+    expect(boomSpikeTrap.direction).toBe('HOLD');
+    expect(boomSpikeTrap.vetoCode).toBe('LOW_PAYOUT');
+    expect(boomSpikeTrap.netExpectedValuePerDollar).toBeLessThan(0.5);
+  });
 });

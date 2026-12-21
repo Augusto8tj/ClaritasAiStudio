@@ -2495,8 +2495,8 @@ export function useApexHftDesk() {
         effectiveBalance,
         symOffsets,
         {
-          enabledStrategies: symProfile?.enabledStrategies,
-          enabledDirections: symProfile?.enabledDirections,
+          enabledStrategies: symProfile?.enabledStrategies ?? createDefaultStrategyToggle(),
+          enabledDirections: symProfile?.enabledDirections ?? createDefaultDirectionToggle(),
           empiricalPriorByStrategy: symProfile?.empiricalPriorByStrategy,
           payoutPctOverride: symPayoutPct,
           callPayoutPctOverride: symCallPayoutPct,
@@ -3092,6 +3092,7 @@ export function useApexHftDesk() {
     setLastBrokerScanAt(null);
     setLastAutoRecalibrationAt(null);
     setNextAutoRecalibrationAt(null);
+    setStudyGranularity('ticks');
 
     // Atualiza referências legadas (92% / 2.0%) para o padrão realista Deriv (88.5% / 2.5%) e re-sonda payouts reais
     setConfig((prev) => ({
@@ -3640,22 +3641,27 @@ export function useApexHftDesk() {
             study.promoted && study.recommendedBlockedUtcSessions
               ? study.recommendedBlockedUtcSessions
               : prevProfile.blockedUtcSessions ?? [];
+          const preserveLiveOffsets = !study.promoted && hasActiveAdaptiveOffsets(prevProfile.offsets);
           return {
             ...prev,
             [sym]: {
               symbol: sym,
-              status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
+              status: study.promoted
+                ? 'OOS_VALIDATED'
+                : preserveLiveOffsets
+                  ? 'LEARNING_LIVE'
+                  : 'BASELINE',
               offsets: study.promoted
                 ? study.candidateOffsets
-                : createEmptyAdaptiveOffsets(),
+                : prevProfile.offsets,
               enabledStrategies: nextStrategies,
               enabledDirections: nextDirections,
               optimalDurationTicks: nextOptimalTicks,
               optimalDurationUnit: nextOptimalUnit,
               optimalDurationValue: nextOptimalValue,
               blockedUtcSessions: nextBlockedSessions,
-              portfolioScore: study.portfolioScore ?? 50,
-              allocationMultiplier: study.allocationMultiplier ?? 1.0,
+              portfolioScore: study.portfolioScore ?? 45,
+              allocationMultiplier: study.allocationMultiplier ?? 0.5,
               empiricalPriorByStrategy: study.empiricalPriorByStrategy,
               featureBuckets: merged.featureBuckets,
               causeStats: merged.causeStats,
@@ -3918,20 +3924,25 @@ export function useApexHftDesk() {
             study.promoted && study.recommendedBlockedUtcSessions
               ? study.recommendedBlockedUtcSessions
               : prevProfile.blockedUtcSessions ?? [];
+          const preserveLiveOffsets = !study.promoted && hasActiveAdaptiveOffsets(prevProfile.offsets);
           next[sym] = {
             symbol: sym,
-            status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
+            status: study.promoted
+              ? 'OOS_VALIDATED'
+              : preserveLiveOffsets
+                ? 'LEARNING_LIVE'
+                : 'BASELINE',
             offsets: study.promoted
               ? study.candidateOffsets
-              : createEmptyAdaptiveOffsets(),
+              : prevProfile.offsets,
             enabledStrategies: nextStrategies,
             enabledDirections: nextDirections,
             optimalDurationTicks: nextOptimalTicks,
             optimalDurationUnit: nextOptimalUnit,
             optimalDurationValue: nextOptimalValue,
             blockedUtcSessions: nextBlockedSessions,
-            portfolioScore: study.portfolioScore ?? 50,
-            allocationMultiplier: study.allocationMultiplier ?? 1.0,
+            portfolioScore: study.portfolioScore ?? 45,
+            allocationMultiplier: study.allocationMultiplier ?? 0.5,
             empiricalPriorByStrategy: study.empiricalPriorByStrategy,
             featureBuckets: merged.featureBuckets,
             causeStats: merged.causeStats,
@@ -4249,7 +4260,7 @@ export function useApexHftDesk() {
                 estStudyDurSec
               );
               const studyOptions = {
-                enabledStrategies: createDefaultStrategyToggle(),
+                enabledStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: true },
                 enabledDirections: createDefaultDirectionToggle(),
                 payoutPctOverride: payoutOverride,
                 callPayoutPctOverride: symQuote?.callPayoutPct,
@@ -4479,19 +4490,24 @@ export function useApexHftDesk() {
               ? study.recommendedDurationValue
               : undefined;
 
+        const preserveLiveOffsets = !study.promoted && hasActiveAdaptiveOffsets(prevProfile.offsets);
         autoCalibratedOnceSetRef.current.add(sym);
         nextProfilesToCommit[sym] = {
           symbol: sym,
-          status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
-          offsets: study.promoted ? study.candidateOffsets : createEmptyAdaptiveOffsets(),
+          status: study.promoted
+            ? 'OOS_VALIDATED'
+            : preserveLiveOffsets
+              ? 'LEARNING_LIVE'
+              : 'BASELINE',
+          offsets: study.promoted ? study.candidateOffsets : prevProfile.offsets,
           enabledStrategies: nextStrategies,
           enabledDirections: nextDirections,
           optimalDurationTicks: nextOptimalTicks,
           optimalDurationUnit: nextOptimalUnit,
           optimalDurationValue: nextOptimalValue,
           blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
-          portfolioScore: study.portfolioScore ?? 50,
-          allocationMultiplier: study.allocationMultiplier ?? 1.0,
+          portfolioScore: study.portfolioScore ?? 45,
+          allocationMultiplier: study.allocationMultiplier ?? 0.5,
           empiricalPriorByStrategy: study.empiricalPriorByStrategy,
           featureBuckets: merged.featureBuckets,
           causeStats: merged.causeStats,
