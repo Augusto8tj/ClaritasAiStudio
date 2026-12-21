@@ -644,6 +644,8 @@ export function useApexHftDesk() {
   const isDrainingCalibrationQueueRef = useRef<boolean>(false);
   const autoCalibratedOnceSetRef = useRef<Set<string>>(new Set());
   const executionMetricsBySymbolRef = useRef<Record<string, ApexExecutionMetrics>>({});
+  const wsRttMsRef = useRef<number | null>(null);
+  const probingPayoutSymbolsRef = useRef<Set<string>>(new Set());
 
   const sessionStatsRef = useRef(sessionStats);
   sessionStatsRef.current = sessionStats;
@@ -813,6 +815,7 @@ export function useApexHftDesk() {
             const probeStake = Math.max(1, Number(configRef.current.baseStake.toFixed(2)));
 
             for (let attempt = 0; attempt < 2; attempt++) {
+              const callStartedAt = performance.now();
               const callResp = await getProposal({
                 amount: probeStake,
                 basis: 'stake',
@@ -822,6 +825,13 @@ export function useApexHftDesk() {
                 duration_unit: resolved.durationUnit,
                 symbol: sym,
               });
+              const callRtt = performance.now() - callStartedAt;
+              if (Number.isFinite(callRtt) && callRtt > 20 && callRtt < 8000) {
+                wsRttMsRef.current =
+                  wsRttMsRef.current === null
+                    ? Math.round(callRtt)
+                    : Math.round(wsRttMsRef.current * 0.65 + callRtt * 0.35);
+              }
 
               if (callResp?.error?.message) {
                 const updatedRules = recordDurationRejectionOnRules(
@@ -852,7 +862,8 @@ export function useApexHftDesk() {
               let callPayoutPct: number | null = null;
               if (Number.isFinite(askPrice) && askPrice > 0 && Number.isFinite(payoutAmount) && payoutAmount > askPrice) {
                 const pct = Number((((payoutAmount - askPrice) / askPrice) * 100).toFixed(2));
-                if (pct >= 20 && pct <= 99) {
+                // Aceita payouts assimétricos reais da Deriv (ex.: Crash/Boom PUT ~14% ou CALL ~250%)
+                if (pct >= 3 && pct <= 500) {
                   callPayoutPct = pct;
                 }
               }
@@ -860,6 +871,7 @@ export function useApexHftDesk() {
               // Sonda PUT com o mesmo horizonte resolvido para capturar assimetrias reais de payout (ex.: Crash/Boom)
               let putPayoutPct: number | null = null;
               try {
+                const putStartedAt = performance.now();
                 const putResp = await getProposal({
                   amount: probeStake,
                   basis: 'stake',
@@ -869,12 +881,19 @@ export function useApexHftDesk() {
                   duration_unit: resolved.durationUnit,
                   symbol: sym,
                 });
+                const putRtt = performance.now() - putStartedAt;
+                if (Number.isFinite(putRtt) && putRtt > 20 && putRtt < 8000) {
+                  wsRttMsRef.current =
+                    wsRttMsRef.current === null
+                      ? Math.round(putRtt)
+                      : Math.round(wsRttMsRef.current * 0.65 + putRtt * 0.35);
+                }
                 const putProp = putResp?.proposal;
                 const putAsk = Number(putProp?.ask_price);
                 const putPayoutAmt = Number(putProp?.payout);
                 if (Number.isFinite(putAsk) && putAsk > 0 && Number.isFinite(putPayoutAmt) && putPayoutAmt > putAsk) {
                   const pct = Number((((putPayoutAmt - putAsk) / putAsk) * 100).toFixed(2));
-                  if (pct >= 20 && pct <= 99) {
+                  if (pct >= 3 && pct <= 500) {
                     putPayoutPct = pct;
                   }
                 }
@@ -1117,7 +1136,9 @@ export function useApexHftDesk() {
         metrics.avgLatencyMs,
         metrics.avgSlippageBps,
         metrics.demoTotal,
-        empiricalSlippageFeedbackEnabled
+        empiricalSlippageFeedbackEnabled,
+        wsRttMsRef.current,
+        resolvedDuration.durationSecondsEstimate
       );
 
       const symConfig: ApexHftConfig = {
@@ -1153,6 +1174,7 @@ export function useApexHftDesk() {
         assetClass,
         blockedUtcSessions,
         sessionFilterEnabled,
+        isOosValidated: symProfile?.status === 'OOS_VALIDATED',
       });
 
       const openDemoEntry =
@@ -1298,7 +1320,9 @@ export function useApexHftDesk() {
       metrics.avgLatencyMs,
       metrics.avgSlippageBps,
       metrics.demoTotal,
-      empiricalSlippageFeedbackEnabled
+      empiricalSlippageFeedbackEnabled,
+      wsRttMsRef.current,
+      resolvedDuration.durationSecondsEstimate
     );
 
     const symConfig: ApexHftConfig = {
@@ -1339,6 +1363,7 @@ export function useApexHftDesk() {
       assetClass,
       blockedUtcSessions,
       sessionFilterEnabled,
+      isOosValidated: symProfile?.status === 'OOS_VALIDATED',
     });
     const meta = activeSymbol ? assetMetaMap[activeSymbol] : undefined;
 
@@ -2438,7 +2463,9 @@ export function useApexHftDesk() {
         symMetrics?.avgLatencyMs,
         symMetrics?.avgSlippageBps,
         symMetrics?.demoTotal ?? 0,
-        empiricalSlippageFeedbackEnabled
+        empiricalSlippageFeedbackEnabled,
+        wsRttMsRef.current,
+        symResolvedDuration.durationSecondsEstimate
       );
 
       const symConfig: ApexHftConfig = {
@@ -2477,6 +2504,7 @@ export function useApexHftDesk() {
           assetClass: symAssetClass,
           blockedUtcSessions: symBlockedUtcSessions,
           sessionFilterEnabled,
+          isOosValidated: symProfile?.status === 'OOS_VALIDATED',
         }
       );
 
@@ -2650,10 +2678,23 @@ export function useApexHftDesk() {
       } else {
         if (accountType !== 'demo') continue;
 
-        // Pré-validação estrita das regras de contrato da Deriv antes de submeter ordem Demo Live
+        // Pré-validação estrita das regras de contrato e payout real (CALL/PUT) da Deriv antes de ordem Demo Live
         if (!cachedRules) {
           void fetchSymbolContractRules(sym);
           setStatusMessage(`Consultando regras oficiais de contrato da Deriv para ${sym} antes da ordem...`);
+          continue;
+        }
+
+        if (!symQuote) {
+          if (!probingPayoutSymbolsRef.current.has(sym)) {
+            probingPayoutSymbolsRef.current.add(sym);
+            void probePayoutForSymbols([sym]).finally(() => {
+              probingPayoutSymbolsRef.current.delete(sym);
+            });
+          }
+          setStatusMessage(
+            `Sondando payout real CALL/PUT da Deriv em ${sym} antes da ordem Demo Live (evita payout fantasma)...`
+          );
           continue;
         }
 
@@ -2921,12 +2962,12 @@ export function useApexHftDesk() {
     empiricalSlippageFeedbackEnabled,
   ]);
 
-  // Helper paginado para buscar ticks reais na Deriv (usa até 5000 ticks por chamada para evitar RateLimit)
+  // Helper paginado para buscar ticks reais na Deriv (usa até 5000 ticks em 1 única chamada para evitar RateLimit)
   const fetchRealTickHistory = useCallback(
-    async (symbol: string, targetCount = 2400): Promise<TickData[]> => {
+    async (symbol: string, targetCount = 5000): Promise<TickData[]> => {
       const collected = new Map<number, TickData>();
       let endEpoch: number | undefined = undefined;
-      const maxPages = Math.min(3, Math.max(1, Math.ceil(targetCount / 1000)));
+      const maxPages = Math.min(3, Math.max(1, Math.ceil(targetCount / 2500)));
 
       for (let page = 0; page < maxPages; page++) {
         const remaining = Math.max(100, targetCount - collected.size);
@@ -3050,6 +3091,13 @@ export function useApexHftDesk() {
     setLastAutoRecalibrationAt(null);
     setNextAutoRecalibrationAt(null);
 
+    // Re-sonda imediatamente os payouts reais da Deriv para a sessão limpa não usar fallback manual
+    payoutQuotesRef.current = {};
+    setPayoutQuotesBySymbol({});
+    if (isConnected && selectedSymbolsRef.current.length > 0) {
+      void probePayoutForSymbols(selectedSymbolsRef.current);
+    }
+
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.removeItem('claritas_apex_hft_desk_v1');
@@ -3060,9 +3108,9 @@ export function useApexHftDesk() {
     }
 
     setStatusMessage(
-      'Todos os dados, relatórios, autópsias, estudos 70/30, replays e métricas foram zerados. Ambiente limpo para novo estudo comparativo.'
+      'Todos os dados, relatórios, autópsias, estudos Walk-Forward, replays e métricas foram zerados. Re-sondando payouts reais da Deriv...'
     );
-  }, []);
+  }, [isConnected, probePayoutForSymbols]);
 
   const updateConfig = useCallback(<K extends keyof ApexHftConfig>(key: K, value: ApexHftConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
@@ -3093,9 +3141,15 @@ export function useApexHftDesk() {
           symMetrics?.avgLatencyMs,
           symMetrics?.avgSlippageBps,
           symMetrics?.demoTotal ?? 0,
-          empiricalSlippageFeedbackEnabled
+          empiricalSlippageFeedbackEnabled,
+          wsRttMsRef.current,
+          resolved.durationSecondsEstimate
         );
-        const symQuote = payoutQuotesRef.current[sym];
+        let symQuote = payoutQuotesRef.current[sym];
+        if (!symQuote) {
+          const probed = await probePayoutForSymbols([sym]);
+          symQuote = probed[sym] ?? payoutQuotesRef.current[sym];
+        }
         const payoutOverride = symQuote?.payoutPct;
         const btConfig =
           resolved.durationUnit === 't' && resolved.duration !== config.durationTicks
@@ -3116,7 +3170,7 @@ export function useApexHftDesk() {
         };
 
         if (studyGranularity === 'ticks') {
-          const ticks = await fetchRealTickHistory(sym, 2400);
+          const ticks = await fetchRealTickHistory(sym, 5000);
           if (ticks.length < 180) {
             setBacktestError(
               `Ticks insuficientes recebidos para ${sym} (${ticks.length}; mínimo 180). Tente alternar para Velas 1m.`
@@ -3399,15 +3453,25 @@ export function useApexHftDesk() {
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
             : undefined;
-        const symQuote = payoutQuotesRef.current[sym];
+        let symQuote = payoutQuotesRef.current[sym];
+        if (!symQuote) {
+          const probed = await probePayoutForSymbols([sym]);
+          symQuote = probed[sym] ?? payoutQuotesRef.current[sym];
+        }
         const payoutOverride = symQuote?.payoutPct;
         const symMetrics = executionMetricsBySymbolRef.current[sym];
+        const estStudyDurSec =
+          allowedDurationSeconds && allowedDurationSeconds.length > 0
+            ? allowedDurationSeconds[0]
+            : config.durationTicks;
         const symDrag = computeEmpiricalLatencyDragPct(
           config.latencyDragPct,
           symMetrics?.avgLatencyMs,
           symMetrics?.avgSlippageBps,
           symMetrics?.demoTotal ?? 0,
-          empiricalSlippageFeedbackEnabled
+          empiricalSlippageFeedbackEnabled,
+          wsRttMsRef.current,
+          estStudyDurSec
         );
         const studyOptions = {
           enabledStrategies: existing.enabledStrategies,
@@ -3430,11 +3494,11 @@ export function useApexHftDesk() {
         let btResult: ApexBacktestResult;
 
         if (studyGranularity === 'ticks') {
-          const ticks = await fetchRealTickHistory(sym, 2600);
+          const ticks = await fetchRealTickHistory(sym, 5000);
           if (ticks.length < 240) {
             if (!silent) {
               setStudyError(
-                `Ticks insuficientes para Walk-Forward 70/30 em ${sym} (${ticks.length}; mínimo 240). Alterne para Velas 1m.`
+                `Ticks insuficientes para Walk-Forward em ${sym} (${ticks.length}; mínimo 240). Alterne para Velas 1m.`
               );
             }
             return;
@@ -3674,15 +3738,25 @@ export function useApexHftDesk() {
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
             : undefined;
-        const symQuote = payoutQuotesRef.current[sym];
+        let symQuote = payoutQuotesRef.current[sym];
+        if (!symQuote) {
+          const probed = await probePayoutForSymbols([sym]);
+          symQuote = probed[sym] ?? payoutQuotesRef.current[sym];
+        }
         const payoutOverride = symQuote?.payoutPct;
         const symMetrics = executionMetricsBySymbolRef.current[sym];
+        const estStudyDurSec =
+          allowedDurationSeconds && allowedDurationSeconds.length > 0
+            ? allowedDurationSeconds[0]
+            : config.durationTicks;
         const symDrag = computeEmpiricalLatencyDragPct(
           config.latencyDragPct,
           symMetrics?.avgLatencyMs,
           symMetrics?.avgSlippageBps,
           symMetrics?.demoTotal ?? 0,
-          empiricalSlippageFeedbackEnabled
+          empiricalSlippageFeedbackEnabled,
+          wsRttMsRef.current,
+          estStudyDurSec
         );
         const studyOptions = {
           enabledStrategies: existing.enabledStrategies,
@@ -3702,7 +3776,7 @@ export function useApexHftDesk() {
         };
 
         if (studyGranularity === 'ticks') {
-          const ticks = await fetchRealTickHistory(sym, 2400);
+          const ticks = await fetchRealTickHistory(sym, 5000);
           if (ticks.length < 240) continue;
           const rawStudy = runAdaptiveTickWalkForwardStudy(
             sym,
@@ -4156,12 +4230,16 @@ export function useApexHftDesk() {
               }
               const payoutOverride = symQuote?.payoutPct;
               const symMetrics = executionMetricsBySymbolRef.current[item.symbol];
+              const estStudyDurSec =
+                allowedDurationSeconds.length > 0 ? allowedDurationSeconds[0] : config.durationTicks;
               const symDrag = computeEmpiricalLatencyDragPct(
                 config.latencyDragPct,
                 symMetrics?.avgLatencyMs,
                 symMetrics?.avgSlippageBps,
                 symMetrics?.demoTotal ?? 0,
-                empiricalSlippageFeedbackEnabled
+                empiricalSlippageFeedbackEnabled,
+                wsRttMsRef.current,
+                estStudyDurSec
               );
               const studyOptions = {
                 enabledStrategies: createDefaultStrategyToggle(),
@@ -4177,8 +4255,8 @@ export function useApexHftDesk() {
               };
 
               if (studyGranularity === 'ticks') {
-                // 2400 ticks em 1 única chamada ticks_history garante poder estatístico sólido no Walk-Forward 70/30
-                const ticks = await fetchRealTickHistory(item.symbol, 2400);
+                // 5000 ticks em 1 única chamada ticks_history garante poder estatístico sólido no Walk-Forward 60/40 (3000 IS / 2000 OOS)
+                const ticks = await fetchRealTickHistory(item.symbol, 5000);
                 if (ticks.length < 240) return null;
                 const rawStudy = runAdaptiveTickWalkForwardStudy(
                   item.symbol,

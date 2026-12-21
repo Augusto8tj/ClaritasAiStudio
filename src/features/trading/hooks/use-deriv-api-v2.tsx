@@ -1180,7 +1180,17 @@ export function useDerivApiV2State() {
                                     if (isSold) {
                                         const numericProfit = Number.isFinite(Number(contract.profit)) ? Number(contract.profit) : 0;
                                         const newStatus = numericProfit >= 0 ? 'won' : 'lost';
-                                        const exitPrice = contract.exit_tick_display_value ? parseFloat(contract.exit_tick_display_value) : contract.sell_spot ? parseFloat(contract.sell_spot) : op.exitPrice;
+                                        const rawExitSpot =
+                                            contract.exit_tick_display_value !== undefined && Number.isFinite(Number(contract.exit_tick_display_value))
+                                                ? parseFloat(contract.exit_tick_display_value)
+                                                : contract.exit_tick !== undefined && Number.isFinite(Number(contract.exit_tick))
+                                                    ? Number(contract.exit_tick)
+                                                    : contract.sell_spot !== undefined && Number.isFinite(Number(contract.sell_spot))
+                                                        ? parseFloat(contract.sell_spot)
+                                                        : contract.current_spot !== undefined && Number.isFinite(Number(contract.current_spot))
+                                                            ? Number(contract.current_spot)
+                                                            : undefined;
+                                        const exitPrice = rawExitSpot !== undefined && rawExitSpot > 0 ? rawExitSpot : op.exitPrice;
                                         const exitTimeEpoch = contract.sell_time || contract.exit_tick_time;
                                         const sellTimeStr = exitTimeEpoch ? new Date(exitTimeEpoch * 1000).toISOString() : new Date().toISOString();
                                         
@@ -1219,6 +1229,22 @@ export function useDerivApiV2State() {
                                 const purchaseTime = contract.purchase_time || Math.floor(Date.now() / 1000);
                                 const numericProfit = Number.isFinite(Number(contract.profit)) ? Number(contract.profit) : 0;
                                 const numericStake = Number.isFinite(Number(contract.buy_price)) ? Number(contract.buy_price) : 0;
+                                const parsedEntrySpot =
+                                    contract.entry_spot !== undefined && Number.isFinite(Number(contract.entry_spot))
+                                        ? Number(contract.entry_spot)
+                                        : contract.entry_tick !== undefined && Number.isFinite(Number(contract.entry_tick))
+                                            ? Number(contract.entry_tick)
+                                            : undefined;
+                                const parsedExitSpot =
+                                    contract.exit_tick_display_value !== undefined && Number.isFinite(Number(contract.exit_tick_display_value))
+                                        ? parseFloat(contract.exit_tick_display_value)
+                                        : contract.exit_tick !== undefined && Number.isFinite(Number(contract.exit_tick))
+                                            ? Number(contract.exit_tick)
+                                            : contract.sell_spot !== undefined && Number.isFinite(Number(contract.sell_spot))
+                                                ? parseFloat(contract.sell_spot)
+                                                : contract.current_spot !== undefined && Number.isFinite(Number(contract.current_spot))
+                                                    ? Number(contract.current_spot)
+                                                    : undefined;
                                 
                                 const newOp: Operation = {
                                     id: contract.contract_id, 
@@ -1230,19 +1256,21 @@ export function useDerivApiV2State() {
                                     duration: 0, 
                                     durationUnit: 's', 
                                     initiator: 'Manual',
+                                    entryPrice: parsedEntrySpot,
+                                    exitPrice: isSold ? parsedExitSpot : undefined,
                                     result: isSold ? numericProfit : undefined,
                                     contractType: contract.contract_type
                                 };
                                 
                                 if (isSold) {
                                     const exitEpoch = contract.sell_time || contract.exit_tick_time;
-                                    const exitPrice = contract.exit_tick_display_value ? parseFloat(contract.exit_tick_display_value) : contract.sell_spot ? parseFloat(contract.sell_spot) : 0;
+                                    const exitPrice = parsedExitSpot ?? 0;
                                     
                                     setTimeout(() => {
                                         addTradeAnnotation({
                                             contractId: String(contract.contract_id),
                                             entryTime: purchaseTime,
-                                            entryPrice: parseFloat(contract.entry_spot || '0'),
+                                            entryPrice: parsedEntrySpot ?? 0,
                                             direction,
                                             status: contract.profit >= 0 ? 'won' : 'lost',
                                             stake: contract.buy_price || 0,

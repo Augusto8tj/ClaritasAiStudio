@@ -40,6 +40,7 @@ export type ApexWinCauseId =
 
 export type ApexLossCauseId =
   | 'SLIPPAGE_EXECUTION_LOSS'
+  | 'COMPRESSED_VOL_TRAP'
   | 'EXPIRED_TOO_LATE'
   | 'ADVERSE_FROM_START'
   | 'LATE_OVERSTRETCH'
@@ -201,9 +202,10 @@ const CAUSE_LABELS: Record<ApexCauseId, { label: string; polarity: 'WIN' | 'LOSS
   ALIGNED_IMPULSE: { label: 'Impulso Alinhado', polarity: 'WIN' },
   STRONG_OFI_CONVICTION: { label: 'Fluxo OFI Forte', polarity: 'WIN' },
   CLEAN_EXHAUSTION: { label: 'Exaustão Limpa', polarity: 'WIN' },
-  CALM_REGIME_WIN: { label: 'Volatilidade Calma', polarity: 'WIN' },
+  CALM_REGIME_WIN: { label: 'Volatilidade Equilibrada', polarity: 'WIN' },
   DISCIPLINED_EDGE_WIN: { label: 'Edge Estatístico', polarity: 'WIN' },
   SLIPPAGE_EXECUTION_LOSS: { label: 'Slippage / Latência Exec.', polarity: 'LOSS' },
+  COMPRESSED_VOL_TRAP: { label: 'Volatilidade Comprimida', polarity: 'LOSS' },
   EXPIRED_TOO_LATE: { label: 'Expirou Tarde (MFE>0)', polarity: 'LOSS' },
   ADVERSE_FROM_START: { label: 'Contra Desde o Início', polarity: 'LOSS' },
   LATE_OVERSTRETCH: { label: 'Entrada Tardia (|Z| Alto)', polarity: 'LOSS' },
@@ -627,19 +629,20 @@ export function computePortfolioAllocationFactor(
   let rawMultiplier = 1.0;
   let tierLabel = 'Neutro (1.00x)';
 
-  if (portfolioScore >= 80 && study.promoted && oos.profitFactor >= 1.3 && oos.totalTrades >= 5) {
+  // Multiplicadores > 1.0x são ESTRITAMENTE exclusivos de ativos promovidos no OOS (evita alavancar ruído)
+  if (study.promoted && portfolioScore >= 80 && oos.profitFactor >= 1.3 && oos.totalTrades >= 5) {
     rawMultiplier = 1.25;
     tierLabel = 'Elite (1.25x)';
-  } else if (portfolioScore >= 68 && oos.profitFactor >= 1.12 && oos.totalTrades >= 5) {
+  } else if (study.promoted && portfolioScore >= 68 && oos.profitFactor >= 1.15 && oos.totalTrades >= 5) {
     rawMultiplier = 1.15;
     tierLabel = 'Forte (1.15x)';
-  } else if (portfolioScore >= 58 && oos.profitFactor >= 1.0) {
+  } else if (study.promoted && portfolioScore >= 58 && oos.profitFactor >= 1.05 && oos.totalTrades >= 5) {
     rawMultiplier = 1.05;
     tierLabel = 'Sólido (1.05x)';
-  } else if (portfolioScore >= 44) {
+  } else if (portfolioScore >= 46) {
     rawMultiplier = 1.0;
-    tierLabel = 'Neutro (1.00x)';
-  } else if (portfolioScore >= 32) {
+    tierLabel = study.promoted ? 'Neutro (1.00x)' : 'Base OOS-Pendente (1.00x)';
+  } else if (portfolioScore >= 34) {
     rawMultiplier = 0.75;
     tierLabel = 'Reduzido (0.75x)';
   } else {
@@ -873,22 +876,24 @@ export function getEffectiveThresholds(
 ) {
   const safe = clampAdaptiveOffsets(offsets);
   const baseOfi = profile === 'aggressive' ? 0.38 : 0.48;
-  const baseZMin = profile === 'aggressive' ? 0.55 : 0.75;
+  const baseZMin = profile === 'aggressive' ? 0.85 : 1.05;
   const baseZMax = profile === 'aggressive' ? 2.55 : 2.25;
-  const baseZRev = profile === 'aggressive' ? 1.65 : 1.95;
+  const baseZRev = profile === 'aggressive' ? 1.75 : 2.05;
   const baseVol = 2.15;
+  const volMin = profile === 'aggressive' ? 0.78 : 0.85;
+  const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
 
   const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.28, 0.76).toFixed(2));
-  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.4, 1.35).toFixed(2));
+  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.65, 1.45).toFixed(2));
   const zTrendMax = Number(
-    clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.45), 3.0).toFixed(2)
+    clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(2)
   );
-  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.4, 2.85).toFixed(2));
+  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.5, 2.85).toFixed(2));
   const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.45, 2.35).toFixed(2));
   const vrTrendFloor = Number(clamp(1.12 + safe.vrEdgeMinOffset, 1.08, 1.26).toFixed(2));
   const vrRevertCeiling = Number(clamp(0.88 - safe.vrEdgeMinOffset, 0.74, 0.92).toFixed(2));
 
-  return { ofiMin, zTrendMin, zTrendMax, zRevertMin, volMax, vrTrendFloor, vrRevertCeiling };
+  return { ofiMin, zTrendMin, zTrendMax, zRevertMin, volMin, volMax, entropyMax, vrTrendFloor, vrRevertCeiling };
 }
 
 function summarizeDelta(delta: Partial<ApexAdaptiveOffsets>): string {
@@ -979,13 +984,13 @@ export function runTradeAutopsy(params: {
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION') {
       if (absOfi >= 0.62 && fingerprint.vr4 >= 1.18) {
         primaryCauseId = 'STRONG_OFI_CONVICTION';
-        lesson = `Fluxo firme (|OFI|=${absOfi.toFixed(2)}) com forte persistência (VR4=${fingerprint.vr4.toFixed(2)}). Limiares preservados para manter a seletividade.`;
-      } else if (absZ >= 0.85 && absZ <= 1.9 && fingerprint.volRatio <= 1.35) {
+        lesson = `Fluxo firme (|OFI|=${absOfi.toFixed(2)}) com persistência sólida (VR4=${fingerprint.vr4.toFixed(2)}). Limiares preservados para manter a seletividade.`;
+      } else if (absZ >= 1.05 && absZ <= 1.9 && fingerprint.volRatio >= 0.85 && fingerprint.volRatio <= 1.35) {
         primaryCauseId = 'ALIGNED_IMPULSE';
         lesson = `Entrada em zona elástica saudável (|Z|=${absZ.toFixed(2)}, Vol=${fingerprint.volRatio.toFixed(2)}x). Estrutura confirmou continuação sem afrouxar filtros.`;
-      } else if (fingerprint.volRatio <= 0.95) {
+      } else if (fingerprint.volRatio >= 0.85 && fingerprint.volRatio <= 1.15) {
         primaryCauseId = 'CALM_REGIME_WIN';
-        lesson = `Ambiente estável (Vol=${fingerprint.volRatio.toFixed(2)}x) preservou a direção até a expiração (${durationLabel}).`;
+        lesson = `Volatilidade ativa equilibrada (Vol=${fingerprint.volRatio.toFixed(2)}x) preservou a direção até a expiração (${durationLabel}).`;
       } else {
         primaryCauseId = 'DISCIPLINED_EDGE_WIN';
         lesson = `Impulso validado (VR4=${fingerprint.vr4.toFixed(2)}, |OFI|=${absOfi.toFixed(2)}) venceu após custo de latência.`;
@@ -994,9 +999,9 @@ export function runTradeAutopsy(params: {
       if (absZ >= 2.05 && fingerprint.vr4 <= 0.82) {
         primaryCauseId = 'CLEAN_EXHAUSTION';
         lesson = `Snapback limpo em esticamento real (|Z|=${absZ.toFixed(2)}, VR4=${fingerprint.vr4.toFixed(2)}). Exigência de esticamento preservada.`;
-      } else if (fingerprint.volRatio <= 1.0) {
+      } else if (fingerprint.volRatio >= 0.85 && fingerprint.volRatio <= 1.15) {
         primaryCauseId = 'CALM_REGIME_WIN';
-        lesson = `Reversão capturada sem choque de volatilidade (Vol=${fingerprint.volRatio.toFixed(2)}x).`;
+        lesson = `Reversão capturada em volatilidade ativa equilibrada (Vol=${fingerprint.volRatio.toFixed(2)}x).`;
       } else {
         primaryCauseId = 'DISCIPLINED_EDGE_WIN';
         lesson = `Reversão elástica (|Z|=${absZ.toFixed(2)}, VR4=${fingerprint.vr4.toFixed(2)}) confirmou vantagem líquida.`;
@@ -1006,8 +1011,8 @@ export function runTradeAutopsy(params: {
     if (maeBps !== undefined && maeBps < -3) {
       secondaryCauseLabels.push(`Calor MAE ${maeBps.toFixed(1)}bps`);
     }
-    if (fingerprint.volRatio <= 0.95 && primaryCauseId !== 'CALM_REGIME_WIN') {
-      secondaryCauseLabels.push('Vol baixa');
+    if (fingerprint.volRatio >= 0.85 && fingerprint.volRatio <= 1.15 && primaryCauseId !== 'CALM_REGIME_WIN') {
+      secondaryCauseLabels.push('Vol equilibrada');
     }
   } else {
     // Coleta todas as anomalias estruturais secundárias presentes na perda
@@ -1020,6 +1025,7 @@ export function runTradeAutopsy(params: {
     if (slippageKilledTrade) {
       secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
     }
+    if (fingerprint.volRatio < 0.85) secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
     if (fingerprint.volRatio >= 1.55) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
@@ -1054,6 +1060,10 @@ export function runTradeAutopsy(params: {
     if (slippageKilledTrade) {
       primaryCauseId = 'SLIPPAGE_EXECUTION_LOSS';
       lesson = `Slippage adverso na execução (+${slippageBps!.toFixed(1)}bps${shadowMirrorWon ? ' · Shadow teria vencido' : ''}) anulou o edge do sinal. Offsets do sinal mantidos intactos; penalidade delegada ao drag empírico do Gate 5.`;
+      suggestedDelta = {};
+    } else if (fingerprint.volRatio < 0.85) {
+      primaryCauseId = 'COMPRESSED_VOL_TRAP';
+      lesson = `Volatilidade comprimida (${fingerprint.volRatio.toFixed(2)}x < 0.85x) gerou amplitude insuficiente frente ao ruído e latência. Bloqueada pelo piso do Gate 3.`;
       suggestedDelta = {};
     } else if (fingerprint.volRatio >= 1.55) {
       primaryCauseId = 'VOL_EXPANSION';
@@ -1580,7 +1590,12 @@ export function runSeriesWalkForwardStudy(
     (pt) => Number.isFinite(pt.price) && pt.price > 0 && Number.isFinite(pt.epoch)
   );
   const totalBars = cleanSeries.length;
-  const splitIdx = Math.max(120, Math.floor(totalBars * 0.7));
+  // Split 60/40 em históricos densos (>= 1500 barras, ex.: 5000 ticks -> 3000 IS / 2000 OOS)
+  // garante amostra OOS robusta (>= 15–30 trades) para promoção estatística real sem sub-amostragem.
+  const isSplitRatio = totalBars >= 1500 ? 0.6 : 0.7;
+  const oosSplitPctLabel = Math.round((1 - isSplitRatio) * 100);
+  const isSplitPctLabel = Math.round(isSplitRatio * 100);
+  const splitIdx = Math.max(120, Math.floor(totalBars * isSplitRatio));
   const inSampleBars = splitIdx;
   const outOfSampleBars = Math.max(0, totalBars - splitIdx);
 
@@ -1890,7 +1905,7 @@ export function runSeriesWalkForwardStudy(
       });
     }
   } else {
-    const horizonPool = (allowedDurationsClean ?? [3, 5, 7]).filter((h) => h !== baseDuration);
+    const horizonPool = (allowedDurationsClean ?? [5, 7, 10]).filter((h) => h !== baseDuration);
     for (const h of horizonPool) {
       candidates.push({
         label: `Horizonte ${h} ticks (MFE/MAE)`,
@@ -2017,21 +2032,22 @@ export function runSeriesWalkForwardStudy(
     : baselineOOS;
 
   // Portão Anti-Overfitting endurecido + Significância Holm-Bonferroni rigorosa
-  const enoughOOSTrades = adaptiveOOS.totalTrades >= 8;
+  const minRequiredOosTrades = outOfSampleBars >= 1200 ? 8 : 6;
+  const enoughOOSTrades = adaptiveOOS.totalTrades >= minRequiredOosTrades;
   const ddSafe = adaptiveOOS.maxDrawdown <= baselineOOS.maxDrawdown * 1.15 + 2.5;
   const pnlBeat = adaptiveOOS.netPnL > baselineOOS.netPnL + 0.01;
   const ddBeat =
     adaptiveOOS.netPnL >= baselineOOS.netPnL - 0.01 &&
     adaptiveOOS.maxDrawdown < baselineOOS.maxDrawdown - 0.5;
   const expBeat =
-    baselineOOS.totalTrades >= 8 &&
+    baselineOOS.totalTrades >= minRequiredOosTrades &&
     adaptiveOOS.expectancyPerTrade > baselineOOS.expectancyPerTrade + 0.05 &&
     adaptiveOOS.netPnL >= baselineOOS.netPnL - 0.5;
 
   const oosBeat = pnlBeat || ddBeat || expBeat;
   const strongOosEdge =
     adaptiveOOS.profitFactor >= 1.25 &&
-    adaptiveOOS.totalTrades >= 10 &&
+    adaptiveOOS.totalTrades >= Math.max(8, minRequiredOosTrades) &&
     adaptiveOOS.netPnL > baselineOOS.netPnL + 0.5;
   const holmOk =
     holmAdjustedPValue <= 0.25 ||
@@ -2078,9 +2094,9 @@ export function runSeriesWalkForwardStudy(
   let promotionReason = '';
   if (!isDifferent) {
     promotionReason =
-      'Baseline original obteve o melhor equilíbrio no treino (70%). Nenhum ajuste desnecessário aplicado.';
+      `Baseline original obteve o melhor equilíbrio no treino (${isSplitPctLabel}%). Nenhum ajuste desnecessário aplicado.`;
   } else if (!enoughOOSTrades) {
-    promotionReason = `Ajuste "${bestCandidate.label}" gerou apenas ${adaptiveOOS.totalTrades} trades fora da amostra (mín. 8). Baseline mantido por segurança.`;
+    promotionReason = `Ajuste "${bestCandidate.label}" gerou apenas ${adaptiveOOS.totalTrades} trades fora da amostra (mín. ${minRequiredOosTrades}). Baseline mantido por segurança.`;
   } else if (!ddSafe) {
     promotionReason = `Ajuste "${bestCandidate.label}" aumentou o drawdown fora da amostra ($${adaptiveOOS.maxDrawdown.toFixed(2)} vs $${baselineOOS.maxDrawdown.toFixed(2)}). Rejeitado contra overfitting.`;
   } else if (oosBeat && !holmOk) {
@@ -2101,9 +2117,9 @@ export function runSeriesWalkForwardStudy(
       finalBlockedUtcSessions.length > 0
         ? ` · UTC bloq.: ${finalBlockedUtcSessions.join('/')}`
         : '';
-    promotionReason = `Promovido: "${bestCandidate.label}" validou nas 30% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}${horizonNote}${stratNote}${dirNote}${sessionNote}).`;
+    promotionReason = `Promovido: "${bestCandidate.label}" validou nas ${oosSplitPctLabel}% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}${horizonNote}${stratNote}${dirNote}${sessionNote}).`;
   } else {
-    promotionReason = `Anti-overfitting: "${bestCandidate.label}" foi bem no treino (70%), mas não superou o Baseline nas 30% barras inéditas ($${adaptiveOOS.netPnL.toFixed(2)} vs $${baselineOOS.netPnL.toFixed(2)}). Baseline preservado.`;
+    promotionReason = `Anti-overfitting: "${bestCandidate.label}" foi bem no treino (${isSplitPctLabel}%), mas não superou o Baseline nas ${oosSplitPctLabel}% barras inéditas ($${adaptiveOOS.netPnL.toFixed(2)} vs $${baselineOOS.netPnL.toFixed(2)}). Baseline preservado.`;
   }
 
   const draftStudy: ApexWalkForwardStudy = {
@@ -2326,10 +2342,10 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     id: 'CALM_REGIME_WIN',
     label: CAUSE_LABELS.CALM_REGIME_WIN.label,
     polarity: 'WIN',
-    triggerCondition: 'Vitória em ambiente de volatilidade controlada (Vol-of-Vol <= 0.95x–1.0x)',
-    marketMeaning: 'Microestrutura estável reduziu o ruído de cauda e impediu reversões aleatórias nos últimos ticks.',
-    dynamicAdjustment: 'Mantém Vol-of-Vol Máx. intacto sem expor o motor a choques futuros.',
-    recommendedAction: 'Usar a taxa de acerto da faixa Calma como referência para limitar operações em regimes agitados.',
+    triggerCondition: 'Vitória em ambiente de volatilidade ativa equilibrada (Vol-of-Vol em 0.85x–1.15x)',
+    marketMeaning: 'Amplitude saudável sem choques permitiu que o edge estatístico vencesse a latência de execução.',
+    dynamicAdjustment: 'Mantém banda de Vol-of-Vol [0.85x–2.15x] preservada sem relaxar seletividade.',
+    recommendedAction: 'Priorizar entradas na faixa de volatilidade ativa normal (0.85x–1.35x) e evitar compressão morta (< 0.85x).',
     parameterTarget: 'volRatioMaxOffset',
   },
   DISCIPLINED_EDGE_WIN: {
@@ -2349,7 +2365,17 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     triggerCondition: 'Ordem perdeu no Demo Live com slippage adverso (>= 1.5 bps) ou divergência direta do Espelho Shadow vencedor',
     marketMeaning: 'O sinal estatístico leu corretamente a microestrutura, mas o atraso/slippage na execução degradou o preço de preenchimento.',
     dynamicAdjustment: 'Não altera os limiares do sinal (proteção contra contaminação) — penalidade é absorvida pelo drag empírico do Gate 5.',
-    recommendedAction: 'Monitorar latência WS e drag empírico do ativo; considerar horizontes mais longos (ex.: 15s/30s) ou desarmar ativos com slippage crônico.',
+    recommendedAction: 'Monitorar latência WS e drag empírico do ativo; considerar horizontes mais longos (ex.: 7t–10t ou 15s/30s) ou desarmar ativos com slippage crônico.',
+    parameterTarget: 'none',
+  },
+  COMPRESSED_VOL_TRAP: {
+    id: 'COMPRESSED_VOL_TRAP',
+    label: CAUSE_LABELS.COMPRESSED_VOL_TRAP.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Perda em volatilidade comprimida (Vol-of-Vol < 0.85x na entrada)',
+    marketMeaning: 'Mercado sem amplitude suficiente — micro-ruído e latência de rede engoliram a direção antes do vencimento.',
+    dynamicAdjustment: 'Protegido diretamente pelo piso de Vol-of-Vol do Gate 3 (>= 0.85x em Equilibrado / >= 0.78x em Arrojado).',
+    recommendedAction: 'Manter piso mínimo de volatilidade ativo e evitar operar ativos em consolidação morta.',
     parameterTarget: 'none',
   },
   VOL_EXPANSION: {

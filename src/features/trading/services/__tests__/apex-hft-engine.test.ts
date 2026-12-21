@@ -113,18 +113,30 @@ describe('apex-hft-engine', () => {
 
     const winSession = createEmptyApexSessionStats();
     winSession.consecutiveWins = 3;
-    const winDecision = evaluateApexSignal(snap, cfg, winSession, 1000);
-    expect(winDecision.stakeMultiplier).toBe(1.6);
-    expect(winDecision.recommendedStake).toBe(16);
+    const winDecision = evaluateApexSignal(snap, cfg, winSession, 1000, undefined, {
+      isOosValidated: true,
+    });
+    expect(winDecision.stakeMultiplier).toBe(1.45);
+    expect(winDecision.recommendedStake).toBe(14.5);
 
-    // Respeita também o orçamento restante do Stop-Loss diário (dailyLossLimit = 15 -> stake <= 15)
+    // Ativo NÃO validado no OOS trava Anti-Martingale e multiplicador de portfólio em <= 1.0x
+    const unvalidatedDecision = evaluateApexSignal(snap, cfg, winSession, 1000, undefined, {
+      isOosValidated: false,
+      portfolioStakeMultiplier: 1.2,
+    });
+    expect(unvalidatedDecision.stakeMultiplier).toBe(1);
+    expect(unvalidatedDecision.recommendedStake).toBe(10);
+
+    // Respeita também o orçamento restante do Stop-Loss diário (dailyLossLimit = 12 -> stake <= 12)
     const tightStopDecision = evaluateApexSignal(
       snap,
-      { ...cfg, dailyLossLimit: 15 },
+      { ...cfg, dailyLossLimit: 12 },
       winSession,
-      1000
+      1000,
+      undefined,
+      { isOosValidated: true }
     );
-    expect(tightStopDecision.recommendedStake).toBe(15);
+    expect(tightStopDecision.recommendedStake).toBe(12);
 
     // Teto de 5% da banca (banca $100 -> máximo $5 mesmo com baseStake $10)
     const smallBankrollDecision = evaluateApexSignal(snap, cfg, winSession, 100);
@@ -187,5 +199,77 @@ describe('apex-hft-engine', () => {
     expect(resA.totalTrades).toBeGreaterThan(0);
     expect(resA.netPnL).toBe(resB.netPnL);
     expect(resA.equityCurve.length).toBe(resA.totalTrades + 1);
+  });
+
+  it('enforces AAA calibration guards: compressed volatility floor, high entropy veto, directional payout floor (<65%), and OFI bell-curve', () => {
+    const baseSnap = {
+      sampleSize: 90,
+      lastPrice: 1000,
+      lastEpoch: 1_700_000_090,
+      vr2: 1.15,
+      vr4: 1.25,
+      vr8: 1.2,
+      lag1Autocorr: 0.22,
+      signEntropy: 0.85,
+      tickRatePerSec: 1.0,
+      ofiScore: 0.6,
+      ofiPrevScore: 0.55,
+      zStretch: 1.35,
+      volRatio: 1.05,
+      regime: 'TREND_PERSISTENT' as const,
+      regimeLabel: 'Persistência Direcional',
+      regimeReason: 'Persistência ativa',
+    };
+    const session = createEmptyApexSessionStats();
+
+    // 1) Volatilidade comprimida (< 0.85x) é bloqueada no Gate 3
+    const compressed = evaluateApexSignal(
+      { ...baseSnap, volRatio: 0.72 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(compressed.direction).toBe('HOLD');
+    expect(compressed.vetoCode).toBe('VOL_COMPRESSED');
+
+    // 2) Entropia alta (> 0.94) em Impulso é bloqueada ativamente com HIGH_ENTROPY
+    const highEntropy = evaluateApexSignal(
+      { ...baseSnap, signEntropy: 0.97 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(highEntropy.direction).toBe('HOLD');
+    expect(highEntropy.vetoCode).toBe('HIGH_ENTROPY');
+
+    // 3) Payout assimétrico baixo (ex.: BOOM150N PUT pagando 14.8%) é vetado com LOW_PAYOUT
+    const boomPutTrap = evaluateApexSignal(
+      { ...baseSnap, ofiScore: -0.6, zStretch: -1.35 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { callPayoutPctOverride: 240, putPayoutPctOverride: 14.8 }
+    );
+    expect(boomPutTrap.direction).toBe('HOLD');
+    expect(boomPutTrap.vetoCode).toBe('LOW_PAYOUT');
+
+    // 4) Curva em sino do |OFI|: zona ótima (0.60) gera EV superior ao extremo exausto (0.95)
+    const sweetSpot = evaluateApexSignal(
+      { ...baseSnap, ofiScore: 0.6 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    const exhaustedOfi = evaluateApexSignal(
+      { ...baseSnap, ofiScore: 0.95 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(sweetSpot.direction).toBe('CALL');
+    expect(sweetSpot.netExpectedValuePerDollar).toBeGreaterThan(
+      exhaustedOfi.netExpectedValuePerDollar
+    );
   });
 });

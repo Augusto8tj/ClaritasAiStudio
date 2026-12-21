@@ -32,6 +32,9 @@ export type ApexVetoCode =
   | 'RISK_LIMIT'
   | 'HWM_LOCKED'
   | 'VOL_SHOCK'
+  | 'VOL_COMPRESSED'
+  | 'HIGH_ENTROPY'
+  | 'LOW_PAYOUT'
   | 'SESSION_WINDOW'
   | 'REGIME_NOISE'
   | 'REGIME_EDGE'
@@ -72,11 +75,15 @@ export interface ApexSignalOptions {
   blockedUtcSessions?: ApexUtcSession[];
   assetClass?: ApexAssetClass;
   sessionFilterEnabled?: boolean;
+  /** Quando false, trava Anti-Martingale e multiplicador de portfólio em <= 1.0x até validação OOS */
+  isOosValidated?: boolean;
+  /** Piso mínimo de payout direcional real aceito pela corretora (padrão 65%) */
+  minDirectionalPayoutPct?: number;
 }
 
 export interface ApexHftConfig {
   baseStake: number;
-  payoutPct: number; // ex.: 92 significa lucro de 0.92 * stake no ganho
+  payoutPct: number; // ex.: 88.5 significa lucro de 0.885 * stake no ganho (padrão real Deriv Volatility)
   durationTicks: number; // horizonte de expiração em ticks (ou barras no backtest)
   dailyLossLimit: number;
   dailyProfitTarget: number;
@@ -84,12 +91,12 @@ export interface ApexHftConfig {
   profile: ApexProfile;
   allowAntiMartingale: boolean;
   hwmLockEnabled: boolean;
-  latencyDragPct: number; // penalidade conservadora de latência/slippage sobre o payout (ex.: 2.0%)
+  latencyDragPct: number; // penalidade conservadora de latência/slippage sobre o payout (ex.: 2.5%)
 }
 
 export const DEFAULT_APEX_HFT_CONFIG: ApexHftConfig = {
   baseStake: 2,
-  payoutPct: 92,
+  payoutPct: 88.5,
   durationTicks: 5,
   dailyLossLimit: 15,
   dailyProfitTarget: 25,
@@ -97,7 +104,7 @@ export const DEFAULT_APEX_HFT_CONFIG: ApexHftConfig = {
   profile: 'balanced',
   allowAntiMartingale: true,
   hwmLockEnabled: true,
-  latencyDragPct: 2.0,
+  latencyDragPct: 2.5,
 };
 
 export interface MicrostructureSnapshot {
@@ -744,17 +751,31 @@ export function evaluateApexSignal(
   options?: ApexSignalOptions
 ): ApexSignalDecision {
   const basePayoutPct =
-    options?.payoutPctOverride && Number.isFinite(options.payoutPctOverride) && options.payoutPctOverride >= 40
+    options?.payoutPctOverride !== undefined &&
+    Number.isFinite(options.payoutPctOverride) &&
+    options.payoutPctOverride >= 3 &&
+    options.payoutPctOverride <= 500
       ? options.payoutPctOverride
       : config.payoutPct;
   const callPayoutPct =
-    options?.callPayoutPctOverride && Number.isFinite(options.callPayoutPctOverride) && options.callPayoutPctOverride >= 40
+    options?.callPayoutPctOverride !== undefined &&
+    Number.isFinite(options.callPayoutPctOverride) &&
+    options.callPayoutPctOverride >= 3 &&
+    options.callPayoutPctOverride <= 500
       ? options.callPayoutPctOverride
       : basePayoutPct;
   const putPayoutPct =
-    options?.putPayoutPctOverride && Number.isFinite(options.putPayoutPctOverride) && options.putPayoutPctOverride >= 40
+    options?.putPayoutPctOverride !== undefined &&
+    Number.isFinite(options.putPayoutPctOverride) &&
+    options.putPayoutPctOverride >= 3 &&
+    options.putPayoutPctOverride <= 500
       ? options.putPayoutPctOverride
       : basePayoutPct;
+  const minDirectionalPayoutPct =
+    options?.minDirectionalPayoutPct !== undefined &&
+    Number.isFinite(options.minDirectionalPayoutPct)
+      ? clampVal(options.minDirectionalPayoutPct, 10, 95)
+      : 65;
   const effectiveLatencyDragPct =
     options?.latencyDragPctOverride !== undefined &&
     Number.isFinite(options.latencyDragPctOverride) &&
@@ -773,12 +794,14 @@ export function evaluateApexSignal(
   );
   const hwmLocked = hwmFloor !== null && session.sessionPnL <= hwmFloor;
 
-  // Thresholds por perfil (equilibrado vs arrojado) + offsets adaptativos limitados
+  // Thresholds calibrados empiricamente (corte de |Z| curto < 1.05σ, piso de volRatio >= 0.85x e teto de entropia <= 0.94)
   const baseOfiMin = config.profile === 'aggressive' ? 0.38 : 0.48;
-  const baseZTrendMin = config.profile === 'aggressive' ? 0.55 : 0.75;
+  const baseZTrendMin = config.profile === 'aggressive' ? 0.85 : 1.05;
   const baseZTrendMax = config.profile === 'aggressive' ? 2.55 : 2.25;
-  const baseZRevertMin = config.profile === 'aggressive' ? 1.65 : 1.95;
+  const baseZRevertMin = config.profile === 'aggressive' ? 1.75 : 2.05;
+  const baseVolMin = config.profile === 'aggressive' ? 0.78 : 0.85;
   const baseVolMax = 2.15;
+  const impulseEntropyMax = config.profile === 'aggressive' ? 0.96 : 0.94;
 
   const ofiMinOffset = clampVal(adaptiveOffsets?.ofiMinOffset ?? 0, -0.08, 0.16);
   const zTrendMinOffset = clampVal(adaptiveOffsets?.zTrendMinOffset ?? 0, -0.1, 0.25);
@@ -788,11 +811,12 @@ export function evaluateApexSignal(
   const vrEdgeMinOffset = clampVal(adaptiveOffsets?.vrEdgeMinOffset ?? 0, -0.02, 0.08);
 
   const ofiMin = Number(clampVal(baseOfiMin + ofiMinOffset, 0.28, 0.76).toFixed(3));
-  const zTrendMin = Number(clampVal(baseZTrendMin + zTrendMinOffset, 0.4, 1.35).toFixed(3));
+  const zTrendMin = Number(clampVal(baseZTrendMin + zTrendMinOffset, 0.65, 1.45).toFixed(3));
   const zTrendMax = Number(
-    clampVal(baseZTrendMax + zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.45), 3.0).toFixed(3)
+    clampVal(baseZTrendMax + zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(3)
   );
-  const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.4, 2.85).toFixed(3));
+  const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.5, 2.85).toFixed(3));
+  const volMin = baseVolMin;
   const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.45, 2.35).toFixed(2));
   const vrTrendFloor = Number(clampVal(1.12 + vrEdgeMinOffset, 1.08, 1.26).toFixed(3));
   const vrRevertCeiling = Number(clampVal(0.88 - vrEdgeMinOffset, 0.74, 0.92).toFixed(3));
@@ -838,13 +862,17 @@ export function evaluateApexSignal(
     }`,
   });
 
-  // Gate 3: Vol-of-Vol sob controle
-  const volOk = snapshot.volRatio <= volMax;
+  // Gate 3: Banda saudável de Vol-of-Vol (bloqueia tanto choque > volMax quanto compressão morta < volMin)
+  const volTooLow = snapshot.volRatio < volMin;
+  const volTooHigh = snapshot.volRatio > volMax;
+  const volOk = !volTooLow && !volTooHigh;
   gates.push({
     id: 'vol',
-    label: 'Estabilidade Vol-of-Vol',
+    label: 'Banda Vol-of-Vol',
     passed: volOk,
-    detail: `${snapshot.volRatio.toFixed(2)}x (limite ${volMax.toFixed(2)}x)`,
+    detail: volTooLow
+      ? `${snapshot.volRatio.toFixed(2)}x < piso ${volMin.toFixed(2)}x (comprimida)`
+      : `${snapshot.volRatio.toFixed(2)}x (banda ${volMin.toFixed(2)}–${volMax.toFixed(2)}x)`,
   });
 
   // Gate 4: Trava HWM & Limites de Sessão
@@ -887,22 +915,33 @@ export function evaluateApexSignal(
     });
   }
 
-  // Cálculo do stake assimétrico (Anti-Martingale limitado em vitórias; corte em perdas)
-  // + Ponderação por Qualidade OOS de Portfólio (0.50x..1.25x)
+  // Cálculo do stake assimétrico (Anti-Martingale travado a ativos OOS_VALIDATED e vol saudável >= 0.90x)
+  // + Ponderação por Qualidade OOS de Portfólio (limitada a <= 1.0x quando não validado no OOS)
+  const oosValidatedForScaling = options?.isOosValidated ?? true;
+  const volHealthyForScaling = snapshot.volRatio >= 0.9;
   let baseStreakMultiplier = 1.0;
   if (session.consecutiveLosses >= 2) {
     baseStreakMultiplier = 0.75;
-  } else if (config.allowAntiMartingale && session.consecutiveWins >= 1) {
-    if (session.consecutiveWins === 1) baseStreakMultiplier = 1.2;
-    else if (session.consecutiveWins === 2) baseStreakMultiplier = 1.4;
-    else baseStreakMultiplier = 1.6;
+  } else if (
+    config.allowAntiMartingale &&
+    session.consecutiveWins >= 1 &&
+    oosValidatedForScaling &&
+    volHealthyForScaling
+  ) {
+    if (session.consecutiveWins === 1) baseStreakMultiplier = 1.15;
+    else if (session.consecutiveWins === 2) baseStreakMultiplier = 1.3;
+    else baseStreakMultiplier = 1.45;
   }
 
-  const portfolioMultiplier =
+  const rawPortfolioMultiplier =
     options?.portfolioStakeMultiplier !== undefined &&
     Number.isFinite(options.portfolioStakeMultiplier)
       ? clampVal(options.portfolioStakeMultiplier, 0.5, 1.25)
       : 1.0;
+  const portfolioMultiplier =
+    options?.isOosValidated === false
+      ? Math.min(1.0, rawPortfolioMultiplier)
+      : rawPortfolioMultiplier;
   const stakeMultiplier = Number((baseStreakMultiplier * portfolioMultiplier).toFixed(3));
 
   let rawStake = config.baseStake * stakeMultiplier;
@@ -937,7 +976,10 @@ export function evaluateApexSignal(
   } else if (!sessionWindowOk) {
     vetoCode = 'SESSION_WINDOW';
     vetoReason = `Janela ${getUtcSessionLabel(currentUtcSession)} bloqueada para este ativo (${options?.assetClass === 'CRYPTO' ? 'Cripto' : 'Forex/Commodities'}).`;
-  } else if (!volOk) {
+  } else if (volTooLow) {
+    vetoCode = 'VOL_COMPRESSED';
+    vetoReason = `Volatilidade comprimida (${snapshot.volRatio.toFixed(2)}x < piso ${volMin.toFixed(2)}x) — amplitude insuficiente para superar latência e ruído.`;
+  } else if (volTooHigh) {
     vetoCode = 'VOL_SHOCK';
     vetoReason = `Choque de volatilidade (${snapshot.volRatio.toFixed(2)}x > ${volMax.toFixed(2)}x) bloqueia execução HFT.`;
   } else if (snapshot.regime === 'TREND_PERSISTENT' && !regimeMatchesVrEdge) {
@@ -955,7 +997,7 @@ export function evaluateApexSignal(
       const absOfi = Math.abs(snapshot.ofiScore);
       const absZ = Math.abs(snapshot.zStretch);
       const aligned = Math.sign(snapshot.ofiScore) === Math.sign(snapshot.zStretch);
-      const entropyOk = snapshot.signEntropy <= 0.99;
+      const entropyOk = snapshot.signEntropy <= impulseEntropyMax;
       // Confirmação multi-escala (VR8): veta impulso quando o horizonte maior está fortemente anti-persistente
       const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 >= 0.85 : snapshot.vr8 >= 0.92;
 
@@ -966,17 +1008,33 @@ export function evaluateApexSignal(
           vetoReason = `Direção ${candidateDir} desativada para este ativo pelo estudo de assimetria.`;
         } else {
           direction = candidateDir;
-          const vrExcess = Math.min(0.4, Math.max(0, snapshot.vr4 - 1.12));
+          const vrExcess = Math.min(0.35, Math.max(0, snapshot.vr4 - 1.12));
           const vr8Bonus = snapshot.vr8 >= 1.12 ? Math.min(0.014, (snapshot.vr8 - 1.12) * 0.04) : -0.008;
-          const entropyBonus = snapshot.signEntropy < 0.9 ? (0.9 - snapshot.signEntropy) * 0.03 : 0;
+          const entropyBonus = snapshot.signEntropy < 0.88 ? (0.88 - snapshot.signEntropy) * 0.035 : 0;
+          // Curva em sino para |OFI|: zona ótima [0.48, 0.68]; penaliza exaustão extrema (> 0.74) em Volatility
+          const ofiDistanceFromSweetSpot = Math.abs(absOfi - 0.58);
+          const ofiBellBonus =
+            absOfi <= 0.72
+              ? Math.max(0, 0.016 - ofiDistanceFromSweetSpot * 0.08)
+              : -Math.min(0.022, (absOfi - 0.72) * 0.085);
+          // Bônus para volatilidade ativa equilibrada [0.95, 1.35] e cautela perto do piso [0.85, 0.92)
+          const volQualityAdj =
+            snapshot.volRatio >= 0.95 && snapshot.volRatio <= 1.35
+              ? 0.008
+              : snapshot.volRatio < 0.92
+                ? -0.008
+                : 0;
           const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
           const rawBoost =
-            0.03 + vrExcess * 0.07 + (absOfi - ofiMin) * 0.045 + vr8Bonus + entropyBonus + ratePenalty;
+            0.032 + vrExcess * 0.06 + ofiBellBonus + vr8Bonus + entropyBonus + volQualityAdj + ratePenalty;
           structuralEdgeBoost = options?.conservativePrior
-            ? clampVal(rawBoost * 0.6, 0.01, 0.05)
-            : clampVal(rawBoost, 0.015, 0.075);
-          rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}.`;
+            ? clampVal(rawBoost * 0.6, 0.008, 0.05)
+            : clampVal(rawBoost, 0.012, 0.072);
+          rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}, H=${snapshot.signEntropy.toFixed(2)}.`;
         }
+      } else if (!entropyOk) {
+        vetoCode = 'HIGH_ENTROPY';
+        vetoReason = `Entropia de sinais alta (${snapshot.signEntropy.toFixed(2)} > ${impulseEntropyMax.toFixed(2)}) — disputa ruidosa de ticks vetada.`;
       } else if (!multiScaleOk) {
         vetoCode = 'REGIME_EDGE';
         vetoReason = `Divergência multi-escala: VR4=${snapshot.vr4.toFixed(2)} vs VR8=${snapshot.vr8.toFixed(2)} (anti-persistência no horizonte maior).`;
@@ -999,6 +1057,7 @@ export function evaluateApexSignal(
         (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.08) ||
         (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.08);
       // Confirmação multi-escala (VR8): evita apostar contra tendência estrutural forte
+      // (Nota: regimes anti-persistentes alternantes têm entropia de sinais naturalmente próxima de 1.0)
       const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.28 : snapshot.vr8 <= 1.18;
 
       if (absZ >= zRevertMin && decelerating && multiScaleOk) {
@@ -1010,9 +1069,15 @@ export function evaluateApexSignal(
           direction = candidateDir;
           const vrDeficit = Math.min(0.35, Math.max(0, 0.88 - snapshot.vr4));
           const vr8Bonus = snapshot.vr8 <= 0.88 ? Math.min(0.014, (0.88 - snapshot.vr8) * 0.04) : -0.008;
+          const volQualityAdj =
+            snapshot.volRatio >= 0.95 && snapshot.volRatio <= 1.35
+              ? 0.008
+              : snapshot.volRatio < 0.92
+                ? -0.008
+                : 0;
           const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
           const rawBoost =
-            0.032 + vrDeficit * 0.08 + (absZ - zRevertMin) * 0.02 + vr8Bonus + ratePenalty;
+            0.034 + vrDeficit * 0.08 + (absZ - zRevertMin) * 0.02 + vr8Bonus + volQualityAdj + ratePenalty;
           structuralEdgeBoost = options?.conservativePrior
             ? clampVal(rawBoost * 0.6, 0.01, 0.05)
             : clampVal(rawBoost, 0.015, 0.075);
@@ -1039,7 +1104,7 @@ export function evaluateApexSignal(
         ? putPayoutPct
         : basePayoutPct;
   const effectivePayoutRate = Math.max(
-    0.1,
+    0.05,
     (effectivePayoutPct - effectiveLatencyDragPct) / 100
   );
   const breakevenWinProb = 1 / (1 + effectivePayoutRate);
@@ -1067,28 +1132,37 @@ export function evaluateApexSignal(
     (estimatedWinProb * effectivePayoutRate - (1 - estimatedWinProb)).toFixed(4)
   );
 
-  // Gate 5: EV Líquido Positivo após custo de latência/slippage empírico e payout real
+  // Gate 5: Piso de Payout Direcional Real (>= 65%) + EV Líquido Positivo após drag empírico
+  const payoutAdequate = direction === 'HOLD' || effectivePayoutPct >= minDirectionalPayoutPct;
   const hasEmpiricalDrag =
     options?.latencyDragPctOverride !== undefined &&
     Math.abs(effectiveLatencyDragPct - config.latencyDragPct) >= 0.15;
-  const evPositive = direction !== 'HOLD' && netExpectedValuePerDollar > 0.005;
+  const evPositive = direction !== 'HOLD' && payoutAdequate && netExpectedValuePerDollar > 0.005;
   gates.push({
     id: 'ev',
-    label: hasEmpiricalDrag
-      ? 'EV Líquido (Drag Empírico)'
-      : empiricalPrior !== undefined
-        ? 'EV Líquido (Prior Empírico)'
-        : 'Expectativa Líquida (EV > 0)',
+    label: !payoutAdequate
+      ? 'Payout Direcional Real'
+      : hasEmpiricalDrag
+        ? 'EV Líquido (Drag Empírico)'
+        : empiricalPrior !== undefined
+          ? 'EV Líquido (Prior Empírico)'
+          : 'Expectativa Líquida (EV > 0)',
     passed: evPositive,
     detail:
       direction === 'HOLD'
-        ? `Aguardando gatilho · Drag ${effectiveLatencyDragPct.toFixed(1)}%`
-        : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%)`,
+        ? `Aguardando gatilho · Payout ${effectivePayoutPct.toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%`
+        : !payoutAdequate
+          ? `Payout ${direction} ${effectivePayoutPct.toFixed(1)}% < mínimo ${minDirectionalPayoutPct}% (BE ${(breakevenWinProb * 100).toFixed(1)}%)`
+          : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}% · Payout ${effectivePayoutPct.toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%)`,
   });
 
-  if (direction !== 'HOLD' && !evPositive) {
+  if (direction !== 'HOLD' && !payoutAdequate) {
+    vetoCode = 'LOW_PAYOUT';
+    vetoReason = `Payout real insuficiente em ${direction} (${effectivePayoutPct.toFixed(1)}% < mínimo ${minDirectionalPayoutPct}% · BE ${(breakevenWinProb * 100).toFixed(1)}%) — assimetria desfavorável bloqueada.`;
+    direction = 'HOLD';
+  } else if (direction !== 'HOLD' && !evPositive) {
     vetoCode = 'LOW_EV';
-    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%, p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}%) com drag ${effectiveLatencyDragPct.toFixed(1)}%.`;
+    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%, p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}%) com payout ${effectivePayoutPct.toFixed(1)}% e drag ${effectiveLatencyDragPct.toFixed(1)}%.`;
     direction = 'HOLD';
   }
 
@@ -1149,21 +1223,24 @@ export function runApexSeriesBacktest(
         ? 1
         : 0;
   const basePayoutPct =
-    signalOptions?.payoutPctOverride &&
+    signalOptions?.payoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.payoutPctOverride) &&
-    signalOptions.payoutPctOverride >= 40
+    signalOptions.payoutPctOverride >= 3 &&
+    signalOptions.payoutPctOverride <= 500
       ? signalOptions.payoutPctOverride
       : config.payoutPct;
   const callPayoutPct =
-    signalOptions?.callPayoutPctOverride &&
+    signalOptions?.callPayoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.callPayoutPctOverride) &&
-    signalOptions.callPayoutPctOverride >= 40
+    signalOptions.callPayoutPctOverride >= 3 &&
+    signalOptions.callPayoutPctOverride <= 500
       ? signalOptions.callPayoutPctOverride
       : basePayoutPct;
   const putPayoutPct =
-    signalOptions?.putPayoutPctOverride &&
+    signalOptions?.putPayoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.putPayoutPctOverride) &&
-    signalOptions.putPayoutPctOverride >= 40
+    signalOptions.putPayoutPctOverride >= 3 &&
+    signalOptions.putPayoutPctOverride <= 500
       ? signalOptions.putPayoutPctOverride
       : basePayoutPct;
   const effectiveLatencyDragPct =
@@ -1173,15 +1250,15 @@ export function runApexSeriesBacktest(
       ? clampVal(signalOptions.latencyDragPctOverride, 0.25, 16)
       : config.latencyDragPct;
   const basePayoutRate = Math.max(
-    0.1,
+    0.05,
     (basePayoutPct - effectiveLatencyDragPct) / 100
   );
   const callPayoutRate = Math.max(
-    0.1,
+    0.05,
     (callPayoutPct - effectiveLatencyDragPct) / 100
   );
   const putPayoutRate = Math.max(
-    0.1,
+    0.05,
     (putPayoutPct - effectiveLatencyDragPct) / 100
   );
   const breakevenWinRate = 1 / (1 + basePayoutRate);
@@ -1506,21 +1583,51 @@ export function formatSecondsAsDurationPair(
 
 /**
  * Retroalimentação empírica de latência WS e slippage real (bps adverso > 0) no Gate 5 (EV).
- * Exige amostra mínima (>= 2 fills Demo) com encolhimento progressivo até 5 fills.
+ * - Quando já existem >= 2 fills Demo no ativo, aplica encolhimento progressivo até 5 fills.
+ * - No cold-start (< 2 fills), se houver RTT global real da conexão WebSocket (> 300ms),
+ *   aplica amortecedor conservador (60% do peso de latência) desde o 1º trade.
+ * - Pondera o impacto da latência inversamente pela duração do contrato (5s sofre muito mais que 10s/30s).
  */
 export function computeEmpiricalLatencyDragPct(
   baseLatencyDragPct: number,
   avgLatencyMs: number | null | undefined,
   avgSlippageBps: number | null | undefined,
   demoSampleCount: number,
-  enabled = true
+  enabled = true,
+  globalRttMs?: number | null,
+  durationSecondsEstimate?: number | null
 ): {
   effectiveLatencyDragPct: number;
   extraDragPct: number;
   empiricalActive: boolean;
 } {
-  const safeBase = clampVal(Number.isFinite(baseLatencyDragPct) ? baseLatencyDragPct : 2.0, 0.25, 12.0);
-  if (!enabled || demoSampleCount < 2) {
+  const safeBase = clampVal(Number.isFinite(baseLatencyDragPct) ? baseLatencyDragPct : 2.5, 0.25, 12.0);
+  const horizonFactor =
+    typeof durationSecondsEstimate === 'number' &&
+    Number.isFinite(durationSecondsEstimate) &&
+    durationSecondsEstimate > 0
+      ? clampVal(5 / Math.max(3, durationSecondsEstimate), 0.35, 1.25)
+      : 1.0;
+
+  if (!enabled) {
+    return {
+      effectiveLatencyDragPct: Number(safeBase.toFixed(2)),
+      extraDragPct: 0,
+      empiricalActive: false,
+    };
+  }
+
+  if (demoSampleCount < 2) {
+    const rttMs = typeof globalRttMs === 'number' && Number.isFinite(globalRttMs) ? globalRttMs : 0;
+    if (rttMs > 300) {
+      const coldLatencyPenalty = Math.min(3.5, ((rttMs - 250) / 100) * 0.4) * horizonFactor * 0.6;
+      const effectiveCold = clampVal(safeBase + coldLatencyPenalty, 0.5, 14.0);
+      return {
+        effectiveLatencyDragPct: Number(effectiveCold.toFixed(2)),
+        extraDragPct: Number((effectiveCold - safeBase).toFixed(2)),
+        empiricalActive: true,
+      };
+    }
     return {
       effectiveLatencyDragPct: Number(safeBase.toFixed(2)),
       extraDragPct: 0,
@@ -1531,8 +1638,9 @@ export function computeEmpiricalLatencyDragPct(
   const latMs = typeof avgLatencyMs === 'number' && Number.isFinite(avgLatencyMs) ? avgLatencyMs : 0;
   const slipBps = typeof avgSlippageBps === 'number' && Number.isFinite(avgSlippageBps) ? avgSlippageBps : 0;
 
-  // Cada 100ms acima de 250ms soma +0.40% de drag (máx +4.0%)
-  const latencyPenalty = latMs > 250 ? Math.min(4.0, ((latMs - 250) / 100) * 0.4) : 0;
+  // Cada 100ms acima de 250ms soma +0.40% de drag ponderado pela duração do contrato (máx +4.5%)
+  const latencyPenalty =
+    latMs > 250 ? Math.min(4.5, ((latMs - 250) / 100) * 0.4 * horizonFactor) : 0;
   // Cada +1 bps de slippage adverso soma +0.65% de drag (máx +6.0%); favorável alivia no máx -0.5%
   const slippagePenalty =
     slipBps > 0 ? Math.min(6.0, slipBps * 0.65) : Math.max(-0.5, slipBps * 0.2);
@@ -1863,21 +1971,23 @@ export function resolveAdaptiveDurationForSymbol(
 }
 
 /**
- * Retorna os horizontes candidatos em ticks (subset de [3, 5, 7] + base) estritamente aceitos pela Deriv.
+ * Retorna os horizontes candidatos em ticks (subset de [5, 7, 10] + base) estritamente aceitos pela Deriv.
+ * Prioriza horizontes de 5–10 ticks que absorvem melhor a latência real da rede (~500–700ms).
  */
 export function getAllowedStudyHorizons(
   baseDurationTicks: number,
   rules: ApexSymbolContractRules | null | undefined
 ): number[] {
   const safeBase = Math.max(1, Math.min(10, Math.round(baseDurationTicks || 5)));
+  const baseCandidates = safeBase <= 3 ? [safeBase, 5, 7, 10] : [safeBase, 5, 7, 10];
   if (!rules) {
-    return Array.from(new Set([safeBase, 3, 5, 7])).sort((a, b) => a - b);
+    return Array.from(new Set(baseCandidates)).sort((a, b) => a - b);
   }
   if (!rules.supportsRiseFallTicks || rules.minTicks === null || rules.maxTicks === null) {
     return [];
   }
   const rejected = new Set(rules.rejectedTickDurations || []);
-  const pool = [safeBase, 3, 5, 7]
+  const pool = baseCandidates
     .map((h) => Math.max(rules.minTicks!, Math.min(rules.maxTicks!, h)))
     .filter((h) => !rejected.has(h));
 

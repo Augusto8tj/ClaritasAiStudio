@@ -374,7 +374,7 @@ describe('apex-adaptive-engine & upgrades', () => {
       { scopeSymbol: null, sourceFilter: 'ALL' }
     );
 
-    expect(Object.keys(APEX_CAUSE_CATALOG).length).toBe(16);
+    expect(Object.keys(APEX_CAUSE_CATALOG).length).toBe(17);
     expect(report.scope).toBe('ALL_RADAR');
     expect(report.symbolsCovered).toEqual(['1HZ10V', 'R_100', '1HZ100V']);
     expect(report.assetsWithDataCount).toBe(2);
@@ -402,7 +402,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(md).toContain('1HZ10V');
 
     const csv = formatProfitLossReportCsv(report);
-    expect(csv.split('\n').length).toBe(17);
+    expect(csv.split('\n').length).toBe(18);
     expect(csv).toContain('VOL_EXPANSION');
   });
 
@@ -634,7 +634,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(volRules.supportsRiseFallTicks).toBe(true);
     expect(volRules.minTicks).toBe(1);
     expect(volRules.maxTicks).toBe(10);
-    expect(getAllowedStudyHorizons(5, volRules)).toEqual([3, 5, 7]);
+    expect(getAllowedStudyHorizons(5, volRules)).toEqual([5, 7, 10]);
 
     // 2) Forex frxEURUSD: exige 5–10t (ignora Higher/Lower euro_non_atm)
     const fxRules = parseDerivSymbolContractRules('frxEURUSD', {
@@ -653,7 +653,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(adaptedFx.duration).toBe(5);
     expect(adaptedFx.durationUnit).toBe('t');
     expect(adaptedFx.adjusted).toBe(true);
-    expect(getAllowedStudyHorizons(3, fxRules)).toEqual([5, 7]);
+    expect(getAllowedStudyHorizons(3, fxRules)).toEqual([5, 7, 10]);
 
     // 3) CRASH1000: sem Rise/Fall em ticks, mas com Rise/Fall em segundos >= 15s -> comuta automaticamente para 15s
     const crashRules = parseDerivSymbolContractRules('CRASH1000', {
@@ -772,6 +772,39 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(cleanDrag.empiricalActive).toBe(true);
     expect(cleanDrag.extraDragPct).toBeLessThanOrEqual(0);
     expect(cleanDrag.effectiveLatencyDragPct).toBeLessThanOrEqual(2.0);
+
+    // Cold-start com RTT global alto (670ms) já aplica amortecedor desde o 1º trade, escalado pela duração
+    const coldRtt5s = computeEmpiricalLatencyDragPct(2.5, null, null, 0, true, 670, 5);
+    const coldRtt15s = computeEmpiricalLatencyDragPct(2.5, null, null, 0, true, 670, 15);
+    expect(coldRtt5s.empiricalActive).toBe(true);
+    expect(coldRtt5s.effectiveLatencyDragPct).toBeGreaterThan(2.5);
+    expect(coldRtt5s.effectiveLatencyDragPct).toBeGreaterThan(coldRtt15s.effectiveLatencyDragPct);
+
+    // Ativo não promovido no OOS NUNCA recebe multiplicador de portfólio > 1.0x
+    const unpromotedStrong = computePortfolioAllocationFactor(
+      {
+        status: 'BASELINE',
+        lastStudy: {
+          promoted: false,
+          baselineOOS: {
+            totalTrades: 6,
+            profitFactor: 2.2,
+            expectancyPerTrade: 0.65,
+            wilsonLower95: 0.6,
+            breakevenWinRate: 0.53,
+          },
+          adaptiveOOS: {
+            totalTrades: 6,
+            profitFactor: 2.2,
+            expectancyPerTrade: 0.65,
+            wilsonLower95: 0.6,
+            breakevenWinRate: 0.53,
+          },
+        } as any,
+      },
+      true
+    );
+    expect(unpromotedStrong.allocationMultiplier).toBeLessThanOrEqual(1.0);
 
     // Gate 5 usa latencyDragPctOverride (em pontos percentuais) e reduz EV quando drag empírico sobe
     const trendTicks: TickData[] = [];
