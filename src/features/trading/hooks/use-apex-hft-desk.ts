@@ -814,16 +814,18 @@ export function useApexHftDesk() {
 
             const probeStake = Math.max(1, Number(configRef.current.baseStake.toFixed(2)));
 
+            const probeCurrency = accountBalance.currency || 'USD';
+
             for (let attempt = 0; attempt < 2; attempt++) {
               const callStartedAt = performance.now();
               const callResp = await getProposal({
                 amount: probeStake,
                 basis: 'stake',
                 contract_type: 'CALL',
-                currency: 'USD',
+                currency: probeCurrency,
                 duration: resolved.duration,
                 duration_unit: resolved.durationUnit,
-                symbol: sym,
+                underlying_symbol: sym,
               });
               const callRtt = performance.now() - callStartedAt;
               if (Number.isFinite(callRtt) && callRtt > 20 && callRtt < 8000) {
@@ -862,8 +864,8 @@ export function useApexHftDesk() {
               let callPayoutPct: number | null = null;
               if (Number.isFinite(askPrice) && askPrice > 0 && Number.isFinite(payoutAmount) && payoutAmount > askPrice) {
                 const pct = Number((((payoutAmount - askPrice) / askPrice) * 100).toFixed(2));
-                // Aceita payouts assimétricos reais da Deriv (ex.: Crash/Boom PUT ~14% ou CALL ~250%)
-                if (pct >= 3 && pct <= 500) {
+                // Aceita payouts assimétricos reais da Deriv (ex.: Crash/Boom PUT ~14% ou CALL ~250%-900%)
+                if (pct >= 3 && pct <= 2000) {
                   callPayoutPct = pct;
                 }
               }
@@ -876,10 +878,10 @@ export function useApexHftDesk() {
                   amount: probeStake,
                   basis: 'stake',
                   contract_type: 'PUT',
-                  currency: 'USD',
+                  currency: probeCurrency,
                   duration: resolved.duration,
                   duration_unit: resolved.durationUnit,
-                  symbol: sym,
+                  underlying_symbol: sym,
                 });
                 const putRtt = performance.now() - putStartedAt;
                 if (Number.isFinite(putRtt) && putRtt > 20 && putRtt < 8000) {
@@ -893,7 +895,7 @@ export function useApexHftDesk() {
                 const putPayoutAmt = Number(putProp?.payout);
                 if (Number.isFinite(putAsk) && putAsk > 0 && Number.isFinite(putPayoutAmt) && putPayoutAmt > putAsk) {
                   const pct = Number((((putPayoutAmt - putAsk) / putAsk) * 100).toFixed(2));
-                  if (pct >= 3 && pct <= 500) {
+                  if (pct >= 3 && pct <= 2000) {
                     putPayoutPct = pct;
                   }
                 }
@@ -934,7 +936,7 @@ export function useApexHftDesk() {
         setIsProbingPayout(false);
       }
     },
-    [isConnected, selectedSymbols, getProposal, autoRegulationEnabled, fetchSymbolContractRules]
+    [isConnected, selectedSymbols, getProposal, autoRegulationEnabled, fetchSymbolContractRules, accountBalance.currency]
   );
 
   // Dispara validação de regras + sonda automática quando conecta ou altera duração/watchlist
@@ -3091,7 +3093,12 @@ export function useApexHftDesk() {
     setLastAutoRecalibrationAt(null);
     setNextAutoRecalibrationAt(null);
 
-    // Re-sonda imediatamente os payouts reais da Deriv para a sessão limpa não usar fallback manual
+    // Atualiza referências legadas (92% / 2.0%) para o padrão realista Deriv (88.5% / 2.5%) e re-sonda payouts reais
+    setConfig((prev) => ({
+      ...prev,
+      payoutPct: prev.payoutPct === 92 ? DEFAULT_APEX_HFT_CONFIG.payoutPct : prev.payoutPct,
+      latencyDragPct: prev.latencyDragPct === 2 ? DEFAULT_APEX_HFT_CONFIG.latencyDragPct : prev.latencyDragPct,
+    }));
     payoutQuotesRef.current = {};
     setPayoutQuotesBySymbol({});
     if (isConnected && selectedSymbolsRef.current.length > 0) {

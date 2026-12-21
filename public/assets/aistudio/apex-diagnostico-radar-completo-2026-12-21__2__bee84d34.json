@@ -1,0 +1,908 @@
+{
+  "generatedAt": "2026-12-21T03:40:03.546Z",
+  "scope": "ALL_RADAR",
+  "scopeLabel": "Todo o Radar (8 ativos)",
+  "sourceFilter": "ALL",
+  "symbolsCovered": [
+    "CRASH100",
+    "CRASH200",
+    "BOOM99",
+    "1HZ50V",
+    "1HZ100V",
+    "BOOM100",
+    "BOOM200",
+    "1HZ75V"
+  ],
+  "assetsWithDataCount": 8,
+  "totalAutopsies": 22,
+  "totalWins": 13,
+  "totalLosses": 9,
+  "totalDraws": 0,
+  "overallWinRate": 0.5909090909090909,
+  "grossProfit": 24.75,
+  "grossLoss": 18.3,
+  "netPnL": 6.45,
+  "profitFactor": 1.35,
+  "liveAutopsiesCount": 0,
+  "replayAutopsiesCount": 22,
+  "winCauses": [
+    {
+      "id": "ALIGNED_IMPULSE",
+      "label": "Impulso Alinhado",
+      "polarity": "WIN",
+      "triggerCondition": "Impulso vencedor com |Z| em [0.85, 1.90] e Vol-of-Vol <= 1.35x",
+      "marketMeaning": "Entrada ocorreu na zona elástica saudável — nem cedo demais sem tração, nem tarde demais no topo/fundo.",
+      "dynamicAdjustment": "Preserva |Z| Tend. Máx. intacto — evita afrouxar critérios após sequências vencedoras.",
+      "recommendedAction": "Manter a janela central de |Z| entre 0.9σ e 1.9σ como padrão de calibração em ativos de tendência.",
+      "parameterTarget": "zTrendMaxOffset",
+      "count": 5,
+      "liveCount": 0,
+      "replayCount": 5,
+      "shareWithinPolarityPct": 38.5,
+      "shareOfAllPct": 22.7,
+      "totalPnL": 10.08,
+      "avgPnL": 2.02,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM100",
+          "count": 2,
+          "pnl": 4.68
+        },
+        {
+          "symbol": "CRASH100",
+          "count": 1,
+          "pnl": 1.8
+        },
+        {
+          "symbol": "CRASH200",
+          "count": 1,
+          "pnl": 1.8
+        },
+        {
+          "symbol": "BOOM99",
+          "count": 1,
+          "pnl": 1.8
+        }
+      ],
+      "sampleSizeWithMetrics": 5,
+      "avgVr4": 1.25,
+      "avgAbsOfi": 0.53,
+      "avgAbsZ": 1.39,
+      "avgVolRatio": 1,
+      "avgMfeBps": 0.4,
+      "avgMaeBps": 0
+    },
+    {
+      "id": "CLEAN_EXHAUSTION",
+      "label": "Exaustão Limpa",
+      "polarity": "WIN",
+      "triggerCondition": "Snapback vencedor com |Z| >= 2.05 e VR4 <= 0.82",
+      "marketMeaning": "Regime anti-persistente genuíno combinado a desvio extremo devolveu o preço à média rapidamente.",
+      "dynamicAdjustment": "Mantém |Z| Rev. Mín. protegido — evita relaxar a seletividade da reversão em vitórias.",
+      "recommendedAction": "Priorizar Snapback apenas em ativos onde VR4 opera abaixo de 0.85 com esticamento >= 2.0σ.",
+      "parameterTarget": "zRevertMinOffset",
+      "count": 3,
+      "liveCount": 0,
+      "replayCount": 3,
+      "shareWithinPolarityPct": 23.1,
+      "shareOfAllPct": 13.6,
+      "totalPnL": 5.67,
+      "avgPnL": 1.89,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM200",
+          "count": 1,
+          "pnl": 2.07
+        },
+        {
+          "symbol": "1HZ50V",
+          "count": 1,
+          "pnl": 1.8
+        },
+        {
+          "symbol": "BOOM100",
+          "count": 1,
+          "pnl": 1.8
+        }
+      ],
+      "sampleSizeWithMetrics": 3,
+      "avgVr4": 0.74,
+      "avgAbsOfi": 0.39,
+      "avgAbsZ": 2.49,
+      "avgVolRatio": 1.38,
+      "avgMfeBps": 5.4,
+      "avgMaeBps": -1.1
+    },
+    {
+      "id": "STRONG_OFI_CONVICTION",
+      "label": "Fluxo OFI Forte",
+      "polarity": "WIN",
+      "triggerCondition": "Impulso vencedor com |OFI| >= 0.62 e VR4 >= 1.18",
+      "marketMeaning": "Desequilíbrio direcional intenso aliado a persistência estatística clara sustentou o movimento até a expiração.",
+      "dynamicAdjustment": "Preserva os limiares atuais (sem relaxamento paradoxal) — reforça a confiança empírica no setup.",
+      "recommendedAction": "Preservar faixa de |OFI| forte (>= 0.62) como âncora principal de qualidade nas entradas de Impulso.",
+      "parameterTarget": "ofiMinOffset",
+      "count": 3,
+      "liveCount": 0,
+      "replayCount": 3,
+      "shareWithinPolarityPct": 23.1,
+      "shareOfAllPct": 13.6,
+      "totalPnL": 5.4,
+      "avgPnL": 1.8,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM100",
+          "count": 2,
+          "pnl": 3.6
+        },
+        {
+          "symbol": "1HZ100V",
+          "count": 1,
+          "pnl": 1.8
+        }
+      ],
+      "sampleSizeWithMetrics": 3,
+      "avgVr4": 1.48,
+      "avgAbsOfi": 0.76,
+      "avgAbsZ": 1.44,
+      "avgVolRatio": 0.87,
+      "avgMfeBps": 1.1,
+      "avgMaeBps": -0.9
+    },
+    {
+      "id": "CALM_REGIME_WIN",
+      "label": "Volatilidade Equilibrada",
+      "polarity": "WIN",
+      "triggerCondition": "Vitória em ambiente de volatilidade ativa equilibrada (Vol-of-Vol em 0.85x–1.15x)",
+      "marketMeaning": "Amplitude saudável sem choques permitiu que o edge estatístico vencesse a latência de execução.",
+      "dynamicAdjustment": "Mantém banda de Vol-of-Vol [0.85x–2.15x] preservada sem relaxar seletividade.",
+      "recommendedAction": "Priorizar entradas na faixa de volatilidade ativa normal (0.85x–1.35x) e evitar compressão morta (< 0.85x).",
+      "parameterTarget": "volRatioMaxOffset",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 7.7,
+      "shareOfAllPct": 4.5,
+      "totalPnL": 1.8,
+      "avgPnL": 1.8,
+      "affectedSymbols": [
+        {
+          "symbol": "1HZ75V",
+          "count": 1,
+          "pnl": 1.8
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 0.82,
+      "avgAbsOfi": 0.46,
+      "avgAbsZ": 2.38,
+      "avgVolRatio": 1.04,
+      "avgMfeBps": 24.5,
+      "avgMaeBps": 0
+    },
+    {
+      "id": "DISCIPLINED_EDGE_WIN",
+      "label": "Edge Estatístico",
+      "polarity": "WIN",
+      "triggerCondition": "Vitória com todos os portões validados e EV líquido positivo após custo de latência",
+      "marketMeaning": "Sinal estruturalmente equilibrado venceu sem depender de extremos isolados.",
+      "dynamicAdjustment": "Sem alteração nos limiares — confirma que a calibração atual está bem ajustada.",
+      "recommendedAction": "Monitorar consistência desse grupo em janela OOS; evita over-tuning desnecessário.",
+      "parameterTarget": "none",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 7.7,
+      "shareOfAllPct": 4.5,
+      "totalPnL": 1.8,
+      "avgPnL": 1.8,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM200",
+          "count": 1,
+          "pnl": 1.8
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 0.83,
+      "avgAbsOfi": 0.43,
+      "avgAbsZ": 2.08,
+      "avgVolRatio": 1.36,
+      "avgMfeBps": 0.4,
+      "avgMaeBps": 0
+    }
+  ],
+  "lossCauses": [
+    {
+      "id": "ADVERSE_FROM_START",
+      "label": "Contra Desde o Início",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda com MFE <= +0.1 bps e MAE <= -1.2 bps (contra desde o 1º tick)",
+      "marketMeaning": "O preço correu imediatamente contra a entrada, sugerindo atraso de gatilho, slippage ou falso rompimento.",
+      "dynamicAdjustment": "Endurece OFI Mín. (+0.010) e Borda VR4 (+0.004) para exigir confirmação mais limpa.",
+      "recommendedAction": "Conferir latência WS/slippage no painel de Execução Real e verificar se a estratégia está desalinhada com o ativo.",
+      "parameterTarget": "ofiMinOffset",
+      "count": 3,
+      "liveCount": 0,
+      "replayCount": 3,
+      "shareWithinPolarityPct": 33.3,
+      "shareOfAllPct": 13.6,
+      "totalPnL": -6,
+      "avgPnL": -2,
+      "affectedSymbols": [
+        {
+          "symbol": "CRASH100",
+          "count": 1,
+          "pnl": -2
+        },
+        {
+          "symbol": "CRASH200",
+          "count": 1,
+          "pnl": -2
+        },
+        {
+          "symbol": "1HZ100V",
+          "count": 1,
+          "pnl": -2
+        }
+      ],
+      "sampleSizeWithMetrics": 3,
+      "avgVr4": 1.18,
+      "avgAbsOfi": 0.58,
+      "avgAbsZ": 1.76,
+      "avgVolRatio": 1.01,
+      "avgMfeBps": 0,
+      "avgMaeBps": -16.3
+    },
+    {
+      "id": "EXPIRED_TOO_LATE",
+      "label": "Expirou Tarde (MFE>0)",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda onde MFE >= +0.8 bps durante o contrato, mas virou negativo na expiração",
+      "marketMeaning": "A leitura direcional acertou o movimento inicial, porém o horizonte de expiração foi longo demais e devolveu o ganho.",
+      "dynamicAdjustment": "Endurece levemente Borda VR4 (+0.004) para exigir persistência mais durável.",
+      "recommendedAction": "Testar redução de Expiração (durationTicks) em 1–2 ticks (ex.: 5t -> 3t ou 4t) no Replay de Ticks Reais.",
+      "parameterTarget": "durationTicks",
+      "count": 2,
+      "liveCount": 0,
+      "replayCount": 2,
+      "shareWithinPolarityPct": 22.2,
+      "shareOfAllPct": 9.1,
+      "totalPnL": -4,
+      "avgPnL": -2,
+      "affectedSymbols": [
+        {
+          "symbol": "1HZ50V",
+          "count": 1,
+          "pnl": -2
+        },
+        {
+          "symbol": "1HZ75V",
+          "count": 1,
+          "pnl": -2
+        }
+      ],
+      "sampleSizeWithMetrics": 2,
+      "avgVr4": 1,
+      "avgAbsOfi": 0.43,
+      "avgAbsZ": 2.03,
+      "avgVolRatio": 1.14,
+      "avgMfeBps": 8.9,
+      "avgMaeBps": -12.3
+    },
+    {
+      "id": "COUNTER_DRIFT_EXPIRY",
+      "label": "Deriva na Expiração",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda com todos os indicadores saudáveis, revertida por deriva aleatória normal",
+      "marketMeaning": "Variância estatística natural de contratos curtos — mesmo setups com edge positivo perdem ~40–45% das vezes.",
+      "dynamicAdjustment": "Sem ajuste automático (proteção anti-overfitting para não perseguir ruído).",
+      "recommendedAction": "Não endurecer filtros por causa deste motivo isolado; avaliar apenas se a taxa de acerto global cair abaixo do breakeven.",
+      "parameterTarget": "none",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 11.1,
+      "shareOfAllPct": 4.5,
+      "totalPnL": -2.3,
+      "avgPnL": -2.3,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM99",
+          "count": 1,
+          "pnl": -2.3
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 1.53,
+      "avgAbsOfi": 0.55,
+      "avgAbsZ": 1.19,
+      "avgVolRatio": 1.24,
+      "avgMfeBps": 0,
+      "avgMaeBps": -0.4
+    },
+    {
+      "id": "LATE_OVERSTRETCH",
+      "label": "Entrada Tardia (|Z| Alto)",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda em Impulso com |Z| >= 1.95σ na entrada",
+      "marketMeaning": "A entrada seguiu um impulso já esticado demais, pegando o pullback imediato logo após o pico.",
+      "dynamicAdjustment": "Reduz o limite superior |Z| Tend. Máx. (-0.045σ) para cortar entradas tardias.",
+      "recommendedAction": "Reduzir |Z| Tend. Máx. abaixo de 1.95σ nos ativos afetados ou migrar o perfil para Equilibrado.",
+      "parameterTarget": "zTrendMaxOffset",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 11.1,
+      "shareOfAllPct": 4.5,
+      "totalPnL": -2,
+      "avgPnL": -2,
+      "affectedSymbols": [
+        {
+          "symbol": "1HZ75V",
+          "count": 1,
+          "pnl": -2
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 1.26,
+      "avgAbsOfi": 0.5,
+      "avgAbsZ": 1.98,
+      "avgVolRatio": 1.09,
+      "avgMfeBps": 0,
+      "avgMaeBps": -19
+    },
+    {
+      "id": "FALSE_EXHAUSTION",
+      "label": "Falsa Exaustão",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda em Snapback com |Z| < 2.20σ na entrada",
+      "marketMeaning": "O motor apostou contra o movimento cedo demais; o preço continuou esticando antes de reverter.",
+      "dynamicAdjustment": "Eleva |Z| Rev. Mín. (+0.05σ) para exigir esticamento mais extremo antes do snapback.",
+      "recommendedAction": "Subir o gatilho de Snapback para >= 2.20σ ou desativar Snapback em ativos persistentemente direcionais.",
+      "parameterTarget": "zRevertMinOffset",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 11.1,
+      "shareOfAllPct": 4.5,
+      "totalPnL": -2,
+      "avgPnL": -2,
+      "affectedSymbols": [
+        {
+          "symbol": "BOOM100",
+          "count": 1,
+          "pnl": -2
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 0.74,
+      "avgAbsOfi": 0.42,
+      "avgAbsZ": 2.17,
+      "avgVolRatio": 1.41,
+      "avgMfeBps": 0,
+      "avgMaeBps": -0.1
+    },
+    {
+      "id": "NOISY_ENTROPY",
+      "label": "Entropia Alta (Ruído)",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda com Entropia de Sinais >= 0.94 (disputa quase 50/50 de ticks)",
+      "marketMeaning": "Alternância caótica de ticks para cima e para baixo descaracterizou a direção esperada.",
+      "dynamicAdjustment": "Reforça Borda VR4 (+0.005) e OFI Mín. (+0.008) contra microestrutura ruidosa.",
+      "recommendedAction": "Evitar operar o ativo em janelas de entropia alta; usar Estudo 70/30 para validar se há edge líquido.",
+      "parameterTarget": "vrEdgeMinOffset",
+      "count": 1,
+      "liveCount": 0,
+      "replayCount": 1,
+      "shareWithinPolarityPct": 11.1,
+      "shareOfAllPct": 4.5,
+      "totalPnL": -2,
+      "avgPnL": -2,
+      "affectedSymbols": [
+        {
+          "symbol": "CRASH100",
+          "count": 1,
+          "pnl": -2
+        }
+      ],
+      "sampleSizeWithMetrics": 1,
+      "avgVr4": 0.72,
+      "avgAbsOfi": 0.35,
+      "avgAbsZ": 2.73,
+      "avgVolRatio": 1.24,
+      "avgMfeBps": 0,
+      "avgMaeBps": -0.7
+    },
+    {
+      "id": "SLIPPAGE_EXECUTION_LOSS",
+      "label": "Slippage / Latência Exec.",
+      "polarity": "LOSS",
+      "triggerCondition": "Ordem perdeu no Demo Live com slippage adverso (>= 1.5 bps) ou divergência direta do Espelho Shadow vencedor",
+      "marketMeaning": "O sinal estatístico leu corretamente a microestrutura, mas o atraso/slippage na execução degradou o preço de preenchimento.",
+      "dynamicAdjustment": "Não altera os limiares do sinal (proteção contra contaminação) — penalidade é absorvida pelo drag empírico do Gate 5.",
+      "recommendedAction": "Monitorar latência WS e drag empírico do ativo; considerar horizontes mais longos (ex.: 7t–10t ou 15s/30s) ou desarmar ativos com slippage crônico.",
+      "parameterTarget": "none",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    },
+    {
+      "id": "COMPRESSED_VOL_TRAP",
+      "label": "Volatilidade Comprimida",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda em volatilidade comprimida (Vol-of-Vol < 0.85x na entrada)",
+      "marketMeaning": "Mercado sem amplitude suficiente — micro-ruído e latência de rede engoliram a direção antes do vencimento.",
+      "dynamicAdjustment": "Protegido diretamente pelo piso de Vol-of-Vol do Gate 3 (>= 0.85x em Equilibrado / >= 0.78x em Arrojado).",
+      "recommendedAction": "Manter piso mínimo de volatilidade ativo e evitar operar ativos em consolidação morta.",
+      "parameterTarget": "none",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    },
+    {
+      "id": "VOL_EXPANSION",
+      "label": "Expansão Vol-of-Vol",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda com Vol-of-Vol >= 1.55x na entrada",
+      "marketMeaning": "Aceleração súbita da volatilidade gerou ruído de curto prazo e stop-hunt antes do vencimento.",
+      "dynamicAdjustment": "Reduz automaticamente o teto Vol-of-Vol Máx. (-0.06x por ocorrência amortecida).",
+      "recommendedAction": "Se recorrente, endurecer o teto de Vol-of-Vol para <= 1.70x ou pausar o ativo durante choques.",
+      "parameterTarget": "volRatioMaxOffset",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    },
+    {
+      "id": "WEAK_OFI_DRIFT",
+      "label": "Fluxo OFI Fraco",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda em Impulso com |OFI| < 0.54 na entrada",
+      "marketMeaning": "Pressão direcional de fluxo era fraca demais para sustentar a continuação pelos ticks do contrato.",
+      "dynamicAdjustment": "Eleva a exigência mínima OFI Mín. (+0.014) para filtrar fluxos rasos.",
+      "recommendedAction": "Exigir |OFI| >= 0.55–0.60 em Impulso; avaliar desativar Impulso se o ativo não sustenta fluxo.",
+      "parameterTarget": "ofiMinOffset",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    },
+    {
+      "id": "MARGINAL_REGIME",
+      "label": "Regime Limítrofe (VR4)",
+      "polarity": "LOSS",
+      "triggerCondition": "Perda com margem VR4 < 0.06 além da fronteira de ruído (1.12 / 0.88)",
+      "marketMeaning": "O ativo estava muito próximo de passeio aleatório (VR4 ≈ 1.00), sem vantagem estrutural suficiente.",
+      "dynamicAdjustment": "Aumenta Borda VR4 (+0.008) afastando o motor da zona de ruído.",
+      "recommendedAction": "Elevar seletividade de VR4 ou priorizar ativos do Radar com VR4 mais distante de 1.00.",
+      "parameterTarget": "vrEdgeMinOffset",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    }
+  ],
+  "drawCauses": [
+    {
+      "id": "TIE_SCRATCH",
+      "label": "Empate Técnico",
+      "polarity": "DRAW",
+      "triggerCondition": "Preço de saída exatamente igual ao preço de entrada (P&L = $0.00)",
+      "marketMeaning": "Micro-oscilação terminou neutra no tick de expiração.",
+      "dynamicAdjustment": "Sem alteração nos offsets e sem contagem de perda sequencial.",
+      "recommendedAction": "Monitorar apenas se empates frequentes indicarem ativos com baixa granularidade de preço.",
+      "parameterTarget": "none",
+      "count": 0,
+      "liveCount": 0,
+      "replayCount": 0,
+      "shareWithinPolarityPct": 0,
+      "shareOfAllPct": 0,
+      "totalPnL": 0,
+      "avgPnL": 0,
+      "affectedSymbols": [],
+      "sampleSizeWithMetrics": 0,
+      "avgVr4": null,
+      "avgAbsOfi": null,
+      "avgAbsZ": null,
+      "avgVolRatio": null,
+      "avgMfeBps": null,
+      "avgMaeBps": null
+    }
+  ],
+  "featureBuckets": {
+    "ofiBand": {
+      "fraco": {
+        "wins": 4,
+        "total": 8,
+        "pnl": -0.8
+      },
+      "moderado": {
+        "wins": 6,
+        "total": 9,
+        "pnl": 5.85
+      },
+      "forte": {
+        "wins": 3,
+        "total": 5,
+        "pnl": 1.4
+      }
+    },
+    "zBand": {
+      "curto": {
+        "wins": 0,
+        "total": 0,
+        "pnl": 0
+      },
+      "otimo": {
+        "wins": 8,
+        "total": 13,
+        "pnl": 5.18
+      },
+      "esticado": {
+        "wins": 5,
+        "total": 9,
+        "pnl": 1.27
+      }
+    },
+    "volBand": {
+      "calmo": {
+        "wins": 5,
+        "total": 5,
+        "pnl": 9
+      },
+      "normal": {
+        "wins": 7,
+        "total": 15,
+        "pnl": -2.62
+      },
+      "elevado": {
+        "wins": 1,
+        "total": 2,
+        "pnl": 0.07
+      }
+    },
+    "strategy": {
+      "IMPULSE_CONTINUATION": {
+        "wins": 8,
+        "total": 13,
+        "pnl": 5.18
+      },
+      "SNAPBACK_REVERSION": {
+        "wins": 5,
+        "total": 9,
+        "pnl": 1.27
+      }
+    },
+    "direction": {
+      "CALL": {
+        "wins": 4,
+        "total": 8,
+        "pnl": -1.1
+      },
+      "PUT": {
+        "wins": 9,
+        "total": 14,
+        "pnl": 7.55
+      }
+    },
+    "utcSession": {
+      "ASIA": {
+        "wins": 0,
+        "total": 0,
+        "pnl": 0
+      },
+      "LONDON": {
+        "wins": 4,
+        "total": 7,
+        "pnl": 2.28
+      },
+      "NY_OVERLAP": {
+        "wins": 6,
+        "total": 10,
+        "pnl": 3.07
+      },
+      "OFF_HOURS": {
+        "wins": 3,
+        "total": 5,
+        "pnl": 1.1
+      }
+    }
+  },
+  "byAsset": [
+    {
+      "symbol": "BOOM100",
+      "status": "BASELINE",
+      "totalAutopsies": 6,
+      "wins": 5,
+      "losses": 1,
+      "draws": 0,
+      "winRate": 0.8333333333333334,
+      "netPnL": 8.08,
+      "topWinCause": {
+        "id": "ALIGNED_IMPULSE",
+        "label": "Impulso Alinhado",
+        "count": 2,
+        "pnl": 4.68
+      },
+      "topLossCause": {
+        "id": "FALSE_EXHAUSTION",
+        "label": "Falsa Exaustão",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "CRASH100",
+      "status": "BASELINE",
+      "totalAutopsies": 3,
+      "wins": 1,
+      "losses": 2,
+      "draws": 0,
+      "winRate": 0.3333333333333333,
+      "netPnL": -2.2,
+      "topWinCause": {
+        "id": "ALIGNED_IMPULSE",
+        "label": "Impulso Alinhado",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "ADVERSE_FROM_START",
+        "label": "Contra Desde o Início",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "1HZ75V",
+      "status": "BASELINE",
+      "totalAutopsies": 3,
+      "wins": 1,
+      "losses": 2,
+      "draws": 0,
+      "winRate": 0.3333333333333333,
+      "netPnL": -2.2,
+      "topWinCause": {
+        "id": "CALM_REGIME_WIN",
+        "label": "Volatilidade Equilibrada",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "EXPIRED_TOO_LATE",
+        "label": "Expirou Tarde (MFE>0)",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "BOOM200",
+      "status": "BASELINE",
+      "totalAutopsies": 2,
+      "wins": 2,
+      "losses": 0,
+      "draws": 0,
+      "winRate": 1,
+      "netPnL": 3.87,
+      "topWinCause": {
+        "id": "CLEAN_EXHAUSTION",
+        "label": "Exaustão Limpa",
+        "count": 1,
+        "pnl": 2.07
+      },
+      "topLossCause": null,
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "CRASH200",
+      "status": "BASELINE",
+      "totalAutopsies": 2,
+      "wins": 1,
+      "losses": 1,
+      "draws": 0,
+      "winRate": 0.5,
+      "netPnL": -0.2,
+      "topWinCause": {
+        "id": "ALIGNED_IMPULSE",
+        "label": "Impulso Alinhado",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "ADVERSE_FROM_START",
+        "label": "Contra Desde o Início",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "1HZ50V",
+      "status": "BASELINE",
+      "totalAutopsies": 2,
+      "wins": 1,
+      "losses": 1,
+      "draws": 0,
+      "winRate": 0.5,
+      "netPnL": -0.2,
+      "topWinCause": {
+        "id": "CLEAN_EXHAUSTION",
+        "label": "Exaustão Limpa",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "EXPIRED_TOO_LATE",
+        "label": "Expirou Tarde (MFE>0)",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "1HZ100V",
+      "status": "BASELINE",
+      "totalAutopsies": 2,
+      "wins": 1,
+      "losses": 1,
+      "draws": 0,
+      "winRate": 0.5,
+      "netPnL": -0.2,
+      "topWinCause": {
+        "id": "STRONG_OFI_CONVICTION",
+        "label": "Fluxo OFI Forte",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "ADVERSE_FROM_START",
+        "label": "Contra Desde o Início",
+        "count": 1,
+        "pnl": -2
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    },
+    {
+      "symbol": "BOOM99",
+      "status": "BASELINE",
+      "totalAutopsies": 2,
+      "wins": 1,
+      "losses": 1,
+      "draws": 0,
+      "winRate": 0.5,
+      "netPnL": -0.5,
+      "topWinCause": {
+        "id": "ALIGNED_IMPULSE",
+        "label": "Impulso Alinhado",
+        "count": 1,
+        "pnl": 1.8
+      },
+      "topLossCause": {
+        "id": "COUNTER_DRIFT_EXPIRY",
+        "label": "Deriva na Expiração",
+        "count": 1,
+        "pnl": -2.3
+      },
+      "activeOffsetsCount": 0,
+      "driftStatus": null,
+      "oosPromoted": false,
+      "impulseEnabled": true,
+      "snapbackEnabled": true
+    }
+  ],
+  "recommendations": [
+    {
+      "id": "rec_top_loss_ADVERSE_FROM_START",
+      "priority": "ALTA",
+      "title": "Principal dreno de capital: Contra Desde o Início",
+      "evidence": "3 ocorrências (33% das perdas · -6.00 USD · maior peso em CRASH100).",
+      "action": "Conferir latência WS/slippage no painel de Execução Real e verificar se a estratégia está desalinhada com o ativo.",
+      "targetSymbol": "CRASH100"
+    },
+    {
+      "id": "rec_expired_late",
+      "priority": "ALTA",
+      "title": "Trades corretos revertendo antes da expiração",
+      "evidence": "2 perdas tiveram MFE positivo (média +8.9 bps) antes de fechar negativas.",
+      "action": "Testar redução de Expiração (durationTicks) em 1–2 ticks (ex.: 5t -> 3t ou 4t) no Replay de Ticks Reais.",
+      "targetSymbol": "1HZ50V"
+    },
+    {
+      "id": "rec_top_win_ALIGNED_IMPULSE",
+      "priority": "MANTER",
+      "title": "Principal gerador de lucro: Impulso Alinhado",
+      "evidence": "5 vitórias (39% dos lucros · +$10.08).",
+      "action": "Manter a janela central de |Z| entre 0.9σ e 1.9σ como padrão de calibração em ativos de tendência.",
+      "targetSymbol": "BOOM100"
+    }
+  ]
+}

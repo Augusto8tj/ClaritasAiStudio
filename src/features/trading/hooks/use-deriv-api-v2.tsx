@@ -404,7 +404,23 @@ export function useDerivApiV2State() {
   }, [makeRequest]);
 
   const getProposal = useCallback(async (params: any) => {
-    return makeRequest({ proposal: 1, ...params });
+    const { symbol, underlying_symbol, ...rest } = params ?? {};
+    const targetSym = underlying_symbol || symbol;
+    const primaryPayload = targetSym
+      ? { proposal: 1, ...rest, underlying_symbol: targetSym }
+      : { proposal: 1, ...rest };
+    const resp: any = await makeRequest(primaryPayload);
+    if (
+      resp?.error &&
+      targetSym &&
+      /underlying_symbol|InputValidationFailed/i.test(
+        `${resp.error.code || ''} ${resp.error.message || ''}`
+      )
+    ) {
+      // Fallback defensivo caso algum endpoint legado da Deriv exija `symbol` em vez de `underlying_symbol`
+      return makeRequest({ proposal: 1, ...rest, symbol: targetSym });
+    }
+    return resp;
   }, [makeRequest]);
 
   const getContractSnapshot = useCallback(async (contractId: number) => {
@@ -853,10 +869,10 @@ export function useDerivApiV2State() {
                 amount: sanitizedStake,
                 basis: 'stake',
                 contract_type: contractType,
-                currency: 'USD',
+                currency: accountBalance.currency || 'USD',
                 duration: Math.round(duration),
                 duration_unit: durationUnit,
-                symbol,
+                underlying_symbol: symbol,
               },
             });
 

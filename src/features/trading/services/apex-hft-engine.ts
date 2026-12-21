@@ -754,21 +754,21 @@ export function evaluateApexSignal(
     options?.payoutPctOverride !== undefined &&
     Number.isFinite(options.payoutPctOverride) &&
     options.payoutPctOverride >= 3 &&
-    options.payoutPctOverride <= 500
+    options.payoutPctOverride <= 2000
       ? options.payoutPctOverride
       : config.payoutPct;
   const callPayoutPct =
     options?.callPayoutPctOverride !== undefined &&
     Number.isFinite(options.callPayoutPctOverride) &&
     options.callPayoutPctOverride >= 3 &&
-    options.callPayoutPctOverride <= 500
+    options.callPayoutPctOverride <= 2000
       ? options.callPayoutPctOverride
       : basePayoutPct;
   const putPayoutPct =
     options?.putPayoutPctOverride !== undefined &&
     Number.isFinite(options.putPayoutPctOverride) &&
     options.putPayoutPctOverride >= 3 &&
-    options.putPayoutPctOverride <= 500
+    options.putPayoutPctOverride <= 2000
       ? options.putPayoutPctOverride
       : basePayoutPct;
   const minDirectionalPayoutPct =
@@ -1226,21 +1226,21 @@ export function runApexSeriesBacktest(
     signalOptions?.payoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.payoutPctOverride) &&
     signalOptions.payoutPctOverride >= 3 &&
-    signalOptions.payoutPctOverride <= 500
+    signalOptions.payoutPctOverride <= 2000
       ? signalOptions.payoutPctOverride
       : config.payoutPct;
   const callPayoutPct =
     signalOptions?.callPayoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.callPayoutPctOverride) &&
     signalOptions.callPayoutPctOverride >= 3 &&
-    signalOptions.callPayoutPctOverride <= 500
+    signalOptions.callPayoutPctOverride <= 2000
       ? signalOptions.callPayoutPctOverride
       : basePayoutPct;
   const putPayoutPct =
     signalOptions?.putPayoutPctOverride !== undefined &&
     Number.isFinite(signalOptions.putPayoutPctOverride) &&
     signalOptions.putPayoutPctOverride >= 3 &&
-    signalOptions.putPayoutPctOverride <= 500
+    signalOptions.putPayoutPctOverride <= 2000
       ? signalOptions.putPayoutPctOverride
       : basePayoutPct;
   const effectiveLatencyDragPct =
