@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   BrainCircuit,
   CheckCircle2,
+  ChevronDown,
   Download,
   FileBarChart2,
   FlaskConical,
@@ -19,6 +20,7 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
   ADAPTIVE_OFFSET_BOUNDS,
   buildProfitLossDiagnosticReport,
@@ -73,6 +75,7 @@ interface ApexAutopsyPanelProps {
   onResetAssetLearning: (symbol: string) => void;
   onResetAllLearning: () => void;
   onExportJson: (symbol: string) => void;
+  onExportAllJson: () => void;
   isStudying: boolean;
   studyProgressLabel: string | null;
   studyError: string | null;
@@ -161,6 +164,7 @@ export function ApexAutopsyPanel({
   onResetAssetLearning,
   onResetAllLearning,
   onExportJson,
+  onExportAllJson,
   isStudying,
   studyProgressLabel,
   studyError,
@@ -171,6 +175,7 @@ export function ApexAutopsyPanel({
   const [insightTab, setInsightTab] = useState<'causes' | 'buckets'>('causes');
   const [labScope, setLabScope] = useState<'radar' | 'focused'>('radar');
   const [reportOpen, setReportOpen] = useState(false);
+  const [exportAssetOpen, setExportAssetOpen] = useState(false);
   const [feedFilter, setFeedFilter] = useState<'all' | 'live' | 'lost' | 'won'>('all');
 
   const offsetsActive = hasActiveAdaptiveOffsets(learningProfile.offsets);
@@ -226,6 +231,39 @@ export function ApexAutopsyPanel({
   const radarTotalAutopsies = useMemo(
     () => radarOosRows.reduce((sum, r) => sum + r.totalAutopsies, 0),
     [radarOosRows]
+  );
+
+  const exportableAssets = useMemo(() => {
+    const symbolSet = new Set<string>([
+      symbol,
+      ...radarSymbols,
+      ...Object.keys(learningProfilesBySymbol),
+    ]);
+    return Array.from(symbolSet)
+      .filter(Boolean)
+      .map((sym) => {
+        const prof = learningProfilesBySymbol[sym];
+        const recorded = prof?.recentAutopsies?.length ?? 0;
+        const live = prof?.recentAutopsies?.filter((a) => a.source === 'LIVE').length ?? 0;
+        return {
+          symbol: sym,
+          totalAutopsies: prof?.totalAutopsies ?? recorded,
+          recordedCount: recorded,
+          liveCount: live,
+          wins: prof?.wins ?? 0,
+          losses: prof?.losses ?? 0,
+        };
+      })
+      .sort((a, b) => {
+        if (a.symbol === symbol) return -1;
+        if (b.symbol === symbol) return 1;
+        return b.totalAutopsies - a.totalAutopsies || a.symbol.localeCompare(b.symbol);
+      });
+  }, [symbol, radarSymbols, learningProfilesBySymbol]);
+
+  const allAssetsAutopsiesCount = useMemo(
+    () => exportableAssets.reduce((sum, item) => sum + item.totalAutopsies, 0),
+    [exportableAssets]
   );
 
   const { winCauses, lossCauses, maxCauseCount, activeBuckets, diagnosticTotalAutopsies } =
@@ -1278,17 +1316,75 @@ export function ApexAutopsyPanel({
                   </ToggleGroupItem>
                 </ToggleGroup>
 
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => onExportJson(symbol)}
+                    onClick={onExportAllJson}
                     className="h-7 px-2.5 text-[11px] whitespace-nowrap"
+                    title="Exportar JSON consolidado com todas as autópsias de todos os trades e todos os ativos"
                   >
                     <Download className="h-3 w-3 shrink-0" />
-                    JSON
+                    Todas ({allAssetsAutopsiesCount})
                   </Button>
+
+                  <Popover open={exportAssetOpen} onOpenChange={setExportAssetOpen}>
+                    <PopoverTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2.5 text-[11px] whitespace-nowrap"
+                        title="Escolher um ativo específico para exportar apenas suas autópsias em JSON"
+                      >
+                        <Download className="h-3 w-3 shrink-0" />
+                        <span>Por Ativo</span>
+                        <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent className="w-[min(92vw,280px)] p-0" align="end">
+                      <div className="px-3 py-2 border-b border-border">
+                        <p className="text-xs font-semibold text-foreground">
+                          Exportar Autópsias por Ativo
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Escolha qual ativo deseja baixar em JSON.
+                        </p>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto divide-y divide-border/70">
+                        {exportableAssets.map((item) => (
+                          <button
+                            key={`export-asset-${item.symbol}`}
+                            type="button"
+                            onClick={() => {
+                              onExportJson(item.symbol);
+                              setExportAssetOpen(false);
+                            }}
+                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs hover:bg-accent/60 transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono font-semibold text-foreground">
+                                {item.symbol}
+                              </span>
+                              {item.symbol === symbol && (
+                                <span className="ml-1.5 text-[10px] text-primary font-medium">
+                                  em foco
+                                </span>
+                              )}
+                              <span className="block text-[10px] font-mono text-muted-foreground">
+                                {item.wins}W / {item.losses}L
+                                {item.liveCount > 0 ? ` · ${item.liveCount} ao vivo` : ''}
+                              </span>
+                            </div>
+                            <span className="font-mono tabular-nums text-[11px] text-muted-foreground shrink-0">
+                              {item.totalAutopsies}t
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
 
                   <Button
                     type="button"

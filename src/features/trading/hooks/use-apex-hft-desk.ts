@@ -43,6 +43,7 @@ import {
 import {
   applyAutopsyToProfile,
   applyBatchHolmBonferroni,
+  buildProfitLossDiagnosticReport,
   computePortfolioAllocationFactor,
   createDefaultDirectionToggle,
   createDefaultStrategyToggle,
@@ -4549,10 +4550,31 @@ export function useApexHftDesk() {
   const exportAutopsiesJson = useCallback(
     (targetSymbol?: string) => {
       const sym = targetSymbol || focusedAssetState.symbol;
+      const profile = normalizeLearningProfile(sym, learningProfilesBySymbol[sym]);
+      const symbolLedger = ledger.filter((entry) => entry.symbol === sym);
+      const diagnostic = buildProfitLossDiagnosticReport([sym], learningProfilesBySymbol, {
+        scopeSymbol: sym,
+        sourceFilter: 'ALL',
+      });
       const payload = {
         exportedAt: new Date().toISOString(),
+        scope: 'SINGLE_ASSET' as const,
         symbol: sym,
-        profile: normalizeLearningProfile(sym, learningProfilesBySymbol[sym]),
+        config,
+        summary: {
+          totalAutopsies: profile.totalAutopsies,
+          recordedAutopsiesCount: profile.recentAutopsies.length,
+          wins: profile.wins,
+          losses: profile.losses,
+          draws: profile.draws,
+          ledgerTradesCount: symbolLedger.length,
+          status: profile.status,
+        },
+        executionMetrics: executionMetricsBySymbol[sym] ?? null,
+        diagnostic,
+        autopsies: profile.recentAutopsies,
+        ledger: symbolLedger,
+        profile,
       };
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
       triggerFileDownload(
@@ -4561,8 +4583,91 @@ export function useApexHftDesk() {
         'application/json;charset=utf-8'
       );
     },
-    [focusedAssetState.symbol, learningProfilesBySymbol]
+    [
+      focusedAssetState.symbol,
+      learningProfilesBySymbol,
+      ledger,
+      config,
+      executionMetricsBySymbol,
+    ]
   );
+
+  const exportAllAutopsiesJson = useCallback(() => {
+    const symbolSet = new Set<string>([
+      ...selectedSymbols,
+      ...Object.keys(learningProfilesBySymbol),
+      ...ledger.map((entry) => entry.symbol),
+    ]);
+    const allSymbols = Array.from(symbolSet).filter(Boolean);
+
+    const profilesBySymbol: Record<string, ApexAssetLearningProfile> = {};
+    const allAutopsies: ApexAutopsyRecord[] = [];
+    let totalAutopsies = 0;
+    let totalWins = 0;
+    let totalLosses = 0;
+    let totalDraws = 0;
+
+    for (const sym of allSymbols) {
+      const prof = normalizeLearningProfile(sym, learningProfilesBySymbol[sym]);
+      profilesBySymbol[sym] = prof;
+      totalAutopsies += prof.totalAutopsies;
+      totalWins += prof.wins;
+      totalLosses += prof.losses;
+      totalDraws += prof.draws;
+      allAutopsies.push(...prof.recentAutopsies);
+    }
+
+    allAutopsies.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+
+    const liveCount = allAutopsies.filter((a) => a.source === 'LIVE').length;
+    const replayCount = allAutopsies.filter((a) => a.source !== 'LIVE').length;
+    const consolidatedDiagnostic = buildProfitLossDiagnosticReport(
+      allSymbols,
+      learningProfilesBySymbol,
+      {
+        scopeSymbol: null,
+        sourceFilter: 'ALL',
+      }
+    );
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      scope: 'ALL_ASSETS' as const,
+      symbols: allSymbols,
+      config,
+      summary: {
+        totalAssets: allSymbols.length,
+        totalAutopsies,
+        recordedAutopsiesCount: allAutopsies.length,
+        liveAutopsiesCount: liveCount,
+        replayAutopsiesCount: replayCount,
+        totalWins,
+        totalLosses,
+        totalDraws,
+        totalLedgerTrades: ledger.length,
+        sessionStats,
+      },
+      consolidatedDiagnostic,
+      allAutopsies,
+      ledger,
+      executionMetricsBySymbol,
+      profilesBySymbol,
+    };
+
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    triggerFileDownload(
+      `apex-hft-autopsies-TODOS-${stamp}.json`,
+      JSON.stringify(payload, null, 2),
+      'application/json;charset=utf-8'
+    );
+  }, [
+    selectedSymbols,
+    learningProfilesBySymbol,
+    ledger,
+    config,
+    sessionStats,
+    executionMetricsBySymbol,
+  ]);
 
   const backtestResult = backtestResultsBySymbol[focusedAssetState.symbol] ?? null;
   const focusedLearningProfile = normalizeLearningProfile(
@@ -4673,5 +4778,6 @@ export function useApexHftDesk() {
     resetAllLearning,
     exportLedgerCsv,
     exportAutopsiesJson,
+    exportAllAutopsiesJson,
   };
 }

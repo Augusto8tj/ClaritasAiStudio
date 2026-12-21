@@ -165,6 +165,7 @@ function ApexHftWorkspace() {
     resetAllLearning,
     exportLedgerCsv,
     exportAutopsiesJson,
+    exportAllAutopsiesJson,
   } = useApexHftDesk();
 
   const [copiedSummary, setCopiedSummary] = useState(false);
@@ -890,6 +891,7 @@ function ApexHftWorkspace() {
         onResetAssetLearning={resetAssetLearning}
         onResetAllLearning={resetAllLearning}
         onExportJson={exportAutopsiesJson}
+        onExportAllJson={exportAllAutopsiesJson}
         isStudying={isStudying}
         studyProgressLabel={studyProgressLabel}
         studyError={studyError}
