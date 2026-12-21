@@ -42,6 +42,8 @@ const VETO_LABELS: Record<Exclude<ApexVetoCode, 'NONE'>, string> = {
   EXPOSURE_CAP: 'Teto de Exposição',
   SESSION_WINDOW: 'Janela UTC Bloqueada',
   UNSUPPORTED_CONTRACT: 'Regra/Duração Deriv',
+  DRIFT_PAUSED: 'Pausa por Drift',
+  DIRECTION_DISABLED: 'Direção Desligada',
 };
 
 export function ApexExecutionDiagnostics({
@@ -83,6 +85,14 @@ export function ApexExecutionDiagnostics({
     executionMetrics.demoTotal > 0
       ? `${((executionMetrics.demoWins / executionMetrics.demoTotal) * 100).toFixed(0)}%`
       : '—';
+  const mirrorWr =
+    executionMetrics.demoMirrorTotal > 0
+      ? `${((executionMetrics.demoMirrorWins / executionMetrics.demoMirrorTotal) * 100).toFixed(0)}%`
+      : null;
+  const hasAsymmetricPayout =
+    typeof payoutQuote?.callPayoutPct === 'number' &&
+    typeof payoutQuote?.putPayoutPct === 'number' &&
+    Math.abs(payoutQuote.callPayoutPct - payoutQuote.putPayoutPct) >= 0.2;
 
   const corrHigh = correlationGuardEnabled && maxCorrelationWithOpen >= 0.72;
 
@@ -113,7 +123,11 @@ export function ApexExecutionDiagnostics({
             {effectivePayoutPct.toFixed(1)}%
           </p>
           <p className="text-[11px] text-muted-foreground truncate">
-            {payoutQuote ? 'Cotação real Deriv' : 'Referência manual'}
+            {hasAsymmetricPayout && payoutQuote
+              ? `CALL ${payoutQuote.callPayoutPct!.toFixed(1)}% · PUT ${payoutQuote.putPayoutPct!.toFixed(1)}%`
+              : payoutQuote
+                ? 'Cotação real Deriv'
+                : 'Referência manual'}
           </p>
         </div>
 
@@ -151,7 +165,9 @@ export function ApexExecutionDiagnostics({
               : '—'}
           </p>
           <p className="text-[11px] font-mono tabular-nums text-muted-foreground truncate">
-            SHD {shadowWr} ({executionMetrics.shadowTotal}) · DEM {demoWr} ({executionMetrics.demoTotal})
+            {mirrorWr !== null
+              ? `ESP ${mirrorWr} · DEM ${demoWr} (${executionMetrics.demoTotal})`
+              : `SHD ${shadowWr} (${executionMetrics.shadowTotal}) · DEM ${demoWr} (${executionMetrics.demoTotal})`}
           </p>
         </div>
 

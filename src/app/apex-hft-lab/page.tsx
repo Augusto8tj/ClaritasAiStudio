@@ -14,11 +14,23 @@ import {
   Plus,
   RotateCcw,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { DerivApiProviderV2, useDerivApiV2 } from '@/features/trading/hooks/use-deriv-api-v2';
 import { AssetSelectorV2 } from '@/features/trading/components/deriv-trader/asset-selector-v2';
 import { ApiStatusIndicatorV2 } from '@/features/trading/components/deriv-trader/ApiStatusIndicatorV2';
@@ -71,6 +83,7 @@ function ApexHftWorkspace() {
     toggleRunning,
     emergencyStop,
     resetSession,
+    clearAllApexData,
     statusMessage,
     lastGuardBlock,
     dataSourceLabel,
@@ -122,7 +135,9 @@ function ApexHftWorkspace() {
     applyLossPauseToAll,
     resumeAssetFromLossPause,
     resumeAllFromLossPause,
+    resumeAssetFromDrift,
     setAssetStrategyEnabled,
+    setAssetDirectionEnabled,
     toggleAssetBlockedUtcSession,
     isProbingPayout,
     probePayoutForSymbols,
@@ -258,7 +273,7 @@ function ApexHftWorkspace() {
                   variant="outline"
                   data-tip="apex-hft-loss-pause"
                   className={cn(
-                    'col-span-2 sm:col-span-1 h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center',
+                    'h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center',
                     pausedByLossSymbols.length > 0 &&
                       'border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300'
                   )}
@@ -461,6 +476,44 @@ function ApexHftWorkspace() {
               </PopoverContent>
             </Popover>
 
+            {/* Limpeza Total para Estudo Comparativo Sem Contaminação */}
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-tip="apex-hft-clear-all-data"
+                  className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center text-muted-foreground hover:text-destructive hover:border-destructive/40"
+                  title="Zerar todos os relatórios, autópsias, estudos 70/30, replays e métricas para iniciar um estudo limpo"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Limpar Dados</span>
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Limpar todos os dados do Apex HFT Desk?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Esta ação zera completamente o Livro de Execuções, Curva de Equity, Funil de
+                    Vetos, métricas empíricas de latência/slippage, Autópsias, Relatórios de Lucros
+                    &amp; Prejuízos, Estudos Walk-Forward 70/30, Replays históricos, Ranking Top 8 e
+                    pausas por drift/perdas. Sua conexão com a Deriv, a lista de ativos do Radar e
+                    as configurações base de risco serão preservadas.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                  <AlertDialogAction
+                    onClick={clearAllApexData}
+                    className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  >
+                    Sim, zerar tudo
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+
             <Button
               type="button"
               size="sm"
@@ -656,6 +709,7 @@ function ApexHftWorkspace() {
         onToggleSymbolArmed={toggleSymbolArmed}
         onFocusSymbol={focusSymbol}
         onResumeAssetFromLossPause={resumeAssetFromLossPause}
+        onResumeAssetFromDrift={resumeAssetFromDrift}
       />
 
       {/* Workspace Principal 12 colunas */}
@@ -664,14 +718,24 @@ function ApexHftWorkspace() {
         <div className="lg:col-span-8 space-y-5 min-w-0">
           {/* Gráfico Deriv Ao Vivo */}
           <section className="bg-card border border-border rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Activity className="h-4 w-4 text-primary shrink-0" />
-                <h2 className="text-sm font-semibold font-headline text-foreground truncate">
-                  Gráfico em Foco · {focusedAssetState.label} ({focusedAssetState.symbol})
-                </h2>
+            <div className="p-4 sm:px-5 sm:py-3.5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+                  aria-hidden="true"
+                >
+                  <Activity className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-semibold font-headline tracking-tight text-foreground truncate">
+                    Gráfico em Foco · {focusedAssetState.label}{' '}
+                    <span className="font-mono text-xs text-muted-foreground">
+                      ({focusedAssetState.symbol})
+                    </span>
+                  </h2>
+                </div>
               </div>
-              <p className="text-xs text-muted-foreground truncate max-w-full sm:max-w-md">
+              <p className="text-xs text-muted-foreground truncate max-w-full sm:max-w-md pl-10 sm:pl-0">
                 {statusMessage}
               </p>
             </div>
@@ -813,6 +877,8 @@ function ApexHftWorkspace() {
         studyGranularity={studyGranularity}
         onChangeStudyGranularity={setStudyGranularity}
         onToggleStrategy={setAssetStrategyEnabled}
+        onToggleDirection={setAssetDirectionEnabled}
+        onResumeFromDrift={resumeAssetFromDrift}
         onToggleBlockedUtcSession={toggleAssetBlockedUtcSession}
         portfolioAllocationEnabled={portfolioAllocationEnabled}
         sessionFilterEnabled={sessionFilterEnabled}

@@ -124,16 +124,23 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
         data-tip="apex-hft-controls"
         className="bg-card border border-border rounded-xl overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-primary shrink-0" />
-            <h2 className="text-sm font-semibold font-headline text-foreground">
-              Mesa de Risco &amp; Execução
-            </h2>
+        <div className="p-4 sm:px-5 sm:py-4 border-b border-border flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <ShieldCheck className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold font-headline tracking-tight text-foreground truncate">
+                Mesa de Risco &amp; Execução
+              </h2>
+              <p className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                Cap ≤ 5%/trade · 25% total
+              </p>
+            </div>
           </div>
-          <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
-            Cap ≤ 5%/trade · 25% total
-          </span>
         </div>
 
         <div className="p-4 space-y-4">
@@ -473,68 +480,80 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
         data-tip="apex-hft-backtest"
         className="bg-card border border-border rounded-xl overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <History className="h-4 w-4 text-primary shrink-0" />
-            <h2 className="text-sm font-semibold font-headline text-foreground">
-              Replay Histórico ({studyGranularity === 'ticks' ? 'Ticks Reais' : '1.200 velas 1m'})
-            </h2>
+        <div className="p-4 sm:px-5 sm:py-4 border-b border-border flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <History className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold font-headline tracking-tight text-foreground truncate">
+                Replay Histórico
+              </h2>
+              <p className="text-[11px] text-muted-foreground truncate">
+                {studyGranularity === 'ticks' ? 'Ticks reais da Deriv' : '1.200 velas 1m'}
+              </p>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <ToggleGroup
-              type="single"
-              value={studyGranularity}
-              onValueChange={(v) => {
-                if (v === 'ticks' || v === '1m') onSetStudyGranularity(v);
-              }}
-              size="sm"
-              className="border border-border rounded-md p-0.5"
-            >
-              <ToggleGroupItem value="ticks" className="h-6 px-2 text-[11px]">
-                Ticks
-              </ToggleGroupItem>
-              <ToggleGroupItem value="1m" className="h-6 px-2 text-[11px]">
-                1m
-              </ToggleGroupItem>
-            </ToggleGroup>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={onRunAllBacktests}
-              disabled={isBacktesting || !isConnected || selectedSymbolsCount === 0}
-              className="h-7 text-xs whitespace-nowrap"
-            >
-              {isBacktesting ? backtestProgressLabel || 'Testando...' : `Testar Todos (${selectedSymbolsCount})`}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => onRunInstantBacktest(focusedSymbol)}
-              disabled={isBacktesting || !isConnected}
-              className="h-7 text-xs whitespace-nowrap"
-            >
-              {isBacktesting && backtestProgressLabel?.startsWith(focusedSymbol)
-                ? backtestProgressLabel
-                : `Só ${focusedSymbol}`}
-            </Button>
+          <ToggleGroup
+            type="single"
+            value={studyGranularity}
+            onValueChange={(v) => {
+              if (v === 'ticks' || v === '1m') onSetStudyGranularity(v);
+            }}
+            size="sm"
+            className="border border-border/60 rounded-lg p-0.5 bg-muted/60 shrink-0"
+          >
+            <ToggleGroupItem value="ticks" className="h-7 px-2.5 text-[11px]">
+              Ticks
+            </ToggleGroupItem>
+            <ToggleGroupItem value="1m" className="h-7 px-2.5 text-[11px]">
+              1m
+            </ToggleGroupItem>
+          </ToggleGroup>
+        </div>
+
+        <div className="p-4 space-y-3.5">
+          <div className="space-y-2">
             <Button
               type="button"
               size="sm"
               variant="default"
               onClick={onRunAllAdaptiveStudies}
               disabled={isStudying || !isConnected || selectedSymbolsCount === 0}
-              className="h-7 text-xs whitespace-nowrap"
+              className="h-9 w-full text-xs font-medium whitespace-nowrap"
             >
               {isStudying
                 ? studyProgressLabel || 'Estudando...'
-                : `Estudar Todos (${selectedSymbolsCount})`}
+                : `Estudar Todos 70/30 (${selectedSymbolsCount})`}
             </Button>
+            <div className="grid grid-cols-2 gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={onRunAllBacktests}
+                disabled={isBacktesting || !isConnected || selectedSymbolsCount === 0}
+                className="h-8 text-xs whitespace-nowrap truncate"
+              >
+                {isBacktesting ? backtestProgressLabel || 'Testando...' : `Replay Todos (${selectedSymbolsCount})`}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRunInstantBacktest(focusedSymbol)}
+                disabled={isBacktesting || !isConnected}
+                className="h-8 text-xs whitespace-nowrap truncate"
+              >
+                {isBacktesting && backtestProgressLabel?.startsWith(focusedSymbol)
+                  ? backtestProgressLabel
+                  : `Só ${focusedSymbol}`}
+              </Button>
+            </div>
           </div>
-        </div>
-
-        <div className="p-4 space-y-3">
           {backtestError && (
             <p role="alert" className="text-xs text-destructive">
               {backtestError}

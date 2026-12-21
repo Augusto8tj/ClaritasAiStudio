@@ -15,10 +15,12 @@ import {
   formatApexDuration,
   formatSecondsAsDurationPair,
   getUtcSessionFromEpoch,
+  resampleSeriesForHorizon,
   runApexSeriesBacktest,
   type ApexAdaptiveOffsets,
   type ApexAssetClass,
   type ApexBacktestResult,
+  type ApexDirectionToggle,
   type ApexDurationUnit,
   type ApexEntryFingerprint,
   type ApexHftConfig,
@@ -37,6 +39,7 @@ export type ApexWinCauseId =
   | 'DISCIPLINED_EDGE_WIN';
 
 export type ApexLossCauseId =
+  | 'SLIPPAGE_EXECUTION_LOSS'
   | 'EXPIRED_TOO_LATE'
   | 'ADVERSE_FROM_START'
   | 'LATE_OVERSTRETCH'
@@ -80,6 +83,7 @@ export interface ApexFeatureBuckets {
     elevado: ApexBucketStats;
   };
   strategy: Record<Exclude<ApexStrategyId, 'NONE'>, ApexBucketStats>;
+  direction?: Record<'CALL' | 'PUT', ApexBucketStats>;
   utcSession: Record<ApexUtcSession, ApexBucketStats>;
 }
 
@@ -134,9 +138,13 @@ export interface ApexWalkForwardStudy {
   batchMultipleTestsCount?: number;
   recommendedStrategies?: ApexStrategyToggle;
   autoDisabledStrategy?: Exclude<ApexStrategyId, 'NONE'> | null;
+  recommendedDirections?: ApexDirectionToggle;
+  autoDisabledDirection?: 'CALL' | 'PUT' | null;
   recommendedDurationTicks?: number;
   recommendedDurationUnit?: ApexDurationUnit;
   recommendedDurationValue?: number;
+  baselineDurationUnit?: ApexDurationUnit;
+  baselineDurationValue?: number;
   recommendedBlockedUtcSessions?: ApexUtcSession[];
   portfolioScore?: number;
   allocationMultiplier?: number;
@@ -157,6 +165,7 @@ export interface ApexAssetLearningProfile {
   status: 'BASELINE' | 'LEARNING_LIVE' | 'OOS_VALIDATED' | 'DRIFT_PAUSED';
   offsets: ApexAdaptiveOffsets;
   enabledStrategies: ApexStrategyToggle;
+  enabledDirections?: ApexDirectionToggle;
   optimalDurationTicks?: number;
   optimalDurationUnit?: ApexDurationUnit;
   optimalDurationValue?: number;
@@ -194,6 +203,7 @@ const CAUSE_LABELS: Record<ApexCauseId, { label: string; polarity: 'WIN' | 'LOSS
   CLEAN_EXHAUSTION: { label: 'Exaustão Limpa', polarity: 'WIN' },
   CALM_REGIME_WIN: { label: 'Volatilidade Calma', polarity: 'WIN' },
   DISCIPLINED_EDGE_WIN: { label: 'Edge Estatístico', polarity: 'WIN' },
+  SLIPPAGE_EXECUTION_LOSS: { label: 'Slippage / Latência Exec.', polarity: 'LOSS' },
   EXPIRED_TOO_LATE: { label: 'Expirou Tarde (MFE>0)', polarity: 'LOSS' },
   ADVERSE_FROM_START: { label: 'Contra Desde o Início', polarity: 'LOSS' },
   LATE_OVERSTRETCH: { label: 'Entrada Tardia (|Z| Alto)', polarity: 'LOSS' },
@@ -218,6 +228,13 @@ export function createDefaultStrategyToggle(): ApexStrategyToggle {
   return {
     IMPULSE_CONTINUATION: true,
     SNAPBACK_REVERSION: true,
+  };
+}
+
+export function createDefaultDirectionToggle(): ApexDirectionToggle {
+  return {
+    CALL: true,
+    PUT: true,
   };
 }
 
@@ -278,6 +295,10 @@ export function createEmptyFeatureBuckets(): ApexFeatureBuckets {
       IMPULSE_CONTINUATION: emptyBucket(),
       SNAPBACK_REVERSION: emptyBucket(),
     },
+    direction: {
+      CALL: emptyBucket(),
+      PUT: emptyBucket(),
+    },
     utcSession: {
       ASIA: emptyBucket(),
       LONDON: emptyBucket(),
@@ -293,6 +314,7 @@ export function createEmptyAssetLearningProfile(symbol: string): ApexAssetLearni
     status: 'BASELINE',
     offsets: createEmptyAdaptiveOffsets(),
     enabledStrategies: createDefaultStrategyToggle(),
+    enabledDirections: createDefaultDirectionToggle(),
     optimalDurationTicks: undefined,
     blockedUtcSessions: [],
     portfolioScore: 50,
@@ -377,6 +399,13 @@ function normalizeWalkForwardStudy(
         }
       : undefined,
     autoDisabledStrategy: raw.autoDisabledStrategy ?? null,
+    recommendedDirections: raw.recommendedDirections
+      ? {
+          CALL: raw.recommendedDirections.CALL ?? true,
+          PUT: raw.recommendedDirections.PUT ?? true,
+        }
+      : undefined,
+    autoDisabledDirection: raw.autoDisabledDirection ?? null,
     recommendedDurationTicks:
       typeof raw.recommendedDurationTicks === 'number' &&
       Number.isFinite(raw.recommendedDurationTicks) &&
@@ -394,6 +423,18 @@ function normalizeWalkForwardStudy(
       Number.isFinite(raw.recommendedDurationValue) &&
       raw.recommendedDurationValue >= 1
         ? Math.round(raw.recommendedDurationValue)
+        : undefined,
+    baselineDurationUnit:
+      raw.baselineDurationUnit === 't' ||
+      raw.baselineDurationUnit === 's' ||
+      raw.baselineDurationUnit === 'm'
+        ? raw.baselineDurationUnit
+        : undefined,
+    baselineDurationValue:
+      typeof raw.baselineDurationValue === 'number' &&
+      Number.isFinite(raw.baselineDurationValue) &&
+      raw.baselineDurationValue >= 1
+        ? Math.round(raw.baselineDurationValue)
         : undefined,
     recommendedBlockedUtcSessions: Array.isArray(raw.recommendedBlockedUtcSessions)
       ? raw.recommendedBlockedUtcSessions
@@ -417,6 +458,10 @@ function normalizeWalkForwardStudy(
     featureBuckets: {
       ...createEmptyFeatureBuckets(),
       ...(raw.featureBuckets ?? {}),
+      direction: {
+        ...createEmptyFeatureBuckets().direction!,
+        ...(raw.featureBuckets?.direction ?? {}),
+      },
       utcSession: {
         ...createEmptyFeatureBuckets().utcSession,
         ...(raw.featureBuckets?.utcSession ?? {}),
@@ -443,6 +488,7 @@ export function normalizeLearningProfile(
     zBand: { ...emptyBuckets.zBand, ...(rawBuckets?.zBand ?? {}) },
     volBand: { ...emptyBuckets.volBand, ...(rawBuckets?.volBand ?? {}) },
     strategy: { ...emptyBuckets.strategy, ...(rawBuckets?.strategy ?? {}) },
+    direction: { ...emptyBuckets.direction!, ...(rawBuckets?.direction ?? {}) },
     utcSession: { ...emptyBuckets.utcSession, ...(rawBuckets?.utcSession ?? {}) },
   };
   const normalizedStudy = normalizeWalkForwardStudy(symbol, raw.lastStudy);
@@ -458,6 +504,10 @@ export function normalizeLearningProfile(
     enabledStrategies: {
       IMPULSE_CONTINUATION: raw.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
       SNAPBACK_REVERSION: raw.enabledStrategies?.SNAPBACK_REVERSION ?? true,
+    },
+    enabledDirections: {
+      CALL: raw.enabledDirections?.CALL ?? true,
+      PUT: raw.enabledDirections?.PUT ?? true,
     },
     optimalDurationTicks:
       typeof raw.optimalDurationTicks === 'number' &&
@@ -881,6 +931,7 @@ export function runTradeAutopsy(params: {
   mfeBps?: number;
   maeBps?: number;
   slippageBps?: number;
+  shadowMirrorWon?: boolean;
 }): ApexAutopsyRecord {
   const {
     id,
@@ -895,12 +946,17 @@ export function runTradeAutopsy(params: {
     mfeBps,
     maeBps,
     slippageBps,
+    shadowMirrorWon,
   } = params;
 
   const absOfi = Math.abs(fingerprint.ofiScore);
   const absZ = Math.abs(fingerprint.zStretch);
   const vrTrendMargin = fingerprint.vr4 - 1.12;
   const vrRevertMargin = 0.88 - fingerprint.vr4;
+  const durationLabel = formatApexDuration(
+    fingerprint.durationTicks,
+    fingerprint.durationUnit ?? 't'
+  );
   const finalReturnBps =
     entryPrice > 0
       ? ((exitPrice - entryPrice) / entryPrice) *
@@ -915,42 +971,38 @@ export function runTradeAutopsy(params: {
 
   if (outcome === 'DRAW') {
     primaryCauseId = 'TIE_SCRATCH';
-    lesson = `Fechamento idêntico à entrada (${entryPrice.toFixed(5)}). Sem viés líquido na janela de ${fingerprint.durationTicks} ticks.`;
+    lesson = `Fechamento idêntico à entrada (${entryPrice.toFixed(5)}). Sem viés líquido na janela de ${durationLabel}.`;
     suggestedDelta = {};
   } else if (outcome === 'WON') {
+    // Vitórias NUNCA afrouxam limiares (evita auto-sabotagem da seletividade após sequências vencedoras).
+    // Elas atribuem a qualidade do acerto e preservam os parâmetros que geraram o edge.
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION') {
       if (absOfi >= 0.62 && fingerprint.vr4 >= 1.18) {
         primaryCauseId = 'STRONG_OFI_CONVICTION';
-        lesson = `Fluxo firme (|OFI|=${absOfi.toFixed(2)}) com forte persistência (VR4=${fingerprint.vr4.toFixed(2)}). Reforçando zona rentável.`;
-        suggestedDelta = { ofiMinOffset: -0.004, vrEdgeMinOffset: -0.001 };
+        lesson = `Fluxo firme (|OFI|=${absOfi.toFixed(2)}) com forte persistência (VR4=${fingerprint.vr4.toFixed(2)}). Limiares preservados para manter a seletividade.`;
       } else if (absZ >= 0.85 && absZ <= 1.9 && fingerprint.volRatio <= 1.35) {
         primaryCauseId = 'ALIGNED_IMPULSE';
-        lesson = `Entrada em zona elástica saudável (|Z|=${absZ.toFixed(2)}, Vol=${fingerprint.volRatio.toFixed(2)}x). Estrutura confirmou continuação.`;
-        suggestedDelta = { zTrendMaxOffset: 0.01 };
+        lesson = `Entrada em zona elástica saudável (|Z|=${absZ.toFixed(2)}, Vol=${fingerprint.volRatio.toFixed(2)}x). Estrutura confirmou continuação sem afrouxar filtros.`;
       } else if (fingerprint.volRatio <= 0.95) {
         primaryCauseId = 'CALM_REGIME_WIN';
-        lesson = `Ambiente estável (Vol=${fingerprint.volRatio.toFixed(2)}x) preservou a direção até a expiração.`;
-        suggestedDelta = { volRatioMaxOffset: 0.005 };
+        lesson = `Ambiente estável (Vol=${fingerprint.volRatio.toFixed(2)}x) preservou a direção até a expiração (${durationLabel}).`;
       } else {
         primaryCauseId = 'DISCIPLINED_EDGE_WIN';
         lesson = `Impulso validado (VR4=${fingerprint.vr4.toFixed(2)}, |OFI|=${absOfi.toFixed(2)}) venceu após custo de latência.`;
-        suggestedDelta = {};
       }
     } else {
       if (absZ >= 2.05 && fingerprint.vr4 <= 0.82) {
         primaryCauseId = 'CLEAN_EXHAUSTION';
-        lesson = `Snapback limpo em esticamento real (|Z|=${absZ.toFixed(2)}, VR4=${fingerprint.vr4.toFixed(2)}). Elasticidade retornou à média.`;
-        suggestedDelta = { zRevertMinOffset: -0.01 };
+        lesson = `Snapback limpo em esticamento real (|Z|=${absZ.toFixed(2)}, VR4=${fingerprint.vr4.toFixed(2)}). Exigência de esticamento preservada.`;
       } else if (fingerprint.volRatio <= 1.0) {
         primaryCauseId = 'CALM_REGIME_WIN';
         lesson = `Reversão capturada sem choque de volatilidade (Vol=${fingerprint.volRatio.toFixed(2)}x).`;
-        suggestedDelta = { volRatioMaxOffset: 0.005 };
       } else {
         primaryCauseId = 'DISCIPLINED_EDGE_WIN';
         lesson = `Reversão elástica (|Z|=${absZ.toFixed(2)}, VR4=${fingerprint.vr4.toFixed(2)}) confirmou vantagem líquida.`;
-        suggestedDelta = {};
       }
     }
+    suggestedDelta = {};
     if (maeBps !== undefined && maeBps < -3) {
       secondaryCauseLabels.push(`Calor MAE ${maeBps.toFixed(1)}bps`);
     }
@@ -959,6 +1011,15 @@ export function runTradeAutopsy(params: {
     }
   } else {
     // Coleta todas as anomalias estruturais secundárias presentes na perda
+    const slippageKilledTrade =
+      typeof slippageBps === 'number' &&
+      Number.isFinite(slippageBps) &&
+      ((shadowMirrorWon === true && slippageBps > 0.25) ||
+        (slippageBps >= 2.0 && (mfeBps ?? 0) <= 0.3));
+
+    if (slippageKilledTrade) {
+      secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
+    }
     if (fingerprint.volRatio >= 1.55) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
@@ -990,7 +1051,11 @@ export function runTradeAutopsy(params: {
       mfeBps <= 0.1 &&
       maeBps <= -1.2;
 
-    if (fingerprint.volRatio >= 1.55) {
+    if (slippageKilledTrade) {
+      primaryCauseId = 'SLIPPAGE_EXECUTION_LOSS';
+      lesson = `Slippage adverso na execução (+${slippageBps!.toFixed(1)}bps${shadowMirrorWon ? ' · Shadow teria vencido' : ''}) anulou o edge do sinal. Offsets do sinal mantidos intactos; penalidade delegada ao drag empírico do Gate 5.`;
+      suggestedDelta = {};
+    } else if (fingerprint.volRatio >= 1.55) {
       primaryCauseId = 'VOL_EXPANSION';
       lesson = `Vol-of-Vol elevado (${fingerprint.volRatio.toFixed(2)}x) ampliou ruído de expiração. Teto de volatilidade levemente reduzido.`;
       suggestedDelta = { volRatioMaxOffset: -0.06 };
@@ -1001,19 +1066,28 @@ export function runTradeAutopsy(params: {
     } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.54) {
       primaryCauseId = 'WEAK_OFI_DRIFT';
       lesson = `Fluxo OFI insuficiente (|OFI|=${absOfi.toFixed(2)}) não sustentou o impulso. Exigência mínima de OFI elevada.`;
-      suggestedDelta = { ofiMinOffset: 0.014 };
+      suggestedDelta = {
+        ofiMinOffset: 0.014,
+        ...(absZ < 0.85 ? { zTrendMinOffset: 0.012 } : {}),
+      };
     } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.2) {
       primaryCauseId = 'FALSE_EXHAUSTION';
       lesson = `Falsa exaustão: preço continuou esticando além de |Z|=${absZ.toFixed(2)}. Exigência de esticamento para snapback elevada.`;
       suggestedDelta = { zRevertMinOffset: 0.05 };
     } else if (wentPositiveThenReversed) {
       primaryCauseId = 'EXPIRED_TOO_LATE';
-      lesson = `Direção correta durante o contrato (MFE +${mfeBps!.toFixed(1)}bps), mas reverteu antes do vencimento em ${fingerprint.durationTicks}t. Considere testar expiração menor.`;
+      lesson = `Direção correta durante o contrato (MFE +${mfeBps!.toFixed(1)}bps), mas reverteu antes do vencimento em ${durationLabel}. Considere testar expiração menor.`;
       suggestedDelta = { vrEdgeMinOffset: 0.004 };
     } else if (adverseImmediately) {
       primaryCauseId = 'ADVERSE_FROM_START';
       lesson = `Preço correu contra desde o início (MFE ${mfeBps!.toFixed(1)}bps / MAE ${maeBps!.toFixed(1)}bps). Gatilho de fluxo endurecido.`;
-      suggestedDelta = { ofiMinOffset: 0.01, vrEdgeMinOffset: 0.004 };
+      suggestedDelta = {
+        ofiMinOffset: 0.01,
+        vrEdgeMinOffset: 0.004,
+        ...(fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ < 0.85
+          ? { zTrendMinOffset: 0.015 }
+          : {}),
+      };
     } else if (
       (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.06) ||
       (fingerprint.strategy === 'SNAPBACK_REVERSION' && vrRevertMargin < 0.06)
@@ -1027,7 +1101,7 @@ export function runTradeAutopsy(params: {
       suggestedDelta = { vrEdgeMinOffset: 0.005, ofiMinOffset: 0.008 };
     } else {
       primaryCauseId = 'COUNTER_DRIFT_EXPIRY';
-      lesson = `Entrada alinhada (VR4=${fingerprint.vr4.toFixed(2)}, |OFI|=${absOfi.toFixed(2)}, |Z|=${absZ.toFixed(2)}), mas deriva aleatória virou antes do vencimento. Ajuste mínimo para evitar overfitting.`;
+      lesson = `Entrada alinhada (VR4=${fingerprint.vr4.toFixed(2)}, |OFI|=${absOfi.toFixed(2)}, |Z|=${absZ.toFixed(2)}), mas deriva aleatória virou antes do vencimento (${durationLabel}). Ajuste mínimo para evitar overfitting.`;
       suggestedDelta = {};
     }
   }
@@ -1077,11 +1151,13 @@ function updateBuckets(
   const volKey: keyof ApexFeatureBuckets['volBand'] =
     vol < 0.9 ? 'calmo' : vol < 1.4 ? 'normal' : 'elevado';
   const stratKey = autopsy.strategy;
+  const dirKey: 'CALL' | 'PUT' = autopsy.direction;
   const parsedEpochSec = Number.isFinite(Date.parse(autopsy.timestamp))
     ? Math.floor(Date.parse(autopsy.timestamp) / 1000)
     : Math.floor(Date.now() / 1000);
   const utcSessionKey: ApexUtcSession =
     autopsy.fingerprint.utcSession ?? getUtcSessionFromEpoch(parsedEpochSec);
+  const baseDirectionBuckets = buckets.direction ?? createEmptyFeatureBuckets().direction!;
   const baseUtcBuckets = buckets.utcSession ?? createEmptyFeatureBuckets().utcSession;
 
   const bump = (b: ApexBucketStats): ApexBucketStats => ({
@@ -1106,6 +1182,10 @@ function updateBuckets(
     strategy: {
       ...buckets.strategy,
       [stratKey]: bump(buckets.strategy[stratKey]),
+    },
+    direction: {
+      ...baseDirectionBuckets,
+      [dirKey]: bump(baseDirectionBuckets[dirKey] ?? emptyBucket()),
     },
     utcSession: {
       ...baseUtcBuckets,
@@ -1138,8 +1218,10 @@ function updateCauseStats(
 }
 
 /**
- * Aplica o aprendizado de uma autópsia ao perfil adaptativo via EWMA amortecido,
- * executa verificação automática de drift e rebaixa para DRIFT_PAUSED (sticky) se degradar.
+ * Aplica o aprendizado de uma autópsia ao perfil adaptativo via EWMA amortecido:
+ *  - Protege perfis OOS_VALIDATED contra mutações trade-a-trade ruidosas ao vivo (congela offsets até drift/recalibração)
+ *  - Executa verificação automática de drift e rebaixa para DRIFT_PAUSED (sticky) se degradar
+ *  - Nunca afrouxa limiares em vitórias nem distorce o sinal em perdas de slippage/execução.
  */
 export function applyAutopsyToProfile(
   profile: ApexAssetLearningProfile,
@@ -1161,28 +1243,34 @@ export function applyAutopsyToProfile(
     (profile.status === 'OOS_VALIDATED' || profile.status === 'LEARNING_LIVE');
 
   const shouldStayDemoted = isAlreadyDriftPaused || triggeredDriftDemotion;
+  // Blindagem anti-ruído: perfis validados em Walk-Forward 70/30 NÃO têm seus offsets corrompidos
+  // por ruído de trades isolados ao vivo (só mudam por Drift ou nova validação Walk-Forward 70/30).
+  const freezeValidatedOffsets =
+    !shouldStayDemoted && profile.status === 'OOS_VALIDATED' && autopsy.source === 'LIVE';
 
   const nextOffsets = shouldStayDemoted
     ? createEmptyAdaptiveOffsets()
-    : clampAdaptiveOffsets({
-        ofiMinOffset:
-          profile.offsets.ofiMinOffset + (autopsy.suggestedDelta.ofiMinOffset ?? 0) * clampedRate,
-        zTrendMinOffset:
-          profile.offsets.zTrendMinOffset +
-          (autopsy.suggestedDelta.zTrendMinOffset ?? 0) * clampedRate,
-        zTrendMaxOffset:
-          profile.offsets.zTrendMaxOffset +
-          (autopsy.suggestedDelta.zTrendMaxOffset ?? 0) * clampedRate,
-        zRevertMinOffset:
-          profile.offsets.zRevertMinOffset +
-          (autopsy.suggestedDelta.zRevertMinOffset ?? 0) * clampedRate,
-        volRatioMaxOffset:
-          profile.offsets.volRatioMaxOffset +
-          (autopsy.suggestedDelta.volRatioMaxOffset ?? 0) * clampedRate,
-        vrEdgeMinOffset:
-          profile.offsets.vrEdgeMinOffset +
-          (autopsy.suggestedDelta.vrEdgeMinOffset ?? 0) * clampedRate,
-      });
+    : freezeValidatedOffsets
+      ? clampAdaptiveOffsets(profile.offsets)
+      : clampAdaptiveOffsets({
+          ofiMinOffset:
+            profile.offsets.ofiMinOffset + (autopsy.suggestedDelta.ofiMinOffset ?? 0) * clampedRate,
+          zTrendMinOffset:
+            profile.offsets.zTrendMinOffset +
+            (autopsy.suggestedDelta.zTrendMinOffset ?? 0) * clampedRate,
+          zTrendMaxOffset:
+            profile.offsets.zTrendMaxOffset +
+            (autopsy.suggestedDelta.zTrendMaxOffset ?? 0) * clampedRate,
+          zRevertMinOffset:
+            profile.offsets.zRevertMinOffset +
+            (autopsy.suggestedDelta.zRevertMinOffset ?? 0) * clampedRate,
+          volRatioMaxOffset:
+            profile.offsets.volRatioMaxOffset +
+            (autopsy.suggestedDelta.volRatioMaxOffset ?? 0) * clampedRate,
+          vrEdgeMinOffset:
+            profile.offsets.vrEdgeMinOffset +
+            (autopsy.suggestedDelta.vrEdgeMinOffset ?? 0) * clampedRate,
+        });
 
   const nextStatus: ApexAssetLearningProfile['status'] = shouldStayDemoted
     ? 'DRIFT_PAUSED'
@@ -1197,6 +1285,7 @@ export function applyAutopsyToProfile(
     status: nextStatus,
     offsets: nextOffsets,
     enabledStrategies: profile.enabledStrategies ?? createDefaultStrategyToggle(),
+    enabledDirections: profile.enabledDirections ?? createDefaultDirectionToggle(),
     featureBuckets: updateBuckets(profile.featureBuckets, autopsy),
     causeStats: updateCauseStats(profile.causeStats, autopsy),
     totalAutopsies: profile.totalAutopsies + 1,
@@ -1215,6 +1304,56 @@ export function applyAutopsyToProfile(
   };
 }
 
+/**
+ * Funde com consistência matemática as autópsias LIVE preservadas com o resultado de um novo Estudo 70/30,
+ * garantindo que causeStats, featureBuckets, wins, losses e totalAutopsies permaneçam 100% coerentes.
+ */
+export function mergeLiveAutopsiesIntoStudyProfile(
+  study: ApexWalkForwardStudy,
+  liveAutopsies: ApexAutopsyRecord[]
+): {
+  causeStats: Record<string, ApexCauseStat>;
+  featureBuckets: ApexFeatureBuckets;
+  totalAutopsies: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  recentAutopsies: ApexAutopsyRecord[];
+} {
+  let causeStats: Record<string, ApexCauseStat> = { ...study.causeStats };
+  let featureBuckets: ApexFeatureBuckets = {
+    ofiBand: { ...study.featureBuckets.ofiBand },
+    zBand: { ...study.featureBuckets.zBand },
+    volBand: { ...study.featureBuckets.volBand },
+    strategy: { ...study.featureBuckets.strategy },
+    direction: {
+      ...(study.featureBuckets.direction ?? createEmptyFeatureBuckets().direction!),
+    },
+    utcSession: { ...study.featureBuckets.utcSession },
+  };
+  let liveWins = 0;
+  let liveLosses = 0;
+  let liveDraws = 0;
+
+  for (const aut of liveAutopsies) {
+    causeStats = updateCauseStats(causeStats, aut);
+    featureBuckets = updateBuckets(featureBuckets, aut);
+    if (aut.outcome === 'WON') liveWins += 1;
+    else if (aut.outcome === 'LOST') liveLosses += 1;
+    else liveDraws += 1;
+  }
+
+  return {
+    causeStats,
+    featureBuckets,
+    totalAutopsies: study.baselineIS.totalTrades + liveAutopsies.length,
+    wins: study.baselineIS.wins + liveWins,
+    losses: study.baselineIS.losses + liveLosses,
+    draws: (study.baselineIS.draws ?? 0) + liveDraws,
+    recentAutopsies: [...liveAutopsies, ...study.autopsiesSample].slice(0, 40),
+  };
+}
+
 function collectAutopsiesFromSeries(
   symbol: string,
   series: TickData[],
@@ -1225,29 +1364,49 @@ function collectAutopsiesFromSeries(
   enabledStrategies?: Partial<ApexStrategyToggle>,
   payoutPctOverride?: number,
   horizonSeconds?: number,
-  latencyDragPctOverride?: number
+  latencyDragPctOverride?: number,
+  callPayoutPctOverride?: number,
+  putPayoutPctOverride?: number,
+  enabledDirections?: Partial<ApexDirectionToggle>
 ): {
   autopsies: ApexAutopsyRecord[];
   causeStats: Record<string, ApexCauseStat>;
   featureBuckets: ApexFeatureBuckets;
   derivedOffsets: ApexAdaptiveOffsets;
 } {
-  const effectivePayoutPct =
+  const basePayoutPct =
     payoutPctOverride !== undefined && Number.isFinite(payoutPctOverride)
       ? Math.max(20, Math.min(99, payoutPctOverride))
       : config.payoutPct;
+  const callPayoutPct =
+    callPayoutPctOverride !== undefined && Number.isFinite(callPayoutPctOverride)
+      ? Math.max(20, Math.min(99, callPayoutPctOverride))
+      : basePayoutPct;
+  const putPayoutPct =
+    putPayoutPctOverride !== undefined && Number.isFinite(putPayoutPctOverride)
+      ? Math.max(20, Math.min(99, putPayoutPctOverride))
+      : basePayoutPct;
   const effectiveDragPct =
     latencyDragPctOverride !== undefined && Number.isFinite(latencyDragPctOverride)
       ? Math.max(0.25, Math.min(16, latencyDragPctOverride))
       : config.latencyDragPct;
-  const effectivePayoutRate = Math.max(0.1, (effectivePayoutPct - effectiveDragPct) / 100);
+  const callPayoutRate = Math.max(0.1, (callPayoutPct - effectiveDragPct) / 100);
+  const putPayoutRate = Math.max(0.1, (putPayoutPct - effectiveDragPct) / 100);
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
   const safeHorizonSec =
     horizonSeconds && Number.isFinite(horizonSeconds) && horizonSeconds > 0
       ? Math.round(horizonSeconds)
       : null;
-  const lookback = 80;
+  const durationPair = safeHorizonSec ? formatSecondsAsDurationPair(safeHorizonSec) : null;
+  const fpDurationValue = durationPair ? durationPair.duration : horizon;
+  const fpDurationUnit: ApexDurationUnit = durationPair ? durationPair.durationUnit : 't';
+  const entryDelayTicks = granularity === 'ticks' ? 1 : 0;
+  const lookback =
+    safeHorizonSec && granularity === 'ticks'
+      ? Math.min(360, Math.max(80, Math.round(safeHorizonSec * 6)))
+      : 80;
+  const minStartIdx = Math.min(80, Math.max(30, series.length - 20));
   const sessionResetInterval = granularity === 'ticks' ? 600 : 240;
   const session = createEmptyApexSessionStats();
   let bankroll = initialBankroll;
@@ -1257,28 +1416,38 @@ function collectAutopsiesFromSeries(
   let featureBuckets = createEmptyFeatureBuckets();
   let derivedOffsets = createEmptyAdaptiveOffsets();
 
-  const lastStartIdx = safeHorizonSec ? series.length - 2 : series.length - horizon - 1;
-  for (let i = lookback; i <= lastStartIdx; i++) {
-    if ((i - lookback) % sessionResetInterval === 0 && i > lookback) {
+  const lastStartIdx = safeHorizonSec
+    ? series.length - 2 - entryDelayTicks
+    : series.length - horizon - 1 - entryDelayTicks;
+  for (let i = minStartIdx; i <= lastStartIdx; i++) {
+    if ((i - minStartIdx) % sessionResetInterval === 0 && i > minStartIdx) {
       session.sessionPnL = 0;
       session.peakPnL = 0;
       session.consecutiveLosses = 0;
       session.consecutiveWins = 0;
     }
 
-    const windowSlice = series.slice(i - lookback, i + 1);
-    const snap = analyzeMicrostructure(windowSlice, lookback + 1);
+    const rawWindowSlice = series.slice(Math.max(0, i - lookback), i + 1);
+    const analysisSeries =
+      safeHorizonSec && granularity === 'ticks'
+        ? resampleSeriesForHorizon(rawWindowSlice, safeHorizonSec)
+        : rawWindowSlice;
+    const snap = analyzeMicrostructure(analysisSeries, 120);
     const decision = evaluateApexSignal(snap, config, session, bankroll, offsets, {
       enabledStrategies,
+      enabledDirections,
       payoutPctOverride,
+      callPayoutPctOverride,
+      putPayoutPctOverride,
       latencyDragPctOverride,
     });
     if (decision.direction === 'HOLD' || decision.strategy === 'NONE') continue;
 
-    let exitIdx = i + horizon;
+    const fillIdx = Math.min(series.length - 1, i + entryDelayTicks);
+    let exitIdx = fillIdx + horizon;
     if (safeHorizonSec !== null) {
-      const targetEpoch = series[i].epoch + safeHorizonSec;
-      let j = i + 1;
+      const targetEpoch = series[fillIdx].epoch + safeHorizonSec;
+      let j = fillIdx + 1;
       while (j < series.length && series[j].epoch < targetEpoch) {
         j += 1;
       }
@@ -1287,9 +1456,9 @@ function collectAutopsiesFromSeries(
     }
     if (exitIdx >= series.length) break;
 
-    const entryPrice = series[i].price;
+    const entryPrice = series[fillIdx].price;
     const pathPrices: number[] = [];
-    for (let stepIdx = i + 1; stepIdx <= exitIdx; stepIdx++) {
+    for (let stepIdx = fillIdx + 1; stepIdx <= exitIdx; stepIdx++) {
       pathPrices.push(series[stepIdx].price);
     }
     const exitPrice = pathPrices[pathPrices.length - 1];
@@ -1298,6 +1467,7 @@ function collectAutopsiesFromSeries(
     const draw = exitPrice === entryPrice;
     const won =
       decision.direction === 'CALL' ? exitPrice > entryPrice : exitPrice < entryPrice;
+    const effectivePayoutRate = decision.direction === 'CALL' ? callPayoutRate : putPayoutRate;
     const pnl = draw
       ? 0
       : won
@@ -1329,13 +1499,14 @@ function collectAutopsiesFromSeries(
       decision.strategy,
       decision.direction,
       decision.netExpectedValuePerDollar,
-      safeHorizonSec ?? horizon,
-      symbol
+      fpDurationValue,
+      symbol,
+      fpDurationUnit
     );
 
     const autopsy = runTradeAutopsy({
-      id: `rep_${symbol}_${series[i].epoch}_${i}`,
-      timestamp: new Date(series[i].epoch * 1000).toISOString(),
+      id: `rep_${symbol}_${series[fillIdx].epoch}_${fillIdx}`,
+      timestamp: new Date(series[fillIdx].epoch * 1000).toISOString(),
       source: 'REPLAY',
       symbol,
       entryPrice,
@@ -1396,7 +1567,10 @@ export function runSeriesWalkForwardStudy(
   granularity: 'ticks' | '1m' = '1m',
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
+    enabledDirections?: Partial<ApexDirectionToggle>;
     payoutPctOverride?: number;
+    callPayoutPctOverride?: number;
+    putPayoutPctOverride?: number;
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
@@ -1451,10 +1625,27 @@ export function runSeriesWalkForwardStudy(
   const effectiveConfig: ApexHftConfig =
     baseDuration === config.durationTicks ? config : { ...config, durationTicks: baseDuration };
 
+  const baselineDurationPair: { duration: number; durationUnit: ApexDurationUnit } =
+    isTimeScaleMode && baseHorizonSeconds
+      ? formatSecondsAsDurationPair(baseHorizonSeconds)
+      : { duration: baseDuration, durationUnit: 't' };
+
+  const baseEnabled: ApexStrategyToggle = {
+    IMPULSE_CONTINUATION: options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
+    SNAPBACK_REVERSION: options?.enabledStrategies?.SNAPBACK_REVERSION ?? true,
+  };
+  const baseEnabledDirections: ApexDirectionToggle = {
+    CALL: options?.enabledDirections?.CALL ?? true,
+    PUT: options?.enabledDirections?.PUT ?? true,
+  };
+
   const btOpts = {
     granularity,
-    enabledStrategies: options?.enabledStrategies,
+    enabledStrategies: baseEnabled,
+    enabledDirections: baseEnabledDirections,
     payoutPctOverride: options?.payoutPctOverride,
+    callPayoutPctOverride: options?.callPayoutPctOverride,
+    putPayoutPctOverride: options?.putPayoutPctOverride,
     latencyDragPctOverride: options?.latencyDragPctOverride,
     horizonSeconds: baseHorizonSeconds,
   };
@@ -1483,10 +1674,13 @@ export function runSeriesWalkForwardStudy(
     initialBankroll,
     granularity,
     undefined,
-    options?.enabledStrategies,
+    baseEnabled,
     options?.payoutPctOverride,
     baseHorizonSeconds,
-    options?.latencyDragPctOverride
+    options?.latencyDragPctOverride,
+    options?.callPayoutPctOverride,
+    options?.putPayoutPctOverride,
+    baseEnabledDirections
   );
 
   const empiricalPriorByStrategy = computeEmpiricalPriorByStrategy(
@@ -1495,11 +1689,6 @@ export function runSeriesWalkForwardStudy(
   );
 
   const lossCounts = (id: ApexLossCauseId) => isForensics.causeStats[id]?.count ?? 0;
-
-  const baseEnabled: ApexStrategyToggle = {
-    IMPULSE_CONTINUATION: options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true,
-    SNAPBACK_REVERSION: options?.enabledStrategies?.SNAPBACK_REVERSION ?? true,
-  };
 
   const assetClass: ApexAssetClass = classifyApexAssetClass(symbol);
 
@@ -1527,6 +1716,7 @@ export function runSeriesWalkForwardStudy(
     label: string;
     offsets: ApexAdaptiveOffsets;
     enabledStrategies: ApexStrategyToggle;
+    enabledDirections: ApexDirectionToggle;
     durationTicks: number;
     horizonSeconds?: number;
     blockedUtcSessions?: ApexUtcSession[];
@@ -1535,6 +1725,7 @@ export function runSeriesWalkForwardStudy(
       label: 'Baseline Original',
       offsets: createEmptyAdaptiveOffsets(),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1542,6 +1733,7 @@ export function runSeriesWalkForwardStudy(
       label: 'Autópsia EWMA (IS)',
       offsets: isForensics.derivedOffsets,
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1552,6 +1744,7 @@ export function runSeriesWalkForwardStudy(
         vrEdgeMinOffset: 0.03,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1563,6 +1756,7 @@ export function runSeriesWalkForwardStudy(
         ofiMinOffset: 0.04,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1573,6 +1767,7 @@ export function runSeriesWalkForwardStudy(
         vrEdgeMinOffset: 0.025,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1583,6 +1778,7 @@ export function runSeriesWalkForwardStudy(
         vrEdgeMinOffset: 0.02,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1599,6 +1795,7 @@ export function runSeriesWalkForwardStudy(
             : 0.015,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1610,6 +1807,7 @@ export function runSeriesWalkForwardStudy(
         zRevertMinOffset: -0.1,
       }),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
     },
@@ -1622,6 +1820,7 @@ export function runSeriesWalkForwardStudy(
         label: 'Somente Impulso (Snapback OFF)',
         offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
         enabledStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: false },
+        enabledDirections: baseEnabledDirections,
         durationTicks: baseDuration,
         horizonSeconds: baseHorizonSeconds,
       },
@@ -1629,10 +1828,51 @@ export function runSeriesWalkForwardStudy(
         label: 'Somente Snapback (Impulso OFF)',
         offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
         enabledStrategies: { IMPULSE_CONTINUATION: false, SNAPBACK_REVERSION: true },
+        enabledDirections: baseEnabledDirections,
         durationTicks: baseDuration,
         horizonSeconds: baseHorizonSeconds,
       }
     );
+  }
+
+  // Ablação direcional (CALL vs PUT) — ativada somente se o In-Sample mostrar assimetria forte (ex.: Crash/Boom ou tendência estrutural)
+  if (baseEnabledDirections.CALL && baseEnabledDirections.PUT && isForensics.featureBuckets.direction) {
+    const callDir = isForensics.featureBuckets.direction.CALL;
+    const putDir = isForensics.featureBuckets.direction.PUT;
+    const callWr = callDir.total > 0 ? callDir.wins / callDir.total : 0.5;
+    const putWr = putDir.total > 0 ? putDir.wins / putDir.total : 0.5;
+    if (
+      putDir.total >= 6 &&
+      putDir.pnl < 0 &&
+      putWr < baselineIS.breakevenWinRate - 0.08 &&
+      callDir.total >= 4 &&
+      callDir.pnl > 0
+    ) {
+      candidates.push({
+        label: 'Somente CALL (PUT OFF)',
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: baseEnabled,
+        enabledDirections: { CALL: true, PUT: false },
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      });
+    }
+    if (
+      callDir.total >= 6 &&
+      callDir.pnl < 0 &&
+      callWr < baselineIS.breakevenWinRate - 0.08 &&
+      putDir.total >= 4 &&
+      putDir.pnl > 0
+    ) {
+      candidates.push({
+        label: 'Somente PUT (CALL OFF)',
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: baseEnabled,
+        enabledDirections: { CALL: false, PUT: true },
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      });
+    }
   }
 
   // Otimização automática de horizonte de expiração (ticks OU segundos/minutos conforme regras oficiais da Deriv)
@@ -1644,6 +1884,7 @@ export function runSeriesWalkForwardStudy(
         label: `Horizonte ${formatApexDuration(pair.duration, pair.durationUnit)} (MFE/MAE)`,
         offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
         enabledStrategies: baseEnabled,
+        enabledDirections: baseEnabledDirections,
         durationTicks: baseDuration,
         horizonSeconds: sec,
       });
@@ -1655,6 +1896,7 @@ export function runSeriesWalkForwardStudy(
         label: `Horizonte ${h} ticks (MFE/MAE)`,
         offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
         enabledStrategies: baseEnabled,
+        enabledDirections: baseEnabledDirections,
         durationTicks: h,
       });
     }
@@ -1666,6 +1908,7 @@ export function runSeriesWalkForwardStudy(
       label: `Filtro Sessão UTC (${recommendedBlockedUtcSessions.length} bloq.)`,
       offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
       enabledStrategies: baseEnabled,
+      enabledDirections: baseEnabledDirections,
       durationTicks: baseDuration,
       horizonSeconds: baseHorizonSeconds,
       blockedUtcSessions: recommendedBlockedUtcSessions,
@@ -1703,6 +1946,7 @@ export function runSeriesWalkForwardStudy(
         ...btOpts,
         horizonSeconds: cand.horizonSeconds,
         enabledStrategies: cand.enabledStrategies,
+        enabledDirections: cand.enabledDirections,
         assetClass,
         blockedUtcSessions: candBlocked,
         sessionFilterEnabled: candBlocked.length > 0,
@@ -1728,6 +1972,9 @@ export function runSeriesWalkForwardStudy(
   const strategyChanged =
     bestCandidate.enabledStrategies.IMPULSE_CONTINUATION !== baseEnabled.IMPULSE_CONTINUATION ||
     bestCandidate.enabledStrategies.SNAPBACK_REVERSION !== baseEnabled.SNAPBACK_REVERSION;
+  const directionChanged =
+    bestCandidate.enabledDirections.CALL !== baseEnabledDirections.CALL ||
+    bestCandidate.enabledDirections.PUT !== baseEnabledDirections.PUT;
   const horizonChanged = isTimeScaleMode
     ? bestCandidate.horizonSeconds !== baseHorizonSeconds
     : bestCandidate.durationTicks !== baseDuration;
@@ -1739,6 +1986,7 @@ export function runSeriesWalkForwardStudy(
   const isDifferent =
     hasActiveAdaptiveOffsets(bestCandidate.offsets) ||
     strategyChanged ||
+    directionChanged ||
     horizonChanged ||
     Boolean(bestCandidate.blockedUtcSessions && bestCandidate.blockedUtcSessions.length > 0);
 
@@ -1758,6 +2006,7 @@ export function runSeriesWalkForwardStudy(
           ...btOpts,
           horizonSeconds: bestCandidate.horizonSeconds,
           enabledStrategies: bestCandidate.enabledStrategies,
+          enabledDirections: bestCandidate.enabledDirections,
           assetClass,
           blockedUtcSessions: bestCandidate.blockedUtcSessions ?? [],
           sessionFilterEnabled: Boolean(
@@ -1767,8 +2016,8 @@ export function runSeriesWalkForwardStudy(
       )
     : baselineOOS;
 
-  // Portão Anti-Overfitting + Significância Holm-Bonferroni calibrada
-  const enoughOOSTrades = adaptiveOOS.totalTrades >= 5;
+  // Portão Anti-Overfitting endurecido + Significância Holm-Bonferroni rigorosa
+  const enoughOOSTrades = adaptiveOOS.totalTrades >= 8;
   const ddSafe = adaptiveOOS.maxDrawdown <= baselineOOS.maxDrawdown * 1.15 + 2.5;
   const pnlBeat = adaptiveOOS.netPnL > baselineOOS.netPnL + 0.01;
   const ddBeat =
@@ -1781,10 +2030,12 @@ export function runSeriesWalkForwardStudy(
 
   const oosBeat = pnlBeat || ddBeat || expBeat;
   const strongOosEdge =
-    adaptiveOOS.profitFactor >= 1.15 && adaptiveOOS.netPnL > baselineOOS.netPnL + 0.25;
+    adaptiveOOS.profitFactor >= 1.25 &&
+    adaptiveOOS.totalTrades >= 10 &&
+    adaptiveOOS.netPnL > baselineOOS.netPnL + 0.5;
   const holmOk =
-    holmAdjustedPValue <= 0.40 ||
-    adaptiveOOS.wilsonLower95 >= adaptiveOOS.breakevenWinRate - 0.04 ||
+    holmAdjustedPValue <= 0.25 ||
+    adaptiveOOS.wilsonLower95 >= adaptiveOOS.breakevenWinRate - 0.025 ||
     strongOosEdge;
   const promoted = Boolean(isDifferent && enoughOOSTrades && ddSafe && oosBeat && holmOk);
 
@@ -1796,6 +2047,15 @@ export function runSeriesWalkForwardStudy(
       ? 'SNAPBACK_REVERSION'
       : promoted && !recommendedStrategies.IMPULSE_CONTINUATION && baseEnabled.IMPULSE_CONTINUATION
         ? 'IMPULSE_CONTINUATION'
+        : null;
+  const recommendedDirections: ApexDirectionToggle = promoted
+    ? bestCandidate.enabledDirections
+    : baseEnabledDirections;
+  const autoDisabledDirection: 'CALL' | 'PUT' | null =
+    promoted && !recommendedDirections.PUT && baseEnabledDirections.PUT
+      ? 'PUT'
+      : promoted && !recommendedDirections.CALL && baseEnabledDirections.CALL
+        ? 'CALL'
         : null;
   const recommendedDurationTicks = promoted ? bestCandidate.durationTicks : baseDuration;
 
@@ -1820,7 +2080,7 @@ export function runSeriesWalkForwardStudy(
     promotionReason =
       'Baseline original obteve o melhor equilíbrio no treino (70%). Nenhum ajuste desnecessário aplicado.';
   } else if (!enoughOOSTrades) {
-    promotionReason = `Ajuste "${bestCandidate.label}" gerou apenas ${adaptiveOOS.totalTrades} trades fora da amostra (mín. 5). Baseline mantido por segurança.`;
+    promotionReason = `Ajuste "${bestCandidate.label}" gerou apenas ${adaptiveOOS.totalTrades} trades fora da amostra (mín. 8). Baseline mantido por segurança.`;
   } else if (!ddSafe) {
     promotionReason = `Ajuste "${bestCandidate.label}" aumentou o drawdown fora da amostra ($${adaptiveOOS.maxDrawdown.toFixed(2)} vs $${baselineOOS.maxDrawdown.toFixed(2)}). Rejeitado contra overfitting.`;
   } else if (oosBeat && !holmOk) {
@@ -1830,6 +2090,9 @@ export function runSeriesWalkForwardStudy(
     const stratNote = autoDisabledStrategy
       ? ` · Auto-desativado: ${autoDisabledStrategy === 'SNAPBACK_REVERSION' ? 'Snapback' : 'Impulso'}`
       : '';
+    const dirNote = autoDisabledDirection
+      ? ` · Direção OFF: ${autoDisabledDirection}`
+      : '';
     const horizonNote =
       horizonChanged || isTimeScaleMode
         ? ` · Expiração ótima: ${formatApexDuration(recommendedDurationValue, recommendedDurationUnit)}`
@@ -1838,7 +2101,7 @@ export function runSeriesWalkForwardStudy(
       finalBlockedUtcSessions.length > 0
         ? ` · UTC bloq.: ${finalBlockedUtcSessions.join('/')}`
         : '';
-    promotionReason = `Promovido: "${bestCandidate.label}" validou nas 30% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}${horizonNote}${stratNote}${sessionNote}).`;
+    promotionReason = `Promovido: "${bestCandidate.label}" validou nas 30% barras inéditas (P&L ${deltaPnL >= 0 ? '+' : ''}$${deltaPnL.toFixed(2)}, DD $${adaptiveOOS.maxDrawdown.toFixed(2)}, pHolm ${holmAdjustedPValue.toFixed(2)}${horizonNote}${stratNote}${dirNote}${sessionNote}).`;
   } else {
     promotionReason = `Anti-overfitting: "${bestCandidate.label}" foi bem no treino (70%), mas não superou o Baseline nas 30% barras inéditas ($${adaptiveOOS.netPnL.toFixed(2)} vs $${baselineOOS.netPnL.toFixed(2)}). Baseline preservado.`;
   }
@@ -1857,9 +2120,13 @@ export function runSeriesWalkForwardStudy(
     multipleTestsCount: candidates.length,
     recommendedStrategies,
     autoDisabledStrategy,
+    recommendedDirections,
+    autoDisabledDirection,
     recommendedDurationTicks,
     recommendedDurationUnit,
     recommendedDurationValue,
+    baselineDurationUnit: baselineDurationPair.durationUnit,
+    baselineDurationValue: baselineDurationPair.duration,
     recommendedBlockedUtcSessions: finalBlockedUtcSessions,
     empiricalPriorByStrategy,
     baselineIS,
@@ -1936,8 +2203,14 @@ export function applyBatchHolmBonferroni(
         batchMultipleTestsCount: totalFamilyTests,
         candidateOffsets: createEmptyAdaptiveOffsets(),
         candidateLabel: 'Baseline Original (Barrado no Lote)',
+        recommendedStrategies: createDefaultStrategyToggle(),
         autoDisabledStrategy: null,
-        recommendedDurationTicks: undefined,
+        recommendedDirections: createDefaultDirectionToggle(),
+        autoDisabledDirection: null,
+        recommendedDurationTicks:
+          study.baselineDurationUnit === 't' ? study.baselineDurationValue : undefined,
+        recommendedDurationUnit: study.baselineDurationUnit,
+        recommendedDurationValue: study.baselineDurationValue,
         recommendedBlockedUtcSessions: [],
         promotionReason: `Holm-Bonferroni em Lote (${totalFamilyTests} testes em ${studies.length} ativos): "${study.candidateLabel}" apresentou pHolm-lote ${batchP.toFixed(2)} — barrado contra falso positivo multi-ativo.`,
       };
@@ -1970,7 +2243,10 @@ export function runAdaptiveWalkForwardStudy(
   initialBankroll = 500,
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
+    enabledDirections?: Partial<ApexDirectionToggle>;
     payoutPctOverride?: number;
+    callPayoutPctOverride?: number;
+    putPayoutPctOverride?: number;
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
@@ -1992,7 +2268,10 @@ export function runAdaptiveTickWalkForwardStudy(
   initialBankroll = 500,
   options?: {
     enabledStrategies?: Partial<ApexStrategyToggle>;
+    enabledDirections?: Partial<ApexDirectionToggle>;
     payoutPctOverride?: number;
+    callPayoutPctOverride?: number;
+    putPayoutPctOverride?: number;
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
@@ -2019,7 +2298,7 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     polarity: 'WIN',
     triggerCondition: 'Impulso vencedor com |OFI| >= 0.62 e VR4 >= 1.18',
     marketMeaning: 'Desequilíbrio direcional intenso aliado a persistência estatística clara sustentou o movimento até a expiração.',
-    dynamicAdjustment: 'Relaxa suavemente OFI Mín. (-0.005) para não sufocar setups de alta convicção.',
+    dynamicAdjustment: 'Preserva os limiares atuais (sem relaxamento paradoxal) — reforça a confiança empírica no setup.',
     recommendedAction: 'Preservar faixa de |OFI| forte (>= 0.62) como âncora principal de qualidade nas entradas de Impulso.',
     parameterTarget: 'ofiMinOffset',
   },
@@ -2029,7 +2308,7 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     polarity: 'WIN',
     triggerCondition: 'Impulso vencedor com |Z| em [0.85, 1.90] e Vol-of-Vol <= 1.35x',
     marketMeaning: 'Entrada ocorreu na zona elástica saudável — nem cedo demais sem tração, nem tarde demais no topo/fundo.',
-    dynamicAdjustment: 'Amplia levemente |Z| Tend. Máx. (+0.01σ) mantendo margem segura contra esticamento.',
+    dynamicAdjustment: 'Preserva |Z| Tend. Máx. intacto — evita afrouxar critérios após sequências vencedoras.',
     recommendedAction: 'Manter a janela central de |Z| entre 0.9σ e 1.9σ como padrão de calibração em ativos de tendência.',
     parameterTarget: 'zTrendMaxOffset',
   },
@@ -2039,7 +2318,7 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     polarity: 'WIN',
     triggerCondition: 'Snapback vencedor com |Z| >= 2.05 e VR4 <= 0.82',
     marketMeaning: 'Regime anti-persistente genuíno combinado a desvio extremo devolveu o preço à média rapidamente.',
-    dynamicAdjustment: 'Ajusta suavemente |Z| Rev. Mín. (-0.01σ) quando a reversão limpa se confirma repetidamente.',
+    dynamicAdjustment: 'Mantém |Z| Rev. Mín. protegido — evita relaxar a seletividade da reversão em vitórias.',
     recommendedAction: 'Priorizar Snapback apenas em ativos onde VR4 opera abaixo de 0.85 com esticamento >= 2.0σ.',
     parameterTarget: 'zRevertMinOffset',
   },
@@ -2049,7 +2328,7 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     polarity: 'WIN',
     triggerCondition: 'Vitória em ambiente de volatilidade controlada (Vol-of-Vol <= 0.95x–1.0x)',
     marketMeaning: 'Microestrutura estável reduziu o ruído de cauda e impediu reversões aleatórias nos últimos ticks.',
-    dynamicAdjustment: 'Mantém Vol-of-Vol Máx. estável (+0.005x) sem expor o motor a choques.',
+    dynamicAdjustment: 'Mantém Vol-of-Vol Máx. intacto sem expor o motor a choques futuros.',
     recommendedAction: 'Usar a taxa de acerto da faixa Calma como referência para limitar operações em regimes agitados.',
     parameterTarget: 'volRatioMaxOffset',
   },
@@ -2061,6 +2340,16 @@ export const APEX_CAUSE_CATALOG: Record<ApexCauseId, ApexCauseCatalogEntry> = {
     marketMeaning: 'Sinal estruturalmente equilibrado venceu sem depender de extremos isolados.',
     dynamicAdjustment: 'Sem alteração nos limiares — confirma que a calibração atual está bem ajustada.',
     recommendedAction: 'Monitorar consistência desse grupo em janela OOS; evita over-tuning desnecessário.',
+    parameterTarget: 'none',
+  },
+  SLIPPAGE_EXECUTION_LOSS: {
+    id: 'SLIPPAGE_EXECUTION_LOSS',
+    label: CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label,
+    polarity: 'LOSS',
+    triggerCondition: 'Ordem perdeu no Demo Live com slippage adverso (>= 1.5 bps) ou divergência direta do Espelho Shadow vencedor',
+    marketMeaning: 'O sinal estatístico leu corretamente a microestrutura, mas o atraso/slippage na execução degradou o preço de preenchimento.',
+    dynamicAdjustment: 'Não altera os limiares do sinal (proteção contra contaminação) — penalidade é absorvida pelo drag empírico do Gate 5.',
+    recommendedAction: 'Monitorar latência WS e drag empírico do ativo; considerar horizontes mais longos (ex.: 15s/30s) ou desarmar ativos com slippage crônico.',
     parameterTarget: 'none',
   },
   VOL_EXPANSION: {
@@ -2259,6 +2548,8 @@ function mergeFeatureBuckets(
   const emptyUtc = createEmptyFeatureBuckets().utcSession;
   const aUtc = a.utcSession ?? emptyUtc;
   const bUtc = b.utcSession ?? emptyUtc;
+  const aDir = a.direction ?? { CALL: emptyBucket(), PUT: emptyBucket() };
+  const bDir = b.direction ?? { CALL: emptyBucket(), PUT: emptyBucket() };
   return {
     ofiBand: {
       fraco: mergeBucketStats(a.ofiBand.fraco, b.ofiBand.fraco),
@@ -2284,6 +2575,10 @@ function mergeFeatureBuckets(
         a.strategy.SNAPBACK_REVERSION,
         b.strategy.SNAPBACK_REVERSION
       ),
+    },
+    direction: {
+      CALL: mergeBucketStats(aDir.CALL ?? emptyBucket(), bDir.CALL ?? emptyBucket()),
+      PUT: mergeBucketStats(aDir.PUT ?? emptyBucket(), bDir.PUT ?? emptyBucket()),
     },
     utcSession: {
       ASIA: mergeBucketStats(aUtc.ASIA ?? emptyBucket(), bUtc.ASIA ?? emptyBucket()),

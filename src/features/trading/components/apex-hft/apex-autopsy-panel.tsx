@@ -36,8 +36,10 @@ import type {
 } from '@/features/trading/hooks/use-apex-hft-desk';
 import {
   classifyApexAssetClass,
+  formatApexDuration,
   getUtcSessionLabel,
   type ApexAdaptiveOffsets,
+  type ApexDirectionToggle,
   type ApexProfile,
   type ApexStrategyToggle,
   type ApexUtcSession,
@@ -58,6 +60,8 @@ interface ApexAutopsyPanelProps {
   studyGranularity: ApexStudyGranularity;
   onChangeStudyGranularity: (g: ApexStudyGranularity) => void;
   onToggleStrategy: (symbol: string, strategy: keyof ApexStrategyToggle, enabled: boolean) => void;
+  onToggleDirection: (symbol: string, direction: keyof ApexDirectionToggle, enabled: boolean) => void;
+  onResumeFromDrift: (symbol: string) => void;
   onToggleBlockedUtcSession: (symbol: string, session: ApexUtcSession) => void;
   portfolioAllocationEnabled: boolean;
   sessionFilterEnabled: boolean;
@@ -144,6 +148,8 @@ export function ApexAutopsyPanel({
   studyGranularity,
   onChangeStudyGranularity,
   onToggleStrategy,
+  onToggleDirection,
+  onResumeFromDrift,
   onToggleBlockedUtcSession,
   portfolioAllocationEnabled,
   sessionFilterEnabled,
@@ -204,6 +210,8 @@ export function ApexAutopsyPanel({
         study: prof?.lastStudy ?? null,
         totalAutopsies: prof?.totalAutopsies ?? 0,
         optimalDurationTicks: prof?.optimalDurationTicks,
+        optimalDurationUnit: prof?.optimalDurationUnit ?? 't',
+        optimalDurationValue: prof?.optimalDurationValue ?? prof?.optimalDurationTicks,
         portfolioScore: alloc.portfolioScore,
         allocationMultiplier: alloc.allocationMultiplier,
       };
@@ -314,117 +322,161 @@ export function ApexAutopsyPanel({
       data-tip="apex-hft-autopsy"
       className="bg-card border border-border rounded-xl overflow-hidden"
     >
-      {/* Cabeçalho do Laboratório */}
-      <div className="px-4 py-3.5 border-b border-border flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <BrainCircuit className="h-4 w-4 text-primary shrink-0" />
-            <h2 className="text-sm font-semibold font-headline text-foreground">
-              Laboratório de Autópsia &amp; Auto-Regulação ·{' '}
-              <span className="font-mono">
-                {labScope === 'radar' ? `Todo o Radar (${watchedCount})` : symbol}
-              </span>
-            </h2>
-            <span className={cn('text-xs font-mono font-semibold', statusMeta.className)}>
-              {labScope === 'radar'
-                ? `${activeAdaptiveAssetsCount}/${watchedCount} calibrado(s)`
-                : statusMeta.label}
-            </span>
+      {/* Cabeçalho do Laboratório — 2 Faixas Equilibradas e 100% Responsivas */}
+      <div className="p-4 sm:p-5 border-b border-border space-y-3.5">
+        {/* Faixa 1: Identidade do Laboratório + Ações Primárias */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <BrainCircuit className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-base font-semibold font-headline tracking-tight text-foreground">
+                  Laboratório de Autópsia &amp; Auto-Regulação
+                </h2>
+                <span className={cn('text-xs font-mono tabular-nums font-medium', statusMeta.className)}>
+                  {labScope === 'radar'
+                    ? `${activeAdaptiveAssetsCount}/${watchedCount} calibrado${activeAdaptiveAssetsCount === 1 ? '' : 's'} · ${radarTotalAutopsies} autópsia${radarTotalAutopsies === 1 ? '' : 's'}`
+                    : `${symbol} · ${statusMeta.label}`}
+                </span>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
+                Validação Walk-Forward 70/30 sobre {watchedCount} ativo{watchedCount === 1 ? '' : 's'} do Radar em{' '}
+                {studyGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'} com controle anti-overfitting. Foco atual:{' '}
+                <span className="font-mono text-foreground">{symbol}</span>.
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-muted-foreground leading-snug">
-            Escopo padrão: estudo 70/30 e auto-regulação sobre todos os {watchedCount} ativos do
-            Radar em {studyGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'} com Holm-Bonferroni
-            global. Parâmetros em foco:{' '}
-            <span className="font-mono text-foreground">{symbol}</span>.
-          </p>
+
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              onClick={onRunAllStudies}
+              disabled={isStudying || !isConnected || watchedCount === 0}
+              className="h-9 px-3.5 text-xs font-medium whitespace-nowrap shrink-0 w-full sm:w-auto"
+            >
+              <FlaskConical className="h-3.5 w-3.5 shrink-0" />
+              {isStudying
+                ? studyProgressLabel || 'Estudando Radar...'
+                : `Estudar Todos (${watchedCount})`}
+            </Button>
+
+            <div className="grid grid-cols-2 sm:flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRunStudy(symbol)}
+                disabled={isStudying || !isConnected}
+                className="h-9 px-3 text-xs font-medium whitespace-nowrap shrink-0"
+              >
+                {isStudying && studyProgressLabel?.includes(symbol)
+                  ? studyProgressLabel
+                  : `Só ${symbol}`}
+              </Button>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setReportOpen(true)}
+                className="h-9 px-3 text-xs font-medium whitespace-nowrap shrink-0"
+              >
+                <FileBarChart2 className="h-3.5 w-3.5 shrink-0" />
+                Relatório
+              </Button>
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setReportOpen(true)}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            <FileBarChart2 className="h-3.5 w-3.5" />
-            Relatório Completo
-          </Button>
+        {/* Faixa 2: Escopo Unificado + Granularidade + Auto-Regulação */}
+        <div className="pt-3 border-t border-border/60 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
+                Escopo
+              </span>
+              <ToggleGroup
+                type="single"
+                value={labScope}
+                onValueChange={(v) => {
+                  if (v === 'radar' || v === 'focused') setLabScope(v);
+                }}
+                size="sm"
+                aria-label="Escopo do Laboratório"
+                className="border border-border/60 rounded-lg p-1 bg-muted/60"
+              >
+                <ToggleGroupItem value="radar" className="h-7 px-2.5 text-xs whitespace-nowrap">
+                  Todo o Radar ({radarSymbols.length})
+                </ToggleGroupItem>
+                <ToggleGroupItem value="focused" className="h-7 px-2.5 text-xs font-mono whitespace-nowrap">
+                  {symbol}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
 
-          <ToggleGroup
-            type="single"
-            value={studyGranularity}
-            onValueChange={(v) => {
-              if (v === 'ticks' || v === '1m') onChangeStudyGranularity(v);
-            }}
-            size="sm"
-            aria-label="Base histórica do estudo"
-            className="border border-border rounded-md p-0.5 bg-background h-8"
-          >
-            <ToggleGroupItem value="ticks" className="h-6.5 px-2 text-[11px] whitespace-nowrap">
-              Ticks Reais
-            </ToggleGroupItem>
-            <ToggleGroupItem value="1m" className="h-6.5 px-2 text-[11px] whitespace-nowrap">
-              Velas 1m
-            </ToggleGroupItem>
-          </ToggleGroup>
-
-          <div className="flex items-center gap-2 px-2 border-x border-border">
-            <Switch
-              id="apex-auto-regulation-switch"
-              checked={autoRegulationEnabled}
-              onCheckedChange={onToggleAutoRegulation}
-            />
-            <Label
-              htmlFor="apex-auto-regulation-switch"
-              className="text-xs font-medium text-foreground cursor-pointer whitespace-nowrap"
-            >
-              Auto-Regulação
-            </Label>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
+                Base
+              </span>
+              <ToggleGroup
+                type="single"
+                value={studyGranularity}
+                onValueChange={(v) => {
+                  if (v === 'ticks' || v === '1m') onChangeStudyGranularity(v);
+                }}
+                size="sm"
+                aria-label="Base histórica do estudo"
+                className="border border-border/60 rounded-lg p-1 bg-muted/60"
+              >
+                <ToggleGroupItem value="ticks" className="h-7 px-2.5 text-xs whitespace-nowrap">
+                  Ticks Reais
+                </ToggleGroupItem>
+                <ToggleGroupItem value="1m" className="h-7 px-2.5 text-xs whitespace-nowrap">
+                  Velas 1m
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
           </div>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="default"
-            onClick={onRunAllStudies}
-            disabled={isStudying || !isConnected || watchedCount === 0}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            {isStudying
-              ? studyProgressLabel || 'Estudando Radar...'
-              : `Estudar Todos (${watchedCount})`}
-          </Button>
+          <div className="flex flex-wrap items-center justify-between md:justify-end gap-2 shrink-0">
+            <div className="flex items-center justify-between gap-2.5 rounded-lg bg-muted/40 border border-border/50 px-3 py-1.5 flex-1 sm:flex-none">
+              <Label
+                htmlFor="apex-auto-regulation-switch"
+                className="text-xs font-medium text-foreground cursor-pointer whitespace-nowrap"
+              >
+                Auto-Regulação
+              </Label>
+              <Switch
+                id="apex-auto-regulation-switch"
+                checked={autoRegulationEnabled}
+                onCheckedChange={onToggleAutoRegulation}
+              />
+            </div>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => onRunStudy(symbol)}
-            disabled={isStudying || !isConnected}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            {isStudying && studyProgressLabel?.includes(symbol)
-              ? studyProgressLabel
-              : `Só ${symbol}`}
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            onClick={() => onRevertToBaseline(symbol)}
-            disabled={!offsetsActive && learningProfile.status !== 'DRIFT_PAUSED'}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Baseline
-          </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => onRevertToBaseline(symbol)}
+              disabled={!offsetsActive && learningProfile.status !== 'DRIFT_PAUSED'}
+              className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0"
+              title={`Restaurar parâmetros baseline de ${symbol}`}
+            >
+              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+              Baseline
+            </Button>
+          </div>
         </div>
       </div>
 
-      <div className="p-4 space-y-4">
+      <div className="p-4 sm:p-5 space-y-5">
         {studyError && (
           <p role="alert" className="text-xs text-destructive">
             {studyError}
@@ -432,49 +484,72 @@ export function ApexAutopsyPanel({
         )}
 
         {/* Alerta de Drift Estatístico */}
-        {drift && (drift.status === 'DRIFT_DEMOTED' || drift.status === 'DRIFT_WARNING') && (
+        {((drift && (drift.status === 'DRIFT_DEMOTED' || drift.status === 'DRIFT_WARNING')) ||
+          learningProfile.status === 'DRIFT_PAUSED') && (
           <div
             role="alert"
             className={cn(
-              'rounded-lg border px-3 py-2 text-xs flex items-start gap-2',
-              drift.status === 'DRIFT_DEMOTED'
+              'rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-start justify-between gap-2.5',
+              drift?.status === 'DRIFT_DEMOTED' || learningProfile.status === 'DRIFT_PAUSED'
                 ? 'border-destructive/40 bg-destructive/10 text-foreground'
                 : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-300'
             )}
           >
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-            <div className="space-y-0.5 min-w-0">
-              <p className="font-semibold">
-                {drift.status === 'DRIFT_DEMOTED'
-                  ? 'Rebaixamento Automático por Drift (Sticky)'
-                  : 'Aviso de Degradação Recente (Drift)'}
-              </p>
-              <p className="text-[11px] leading-snug">{drift.message}</p>
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold">
+                  {learningProfile.status === 'DRIFT_PAUSED' || drift?.status === 'DRIFT_DEMOTED'
+                    ? 'Pausa Automática por Drift Estatístico (Entradas Vetadas)'
+                    : 'Aviso de Degradação Recente (Drift)'}
+                </p>
+                <p className="text-[11px] leading-snug">
+                  {drift?.message ??
+                    'O ativo foi pausado após degradação recente. Recalibre 70/30 ou retome em Baseline.'}
+                </p>
+              </div>
             </div>
+            {learningProfile.status === 'DRIFT_PAUSED' && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onResumeFromDrift(symbol)}
+                className="h-7 px-2.5 text-[11px] whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="h-3 w-3 shrink-0" />
+                Retomar em Baseline
+              </Button>
+            )}
           </div>
         )}
 
-        {/* Chaves Independentes de Estratégia, Horizonte & Alocação por Ativo */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-            <span className="font-medium text-foreground">
+        {/* Perfil & Estratégias Ativas do Ativo em Foco */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/25 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs min-w-0">
+            <span className="font-semibold text-foreground">
               Perfil <span className="font-mono">{symbol}</span>
             </span>
-            <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+            <span className="text-border hidden sm:inline" aria-hidden="true">|</span>
+            <span className="font-mono tabular-nums text-xs text-muted-foreground">
               Expiração:{' '}
               <strong className="text-foreground">
-                {learningProfile.optimalDurationTicks ? `${learningProfile.optimalDurationTicks}t (OOS)` : 'Global'}
+                {learningProfile.optimalDurationValue
+                  ? `${formatApexDuration(learningProfile.optimalDurationValue, learningProfile.optimalDurationUnit ?? 't')} (OOS)`
+                  : learningProfile.optimalDurationTicks
+                    ? `${learningProfile.optimalDurationTicks}t (OOS)`
+                    : 'Global'}
               </strong>
             </span>
-            <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
+            <span className="font-mono tabular-nums text-xs text-muted-foreground">
               Peso OOS:{' '}
               <strong className="text-foreground">
-                {focusedAlloc.allocationMultiplier.toFixed(2)}x (Score {focusedAlloc.portfolioScore})
+                {focusedAlloc.allocationMultiplier.toFixed(2)}x · Score {focusedAlloc.portfolioScore}
               </strong>
             </span>
             {autoRecalibrationIntervalMin > 0 && (
-              <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
-                Rolling: {autoRecalibrationIntervalMin}m
+              <span className="font-mono tabular-nums text-xs text-muted-foreground">
+                Rolling {autoRecalibrationIntervalMin}m
                 {lastAutoRecalibrationAt
                   ? ` · últ. ${new Date(lastAutoRecalibrationAt).toLocaleTimeString('pt-BR', {
                       hour: '2-digit',
@@ -485,7 +560,7 @@ export function ApexAutopsyPanel({
               </span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-border/60">
             <div className="flex items-center gap-2">
               <Switch
                 id="apex-strat-impulse"
@@ -496,7 +571,7 @@ export function ApexAutopsyPanel({
               />
               <Label
                 htmlFor="apex-strat-impulse"
-                className="text-xs text-foreground cursor-pointer whitespace-nowrap"
+                className="text-xs font-medium text-foreground cursor-pointer whitespace-nowrap"
               >
                 Impulso
               </Label>
@@ -511,24 +586,52 @@ export function ApexAutopsyPanel({
               />
               <Label
                 htmlFor="apex-strat-snapback"
-                className="text-xs text-foreground cursor-pointer whitespace-nowrap"
+                className="text-xs font-medium text-foreground cursor-pointer whitespace-nowrap"
               >
                 Snapback
+              </Label>
+            </div>
+            <span className="text-border hidden sm:inline" aria-hidden="true">|</span>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="apex-dir-call"
+                checked={learningProfile.enabledDirections?.CALL ?? true}
+                onCheckedChange={(checked) => onToggleDirection(symbol, 'CALL', checked)}
+              />
+              <Label
+                htmlFor="apex-dir-call"
+                className="text-xs font-mono font-medium text-emerald-600 dark:text-emerald-400 cursor-pointer whitespace-nowrap"
+              >
+                CALL
+              </Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="apex-dir-put"
+                checked={learningProfile.enabledDirections?.PUT ?? true}
+                onCheckedChange={(checked) => onToggleDirection(symbol, 'PUT', checked)}
+              />
+              <Label
+                htmlFor="apex-dir-put"
+                className="text-xs font-mono font-medium text-destructive cursor-pointer whitespace-nowrap"
+              >
+                PUT
               </Label>
             </div>
           </div>
         </div>
 
         {/* Faixa de Limiares Efetivos */}
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-foreground">
-              Limiares Efetivos de <span className="font-mono">{symbol}</span> (
-              {autoRegulationEnabled ? 'Auto-Regulação Ativa' : 'Modo Observação'})
+              Limiares Efetivos de <span className="font-mono">{symbol}</span>{' '}
+              <span className="text-muted-foreground font-normal">
+                · {autoRegulationEnabled ? 'Auto-Regulação Ativa' : 'Modo Observação'}
+              </span>
             </span>
             <span className="font-mono tabular-nums text-muted-foreground">
-              Radar: {radarTotalAutopsies} autópsia(s) · {activeAdaptiveAssetsCount}/{watchedCount}{' '}
-              ativo(s) calibrado(s)
+              {activeAdaptiveAssetsCount}/{watchedCount} ativo{watchedCount === 1 ? '' : 's'} calibrado{activeAdaptiveAssetsCount === 1 ? '' : 's'}
             </span>
           </div>
 
@@ -538,9 +641,9 @@ export function ApexAutopsyPanel({
               const delta = autoRegulationEnabled ? learningProfile.offsets[key] : 0;
               const isShifted = Math.abs(delta) >= 0.001;
               return (
-                <div key={key} className="bg-card p-2.5 space-y-0.5">
+                <div key={key} className="bg-card p-3 space-y-0.5 min-w-0">
                   <p className="text-[11px] text-muted-foreground truncate">{meta.label}</p>
-                  <p className="text-sm font-mono tabular-nums font-semibold text-foreground">
+                  <p className="text-sm font-mono tabular-nums font-semibold text-foreground truncate">
                     {currentText}
                   </p>
                   <p
@@ -559,78 +662,53 @@ export function ApexAutopsyPanel({
         </div>
 
         {/* Grade Central: Prova Real OOS + Diagnóstico */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
           {/* Validação Walk-Forward 70/30 */}
-          <div className="lg:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
+          <div className="xl:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col min-w-0">
+            <div className="px-3.5 py-2.5 border-b border-border bg-muted/25 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <ShieldCheck className="h-3.5 w-3.5 text-primary shrink-0" />
+                <ShieldCheck className="h-4 w-4 text-primary shrink-0" />
                 <h3 className="text-xs font-semibold text-foreground truncate">
                   Prova Real Fora da Amostra (30% Inéditas)
                 </h3>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {labScope === 'focused' && study && (
-                  <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
-                    {study.inSampleBars} / {study.outOfSampleBars}{' '}
-                    {study.granularity === 'ticks' ? 'ticks' : 'velas'}
-                  </span>
-                )}
-                <ToggleGroup
-                  type="single"
-                  value={labScope}
-                  onValueChange={(v) => {
-                    if (v === 'radar' || v === 'focused') setLabScope(v);
-                  }}
-                  size="sm"
-                  className="border border-border rounded-md p-0.5 bg-background"
-                >
-                  <ToggleGroupItem value="radar" className="h-6 px-2 text-[11px] whitespace-nowrap">
-                    Radar ({radarSymbols.length})
-                  </ToggleGroupItem>
-                  <ToggleGroupItem
-                    value="focused"
-                    className="h-6 px-2 text-[11px] font-mono whitespace-nowrap"
-                  >
-                    {symbol}
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              </div>
+              <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
+                {labScope === 'focused' && study
+                  ? `${study.inSampleBars} / ${study.outOfSampleBars} ${study.granularity === 'ticks' ? 'ticks' : 'velas'}`
+                  : `${studiedRadarCount}/${radarSymbols.length} estudados`}
+              </span>
             </div>
 
             <div className="p-3.5 space-y-3 flex-1">
               {labScope === 'radar' ? (
                 studiedRadarCount === 0 ? (
-                  <div className="h-full flex flex-col justify-center space-y-2 py-4">
+                  <div className="h-full flex flex-col justify-center space-y-2 py-5">
                     <p className="text-xs text-muted-foreground leading-relaxed">
                       Clique em{' '}
                       <strong className="text-foreground">Estudar Todos ({watchedCount})</strong>{' '}
                       para dissecar lucros e prejuízos nos 70% iniciais de todos os ativos do Radar
-                      e validar os ajustes nos 30% finais com correção Holm-Bonferroni global.
+                      e validar os ajustes nos 30% finais com correção Holm-Bonferroni.
                     </p>
                     <p className="text-[11px] text-muted-foreground">
-                      Recomendação: use <strong className="text-foreground">Ticks Reais</strong>{' '}
+                      Recomendação: mantenha <strong className="text-foreground">Ticks Reais</strong>{' '}
                       para espelhar a mesma granularidade da execução ao vivo.
                     </p>
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>
-                        {studiedRadarCount}/{radarSymbols.length} ativo(s) estudado(s) · clique em
-                        uma linha para detalhar Baseline vs Auto-Ajustado
-                      </span>
-                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Clique em qualquer ativo abaixo para detalhar Baseline vs Auto-Ajustado.
+                    </p>
                     <div className="overflow-x-auto border border-border rounded-lg">
                       <table className="w-full text-xs">
                         <thead>
                           <tr className="border-b border-border bg-muted/20 text-[11px] text-muted-foreground">
-                            <th className="py-1.5 px-2.5 text-left font-medium">Ativo</th>
-                            <th className="py-1.5 px-2 text-left font-medium">Veredito OOS</th>
-                            <th className="py-1.5 px-2 text-right font-medium">Ticks · Peso</th>
-                            <th className="py-1.5 px-2 text-right font-medium">Trades · WR</th>
-                            <th className="py-1.5 px-2 text-right font-medium">Holm</th>
-                            <th className="py-1.5 px-2.5 text-right font-medium">P&amp;L OOS</th>
+                            <th className="py-2 px-3 text-left font-medium">Ativo</th>
+                            <th className="py-2 px-2.5 text-left font-medium">Veredito OOS</th>
+                            <th className="py-2 px-2.5 text-right font-medium">Horizonte · Peso</th>
+                            <th className="py-2 px-2.5 text-right font-medium">Trades · WR</th>
+                            <th className="py-2 px-2.5 text-right font-medium">Holm</th>
+                            <th className="py-2 px-3 text-right font-medium">P&amp;L OOS</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border font-mono tabular-nums">
@@ -653,6 +731,9 @@ export function ApexAutopsyPanel({
                                 ? s.adaptiveOOS.winRate
                                 : s.baselineOOS.winRate
                               : 0;
+                            const horizonText = row.optimalDurationValue
+                              ? formatApexDuration(row.optimalDurationValue, row.optimalDurationUnit)
+                              : 'Glob';
                             return (
                               <tr
                                 key={row.symbol}
@@ -665,10 +746,10 @@ export function ApexAutopsyPanel({
                                   row.symbol === symbol && 'bg-primary/[0.04]'
                                 )}
                               >
-                                <td className="py-1.5 px-2.5 font-semibold text-foreground whitespace-nowrap">
+                                <td className="py-2 px-3 font-semibold text-foreground whitespace-nowrap">
                                   {row.symbol}
                                 </td>
-                                <td className="py-1.5 px-2 font-sans whitespace-nowrap">
+                                <td className="py-2 px-2.5 font-sans whitespace-nowrap">
                                   {!s ? (
                                     <span className="text-muted-foreground">Pendente</span>
                                   ) : s.promoted ? (
@@ -680,19 +761,19 @@ export function ApexAutopsyPanel({
                                     <span className="text-muted-foreground">Baseline</span>
                                   )}
                                 </td>
-                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
-                                  {row.optimalDurationTicks ? `${row.optimalDurationTicks}t` : 'Glob'} ·{' '}
+                                <td className="py-2 px-2.5 text-right text-muted-foreground whitespace-nowrap">
+                                  {horizonText} ·{' '}
                                   <span className="text-foreground">{row.allocationMultiplier.toFixed(2)}x</span>
                                 </td>
-                                <td className="py-1.5 px-2 text-right text-foreground whitespace-nowrap">
+                                <td className="py-2 px-2.5 text-right text-foreground whitespace-nowrap">
                                   {s ? `${oosTrades}t · ${fmtPct(oosWr)}` : '—'}
                                 </td>
-                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
+                                <td className="py-2 px-2.5 text-right text-muted-foreground whitespace-nowrap">
                                   {s ? fmtFixed(holmVal, 3) : '—'}
                                 </td>
                                 <td
                                   className={cn(
-                                    'py-1.5 px-2.5 text-right font-semibold whitespace-nowrap',
+                                    'py-2 px-3 text-right font-semibold whitespace-nowrap',
                                     !s
                                       ? 'text-muted-foreground'
                                       : oosPnL >= 0
@@ -750,6 +831,13 @@ export function ApexAutopsyPanel({
                           ? 'Impulso desativado neste ativo'
                           : 'Snapback desativado neste ativo'}{' '}
                         por desempenho superior OOS.
+                      </p>
+                    )}
+                    {study.promoted && study.autoDisabledDirection && (
+                      <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                        Assimetria direcional detectada: lado{' '}
+                        <span className="font-mono">{study.autoDisabledDirection}</span> desativado
+                        neste ativo por superioridade OOS.
                       </p>
                     )}
                   </div>
@@ -874,38 +962,18 @@ export function ApexAutopsyPanel({
           </div>
 
           {/* Diagnóstico Win/Loss */}
-          <div className="lg:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col">
-            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
+          <div className="xl:col-span-6 border border-border rounded-lg overflow-hidden flex flex-col min-w-0">
+            <div className="px-3.5 py-2.5 border-b border-border bg-muted/25 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <Activity className="h-3.5 w-3.5 text-primary shrink-0" />
+                <Activity className="h-4 w-4 text-primary shrink-0" />
                 <h3 className="text-xs font-semibold text-foreground truncate">
                   Diagnóstico de Lucros &amp; Prejuízos
                 </h3>
                 <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
-                  {diagnosticTotalAutopsies}t
+                  · {diagnosticTotalAutopsies}t
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <ToggleGroup
-                  type="single"
-                  value={labScope}
-                  onValueChange={(v) => {
-                    if (v === 'focused' || v === 'radar') setLabScope(v);
-                  }}
-                  size="sm"
-                  className="border border-border rounded-md p-0.5 bg-background"
-                >
-                  <ToggleGroupItem value="radar" className="h-6 px-2 text-[11px] whitespace-nowrap">
-                    Radar ({radarSymbols.length})
-                  </ToggleGroupItem>
-                  <ToggleGroupItem
-                    value="focused"
-                    className="h-6 px-2 text-[11px] font-mono whitespace-nowrap"
-                  >
-                    {symbol}
-                  </ToggleGroupItem>
-                </ToggleGroup>
-
+              <div className="flex items-center gap-2 shrink-0">
                 <ToggleGroup
                   type="single"
                   value={insightTab}
@@ -913,25 +981,23 @@ export function ApexAutopsyPanel({
                     if (v === 'causes' || v === 'buckets') setInsightTab(v);
                   }}
                   size="sm"
-                  className="border border-border rounded-md p-0.5 bg-background"
+                  className="border border-border/60 rounded-md p-0.5 bg-background"
                 >
-                  <ToggleGroupItem value="causes" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="causes" className="h-6 px-2.5 text-[11px] whitespace-nowrap">
                     Causas
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="buckets" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="buckets" className="h-6 px-2.5 text-[11px] whitespace-nowrap">
                     Faixas
                   </ToggleGroupItem>
                 </ToggleGroup>
 
-                <Button
+                <button
                   type="button"
-                  size="sm"
-                  variant="ghost"
                   onClick={() => setReportOpen(true)}
-                  className="h-6 px-2 text-[11px] text-primary hover:text-primary whitespace-nowrap"
+                  className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
                 >
-                  Abrir Relatório
-                </Button>
+                  Relatório
+                </button>
               </div>
             </div>
 
@@ -1177,15 +1243,16 @@ export function ApexAutopsyPanel({
         {/* Diário de Autópsias Recentes (padrão: Todo o Radar) */}
         {scopedAutopsies.length > 0 && (
           <div className="border border-border rounded-lg overflow-hidden">
-            <div className="px-3.5 py-2 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-foreground">
-                Diário de Autópsias ·{' '}
-                <span className="font-mono">
-                  {labScope === 'radar' ? `Radar (${radarSymbols.length})` : symbol}
-                </span>{' '}
-                ({filteredAutopsies.length})
-              </h3>
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="px-3.5 py-2.5 border-b border-border bg-muted/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <h3 className="text-xs font-semibold text-foreground truncate">
+                  Diário de Autópsias
+                </h3>
+                <span className="text-[11px] font-mono tabular-nums text-muted-foreground shrink-0">
+                  · {labScope === 'radar' ? `Radar (${radarSymbols.length})` : symbol} · {filteredAutopsies.length}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
                 <ToggleGroup
                   type="single"
                   value={feedFilter}
@@ -1195,52 +1262,54 @@ export function ApexAutopsyPanel({
                     }
                   }}
                   size="sm"
-                  className="border border-border rounded-md p-0.5 bg-background"
+                  className="border border-border/60 rounded-md p-0.5 bg-background"
                 >
-                  <ToggleGroupItem value="all" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="all" className="h-6 px-2 text-[11px] whitespace-nowrap">
                     Todas
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="live" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="live" className="h-6 px-2 text-[11px] whitespace-nowrap">
                     Ao Vivo
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="won" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="won" className="h-6 px-2 text-[11px] whitespace-nowrap">
                     Lucros
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="lost" className="h-6 px-2 text-[11px]">
+                  <ToggleGroupItem value="lost" className="h-6 px-2 text-[11px] whitespace-nowrap">
                     Perdas
                   </ToggleGroupItem>
                 </ToggleGroup>
 
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onExportJson(symbol)}
-                  className="h-6 px-2 text-[11px]"
-                >
-                  <Download className="h-3 w-3" />
-                  JSON
-                </Button>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onExportJson(symbol)}
+                    className="h-7 px-2.5 text-[11px] whitespace-nowrap"
+                  >
+                    <Download className="h-3 w-3 shrink-0" />
+                    JSON
+                  </Button>
 
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => onResetAssetLearning(symbol)}
-                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
-                >
-                  Limpar {symbol}
-                </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onResetAssetLearning(symbol)}
+                    className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive whitespace-nowrap"
+                  >
+                    Limpar {symbol}
+                  </Button>
 
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={onResetAllLearning}
-                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
-                >
-                  Limpar Tudo
-                </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={onResetAllLearning}
+                    className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive whitespace-nowrap"
+                  >
+                    Limpar Tudo
+                  </Button>
+                </div>
               </div>
             </div>
 

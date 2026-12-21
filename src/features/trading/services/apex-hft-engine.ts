@@ -43,19 +43,29 @@ export type ApexVetoCode =
   | 'CORRELATION_GUARD'
   | 'LOSS_PAUSE'
   | 'EXPOSURE_CAP'
-  | 'UNSUPPORTED_CONTRACT';
+  | 'UNSUPPORTED_CONTRACT'
+  | 'DRIFT_PAUSED'
+  | 'DIRECTION_DISABLED';
 
 export interface ApexStrategyToggle {
   IMPULSE_CONTINUATION: boolean;
   SNAPBACK_REVERSION: boolean;
 }
 
+export interface ApexDirectionToggle {
+  CALL: boolean;
+  PUT: boolean;
+}
+
 export type ApexDurationUnit = 't' | 's' | 'm';
 
 export interface ApexSignalOptions {
   enabledStrategies?: Partial<ApexStrategyToggle>;
+  enabledDirections?: Partial<ApexDirectionToggle>;
   empiricalPriorByStrategy?: Partial<Record<Exclude<ApexStrategyId, 'NONE'>, number>>;
   payoutPctOverride?: number;
+  callPayoutPctOverride?: number;
+  putPayoutPctOverride?: number;
   latencyDragPctOverride?: number;
   conservativePrior?: boolean;
   portfolioStakeMultiplier?: number;
@@ -172,6 +182,7 @@ export interface ApexEntryFingerprint {
   direction: 'CALL' | 'PUT';
   evAtEntry: number;
   durationTicks: number;
+  durationUnit?: ApexDurationUnit;
   utcSession?: ApexUtcSession;
   assetClass?: ApexAssetClass;
 }
@@ -475,6 +486,38 @@ export function getRegimeLabel(regime: ApexRegime): string {
 }
 
 /**
+ * Reamostra uma série de ticks para buckets de tempo compatíveis com contratos em segundos/minutos
+ * (ex.: para 60s usa buckets de ~10–12s), garantindo alinhamento entre a escala da microestrutura
+ * (VR4/VR8/OFI/Z) e o horizonte real de expiração. Faz fallback para os ticks brutos se a série
+ * reamostrada tiver menos de 32 barras (durante aquecimento).
+ */
+export function resampleSeriesForHorizon(
+  series: TickData[],
+  horizonSeconds?: number | null
+): TickData[] {
+  if (!horizonSeconds || !Number.isFinite(horizonSeconds) || horizonSeconds < 15) {
+    return series;
+  }
+  const bucketSec = Math.max(2, Math.min(30, Math.round(horizonSeconds / 5)));
+  const buckets: TickData[] = [];
+  let currentBucketKey = -1;
+
+  for (let i = 0; i < series.length; i++) {
+    const pt = series[i];
+    if (!Number.isFinite(pt.price) || pt.price <= 0 || !Number.isFinite(pt.epoch)) continue;
+    const key = Math.floor(pt.epoch / bucketSec);
+    if (key === currentBucketKey && buckets.length > 0) {
+      buckets[buckets.length - 1] = pt;
+    } else {
+      currentBucketKey = key;
+      buckets.push(pt);
+    }
+  }
+
+  return buckets.length >= 32 ? buckets : series;
+}
+
+/**
  * Camada 1: Analisa a janela deslizante de ticks (ou fechamentos) e classifica o regime real.
  */
 export function analyzeMicrostructure(series: TickData[], maxWindow = 120): MicrostructureSnapshot {
@@ -661,7 +704,8 @@ export function buildEntryFingerprint(
   direction: 'CALL' | 'PUT',
   evAtEntry: number,
   durationTicks: number,
-  symbol?: string
+  symbol?: string,
+  durationUnit: ApexDurationUnit = 't'
 ): ApexEntryFingerprint {
   return {
     vr2: snapshot.vr2,
@@ -677,6 +721,7 @@ export function buildEntryFingerprint(
     direction,
     evAtEntry,
     durationTicks,
+    durationUnit,
     utcSession: getUtcSessionFromEpoch(snapshot.lastEpoch),
     assetClass: symbol ? classifyApexAssetClass(symbol) : undefined,
   };
@@ -688,7 +733,7 @@ function clampVal(v: number, min: number, max: number): number {
 
 /**
  * Camadas 2 e 3: Avalia sinal direcional, expectativa líquida (EV) e stake assimétrico Anti-Martingale.
- * Aceita offsets adaptativos opcionais e opções de payout real / prior empírico / estratégias ativas.
+ * Aceita offsets adaptativos opcionais e opções de payout real (CALL/PUT separados), prior empírico e estratégias/direções ativas.
  */
 export function evaluateApexSignal(
   snapshot: MicrostructureSnapshot,
@@ -698,23 +743,28 @@ export function evaluateApexSignal(
   adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
   options?: ApexSignalOptions
 ): ApexSignalDecision {
-  const effectivePayoutPct =
+  const basePayoutPct =
     options?.payoutPctOverride && Number.isFinite(options.payoutPctOverride) && options.payoutPctOverride >= 40
       ? options.payoutPctOverride
       : config.payoutPct;
+  const callPayoutPct =
+    options?.callPayoutPctOverride && Number.isFinite(options.callPayoutPctOverride) && options.callPayoutPctOverride >= 40
+      ? options.callPayoutPctOverride
+      : basePayoutPct;
+  const putPayoutPct =
+    options?.putPayoutPctOverride && Number.isFinite(options.putPayoutPctOverride) && options.putPayoutPctOverride >= 40
+      ? options.putPayoutPctOverride
+      : basePayoutPct;
   const effectiveLatencyDragPct =
     options?.latencyDragPctOverride !== undefined &&
     Number.isFinite(options.latencyDragPctOverride) &&
     options.latencyDragPctOverride >= 0
       ? clampVal(options.latencyDragPctOverride, 0.25, 16)
       : config.latencyDragPct;
-  const effectivePayoutRate = Math.max(
-    0.1,
-    (effectivePayoutPct - effectiveLatencyDragPct) / 100
-  );
-  const breakevenWinProb = 1 / (1 + effectivePayoutRate);
   const impulseEnabled = options?.enabledStrategies?.IMPULSE_CONTINUATION ?? true;
   const snapbackEnabled = options?.enabledStrategies?.SNAPBACK_REVERSION ?? true;
+  const callEnabled = options?.enabledDirections?.CALL ?? true;
+  const putEnabled = options?.enabledDirections?.PUT ?? true;
 
   const hwmFloor = computeHwmFloor(
     session.peakPnL,
@@ -906,14 +956,30 @@ export function evaluateApexSignal(
       const absZ = Math.abs(snapshot.zStretch);
       const aligned = Math.sign(snapshot.ofiScore) === Math.sign(snapshot.zStretch);
       const entropyOk = snapshot.signEntropy <= 0.99;
+      // Confirmação multi-escala (VR8): veta impulso quando o horizonte maior está fortemente anti-persistente
+      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 >= 0.85 : snapshot.vr8 >= 0.92;
 
-      if (absOfi >= ofiMin && absZ >= zTrendMin && absZ <= zTrendMax && aligned && entropyOk) {
-        direction = snapshot.ofiScore > 0 ? 'CALL' : 'PUT';
-        const vrExcess = Math.min(0.4, Math.max(0, snapshot.vr4 - 1.12));
-        structuralEdgeBoost = options?.conservativePrior
-          ? Math.min(0.032, 0.008 + vrExcess * 0.04 + (absOfi - ofiMin) * 0.025)
-          : Math.min(0.065, 0.02 + vrExcess * 0.08 + (absOfi - ofiMin) * 0.05);
-        rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}.`;
+      if (absOfi >= ofiMin && absZ >= zTrendMin && absZ <= zTrendMax && aligned && entropyOk && multiScaleOk) {
+        const candidateDir: 'CALL' | 'PUT' = snapshot.ofiScore > 0 ? 'CALL' : 'PUT';
+        if ((candidateDir === 'CALL' && !callEnabled) || (candidateDir === 'PUT' && !putEnabled)) {
+          vetoCode = 'DIRECTION_DISABLED';
+          vetoReason = `Direção ${candidateDir} desativada para este ativo pelo estudo de assimetria.`;
+        } else {
+          direction = candidateDir;
+          const vrExcess = Math.min(0.4, Math.max(0, snapshot.vr4 - 1.12));
+          const vr8Bonus = snapshot.vr8 >= 1.12 ? Math.min(0.014, (snapshot.vr8 - 1.12) * 0.04) : -0.008;
+          const entropyBonus = snapshot.signEntropy < 0.9 ? (0.9 - snapshot.signEntropy) * 0.03 : 0;
+          const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
+          const rawBoost =
+            0.03 + vrExcess * 0.07 + (absOfi - ofiMin) * 0.045 + vr8Bonus + entropyBonus + ratePenalty;
+          structuralEdgeBoost = options?.conservativePrior
+            ? clampVal(rawBoost * 0.6, 0.01, 0.05)
+            : clampVal(rawBoost, 0.015, 0.075);
+          rationale = `Impulso persistente validado: VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}.`;
+        }
+      } else if (!multiScaleOk) {
+        vetoCode = 'REGIME_EDGE';
+        vetoReason = `Divergência multi-escala: VR4=${snapshot.vr4.toFixed(2)} vs VR8=${snapshot.vr8.toFixed(2)} (anti-persistência no horizonte maior).`;
       } else if (absZ > zTrendMax) {
         vetoCode = 'OVERSTRETCH';
         vetoReason = `Impulso já esticado demais (|Z|=${absZ.toFixed(2)} > ${zTrendMax}) — entrada tardia vetada.`;
@@ -932,14 +998,29 @@ export function evaluateApexSignal(
       const decelerating =
         (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.08) ||
         (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.08);
+      // Confirmação multi-escala (VR8): evita apostar contra tendência estrutural forte
+      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.28 : snapshot.vr8 <= 1.18;
 
-      if (absZ >= zRevertMin && decelerating) {
-        direction = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
-        const vrDeficit = Math.min(0.35, Math.max(0, 0.88 - snapshot.vr4));
-        structuralEdgeBoost = options?.conservativePrior
-          ? Math.min(0.032, 0.009 + vrDeficit * 0.045 + (absZ - zRevertMin) * 0.01)
-          : Math.min(0.065, 0.022 + vrDeficit * 0.09 + (absZ - zRevertMin) * 0.02);
-        rationale = `Snapback elástico validado: VR4=${snapshot.vr4.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)} com desaceleração de fluxo.`;
+      if (absZ >= zRevertMin && decelerating && multiScaleOk) {
+        const candidateDir: 'CALL' | 'PUT' = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
+        if ((candidateDir === 'CALL' && !callEnabled) || (candidateDir === 'PUT' && !putEnabled)) {
+          vetoCode = 'DIRECTION_DISABLED';
+          vetoReason = `Direção ${candidateDir} desativada para este ativo pelo estudo de assimetria.`;
+        } else {
+          direction = candidateDir;
+          const vrDeficit = Math.min(0.35, Math.max(0, 0.88 - snapshot.vr4));
+          const vr8Bonus = snapshot.vr8 <= 0.88 ? Math.min(0.014, (0.88 - snapshot.vr8) * 0.04) : -0.008;
+          const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
+          const rawBoost =
+            0.032 + vrDeficit * 0.08 + (absZ - zRevertMin) * 0.02 + vr8Bonus + ratePenalty;
+          structuralEdgeBoost = options?.conservativePrior
+            ? clampVal(rawBoost * 0.6, 0.01, 0.05)
+            : clampVal(rawBoost, 0.015, 0.075);
+          rationale = `Snapback elástico validado: VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)} com desaceleração de fluxo.`;
+        }
+      } else if (!multiScaleOk) {
+        vetoCode = 'REGIME_EDGE';
+        vetoReason = `Tendência estrutural no horizonte maior (VR8=${snapshot.vr8.toFixed(2)}) — Snapback contra-tendência vetado.`;
       } else {
         vetoCode = 'NO_EXHAUSTION';
         vetoReason = `Regime reversivo ativo, aguardando esticamento |Z| >= ${zRevertMin} com exaustão de fluxo.`;
@@ -950,18 +1031,33 @@ export function evaluateApexSignal(
     vetoReason = snapshot.regimeReason;
   }
 
-  // Encolhimento Bayesiano Empírico:
-  // Quando há prior empírico do Replay/OOS para o ativo/estratégia, ancora nele (muito mais honesto);
-  // caso contrário usa prior centrado no breakeven + boost estrutural.
+  // Payout real específico da direção escolhida (fundamental em ativos assimétricos como Crash/Boom)
+  const effectivePayoutPct =
+    direction === 'CALL'
+      ? callPayoutPct
+      : direction === 'PUT'
+        ? putPayoutPct
+        : basePayoutPct;
+  const effectivePayoutRate = Math.max(
+    0.1,
+    (effectivePayoutPct - effectiveLatencyDragPct) / 100
+  );
+  const breakevenWinProb = 1 / (1 + effectivePayoutRate);
+
+  // Encolhimento Bayesiano Não-Tautológico:
+  // Âncora neutra em 0.50 + qualidade estrutural (independente do breakeven/drag!),
+  // combinada ao prior empírico do Walk-Forward (85%) e aos resultados reais da sessão.
+  // Assim, queda de payout ou alta de slippage/latência SEMPRE reduz o EV e pode vetar a entrada.
   const priorWeight = 20;
   const stratBucket =
     strategy !== 'NONE' ? session.strategyStats[strategy] : { wins: 0, total: 0, pnl: 0 };
   const empiricalPrior =
     strategy !== 'NONE' ? options?.empiricalPriorByStrategy?.[strategy] : undefined;
+  const structuralPrior = clampVal(0.50 + structuralEdgeBoost, 0.48, 0.575);
   const priorMean =
     empiricalPrior !== undefined && Number.isFinite(empiricalPrior)
-      ? Math.max(0.38, Math.min(0.66, empiricalPrior * 0.8 + (breakevenWinProb + structuralEdgeBoost * 0.5) * 0.2))
-      : Math.min(0.62, breakevenWinProb + structuralEdgeBoost);
+      ? clampVal(empiricalPrior * 0.85 + structuralPrior * 0.15, 0.38, 0.65)
+      : structuralPrior;
   const estimatedWinProb =
     direction === 'HOLD'
       ? breakevenWinProb
@@ -987,12 +1083,12 @@ export function evaluateApexSignal(
     detail:
       direction === 'HOLD'
         ? `Aguardando gatilho · Drag ${effectiveLatencyDragPct.toFixed(1)}%`
-        : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (BE ${(breakevenWinProb * 100).toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%)`,
+        : `EV ${(netExpectedValuePerDollar * 100).toFixed(2)}% (p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}% · Drag ${effectiveLatencyDragPct.toFixed(1)}%)`,
   });
 
   if (direction !== 'HOLD' && !evPositive) {
     vetoCode = 'LOW_EV';
-    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%) após ajuste empírico e drag ${effectiveLatencyDragPct.toFixed(1)}%.`;
+    vetoReason = `EV líquido insuficiente (${(netExpectedValuePerDollar * 100).toFixed(2)}%, p̂ ${(estimatedWinProb * 100).toFixed(1)}% vs BE ${(breakevenWinProb * 100).toFixed(1)}%) com drag ${effectiveLatencyDragPct.toFixed(1)}%.`;
     direction = 'HOLD';
   }
 
@@ -1032,7 +1128,11 @@ export function runApexSeriesBacktest(
   config: ApexHftConfig,
   initialBankroll = 500,
   adaptiveOffsets?: Partial<ApexAdaptiveOffsets>,
-  signalOptions?: ApexSignalOptions & { granularity?: 'ticks' | '1m'; horizonSeconds?: number }
+  signalOptions?: ApexSignalOptions & {
+    granularity?: 'ticks' | '1m';
+    horizonSeconds?: number;
+    entryDelayTicks?: number;
+  }
 ): ApexBacktestResult {
   const granularity = signalOptions?.granularity ?? '1m';
   const horizonSeconds =
@@ -1041,30 +1141,61 @@ export function runApexSeriesBacktest(
     signalOptions.horizonSeconds > 0
       ? Math.round(signalOptions.horizonSeconds)
       : null;
-  const effectivePayoutPct =
+  // Simulação realista de +1 tick de latência de preenchimento em séries de ticks reais (Deriv entra no próximo tick)
+  const entryDelayTicks =
+    signalOptions?.entryDelayTicks !== undefined
+      ? Math.max(0, Math.min(3, Math.round(signalOptions.entryDelayTicks)))
+      : granularity === 'ticks'
+        ? 1
+        : 0;
+  const basePayoutPct =
     signalOptions?.payoutPctOverride &&
     Number.isFinite(signalOptions.payoutPctOverride) &&
     signalOptions.payoutPctOverride >= 40
       ? signalOptions.payoutPctOverride
       : config.payoutPct;
+  const callPayoutPct =
+    signalOptions?.callPayoutPctOverride &&
+    Number.isFinite(signalOptions.callPayoutPctOverride) &&
+    signalOptions.callPayoutPctOverride >= 40
+      ? signalOptions.callPayoutPctOverride
+      : basePayoutPct;
+  const putPayoutPct =
+    signalOptions?.putPayoutPctOverride &&
+    Number.isFinite(signalOptions.putPayoutPctOverride) &&
+    signalOptions.putPayoutPctOverride >= 40
+      ? signalOptions.putPayoutPctOverride
+      : basePayoutPct;
   const effectiveLatencyDragPct =
     signalOptions?.latencyDragPctOverride !== undefined &&
     Number.isFinite(signalOptions.latencyDragPctOverride) &&
     signalOptions.latencyDragPctOverride >= 0
       ? clampVal(signalOptions.latencyDragPctOverride, 0.25, 16)
       : config.latencyDragPct;
-  const effectivePayoutRate = Math.max(
+  const basePayoutRate = Math.max(
     0.1,
-    (effectivePayoutPct - effectiveLatencyDragPct) / 100
+    (basePayoutPct - effectiveLatencyDragPct) / 100
   );
-  const breakevenWinRate = 1 / (1 + effectivePayoutRate);
+  const callPayoutRate = Math.max(
+    0.1,
+    (callPayoutPct - effectiveLatencyDragPct) / 100
+  );
+  const putPayoutRate = Math.max(
+    0.1,
+    (putPayoutPct - effectiveLatencyDragPct) / 100
+  );
+  const breakevenWinRate = 1 / (1 + basePayoutRate);
 
   const series: TickData[] = rawSeries.filter(
     (pt) => Number.isFinite(pt.price) && pt.price > 0 && Number.isFinite(pt.epoch)
   );
 
   const horizon = Math.max(1, Math.min(15, Math.round(config.durationTicks)));
-  const lookback = 80;
+  const durationPair = horizonSeconds ? formatSecondsAsDurationPair(horizonSeconds) : null;
+  const fingerprintDurationValue = durationPair ? durationPair.duration : horizon;
+  const fingerprintDurationUnit: ApexDurationUnit = durationPair ? durationPair.durationUnit : 't';
+  const lookback = horizonSeconds && granularity === 'ticks' ? Math.min(360, Math.max(80, Math.round(horizonSeconds * 6))) : 80;
+  const minStartIdx = Math.min(80, Math.max(30, series.length - 20));
   const resetStride = granularity === 'ticks' ? 600 : 240;
   const session = createEmptyApexSessionStats();
   const trades: ApexBacktestTrade[] = [];
@@ -1087,17 +1218,24 @@ export function runApexSeriesBacktest(
   let grossProfit = 0;
   let grossLoss = 0;
 
-  const lastStartIdx = horizonSeconds ? series.length - 2 : series.length - horizon - 1;
-  for (let i = lookback; i <= lastStartIdx; i++) {
-    if ((i - lookback) % resetStride === 0 && i > lookback) {
+  const lastStartIdx = horizonSeconds
+    ? series.length - 2 - entryDelayTicks
+    : series.length - horizon - 1 - entryDelayTicks;
+  for (let i = minStartIdx; i <= lastStartIdx; i++) {
+    if ((i - minStartIdx) % resetStride === 0 && i > minStartIdx) {
       session.sessionPnL = 0;
       session.peakPnL = 0;
       session.consecutiveLosses = 0;
       session.consecutiveWins = 0;
     }
 
-    const windowSlice = series.slice(i - lookback, i + 1);
-    const snap = analyzeMicrostructure(windowSlice, lookback + 1);
+    const sliceStart = Math.max(0, i - lookback);
+    const rawWindowSlice = series.slice(sliceStart, i + 1);
+    const analysisSeries =
+      horizonSeconds && granularity === 'ticks'
+        ? resampleSeriesForHorizon(rawWindowSlice, horizonSeconds)
+        : rawWindowSlice;
+    const snap = analyzeMicrostructure(analysisSeries, 120);
     const assetClass = signalOptions?.assetClass ?? classifyApexAssetClass(symbol);
     const decision = evaluateApexSignal(
       snap,
@@ -1112,10 +1250,11 @@ export function runApexSeriesBacktest(
       continue;
     }
 
-    let exitIdx = i + horizon;
+    const fillIdx = Math.min(series.length - 1, i + entryDelayTicks);
+    let exitIdx = fillIdx + horizon;
     if (horizonSeconds !== null) {
-      const targetEpoch = series[i].epoch + horizonSeconds;
-      let j = i + 1;
+      const targetEpoch = series[fillIdx].epoch + horizonSeconds;
+      let j = fillIdx + 1;
       while (j < series.length && series[j].epoch < targetEpoch) {
         j += 1;
       }
@@ -1124,10 +1263,10 @@ export function runApexSeriesBacktest(
     }
     if (exitIdx >= series.length) break;
 
-    const entryPrice = series[i].price;
+    const entryPrice = series[fillIdx].price;
     const exitPrice = series[exitIdx].price;
     const pathPrices: number[] = [];
-    for (let stepIdx = i + 1; stepIdx <= exitIdx; stepIdx++) {
+    for (let stepIdx = fillIdx + 1; stepIdx <= exitIdx; stepIdx++) {
       pathPrices.push(series[stepIdx].price);
     }
     const { mfeBps, maeBps } = computePathExcursionsBps(
@@ -1139,10 +1278,11 @@ export function runApexSeriesBacktest(
     const won =
       decision.direction === 'CALL' ? exitPrice > entryPrice : exitPrice < entryPrice;
     const draw = exitPrice === entryPrice;
+    const tradePayoutRate = decision.direction === 'CALL' ? callPayoutRate : putPayoutRate;
     const pnl = draw
       ? 0
       : won
-        ? Number((decision.recommendedStake * effectivePayoutRate).toFixed(2))
+        ? Number((decision.recommendedStake * tradePayoutRate).toFixed(2))
         : Number((-decision.recommendedStake).toFixed(2));
 
     bankroll = Math.max(1, bankroll + pnl);
@@ -1179,7 +1319,7 @@ export function runApexSeriesBacktest(
 
     trades.push({
       index: trades.length + 1,
-      epoch: series[i].epoch,
+      epoch: series[fillIdx].epoch,
       direction: decision.direction,
       strategy: decision.strategy,
       regime: decision.regime,
@@ -1196,8 +1336,9 @@ export function runApexSeriesBacktest(
         decision.strategy,
         decision.direction,
         decision.netExpectedValuePerDollar,
-        horizonSeconds ?? horizon,
-        symbol
+        fingerprintDurationValue,
+        symbol,
+        fingerprintDurationUnit
       ),
     });
 

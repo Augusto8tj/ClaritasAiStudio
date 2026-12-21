@@ -2,7 +2,7 @@
 'use client';
 
 import React, { memo, useMemo, useState } from 'react';
-import { Check, Copy, Download, RotateCcw } from 'lucide-react';
+import { Check, Copy, Download, RotateCcw, ScrollText } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import type { ApexLedgerEntry } from '@/features/trading/hooks/use-apex-hft-desk';
@@ -50,106 +50,130 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
       data-tip="apex-hft-ledger"
       className="bg-card border border-border rounded-xl overflow-hidden"
     >
-      <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <h2 className="text-sm font-semibold font-headline text-foreground">
-            Livro de Execuções Apex HFT
-          </h2>
-          <span className="text-xs text-muted-foreground font-mono tabular-nums">
-            {filteredLedger.length} de {ledger.length} registros
-          </span>
+      {/* Cabeçalho do Livro — 2 Faixas Responsivas */}
+      <div className="p-4 sm:p-5 border-b border-border space-y-3.5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+              aria-hidden="true"
+            >
+              <ScrollText className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-base font-semibold font-headline tracking-tight text-foreground">
+                  Livro de Execuções Apex HFT
+                </h2>
+                <span className="text-xs text-muted-foreground font-mono tabular-nums">
+                  {filteredLedger.length} de {ledger.length} registro{ledger.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Histórico completo de operações Shadow e Demo Live com telemetria de MFE/MAE, latência e slippage.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onExportCsv}
+              disabled={ledger.length === 0}
+              className="h-8 px-3 text-xs whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              CSV
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onCopySummary}
+              className="h-8 px-3 text-xs whitespace-nowrap"
+            >
+              {copiedSummary ? <Check className="h-3.5 w-3.5 shrink-0" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
+              {copiedSummary ? 'Copiado' : 'Copiar Resumo'}
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={onResetSession}
+              className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+              Zerar Sessão
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <ToggleGroup
-            type="single"
-            value={ledgerSymbolScope}
-            onValueChange={(v) => {
-              if (v === 'all' || v === 'focused') setLedgerSymbolScope(v);
-            }}
-            size="sm"
-            className="border border-border rounded-lg p-0.5"
-          >
-            <ToggleGroupItem value="all" className="text-xs px-2.5 h-7">
-              Todos Ativos
-            </ToggleGroupItem>
-            <ToggleGroupItem value="focused" className="text-xs px-2.5 h-7 font-mono">
-              {focusedSymbol}
-            </ToggleGroupItem>
-          </ToggleGroup>
+        <div className="pt-3 border-t border-border/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">Ativos</span>
+            <ToggleGroup
+              type="single"
+              value={ledgerSymbolScope}
+              onValueChange={(v) => {
+                if (v === 'all' || v === 'focused') setLedgerSymbolScope(v);
+              }}
+              size="sm"
+              className="border border-border/60 rounded-lg p-1 bg-muted/60"
+            >
+              <ToggleGroupItem value="all" className="text-xs px-2.5 h-7 whitespace-nowrap">
+                Todos Ativos
+              </ToggleGroupItem>
+              <ToggleGroupItem value="focused" className="text-xs px-2.5 h-7 font-mono whitespace-nowrap">
+                {focusedSymbol}
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
 
-          <ToggleGroup
-            type="single"
-            value={ledgerFilter}
-            onValueChange={(v) => {
-              if (v === 'all' || v === 'won' || v === 'lost' || v === 'open') setLedgerFilter(v);
-            }}
-            size="sm"
-            className="border border-border rounded-lg p-0.5"
-          >
-            <ToggleGroupItem value="all" className="text-xs px-2.5 h-7">
-              Todos
-            </ToggleGroupItem>
-            <ToggleGroupItem value="won" className="text-xs px-2.5 h-7">
-              Ganhos
-            </ToggleGroupItem>
-            <ToggleGroupItem value="lost" className="text-xs px-2.5 h-7">
-              Perdas
-            </ToggleGroupItem>
-            <ToggleGroupItem value="open" className="text-xs px-2.5 h-7">
-              Abertos
-            </ToggleGroupItem>
-          </ToggleGroup>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={onExportCsv}
-            disabled={ledger.length === 0}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" />
-            CSV
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={onCopySummary}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            {copiedSummary ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copiedSummary ? 'Copiado' : 'Copiar Resumo'}
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            onClick={onResetSession}
-            className="h-8 text-xs whitespace-nowrap"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Zerar Sessão
-          </Button>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">Filtro</span>
+            <ToggleGroup
+              type="single"
+              value={ledgerFilter}
+              onValueChange={(v) => {
+                if (v === 'all' || v === 'won' || v === 'lost' || v === 'open') setLedgerFilter(v);
+              }}
+              size="sm"
+              className="border border-border/60 rounded-lg p-1 bg-muted/60"
+            >
+              <ToggleGroupItem value="all" className="text-xs px-2.5 h-7 whitespace-nowrap">
+                Todos
+              </ToggleGroupItem>
+              <ToggleGroupItem value="won" className="text-xs px-2.5 h-7 whitespace-nowrap">
+                Ganhos
+              </ToggleGroupItem>
+              <ToggleGroupItem value="lost" className="text-xs px-2.5 h-7 whitespace-nowrap">
+                Perdas
+              </ToggleGroupItem>
+              <ToggleGroupItem value="open" className="text-xs px-2.5 h-7 whitespace-nowrap">
+                Abertos
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
         </div>
       </div>
 
       {filteredLedger.length === 0 ? (
         <div className="px-4 py-10 text-center space-y-1.5">
           <p className="text-sm font-medium text-foreground">Nenhuma execução registrada neste filtro</p>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-xs text-muted-foreground max-w-md mx-auto">
             Ligue o motor em Modo Shadow para monitorar e operar todos os ativos selecionados em tempo real sem arriscar capital.
           </p>
         </div>
       ) : (
         <>
-          {/* Mobile compact execution cards */}
-          <div className="sm:hidden divide-y divide-border">
+          {/* Grade responsiva para celular (1 col) e tablet (2 cols) */}
+          <div className="lg:hidden bg-border grid grid-cols-1 md:grid-cols-2 gap-px">
             {filteredLedger.map((row) => (
-              <div key={row.id} className="px-3.5 py-3 space-y-1.5">
+              <div key={row.id} className="bg-card p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <button
@@ -170,7 +194,7 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
                       {row.direction}
                     </span>
                     <span className="text-[11px] text-muted-foreground">
-                      {row.mode === 'SHADOW' ? 'Shadow' : 'Demo'}
+                      · {row.mode === 'SHADOW' ? 'Shadow' : 'Demo'}
                     </span>
                   </div>
                   <span className="font-mono tabular-nums text-xs font-semibold shrink-0">
@@ -187,24 +211,24 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
                     )}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="truncate">{row.strategyLabel}</span>
-                  <span className="font-mono tabular-nums shrink-0">
-                    Stake ${row.stake.toFixed(2)} · EV +{(row.evAtEntry * 100).toFixed(1)}%
+                  <span className="font-mono tabular-nums shrink-0 text-foreground">
+                    ${row.stake.toFixed(2)} · EV +{(row.evAtEntry * 100).toFixed(1)}%
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-muted-foreground">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-muted-foreground pt-1.5 border-t border-border/60">
                   <span>{new Date(row.timestamp).toLocaleTimeString('pt-BR', { hour12: false })}</span>
                   <span>
                     {row.entryPrice.toFixed(4)} → {row.exitPrice !== undefined ? row.exitPrice.toFixed(4) : '…'}
                   </span>
                 </div>
                 {(row.mfeBps !== undefined || row.latencyMs !== undefined || row.shadowComparisonNote) && (
-                  <div className="text-[10px] font-mono tabular-nums text-muted-foreground space-y-0.5 pt-0.5">
+                  <div className="text-[11px] font-mono tabular-nums text-muted-foreground space-y-0.5">
                     {(row.mfeBps !== undefined || row.latencyMs !== undefined) && (
                       <p>
                         {row.mfeBps !== undefined && row.maeBps !== undefined
-                          ? `MFE +${row.mfeBps.toFixed(1)} / MAE -${row.maeBps.toFixed(1)}bps`
+                          ? `MFE +${row.mfeBps.toFixed(1)} / MAE -${Math.abs(row.maeBps).toFixed(1)}bps`
                           : ''}
                         {row.latencyMs !== undefined
                           ? `${row.mfeBps !== undefined ? ' · ' : ''}${row.latencyMs}ms`
@@ -225,12 +249,12 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
             ))}
           </div>
 
-          {/* Desktop table */}
-          <div className="hidden sm:block overflow-x-auto touch-scroll-x">
+          {/* Tabela completa para desktop (lg+) */}
+          <div className="hidden lg:block overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
-                <tr className="border-b border-border text-muted-foreground text-left bg-muted/30">
-                  <th className="py-2.5 px-4 font-medium">Hora</th>
+                <tr className="border-b border-border text-muted-foreground text-left bg-muted/25">
+                  <th className="py-2.5 pl-5 pr-3 font-medium">Hora</th>
                   <th className="py-2.5 px-3 font-medium">Modo</th>
                   <th className="py-2.5 px-3 font-medium">Ativo</th>
                   <th className="py-2.5 px-3 font-medium">Direção</th>
@@ -239,7 +263,7 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
                   <th className="py-2.5 px-3 font-medium text-right">Stake</th>
                   <th className="py-2.5 px-3 font-medium text-right">Entrada → Saída</th>
                   <th className="py-2.5 px-3 font-medium text-right">MFE / MAE · Latência</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Resultado</th>
+                  <th className="py-2.5 pl-3 pr-5 font-medium text-right">Resultado</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -303,7 +327,7 @@ export const ApexExecutionLedger = memo(function ApexExecutionLedger({
                             +{row.mfeBps.toFixed(1)}
                           </span>
                           {' / '}
-                          <span className="text-destructive">-{row.maeBps.toFixed(1)}</span>bps
+                          <span className="text-destructive">-{Math.abs(row.maeBps).toFixed(1)}</span>bps
                         </span>
                       ) : (
                         <span>—</span>

@@ -435,13 +435,19 @@ export function useDerivApiV2State() {
         entrySpot:
           poc.entry_spot !== undefined && Number.isFinite(Number(poc.entry_spot))
             ? Number(poc.entry_spot)
-            : null,
+            : poc.entry_tick_display_value !== undefined && Number.isFinite(Number(poc.entry_tick_display_value))
+              ? Number(poc.entry_tick_display_value)
+              : poc.entry_tick !== undefined && Number.isFinite(Number(poc.entry_tick))
+                ? Number(poc.entry_tick)
+                : null,
         exitSpot:
           poc.exit_tick !== undefined && Number.isFinite(Number(poc.exit_tick))
             ? Number(poc.exit_tick)
-            : poc.sell_spot !== undefined && Number.isFinite(Number(poc.sell_spot))
-              ? Number(poc.sell_spot)
-              : null,
+            : poc.exit_tick_display_value !== undefined && Number.isFinite(Number(poc.exit_tick_display_value))
+              ? Number(poc.exit_tick_display_value)
+              : poc.sell_spot !== undefined && Number.isFinite(Number(poc.sell_spot))
+                ? Number(poc.sell_spot)
+                : null,
       };
     } catch {
       return null;
@@ -636,8 +642,24 @@ export function useDerivApiV2State() {
     try {
         if (wsRef.current?.readyState !== WebSocket.OPEN) return;
 
+        const prevActiveSymbol = activeSymbolRef.current;
         if (activeSubscriptionIdRef.current) {
-            try { await makeRequest({ forget: activeSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição UI:', e); }
+            const isSharedMultiTick =
+                prevActiveSymbol &&
+                prevActiveSymbol !== symbol &&
+                chartTypeRef.current !== 'Candle' &&
+                watchedTickSymbolsRef.current.includes(prevActiveSymbol) &&
+                multiTickSubIdsRef.current[prevActiveSymbol] === '__shared__';
+
+            if (isSharedMultiTick && prevActiveSymbol) {
+                // Transfere a subscrição de ticks diretamente para o mapa multi-ativo sem interromper o radar
+                multiTickSubIdsRef.current[prevActiveSymbol] = activeSubscriptionIdRef.current;
+            } else {
+                try { await makeRequest({ forget: activeSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição UI:', e); }
+                if (prevActiveSymbol && multiTickSubIdsRef.current[prevActiveSymbol] === '__shared__') {
+                    delete multiTickSubIdsRef.current[prevActiveSymbol];
+                }
+            }
         }
         if (botSubscriptionIdRef.current) {
             try { await makeRequest({ forget: botSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição Bot:', e); }
@@ -816,38 +838,80 @@ export function useDerivApiV2State() {
           }
 
           const sanitizedStake = parseFloat(stake.toFixed(2));
-          
-          let proposalPayload: any = { 
-              "proposal": 1,
-              "amount": sanitizedStake,
-              "basis": "stake",
-              "contract_type": contractType,
-              "currency": "USD",
-              "underlying_symbol": symbol,
-              ...extraParams
-          };
+          let buyResult: any = null;
 
-          if (contractType === 'ACCU') {
-              proposalPayload.growth_rate = 0.03;
-          } else if (contractType.startsWith('MULT')) {
-              const defaultMult = symbol.startsWith('frx') ? 400 : 400; 
-              proposalPayload.multiplier = extraParams?.multiplier || defaultMult;
-          } else {
-              proposalPayload.duration = Math.round(duration);
-              proposalPayload.duration_unit = durationUnit;
+          // Execução em 1 RTT (Direct Buy) para contratos padrão CALL/PUT — reduz latência pela metade
+          const canDirectBuy =
+            (contractType === 'CALL' || contractType === 'PUT') &&
+            (!extraParams || Object.keys(extraParams).length === 0);
+
+          if (canDirectBuy) {
+            const directBuyRes: any = await makeRequest({
+              buy: 1,
+              price: sanitizedStake,
+              parameters: {
+                amount: sanitizedStake,
+                basis: 'stake',
+                contract_type: contractType,
+                currency: 'USD',
+                duration: Math.round(duration),
+                duration_unit: durationUnit,
+                symbol,
+              },
+            });
+
+            if (!directBuyRes?.error && directBuyRes?.buy?.contract_id) {
+              buyResult = directBuyRes.buy;
+            } else if (directBuyRes?.error) {
+              const errCode = String(directBuyRes.error.code || '');
+              const fatalCodes = new Set([
+                'InsufficientBalance',
+                'MarketIsClosed',
+                'RateLimit',
+                'AuthorizationRequired',
+                'DisabledClient',
+                'ContractCreationFailure',
+              ]);
+              if (fatalCodes.has(errCode)) {
+                throw new Error(directBuyRes.error.message);
+              }
+              // Fallback seguro para fluxo clássico proposal -> buy caso o símbolo exija cotação prévia
+            }
           }
 
-          const proposalResponse: any = await makeRequest(proposalPayload);
-          if (proposalResponse.error) throw new Error(proposalResponse.error.message);
+          if (!buyResult) {
+            let proposalPayload: any = { 
+                "proposal": 1,
+                "amount": sanitizedStake,
+                "basis": "stake",
+                "contract_type": contractType,
+                "currency": "USD",
+                "underlying_symbol": symbol,
+                ...extraParams
+            };
 
-          const proposal = proposalResponse.proposal;
-          if (!proposal || !proposal.id) {
-            throw new Error("Falha ao obter uma proposta de negociação da API.");
+            if (contractType === 'ACCU') {
+                proposalPayload.growth_rate = 0.03;
+            } else if (contractType.startsWith('MULT')) {
+                const defaultMult = symbol.startsWith('frx') ? 400 : 400; 
+                proposalPayload.multiplier = extraParams?.multiplier || defaultMult;
+            } else {
+                proposalPayload.duration = Math.round(duration);
+                proposalPayload.duration_unit = durationUnit;
+            }
+
+            const proposalResponse: any = await makeRequest(proposalPayload);
+            if (proposalResponse.error) throw new Error(proposalResponse.error.message);
+
+            const proposal = proposalResponse.proposal;
+            if (!proposal || !proposal.id) {
+              throw new Error("Falha ao obter uma proposta de negociação da API.");
+            }
+            
+            const buyResponse: any = await makeRequest({ "buy": proposal.id, "price": proposal.ask_price });
+            if(buyResponse.error) throw new Error(buyResponse.error.message);
+            buyResult = buyResponse.buy;
           }
-          
-          const buyResponse: any = await makeRequest({ "buy": proposal.id, "price": proposal.ask_price });
-          if(buyResponse.error) throw new Error(buyResponse.error.message);
-          const buyResult = buyResponse.buy;
           
           const contractId = buyResult.contract_id;
           if (!contractId) {
@@ -1101,6 +1165,17 @@ export function useDerivApiV2State() {
                             if (existingOpIndex !== -1) {
                                 const updatedLog = [...prevLog];
                                 const op = updatedLog[existingOpIndex];
+                                const rawEntrySpot =
+                                    contract.entry_spot !== undefined && Number.isFinite(Number(contract.entry_spot))
+                                        ? Number(contract.entry_spot)
+                                        : contract.entry_tick_display_value !== undefined && Number.isFinite(Number(contract.entry_tick_display_value))
+                                            ? parseFloat(contract.entry_tick_display_value)
+                                            : contract.entry_tick !== undefined && Number.isFinite(Number(contract.entry_tick))
+                                                ? Number(contract.entry_tick)
+                                                : null;
+                                const resolvedEntryPrice =
+                                    rawEntrySpot !== null && rawEntrySpot > 0 ? rawEntrySpot : op.entryPrice;
+
                                 if (op.status === 'pending' || op.resolvedBy === 'timeout') {
                                     if (isSold) {
                                         const numericProfit = Number.isFinite(Number(contract.profit)) ? Number(contract.profit) : 0;
@@ -1113,6 +1188,7 @@ export function useDerivApiV2State() {
                                             updateTradeAnnotation(String(contract.contract_id), { 
                                                 status: newStatus, 
                                                 profit: numericProfit, 
+                                                entryPrice: resolvedEntryPrice,
                                                 exitPrice, 
                                                 exitTime: exitTimeEpoch 
                                             });
@@ -1128,7 +1204,10 @@ export function useDerivApiV2State() {
                                             }
                                         }, 0);
                                         
-                                        updatedLog[existingOpIndex] = { ...op, status: newStatus, result: numericProfit, exitPrice, exitTimestamp: sellTimeStr, resolvedBy: 'api' };
+                                        updatedLog[existingOpIndex] = { ...op, entryPrice: resolvedEntryPrice, status: newStatus, result: numericProfit, exitPrice, exitTimestamp: sellTimeStr, resolvedBy: 'api' };
+                                        return updatedLog;
+                                    } else if (rawEntrySpot !== null && rawEntrySpot > 0 && rawEntrySpot !== op.entryPrice) {
+                                        updatedLog[existingOpIndex] = { ...op, entryPrice: rawEntrySpot };
                                         return updatedLog;
                                     }
                                 }

@@ -15,6 +15,7 @@ import {
   getUtcSessionFromEpoch,
   parseDerivSymbolContractRules,
   recordDurationRejectionOnRules,
+  resampleSeriesForHorizon,
   resolveAdaptiveDurationForSymbol,
   runApexTickBacktest,
   type ApexEntryFingerprint,
@@ -35,6 +36,7 @@ import {
   formatProfitLossReportCsv,
   formatProfitLossReportMarkdown,
   getEffectiveThresholds,
+  mergeLiveAutopsiesIntoStudyProfile,
   normalizeLearningProfile,
   runAdaptiveTickWalkForwardStudy,
   runAdaptiveWalkForwardStudy,
@@ -372,7 +374,7 @@ describe('apex-adaptive-engine & upgrades', () => {
       { scopeSymbol: null, sourceFilter: 'ALL' }
     );
 
-    expect(Object.keys(APEX_CAUSE_CATALOG).length).toBe(15);
+    expect(Object.keys(APEX_CAUSE_CATALOG).length).toBe(16);
     expect(report.scope).toBe('ALL_RADAR');
     expect(report.symbolsCovered).toEqual(['1HZ10V', 'R_100', '1HZ100V']);
     expect(report.assetsWithDataCount).toBe(2);
@@ -400,7 +402,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(md).toContain('1HZ10V');
 
     const csv = formatProfitLossReportCsv(report);
-    expect(csv.split('\n').length).toBe(16);
+    expect(csv.split('\n').length).toBe(17);
     expect(csv).toContain('VOL_EXPANSION');
   });
 
@@ -795,5 +797,155 @@ describe('apex-adaptive-engine & upgrades', () => {
       penalizedDecision.netExpectedValuePerDollar
     );
     expect(penalizedDecision.gates[4]?.label).toContain('Empírico');
+  });
+
+  it('prevents paradoxical relaxation on WON trades and freezes OOS_VALIDATED offsets under live noise', () => {
+    const winAutopsy = runTradeAutopsy({
+      id: 'win_no_relax',
+      timestamp: '2026-12-20T10:00:00.000Z',
+      source: 'LIVE',
+      symbol: '1HZ10V',
+      entryPrice: 100,
+      exitPrice: 101,
+      pnl: 1.85,
+      outcome: 'WON',
+      fingerprint: makeFingerprint({ ofiScore: 0.74, vr4: 1.28 }),
+    });
+    expect(Object.keys(winAutopsy.suggestedDelta).length).toBe(0);
+
+    let validated = createEmptyAssetLearningProfile('1HZ10V');
+    validated.status = 'OOS_VALIDATED';
+    validated.offsets = {
+      ...validated.offsets,
+      ofiMinOffset: 0.06,
+      volRatioMaxOffset: -0.1,
+    };
+
+    const singleLoss = runTradeAutopsy({
+      id: 'loss_frozen',
+      timestamp: '2026-12-20T10:01:00.000Z',
+      source: 'LIVE',
+      symbol: '1HZ10V',
+      entryPrice: 100,
+      exitPrice: 99,
+      pnl: -2,
+      outcome: 'LOST',
+      fingerprint: makeFingerprint({ volRatio: 1.85, ofiScore: 0.5 }),
+    });
+
+    const updated = applyAutopsyToProfile(validated, singleLoss, 1.0, 0.526);
+    expect(updated.status).toBe('OOS_VALIDATED');
+    expect(updated.offsets.ofiMinOffset).toBe(0.06);
+    expect(updated.offsets.volRatioMaxOffset).toBe(-0.1);
+    expect(updated.totalAutopsies).toBe(1);
+    expect(updated.featureBuckets.direction.CALL.total).toBe(1);
+  });
+
+  it('classifies SLIPPAGE_EXECUTION_LOSS cleanly without mutating signal thresholds', () => {
+    const slipAutopsy = runTradeAutopsy({
+      id: 'slip_1',
+      timestamp: '2026-12-20T10:05:00.000Z',
+      source: 'LIVE',
+      symbol: 'R_100',
+      entryPrice: 100,
+      exitPrice: 99.9,
+      pnl: -2,
+      outcome: 'LOST',
+      slippageBps: 2.8,
+      shadowMirrorWon: true,
+      fingerprint: makeFingerprint({ volRatio: 1.0, ofiScore: 0.7 }),
+    });
+    expect(slipAutopsy.primaryCauseId).toBe('SLIPPAGE_EXECUTION_LOSS');
+    expect(Object.keys(slipAutopsy.suggestedDelta).length).toBe(0);
+  });
+
+  it('supports directional CALL/PUT toggles, asymmetric directional payouts, and multi-scale resampling', () => {
+    const trendTicks: TickData[] = [];
+    let price = 100;
+    let step = 0.04;
+    for (let i = 0; i < 90; i++) {
+      const wave = i % 18 < 12 ? 0.025 : -0.008;
+      step = 0.65 * step + wave;
+      price += step;
+      trendTicks.push({ epoch: 1_700_000_000 + i, price: Number(price.toFixed(5)) });
+    }
+    const snap = analyzeMicrostructure(trendTicks);
+    const cfg = { ...DEFAULT_APEX_HFT_CONFIG, profile: 'aggressive' as const };
+
+    const blockedDir = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      enabledDirections: { CALL: false, PUT: true },
+    });
+    expect(blockedDir.direction).toBe('HOLD');
+    expect(blockedDir.vetoCode).toBe('DIRECTION_DISABLED');
+
+    const highCallPayout = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      callPayoutPctOverride: 95,
+      putPayoutPctOverride: 60,
+    });
+    const lowCallPayout = evaluateApexSignal(snap, cfg, createEmptyApexSessionStats(), 500, undefined, {
+      callPayoutPctOverride: 60,
+      putPayoutPctOverride: 95,
+    });
+    expect(highCallPayout.netExpectedValuePerDollar).toBeGreaterThan(
+      lowCallPayout.netExpectedValuePerDollar
+    );
+
+    const longTicks = buildDeterministicTicks(600);
+    const resampled15s = resampleSeriesForHorizon(longTicks, 15);
+    expect(resampled15s.length).toBeGreaterThan(50);
+    expect(resampled15s.length).toBeLessThan(longTicks.length);
+  });
+
+  it('merges live autopsies into new study profiles and cleans up duration/direction on Holm batch demotion', () => {
+    const liveAutopsy = runTradeAutopsy({
+      id: 'live_keep_1',
+      timestamp: '2026-12-20T11:00:00.000Z',
+      source: 'LIVE',
+      symbol: '1HZ10V',
+      entryPrice: 100,
+      exitPrice: 101,
+      pnl: 1.9,
+      outcome: 'WON',
+      fingerprint: makeFingerprint({ direction: 'CALL' }),
+    });
+
+    const ticks = buildDeterministicTicks(1200);
+    const study = runAdaptiveTickWalkForwardStudy('1HZ10V', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
+    const merged = mergeLiveAutopsiesIntoStudyProfile(study, [liveAutopsy]);
+    expect(merged.recentAutopsies.some((a) => a.id === 'live_keep_1')).toBe(true);
+    expect(merged.featureBuckets.direction?.CALL.total).toBeGreaterThanOrEqual(1);
+
+    const demotedBatch = applyBatchHolmBonferroni([
+      {
+        ...study,
+        symbol: 'DEMOTE_ME',
+        promoted: true,
+        binomialPValue: 0.03,
+        holmAdjustedPValue: 0.18,
+        multipleTestsCount: 12,
+        baselineDurationTicks: 5,
+        baselineDurationUnit: 't',
+        baselineDurationValue: 5,
+        recommendedDurationTicks: 7,
+        recommendedDurationUnit: 's',
+        recommendedDurationValue: 30,
+        recommendedDirections: { CALL: true, PUT: false },
+        autoDisabledDirection: 'PUT',
+      },
+      {
+        ...study,
+        symbol: 'PEER_1',
+        promoted: false,
+        binomialPValue: 0.5,
+        holmAdjustedPValue: 1,
+        multipleTestsCount: 12,
+      },
+    ]);
+    expect(demotedBatch[0].promoted).toBe(false);
+    expect(demotedBatch[0].recommendedDurationTicks).toBe(5);
+    expect(demotedBatch[0].recommendedDurationUnit).toBe('t');
+    expect(demotedBatch[0].recommendedDurationValue).toBe(5);
+    expect(demotedBatch[0].recommendedDirections).toEqual({ CALL: true, PUT: true });
+    expect(demotedBatch[0].autoDisabledDirection).toBeNull();
   });
 });

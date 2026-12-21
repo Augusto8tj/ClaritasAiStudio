@@ -60,12 +60,22 @@ export const ApexTelemetryPanel = memo(function ApexTelemetryPanel({
       data-tip="apex-hft-telemetry"
       className="bg-card border border-border rounded-xl overflow-hidden"
     >
-      <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Gauge className="h-4 w-4 text-primary shrink-0" />
-          <h2 className="text-sm font-semibold font-headline text-foreground">
-            Diagnóstico Microestrutural ({focusedAssetState.symbol}) &amp; Equity Global
-          </h2>
+      <div className="p-4 sm:px-5 sm:py-4 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div
+            className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+            aria-hidden="true"
+          >
+            <Gauge className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-semibold font-headline tracking-tight text-foreground truncate">
+              Diagnóstico Microestrutural · <span className="font-mono">{focusedAssetState.symbol}</span>
+            </h2>
+            <p className="text-xs text-muted-foreground truncate">
+              Leitura em tempo real, 5 portões pré-ordem e curva de capital global.
+            </p>
+          </div>
         </div>
         <ToggleGroup
           type="single"
@@ -74,12 +84,12 @@ export const ApexTelemetryPanel = memo(function ApexTelemetryPanel({
             if (v === 'micro' || v === 'equity') setTelemetryView(v);
           }}
           size="sm"
-          className="border border-border rounded-lg p-0.5"
+          className="grid grid-cols-2 sm:inline-flex border border-border/60 rounded-lg p-1 bg-muted/60 shrink-0"
         >
-          <ToggleGroupItem value="micro" className="text-xs px-3 h-7">
+          <ToggleGroupItem value="micro" className="text-xs px-3 h-7 whitespace-nowrap">
             Microestrutura &amp; Gates
           </ToggleGroupItem>
-          <ToggleGroupItem value="equity" className="text-xs px-3 h-7">
+          <ToggleGroupItem value="equity" className="text-xs px-3 h-7 whitespace-nowrap">
             Curva de Equity
           </ToggleGroupItem>
         </ToggleGroup>
@@ -152,7 +162,7 @@ export const ApexTelemetryPanel = memo(function ApexTelemetryPanel({
               {decision.gates.map((gate) => (
                 <div
                   key={gate.id}
-                  className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-3 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     {gate.passed ? (
@@ -162,7 +172,7 @@ export const ApexTelemetryPanel = memo(function ApexTelemetryPanel({
                     )}
                     <span className="font-medium text-foreground truncate">{gate.label}</span>
                   </div>
-                  <span className="font-mono tabular-nums text-muted-foreground text-right shrink-0">
+                  <span className="font-mono tabular-nums text-[11px] sm:text-xs text-muted-foreground sm:text-right pl-6 sm:pl-0 shrink-0">
                     {gate.detail}
                   </span>
                 </div>

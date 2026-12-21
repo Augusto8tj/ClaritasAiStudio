@@ -59,6 +59,7 @@ export interface ApexMultiAssetRadarProps {
   onToggleSymbolArmed: (symbol: string) => void;
   onFocusSymbol: (symbol: string) => void;
   onResumeAssetFromLossPause: (symbol: string) => void;
+  onResumeAssetFromDrift: (symbol: string) => void;
 }
 
 const WATCHLIST_PRESETS = [
@@ -94,6 +95,7 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
   onToggleSymbolArmed,
   onFocusSymbol,
   onResumeAssetFromLossPause,
+  onResumeAssetFromDrift,
 }: ApexMultiAssetRadarProps) {
   const [addAssetOpen, setAddAssetOpen] = useState(false);
   const [showFullScanRanking, setShowFullScanRanking] = useState(false);
@@ -511,26 +513,30 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
                           'font-mono tabular-nums text-[11px] truncate block',
                           item.isCalibrating
                             ? 'text-primary font-semibold'
-                            : item.isPausedByLossStreak
-                              ? 'text-amber-700 dark:text-amber-400 font-semibold'
-                              : item.openShadowPosition || activePos
-                                ? 'text-foreground font-semibold'
-                                : 'text-muted-foreground'
+                            : item.isDriftPaused
+                              ? 'text-destructive font-semibold'
+                              : item.isPausedByLossStreak
+                                ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                : item.openShadowPosition || activePos
+                                  ? 'text-foreground font-semibold'
+                                  : 'text-muted-foreground'
                         )}
                       >
                         {item.isCalibrating
                           ? 'Calibrando 70/30...'
-                          : item.isPausedByLossStreak
-                            ? `Pausado (${item.consecutiveLosses}/${item.lossPauseRule.maxConsecutiveLosses} perdas)`
-                            : item.openShadowPosition
-                              ? `Shadow ${item.openShadowPosition.direction} (${item.openShadowPosition.ticksRemaining}${item.openShadowPosition.durationUnit === 't' ? 't' : 's'})`
-                              : activePos
-                                ? `Demo ${activePos.direction} ($${activePos.stake.toFixed(2)})`
-                                : !item.isArmed
-                                  ? 'Silenciado'
-                                  : item.decision.direction === 'HOLD'
-                                    ? 'HOLD · Aguardando'
-                                    : `${item.decision.direction} · EV +${(item.decision.netExpectedValuePerDollar * 100).toFixed(1)}%`}
+                          : item.isDriftPaused
+                            ? 'Pausado (Drift OOS)'
+                            : item.isPausedByLossStreak
+                              ? `Pausado (${item.consecutiveLosses}/${item.lossPauseRule.maxConsecutiveLosses} perdas)`
+                              : item.openShadowPosition
+                                ? `Shadow ${item.openShadowPosition.direction} (${item.openShadowPosition.ticksRemaining}${item.openShadowPosition.durationUnit === 't' ? 't' : 's'})`
+                                : activePos
+                                  ? `Demo ${activePos.direction} ($${activePos.stake.toFixed(2)})`
+                                  : !item.isArmed
+                                    ? 'Silenciado'
+                                    : item.decision.direction === 'HOLD'
+                                      ? 'HOLD · Aguardando'
+                                      : `${item.decision.direction} · EV +${(item.decision.netExpectedValuePerDollar * 100).toFixed(1)}%`}
                       </span>
                     </div>
                   </div>
@@ -548,7 +554,19 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
                         <Eye className="h-3.5 w-3.5 shrink-0" />
                         {item.isFocused ? 'No Gráfico' : 'Ver Gráfico'}
                       </Button>
-                      {item.isPausedByLossStreak && (
+                      {item.isDriftPaused && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => onResumeAssetFromDrift(item.symbol)}
+                          className="h-8 text-xs text-destructive whitespace-nowrap shrink-0"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                          Retomar Drift
+                        </Button>
+                      )}
+                      {!item.isDriftPaused && item.isPausedByLossStreak && (
                         <Button
                           type="button"
                           size="sm"
@@ -730,6 +748,26 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
                                 Regras + 70/30 OOS
                               </span>
                             </div>
+                          </div>
+                        ) : item.isDriftPaused ? (
+                          <div className="flex items-center gap-2">
+                            <div className="font-mono tabular-nums">
+                              <span className="font-semibold text-destructive">
+                                Pausado (Drift)
+                              </span>
+                              <span className="block text-[11px] text-muted-foreground">
+                                Entradas bloqueadas
+                              </span>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onResumeAssetFromDrift(item.symbol)}
+                              className="h-6 px-2 text-[11px]"
+                            >
+                              Retomar
+                            </Button>
                           </div>
                         ) : item.isPausedByLossStreak ? (
                           <div className="flex items-center gap-2">

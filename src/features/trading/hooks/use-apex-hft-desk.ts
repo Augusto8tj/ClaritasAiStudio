@@ -20,11 +20,13 @@ import {
   getUtcSessionFromEpoch,
   parseDerivSymbolContractRules,
   recordDurationRejectionOnRules,
+  resampleSeriesForHorizon,
   resolveAdaptiveDurationForSymbol,
   runApexMicroBacktest,
   runApexTickBacktest,
   type ApexAssetClass,
   type ApexBacktestResult,
+  type ApexDirectionToggle,
   type ApexDurationUnit,
   type ApexEntryFingerprint,
   type ApexHftConfig,
@@ -42,10 +44,12 @@ import {
   applyAutopsyToProfile,
   applyBatchHolmBonferroni,
   computePortfolioAllocationFactor,
+  createDefaultDirectionToggle,
   createDefaultStrategyToggle,
   createEmptyAdaptiveOffsets,
   createEmptyAssetLearningProfile,
   hasActiveAdaptiveOffsets,
+  mergeLiveAutopsiesIntoStudyProfile,
   normalizeLearningProfile,
   runAdaptiveTickWalkForwardStudy,
   runAdaptiveWalkForwardStudy,
@@ -78,6 +82,7 @@ export interface ApexBrokerScanResult {
   recommendedDurationUnit?: ApexDurationUnit;
   recommendedDurationValue?: number;
   autoDisabledStrategy: Exclude<ApexStrategyId, 'NONE'> | null;
+  autoDisabledDirection?: 'CALL' | 'PUT' | null;
   blockedUtcSessions: ApexUtcSession[];
   selectedForTop8: boolean;
 }
@@ -193,6 +198,8 @@ export interface ApexPerSymbolStats {
 export interface ApexPayoutQuote {
   symbol: string;
   payoutPct: number;
+  callPayoutPct?: number;
+  putPayoutPct?: number;
   askPrice: number;
   payoutAmount: number;
   fetchedAt: string;
@@ -208,6 +215,8 @@ export interface ApexExecutionMetrics {
   shadowTotal: number;
   demoWins: number;
   demoTotal: number;
+  demoMirrorWins: number;
+  demoMirrorTotal: number;
   lastShadowVsDemoDiff: string | null;
 }
 
@@ -229,7 +238,9 @@ export interface ApexMonitoredAssetState {
   consecutiveLosses: number;
   consecutiveWins: number;
   isPausedByLossStreak: boolean;
+  isDriftPaused: boolean;
   enabledStrategies: ApexStrategyToggle;
+  enabledDirections: ApexDirectionToggle;
   payoutQuote: ApexPayoutQuote | null;
   effectivePayoutPct: number;
   assetClass: ApexAssetClass;
@@ -649,6 +660,8 @@ export function useApexHftDesk() {
   ledgerRef.current = ledger;
   const configRef = useRef(config);
   configRef.current = config;
+  const selectedSymbolsRef = useRef(selectedSymbols);
+  selectedSymbolsRef.current = selectedSymbols;
 
   const [activeShadowPositions, setActiveShadowPositions] = useState<
     Record<string, ActiveShadowPosition>
@@ -770,15 +783,15 @@ export function useApexHftDesk() {
     [getContractsFor]
   );
 
-  // Sonda de payout real na Deriv via proposal=1 (pré-validando regras contracts_for e adaptando t/s/m)
+  // Sonda de payout real na Deriv via proposal=1 para CALL e PUT (pré-validando contracts_for e adaptando t/s/m)
   const probePayoutForSymbols = useCallback(
-    async (symbolsToProbe?: string[]) => {
-      if (!isConnected) return;
+    async (symbolsToProbe?: string[]): Promise<Record<string, ApexPayoutQuote>> => {
+      if (!isConnected) return {};
       const targets = (symbolsToProbe && symbolsToProbe.length > 0 ? symbolsToProbe : selectedSymbols).slice(
         0,
         MAX_APEX_WATCHED_ASSETS
       );
-      if (targets.length === 0) return;
+      if (targets.length === 0) return {};
 
       setIsProbingPayout(true);
       const updates: Record<string, ApexPayoutQuote> = {};
@@ -796,9 +809,11 @@ export function useApexHftDesk() {
             );
             if (!resolved.eligible) continue;
 
+            const probeStake = Math.max(1, Number(configRef.current.baseStake.toFixed(2)));
+
             for (let attempt = 0; attempt < 2; attempt++) {
-              const resp = await getProposal({
-                amount: Math.max(1, Number(configRef.current.baseStake.toFixed(2))),
+              const callResp = await getProposal({
+                amount: probeStake,
                 basis: 'stake',
                 contract_type: 'CALL',
                 currency: 'USD',
@@ -807,12 +822,12 @@ export function useApexHftDesk() {
                 symbol: sym,
               });
 
-              if (resp?.error?.message) {
+              if (callResp?.error?.message) {
                 const updatedRules = recordDurationRejectionOnRules(
                   symbolContractRulesRef.current[sym] ?? rules,
                   sym,
                   resolved.duration,
-                  resp.error.message,
+                  callResp.error.message,
                   resolved.durationUnit
                 );
                 symbolContractRulesRef.current = {
@@ -830,31 +845,71 @@ export function useApexHftDesk() {
                 continue;
               }
 
-              const proposal = resp?.proposal;
-              const askPrice = Number(proposal?.ask_price);
-              const payoutAmount = Number(proposal?.payout);
+              const callProp = callResp?.proposal;
+              const askPrice = Number(callProp?.ask_price);
+              const payoutAmount = Number(callProp?.payout);
+              let callPayoutPct: number | null = null;
               if (Number.isFinite(askPrice) && askPrice > 0 && Number.isFinite(payoutAmount) && payoutAmount > askPrice) {
-                const payoutPct = Number((((payoutAmount - askPrice) / askPrice) * 100).toFixed(2));
-                if (payoutPct >= 20 && payoutPct <= 99) {
-                  updates[sym] = {
-                    symbol: sym,
-                    payoutPct,
-                    askPrice,
-                    payoutAmount,
-                    fetchedAt: new Date().toISOString(),
-                    source: 'DERIV_PROPOSAL',
-                  };
+                const pct = Number((((payoutAmount - askPrice) / askPrice) * 100).toFixed(2));
+                if (pct >= 20 && pct <= 99) {
+                  callPayoutPct = pct;
                 }
+              }
+
+              // Sonda PUT com o mesmo horizonte resolvido para capturar assimetrias reais de payout (ex.: Crash/Boom)
+              let putPayoutPct: number | null = null;
+              try {
+                const putResp = await getProposal({
+                  amount: probeStake,
+                  basis: 'stake',
+                  contract_type: 'PUT',
+                  currency: 'USD',
+                  duration: resolved.duration,
+                  duration_unit: resolved.durationUnit,
+                  symbol: sym,
+                });
+                const putProp = putResp?.proposal;
+                const putAsk = Number(putProp?.ask_price);
+                const putPayoutAmt = Number(putProp?.payout);
+                if (Number.isFinite(putAsk) && putAsk > 0 && Number.isFinite(putPayoutAmt) && putPayoutAmt > putAsk) {
+                  const pct = Number((((putPayoutAmt - putAsk) / putAsk) * 100).toFixed(2));
+                  if (pct >= 20 && pct <= 99) {
+                    putPayoutPct = pct;
+                  }
+                }
+              } catch {
+                // mantém fallback para CALL caso PUT falhe pontualmente
+              }
+
+              const resolvedCall = callPayoutPct ?? putPayoutPct;
+              const resolvedPut = putPayoutPct ?? callPayoutPct;
+              if (resolvedCall !== null && resolvedPut !== null) {
+                const avgPayoutPct = Number(((resolvedCall + resolvedPut) / 2).toFixed(2));
+                updates[sym] = {
+                  symbol: sym,
+                  payoutPct: avgPayoutPct,
+                  callPayoutPct: resolvedCall,
+                  putPayoutPct: resolvedPut,
+                  askPrice: Number.isFinite(askPrice) && askPrice > 0 ? askPrice : probeStake,
+                  payoutAmount:
+                    Number.isFinite(payoutAmount) && payoutAmount > 0
+                      ? payoutAmount
+                      : Number((probeStake * (1 + avgPayoutPct / 100)).toFixed(2)),
+                  fetchedAt: new Date().toISOString(),
+                  source: 'DERIV_PROPOSAL',
+                };
               }
               break;
             }
           } catch {
-            // mantém payout configurado caso o ativo não aceite CALL no momento
+            // mantém payout configurado caso o ativo não aceite CALL/PUT no momento
           }
         }
         if (Object.keys(updates).length > 0) {
+          payoutQuotesRef.current = { ...payoutQuotesRef.current, ...updates };
           setPayoutQuotesBySymbol((prev) => ({ ...prev, ...updates }));
         }
+        return updates;
       } finally {
         setIsProbingPayout(false);
       }
@@ -920,6 +975,8 @@ export function useApexHftDesk() {
         shdTotal: number;
         demoWins: number;
         demoTotal: number;
+        demoMirrorWins: number;
+        demoMirrorTotal: number;
         lastDiff: string | null;
       }
     > = {};
@@ -935,6 +992,8 @@ export function useApexHftDesk() {
           shdTotal: 0,
           demoWins: 0,
           demoTotal: 0,
+          demoMirrorWins: 0,
+          demoMirrorTotal: 0,
           lastDiff: null,
         };
       }
@@ -954,10 +1013,10 @@ export function useApexHftDesk() {
         } else {
           b.demoTotal += 1;
           if (entry.status === 'won') b.demoWins += 1;
-          // Espelho Shadow paralelo em ordens DEMO_LIVE alimenta a comparação maçã-com-maçã
+          // Espelho Shadow paralelo mantido em contador separado para não poluir nem duplicar amostra Shadow
           if (typeof entry.shadowMirrorWon === 'boolean') {
-            b.shdTotal += 1;
-            if (entry.shadowMirrorWon) b.shdWins += 1;
+            b.demoMirrorTotal += 1;
+            if (entry.shadowMirrorWon) b.demoMirrorWins += 1;
           }
         }
       }
@@ -977,6 +1036,8 @@ export function useApexHftDesk() {
         shadowTotal: b.shdTotal,
         demoWins: b.demoWins,
         demoTotal: b.demoTotal,
+        demoMirrorWins: b.demoMirrorWins,
+        demoMirrorTotal: b.demoMirrorTotal,
         lastShadowVsDemoDiff: b.lastDiff,
       };
     }
@@ -1013,9 +1074,13 @@ export function useApexHftDesk() {
         lossPauseRule.enabled && symConsecutiveLosses >= lossPauseRule.maxConsecutiveLosses;
 
       const symProfile = learningProfilesBySymbol[sym];
+      const isDriftPaused = symProfile?.status === 'DRIFT_PAUSED';
       const enabledStrategies = symProfile?.enabledStrategies ?? createDefaultStrategyToggle();
+      const enabledDirections = symProfile?.enabledDirections ?? createDefaultDirectionToggle();
       const payoutQuote = payoutQuotesBySymbol[sym] ?? null;
       const effectivePayoutPct = payoutQuote?.payoutPct ?? config.payoutPct;
+      const callPayoutPct = payoutQuote?.callPayoutPct ?? effectivePayoutPct;
+      const putPayoutPct = payoutQuote?.putPayoutPct ?? effectivePayoutPct;
       const assetClass = classifyApexAssetClass(sym);
       const symRules = symbolContractRules[sym] ?? null;
       const resolvedDuration = resolveSymbolDurationWithProfile(
@@ -1042,6 +1107,8 @@ export function useApexHftDesk() {
         shadowTotal: 0,
         demoWins: 0,
         demoTotal: 0,
+        demoMirrorWins: 0,
+        demoMirrorTotal: 0,
         lastShadowVsDemoDiff: null,
       };
       const dragInfo = computeEmpiricalLatencyDragPct(
@@ -1067,12 +1134,19 @@ export function useApexHftDesk() {
       };
 
       const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
-      const snap = analyzeMicrostructure(series, 120);
+      const analysisSeries =
+        effectiveDurationUnit !== 't'
+          ? resampleSeriesForHorizon(series, resolvedDuration.durationSecondsEstimate)
+          : series;
+      const snap = analyzeMicrostructure(analysisSeries, 120);
       const currentUtcSession = getUtcSessionFromEpoch(snap.lastEpoch);
       const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance, symOffsets, {
         enabledStrategies,
+        enabledDirections,
         empiricalPriorByStrategy: symProfile?.empiricalPriorByStrategy,
         payoutPctOverride: effectivePayoutPct,
+        callPayoutPctOverride: callPayoutPct,
+        putPayoutPctOverride: putPayoutPct,
         latencyDragPctOverride: dragInfo.effectiveLatencyDragPct,
         portfolioStakeMultiplier: alloc.allocationMultiplier,
         assetClass,
@@ -1116,7 +1190,9 @@ export function useApexHftDesk() {
         consecutiveLosses: symConsecutiveLosses,
         consecutiveWins: symStats.consecutiveWins,
         isPausedByLossStreak,
+        isDriftPaused,
         enabledStrategies,
+        enabledDirections,
         payoutQuote,
         effectivePayoutPct,
         assetClass,
@@ -1179,9 +1255,13 @@ export function useApexHftDesk() {
     const isPausedByLossStreak =
       lossPauseRule.enabled && symConsecutiveLosses >= lossPauseRule.maxConsecutiveLosses;
     const symProfile = learningProfilesBySymbol[sym];
+    const isDriftPaused = symProfile?.status === 'DRIFT_PAUSED';
     const enabledStrategies = symProfile?.enabledStrategies ?? createDefaultStrategyToggle();
+    const enabledDirections = symProfile?.enabledDirections ?? createDefaultDirectionToggle();
     const payoutQuote = payoutQuotesBySymbol[sym] ?? null;
     const effectivePayoutPct = payoutQuote?.payoutPct ?? config.payoutPct;
+    const callPayoutPct = payoutQuote?.callPayoutPct ?? effectivePayoutPct;
+    const putPayoutPct = payoutQuote?.putPayoutPct ?? effectivePayoutPct;
     const assetClass = classifyApexAssetClass(sym);
     const symRules = symbolContractRules[sym] ?? null;
     const resolvedDuration = resolveSymbolDurationWithProfile(
@@ -1208,6 +1288,8 @@ export function useApexHftDesk() {
       shadowTotal: 0,
       demoWins: 0,
       demoTotal: 0,
+      demoMirrorWins: 0,
+      demoMirrorTotal: 0,
       lastShadowVsDemoDiff: null,
     };
     const dragInfo = computeEmpiricalLatencyDragPct(
@@ -1238,12 +1320,19 @@ export function useApexHftDesk() {
           ? botCandleData.slice(-120).map((c) => ({ epoch: c.epoch, price: c.close }))
           : priceTicks;
     const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
-    const snap = analyzeMicrostructure(fallbackSeries, 120);
+    const analysisSeries =
+      effectiveDurationUnit !== 't'
+        ? resampleSeriesForHorizon(fallbackSeries, resolvedDuration.durationSecondsEstimate)
+        : fallbackSeries;
+    const snap = analyzeMicrostructure(analysisSeries, 120);
     const currentUtcSession = getUtcSessionFromEpoch(snap.lastEpoch);
     const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance, symOffsets, {
       enabledStrategies,
+      enabledDirections,
       empiricalPriorByStrategy: symProfile?.empiricalPriorByStrategy,
       payoutPctOverride: effectivePayoutPct,
+      callPayoutPctOverride: callPayoutPct,
+      putPayoutPctOverride: putPayoutPct,
       latencyDragPctOverride: dragInfo.effectiveLatencyDragPct,
       portfolioStakeMultiplier: alloc.allocationMultiplier,
       assetClass,
@@ -1272,7 +1361,9 @@ export function useApexHftDesk() {
       consecutiveLosses: symConsecutiveLosses,
       consecutiveWins: symStats.consecutiveWins,
       isPausedByLossStreak,
+      isDriftPaused,
       enabledStrategies,
+      enabledDirections,
       payoutQuote,
       effectivePayoutPct,
       assetClass,
@@ -1371,22 +1462,24 @@ export function useApexHftDesk() {
     (symbol: string) => {
       const clean = symbol.trim();
       if (!clean) return;
-      let added = false;
-      setSelectedSymbolsState((prev) => {
-        if (prev.includes(clean)) return prev;
-        if (prev.length >= MAX_APEX_WATCHED_ASSETS) {
-          setLastGuardBlock(
-            `Limite máximo de ${MAX_APEX_WATCHED_ASSETS} ativos simultâneos atingido no radar.`
-          );
-          return prev;
+      const current = selectedSymbolsRef.current;
+      if (current.includes(clean)) {
+        if (!learningProfilesRef.current[clean]?.lastStudy) {
+          enqueueAutoCalibration([clean], true);
         }
-        added = true;
-        return [...prev, clean];
-      });
-      setArmedSymbols((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
-      if (added || !learningProfilesRef.current[clean]?.lastStudy) {
-        enqueueAutoCalibration([clean], true);
+        return;
       }
+      if (current.length >= MAX_APEX_WATCHED_ASSETS) {
+        setLastGuardBlock(
+          `Limite máximo de ${MAX_APEX_WATCHED_ASSETS} ativos simultâneos atingido no radar.`
+        );
+        return;
+      }
+      const next = [...current, clean];
+      selectedSymbolsRef.current = next;
+      setSelectedSymbolsState(next);
+      setArmedSymbols((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+      enqueueAutoCalibration([clean], true);
     },
     [enqueueAutoCalibration]
   );
@@ -1543,6 +1636,48 @@ export function useApexHftDesk() {
     []
   );
 
+  // Ativa/desativa direção CALL ou PUT independentemente por ativo
+  const setAssetDirectionEnabled = useCallback(
+    (symbol: string, direction: keyof ApexDirectionToggle, enabled: boolean) => {
+      setLearningProfilesBySymbol((prev) => {
+        const existing = normalizeLearningProfile(symbol, prev[symbol]);
+        return {
+          ...prev,
+          [symbol]: {
+            ...existing,
+            enabledDirections: {
+              ...(existing.enabledDirections ?? createDefaultDirectionToggle()),
+              [direction]: enabled,
+            },
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      });
+      setStatusMessage(`Direção ${direction} ${enabled ? 'ativada' : 'bloqueada'} exclusivamente em ${symbol}.`);
+    },
+    []
+  );
+
+  // Libera manualmente um ativo pausado por drift estatístico (mantendo Baseline seguro)
+  const resumeAssetFromDrift = useCallback((symbol: string) => {
+    setLearningProfilesBySymbol((prev) => {
+      const existing = normalizeLearningProfile(symbol, prev[symbol]);
+      return {
+        ...prev,
+        [symbol]: {
+          ...existing,
+          status: 'BASELINE',
+          offsets: createEmptyAdaptiveOffsets(),
+          driftAssessment: null,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    });
+    setConsecutiveLossesBySymbol((prev) => ({ ...prev, [symbol]: 0 }));
+    setLastGuardBlock(null);
+    setStatusMessage(`Pausa por Drift liberada em ${symbol} — retomando em Baseline seguro.`);
+  }, []);
+
   // Troca segura de modo: DEMO_LIVE exige estritamente accountType === 'demo'
   const setMode = useCallback(
     (nextMode: ApexExecutionMode) => {
@@ -1584,6 +1719,7 @@ export function useApexHftDesk() {
       payload: {
         won: boolean;
         rawPnL?: number;
+        entryPrice?: number;
         exitPrice?: number;
         reconciled?: boolean;
       }
@@ -1592,13 +1728,23 @@ export function useApexHftDesk() {
       settledDemoLedgerIdsRef.current.add(entry.id);
 
       const { won, exitPrice, reconciled } = payload;
+      const finalEntryPrice =
+        payload.entryPrice !== undefined && Number.isFinite(payload.entryPrice) && payload.entryPrice > 0
+          ? payload.entryPrice
+          : entry.entryPrice;
+      const sign = entry.direction === 'CALL' ? 1 : -1;
+      const finalSlippageBps =
+        entry.signalSpot && entry.signalSpot > 0 && finalEntryPrice > 0
+          ? Number((((finalEntryPrice - entry.signalSpot) / entry.signalSpot) * 10000 * sign).toFixed(2))
+          : entry.slippageBps;
+
       const usedPayoutPct = entry.payoutPctUsed ?? configRef.current.payoutPct;
       const fallbackPnL = won ? entry.stake * (usedPayoutPct / 100) : -entry.stake;
       const resolvedRawPnL =
         payload.rawPnL !== undefined && Number.isFinite(payload.rawPnL) ? payload.rawPnL : fallbackPnL;
       const pnl = Number(resolvedRawPnL.toFixed(2));
 
-      // MFE / MAE tick-a-tick acumulado durante a vida do contrato Demo
+      // MFE / MAE tick-a-tick acumulado durante a vida do contrato Demo (usando entry_spot real da corretora)
       const excursionTracker = openDemoExcursionsRef.current[entry.id];
       let finalMfeBps = entry.mfeBps;
       let finalMaeBps = entry.maeBps;
@@ -1609,7 +1755,7 @@ export function useApexHftDesk() {
             : excursionTracker.pathPrices;
         if (finalPath.length > 0) {
           const calc = computePathExcursionsBps(
-            excursionTracker.entryPrice,
+            finalEntryPrice > 0 ? finalEntryPrice : excursionTracker.entryPrice,
             excursionTracker.direction,
             finalPath
           );
@@ -1617,8 +1763,8 @@ export function useApexHftDesk() {
           finalMaeBps = calc.maeBps;
         }
         delete openDemoExcursionsRef.current[entry.id];
-      } else if (exitPrice !== undefined && entry.entryPrice > 0) {
-        const calc = computePathExcursionsBps(entry.entryPrice, entry.direction, [exitPrice]);
+      } else if (exitPrice !== undefined && finalEntryPrice > 0) {
+        const calc = computePathExcursionsBps(finalEntryPrice, entry.direction, [exitPrice]);
         finalMfeBps = calc.mfeBps;
         finalMaeBps = calc.maeBps;
       }
@@ -1632,10 +1778,8 @@ export function useApexHftDesk() {
 
       if (pendingMirror) {
         const refExit = exitPrice ?? pendingMirror.signalSpot;
-        const effRate = Math.max(
-          0.1,
-          (pendingMirror.payoutPctUsed - configRef.current.latencyDragPct) / 100
-        );
+        const mirrorDrag = pendingMirror.effectiveLatencyDragPct ?? configRef.current.latencyDragPct;
+        const effRate = Math.max(0.1, (pendingMirror.payoutPctUsed - mirrorDrag) / 100);
         const draw = refExit === pendingMirror.signalSpot;
         const mWon =
           pendingMirror.direction === 'CALL'
@@ -1688,6 +1832,8 @@ export function useApexHftDesk() {
           item.id === entry.id
             ? {
                 ...item,
+                entryPrice: finalEntryPrice,
+                slippageBps: finalSlippageBps,
                 status: won ? 'won' : 'lost',
                 pnl,
                 exitPrice,
@@ -1794,14 +1940,15 @@ export function useApexHftDesk() {
           timestamp: new Date().toISOString(),
           source: 'LIVE',
           symbol: entry.symbol,
-          entryPrice: entry.entryPrice,
-          exitPrice: exitPrice ?? entry.entryPrice,
+          entryPrice: finalEntryPrice,
+          exitPrice: exitPrice ?? finalEntryPrice,
           pnl,
           outcome: won ? 'WON' : 'LOST',
           fingerprint: entry.fingerprint,
           mfeBps: finalMfeBps,
           maeBps: finalMaeBps,
-          slippageBps: entry.slippageBps,
+          slippageBps: finalSlippageBps,
+          shadowMirrorWon: mirrorWon,
         });
         setLearningProfilesBySymbol((prev) => {
           const base = normalizeLearningProfile(entry.symbol, prev[entry.symbol]);
@@ -1838,12 +1985,15 @@ export function useApexHftDesk() {
 
       const parsedResult =
         matched.result !== undefined && matched.result !== null ? Number(matched.result) : NaN;
+      const parsedEntry =
+        matched.entryPrice !== undefined && matched.entryPrice !== null ? Number(matched.entryPrice) : NaN;
       const parsedExit =
         matched.exitPrice !== undefined && matched.exitPrice !== null ? Number(matched.exitPrice) : NaN;
 
       settleDemoOrder(entry, {
         won: matched.status === 'won',
         rawPnL: Number.isFinite(parsedResult) ? parsedResult : undefined,
+        entryPrice: Number.isFinite(parsedEntry) && parsedEntry > 0 ? parsedEntry : undefined,
         exitPrice: Number.isFinite(parsedExit) ? parsedExit : undefined,
       });
     }
@@ -1884,6 +2034,7 @@ export function useApexHftDesk() {
             settleDemoOrder(entry, {
               won: snap.status === 'won',
               rawPnL: snapProfit,
+              entryPrice: snap.entrySpot ?? undefined,
               exitPrice: snap.exitSpot ?? undefined,
               reconciled: true,
             });
@@ -2246,8 +2397,17 @@ export function useApexHftDesk() {
       if (hasOpenDemoOnSymbol) continue;
 
       const symProfile = learningProfilesRef.current[sym];
+      // Trava real de Drift: impede novas entradas até recalibração automática ou retomada manual
+      if (symProfile?.status === 'DRIFT_PAUSED') {
+        recordVeto(sym, 'DRIFT_PAUSED');
+        continue;
+      }
+
       const symStats = workingPerSymbol[sym] ?? createEmptyPerSymbolStats();
-      const symPayoutPct = payoutQuotesRef.current[sym]?.payoutPct ?? currentConfig.payoutPct;
+      const symQuote = payoutQuotesRef.current[sym];
+      const symPayoutPct = symQuote?.payoutPct ?? currentConfig.payoutPct;
+      const symCallPayoutPct = symQuote?.callPayoutPct ?? symPayoutPct;
+      const symPutPayoutPct = symQuote?.putPayoutPct ?? symPayoutPct;
       const symAssetClass = classifyApexAssetClass(sym);
       const cachedRules = symbolContractRulesRef.current[sym] ?? null;
       const symResolvedDuration = resolveSymbolDurationWithProfile(
@@ -2293,7 +2453,11 @@ export function useApexHftDesk() {
         strategyStats: symStats.strategyStats,
       };
       const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
-      const symSnapshot = analyzeMicrostructure(symTicks.slice(-120), 120);
+      const symAnalysisSeries =
+        symDurationUnit !== 't'
+          ? resampleSeriesForHorizon(symTicks, symResolvedDuration.durationSecondsEstimate)
+          : symTicks.slice(-120);
+      const symSnapshot = analyzeMicrostructure(symAnalysisSeries, 120);
       const symDecision = evaluateApexSignal(
         symSnapshot,
         symConfig,
@@ -2302,8 +2466,11 @@ export function useApexHftDesk() {
         symOffsets,
         {
           enabledStrategies: symProfile?.enabledStrategies,
+          enabledDirections: symProfile?.enabledDirections,
           empiricalPriorByStrategy: symProfile?.empiricalPriorByStrategy,
           payoutPctOverride: symPayoutPct,
+          callPayoutPctOverride: symCallPayoutPct,
+          putPayoutPctOverride: symPutPayoutPct,
           latencyDragPctOverride: symDragInfo.effectiveLatencyDragPct,
           portfolioStakeMultiplier: symAlloc.allocationMultiplier,
           assetClass: symAssetClass,
@@ -2407,6 +2574,9 @@ export function useApexHftDesk() {
       lastEntryMsBySymbolRef.current[sym] = nowMs;
       setLastGuardBlock(null);
 
+      const symDirectionPayoutPct =
+        symDecision.direction === 'CALL' ? symCallPayoutPct : symPutPayoutPct;
+
       if (mode === 'SHADOW') {
         const id = `shd_${sym}_${nowMs}`;
         const expectedTickIntervalSec = estimateExpectedTickIntervalSec(symTicks, sym);
@@ -2420,7 +2590,8 @@ export function useApexHftDesk() {
           symDecision.direction,
           symDecision.netExpectedValuePerDollar,
           symDurationValue,
-          sym
+          sym,
+          symDurationUnit
         );
         const pos: ActiveShadowPosition = {
           id,
@@ -2438,7 +2609,7 @@ export function useApexHftDesk() {
           durationUnit: symDurationUnit,
           targetEpochSec,
           evAtEntry: symDecision.netExpectedValuePerDollar,
-          payoutPctUsed: symPayoutPct,
+          payoutPctUsed: symDirectionPayoutPct,
           effectiveLatencyDragPct: symDragInfo.effectiveLatencyDragPct,
           pathPrices: [],
           mfeBps: 0,
@@ -2469,7 +2640,7 @@ export function useApexHftDesk() {
           ticksElapsed: 0,
           targetTicks: symDurationValue,
           durationUnit: symDurationUnit,
-          payoutPctUsed: symPayoutPct,
+          payoutPctUsed: symDirectionPayoutPct,
           fingerprint: entryFingerprint,
         });
         setStatusMessage(
@@ -2511,6 +2682,7 @@ export function useApexHftDesk() {
         const durationSecEstimateAtEntry = symResolvedDuration.durationSecondsEstimate;
         const durationLabelAtEntry = formatApexDuration(durationValueAtEntry, durationUnitAtEntry);
         const dragAtEntry = symDragInfo.effectiveLatencyDragPct;
+        const payoutAtEntry = symDirectionPayoutPct;
         const startedAtMs = performance.now();
         const demoFingerprint = buildEntryFingerprint(
           symSnapshot,
@@ -2518,7 +2690,8 @@ export function useApexHftDesk() {
           dir,
           ev,
           durationValueAtEntry,
-          sym
+          sym,
+          durationUnitAtEntry
         );
 
         void executeTrade(
@@ -2562,7 +2735,7 @@ export function useApexHftDesk() {
                 durationUnit: durationUnitAtEntry,
                 latencyMs,
                 slippageBps,
-                payoutPctUsed: symPayoutPct,
+                payoutPctUsed: payoutAtEntry,
                 fingerprint: demoFingerprint,
               };
               // Inicia rastreamento MFE/MAE tick-a-tick + Espelho Shadow Paralelo real (ticks ou s/m)
@@ -2580,7 +2753,7 @@ export function useApexHftDesk() {
                 direction: dir,
                 signalSpot: entrySpotFallback,
                 stake,
-                payoutPctUsed: symPayoutPct,
+                payoutPctUsed: payoutAtEntry,
                 effectiveLatencyDragPct: dragAtEntry,
                 ticksRemaining: isTimeScaleDemo
                   ? durationSecEstimateAtEntry
@@ -2837,6 +3010,59 @@ export function useApexHftDesk() {
     setStatusMessage('Sessão zerada. Pronto para nova bateria Multi-Ativo.');
   }, []);
 
+  const clearAllApexData = useCallback(() => {
+    scannerAbortRef.current = true;
+    setIsRunning(false);
+    setIsScanningBroker(false);
+    setBrokerScanProgress(null);
+
+    openShadowPositionsRef.current = {};
+    openDemoExcursionsRef.current = {};
+    openDemoShadowMirrorsRef.current = {};
+    settledDemoLedgerIdsRef.current.clear();
+    reconcilingContractIdsRef.current.clear();
+    inFlightDemoSymbolsRef.current.clear();
+    lastEntryMsBySymbolRef.current = {};
+    lastDriftRecalMsBySymbolRef.current = {};
+    pendingCalibrationQueueRef.current = [];
+    autoCalibratedOnceSetRef.current.clear();
+    vetoFunnelRef.current = {};
+
+    setActiveShadowPositions({});
+    setSessionStats(createEmptyApexSessionStats());
+    setPerSymbolStats({});
+    setConsecutiveLossesBySymbol({});
+    setLedger([]);
+    setEquityHistory([{ step: 0, time: 'Início', equity: 0, hwmFloor: null }]);
+    setVetoFunnelBySymbol({});
+    setLastGuardBlock(null);
+
+    setLearningProfilesBySymbol({});
+    setBacktestResultsBySymbol({});
+    setBacktestError(null);
+    setBacktestProgressLabel(null);
+    setStudyError(null);
+    setStudyProgressLabel(null);
+    setBrokerScanResults([]);
+    setBrokerScanError(null);
+    setLastBrokerScanAt(null);
+    setLastAutoRecalibrationAt(null);
+    setNextAutoRecalibrationAt(null);
+
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem('claritas_apex_hft_desk_v1');
+        window.localStorage.removeItem('claritas_apex_hft_desk_v2');
+      } catch {
+        // ignora erro de acesso ao localStorage
+      }
+    }
+
+    setStatusMessage(
+      'Todos os dados, relatórios, autópsias, estudos 70/30, replays e métricas foram zerados. Ambiente limpo para novo estudo comparativo.'
+    );
+  }, []);
+
   const updateConfig = useCallback(<K extends keyof ApexHftConfig>(key: K, value: ApexHftConfig[K]) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
   }, []);
@@ -2868,15 +3094,22 @@ export function useApexHftDesk() {
           symMetrics?.demoTotal ?? 0,
           empiricalSlippageFeedbackEnabled
         );
-        const payoutOverride = payoutQuotesRef.current[sym]?.payoutPct;
+        const symQuote = payoutQuotesRef.current[sym];
+        const payoutOverride = symQuote?.payoutPct;
         const btConfig =
           resolved.durationUnit === 't' && resolved.duration !== config.durationTicks
             ? { ...config, durationTicks: resolved.duration }
             : config;
         const btOptions = {
           enabledStrategies: symProfile?.enabledStrategies,
+          enabledDirections: symProfile?.enabledDirections,
           payoutPctOverride: payoutOverride,
+          callPayoutPctOverride: symQuote?.callPayoutPct,
+          putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
+          assetClass: classifyApexAssetClass(sym),
+          blockedUtcSessions: symProfile?.blockedUtcSessions ?? [],
+          sessionFilterEnabled,
           horizonSeconds:
             resolved.durationUnit !== 't' ? resolved.durationSecondsEstimate : undefined,
         };
@@ -2944,6 +3177,7 @@ export function useApexHftDesk() {
       accountBalance.balance,
       autoRegulationEnabled,
       empiricalSlippageFeedbackEnabled,
+      sessionFilterEnabled,
     ]
   );
 
@@ -2975,15 +3209,22 @@ export function useApexHftDesk() {
           symMetrics?.demoTotal ?? 0,
           empiricalSlippageFeedbackEnabled
         );
-        const payoutOverride = payoutQuotesRef.current[sym]?.payoutPct;
+        const symQuote = payoutQuotesRef.current[sym];
+        const payoutOverride = symQuote?.payoutPct;
         const btConfig =
           resolved.durationUnit === 't' && resolved.duration !== config.durationTicks
             ? { ...config, durationTicks: resolved.duration }
             : config;
         const btOptions = {
           enabledStrategies: symProfile?.enabledStrategies,
+          enabledDirections: symProfile?.enabledDirections,
           payoutPctOverride: payoutOverride,
+          callPayoutPctOverride: symQuote?.callPayoutPct,
+          putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
+          assetClass: classifyApexAssetClass(sym),
+          blockedUtcSessions: symProfile?.blockedUtcSessions ?? [],
+          sessionFilterEnabled,
           horizonSeconds:
             resolved.durationUnit !== 't' ? resolved.durationSecondsEstimate : undefined,
         };
@@ -3045,6 +3286,7 @@ export function useApexHftDesk() {
     config,
     accountBalance.balance,
     autoRegulationEnabled,
+    sessionFilterEnabled,
     empiricalSlippageFeedbackEnabled,
   ]);
 
@@ -3068,6 +3310,7 @@ export function useApexHftDesk() {
             ...existing,
             status: 'BASELINE',
             offsets: createEmptyAdaptiveOffsets(),
+            enabledDirections: createDefaultDirectionToggle(),
             optimalDurationTicks: undefined,
             optimalDurationUnit: undefined,
             optimalDurationValue: undefined,
@@ -3075,6 +3318,7 @@ export function useApexHftDesk() {
             portfolioScore: 50,
             allocationMultiplier: 1.0,
             empiricalPriorByStrategy: undefined,
+            driftAssessment: null,
             updatedAt: new Date().toISOString(),
           },
         };
@@ -3154,7 +3398,8 @@ export function useApexHftDesk() {
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
             : undefined;
-        const payoutOverride = payoutQuotesRef.current[sym]?.payoutPct;
+        const symQuote = payoutQuotesRef.current[sym];
+        const payoutOverride = symQuote?.payoutPct;
         const symMetrics = executionMetricsBySymbolRef.current[sym];
         const symDrag = computeEmpiricalLatencyDragPct(
           config.latencyDragPct,
@@ -3165,7 +3410,10 @@ export function useApexHftDesk() {
         );
         const studyOptions = {
           enabledStrategies: existing.enabledStrategies,
+          enabledDirections: existing.enabledDirections ?? createDefaultDirectionToggle(),
           payoutPctOverride: payoutOverride,
+          callPayoutPctOverride: symQuote?.callPayoutPct,
+          putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
           allowedDurationTicks:
             allowedDurationTicks && allowedDurationTicks.length > 0
@@ -3201,6 +3449,10 @@ export function useApexHftDesk() {
             study.promoted && study.recommendedStrategies
               ? study.recommendedStrategies
               : existing.enabledStrategies;
+          const effectiveDirections =
+            study.promoted && study.recommendedDirections
+              ? study.recommendedDirections
+              : existing.enabledDirections ?? createDefaultDirectionToggle();
           const studyDuration =
             study.promoted && study.recommendedDurationTicks
               ? study.recommendedDurationTicks
@@ -3220,6 +3472,7 @@ export function useApexHftDesk() {
               ...studyOptions,
               horizonSeconds: studyHorizonSec,
               enabledStrategies: effectiveStrategies,
+              enabledDirections: effectiveDirections,
               blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
               sessionFilterEnabled,
             }
@@ -3254,6 +3507,10 @@ export function useApexHftDesk() {
             study.promoted && study.recommendedStrategies
               ? study.recommendedStrategies
               : existing.enabledStrategies;
+          const effectiveDirections =
+            study.promoted && study.recommendedDirections
+              ? study.recommendedDirections
+              : existing.enabledDirections ?? createDefaultDirectionToggle();
           const studyDuration =
             study.promoted && study.recommendedDurationTicks
               ? study.recommendedDurationTicks
@@ -3273,6 +3530,7 @@ export function useApexHftDesk() {
               ...studyOptions,
               horizonSeconds: studyHorizonSec,
               enabledStrategies: effectiveStrategies,
+              enabledDirections: effectiveDirections,
               blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
               sessionFilterEnabled,
             }
@@ -3284,11 +3542,15 @@ export function useApexHftDesk() {
         setLearningProfilesBySymbol((prev) => {
           const prevProfile = normalizeLearningProfile(sym, prev[sym]);
           const liveAutopsies = prevProfile.recentAutopsies.filter((a) => a.source === 'LIVE');
-          const mergedRecent = [...liveAutopsies, ...study.autopsiesSample].slice(0, 40);
+          const merged = mergeLiveAutopsiesIntoStudyProfile(study, liveAutopsies);
           const nextStrategies =
             study.promoted && study.recommendedStrategies
               ? study.recommendedStrategies
               : prevProfile.enabledStrategies;
+          const nextDirections =
+            study.promoted && study.recommendedDirections
+              ? study.recommendedDirections
+              : prevProfile.enabledDirections ?? createDefaultDirectionToggle();
           const nextOptimalTicks =
             study.promoted &&
             study.recommendedDurationTicks &&
@@ -3315,6 +3577,7 @@ export function useApexHftDesk() {
                 ? study.candidateOffsets
                 : createEmptyAdaptiveOffsets(),
               enabledStrategies: nextStrategies,
+              enabledDirections: nextDirections,
               optimalDurationTicks: nextOptimalTicks,
               optimalDurationUnit: nextOptimalUnit,
               optimalDurationValue: nextOptimalValue,
@@ -3322,19 +3585,15 @@ export function useApexHftDesk() {
               portfolioScore: study.portfolioScore ?? 50,
               allocationMultiplier: study.allocationMultiplier ?? 1.0,
               empiricalPriorByStrategy: study.empiricalPriorByStrategy,
-              featureBuckets: study.featureBuckets,
-              causeStats: study.causeStats,
-              totalAutopsies: study.baselineIS.totalTrades + liveAutopsies.length,
-              wins:
-                study.baselineIS.wins +
-                liveAutopsies.filter((a) => a.outcome === 'WON').length,
-              losses:
-                study.baselineIS.losses +
-                liveAutopsies.filter((a) => a.outcome === 'LOST').length,
-              draws: liveAutopsies.filter((a) => a.outcome === 'DRAW').length,
+              featureBuckets: merged.featureBuckets,
+              causeStats: merged.causeStats,
+              totalAutopsies: merged.totalAutopsies,
+              wins: merged.wins,
+              losses: merged.losses,
+              draws: merged.draws,
               lastStudy: study,
               driftAssessment: null,
-              recentAutopsies: mergedRecent,
+              recentAutopsies: merged.recentAutopsies,
               updatedAt: study.analyzedAt,
             },
           };
@@ -3389,7 +3648,10 @@ export function useApexHftDesk() {
       candles?: CandleData[];
       studyOptions: {
         enabledStrategies: ApexStrategyToggle;
+        enabledDirections: ApexDirectionToggle;
         payoutPctOverride?: number;
+        callPayoutPctOverride?: number;
+        putPayoutPctOverride?: number;
         latencyDragPctOverride?: number;
       };
     };
@@ -3411,7 +3673,8 @@ export function useApexHftDesk() {
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
             : undefined;
-        const payoutOverride = payoutQuotesRef.current[sym]?.payoutPct;
+        const symQuote = payoutQuotesRef.current[sym];
+        const payoutOverride = symQuote?.payoutPct;
         const symMetrics = executionMetricsBySymbolRef.current[sym];
         const symDrag = computeEmpiricalLatencyDragPct(
           config.latencyDragPct,
@@ -3422,7 +3685,10 @@ export function useApexHftDesk() {
         );
         const studyOptions = {
           enabledStrategies: existing.enabledStrategies,
+          enabledDirections: existing.enabledDirections ?? createDefaultDirectionToggle(),
           payoutPctOverride: payoutOverride,
+          callPayoutPctOverride: symQuote?.callPayoutPct,
+          putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
           allowedDurationTicks:
             allowedDurationTicks && allowedDurationTicks.length > 0
@@ -3494,6 +3760,10 @@ export function useApexHftDesk() {
           study.promoted && study.recommendedStrategies
             ? study.recommendedStrategies
             : item.studyOptions.enabledStrategies;
+        const effectiveDirections =
+          study.promoted && study.recommendedDirections
+            ? study.recommendedDirections
+            : item.studyOptions.enabledDirections;
         const studyDuration =
           study.promoted && study.recommendedDurationTicks
             ? study.recommendedDurationTicks
@@ -3506,6 +3776,7 @@ export function useApexHftDesk() {
           ...item.studyOptions,
           horizonSeconds: getStudyHorizonSeconds(study),
           enabledStrategies: effectiveStrategies,
+          enabledDirections: effectiveDirections,
           blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
           sessionFilterEnabled,
         };
@@ -3539,10 +3810,15 @@ export function useApexHftDesk() {
         for (const { sym, study } of committedPairs) {
           const prevProfile = normalizeLearningProfile(sym, next[sym]);
           const liveAutopsies = prevProfile.recentAutopsies.filter((a) => a.source === 'LIVE');
+          const merged = mergeLiveAutopsiesIntoStudyProfile(study, liveAutopsies);
           const nextStrategies =
             study.promoted && study.recommendedStrategies
               ? study.recommendedStrategies
               : prevProfile.enabledStrategies;
+          const nextDirections =
+            study.promoted && study.recommendedDirections
+              ? study.recommendedDirections
+              : prevProfile.enabledDirections ?? createDefaultDirectionToggle();
           const nextOptimalTicks =
             study.promoted &&
             study.recommendedDurationTicks &&
@@ -3567,6 +3843,7 @@ export function useApexHftDesk() {
               ? study.candidateOffsets
               : createEmptyAdaptiveOffsets(),
             enabledStrategies: nextStrategies,
+            enabledDirections: nextDirections,
             optimalDurationTicks: nextOptimalTicks,
             optimalDurationUnit: nextOptimalUnit,
             optimalDurationValue: nextOptimalValue,
@@ -3574,19 +3851,15 @@ export function useApexHftDesk() {
             portfolioScore: study.portfolioScore ?? 50,
             allocationMultiplier: study.allocationMultiplier ?? 1.0,
             empiricalPriorByStrategy: study.empiricalPriorByStrategy,
-            featureBuckets: study.featureBuckets,
-            causeStats: study.causeStats,
-            totalAutopsies: study.baselineIS.totalTrades + liveAutopsies.length,
-            wins:
-              study.baselineIS.wins +
-              liveAutopsies.filter((a) => a.outcome === 'WON').length,
-            losses:
-              study.baselineIS.losses +
-              liveAutopsies.filter((a) => a.outcome === 'LOST').length,
-            draws: liveAutopsies.filter((a) => a.outcome === 'DRAW').length,
+            featureBuckets: merged.featureBuckets,
+            causeStats: merged.causeStats,
+            totalAutopsies: merged.totalAutopsies,
+            wins: merged.wins,
+            losses: merged.losses,
+            draws: merged.draws,
             lastStudy: study,
             driftAssessment: null,
-            recentAutopsies: [...liveAutopsies, ...study.autopsiesSample].slice(0, 40),
+            recentAutopsies: merged.recentAutopsies,
             updatedAt: study.analyzedAt,
           };
         }
@@ -3874,7 +4147,13 @@ export function useApexHftDesk() {
                 return null;
               }
 
-              const payoutOverride = payoutQuotesRef.current[item.symbol]?.payoutPct;
+              // Sonda payout real (CALL/PUT) antes do Walk-Forward caso ainda não esteja cacheado para o ativo
+              let symQuote = payoutQuotesRef.current[item.symbol];
+              if (!symQuote) {
+                const probed = await probePayoutForSymbols([item.symbol]);
+                symQuote = probed[item.symbol] ?? payoutQuotesRef.current[item.symbol];
+              }
+              const payoutOverride = symQuote?.payoutPct;
               const symMetrics = executionMetricsBySymbolRef.current[item.symbol];
               const symDrag = computeEmpiricalLatencyDragPct(
                 config.latencyDragPct,
@@ -3885,7 +4164,10 @@ export function useApexHftDesk() {
               );
               const studyOptions = {
                 enabledStrategies: createDefaultStrategyToggle(),
+                enabledDirections: createDefaultDirectionToggle(),
                 payoutPctOverride: payoutOverride,
+                callPayoutPctOverride: symQuote?.callPayoutPct,
+                putPayoutPctOverride: symQuote?.putPayoutPct,
                 latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
                 allowedDurationTicks:
                   allowedDurationTicks.length > 0 ? allowedDurationTicks : undefined,
@@ -4028,6 +4310,7 @@ export function useApexHftDesk() {
             ? r.study.recommendedDurationTicks
             : config.durationTicks),
         autoDisabledStrategy: r.study.autoDisabledStrategy ?? null,
+        autoDisabledDirection: r.study.autoDisabledDirection ?? null,
         blockedUtcSessions: r.study.recommendedBlockedUtcSessions ?? [],
         selectedForTop8: topSet.has(r.item.symbol),
       }));
@@ -4043,6 +4326,10 @@ export function useApexHftDesk() {
           study.promoted && study.recommendedStrategies
             ? study.recommendedStrategies
             : createDefaultStrategyToggle();
+        const nextDirections =
+          study.promoted && study.recommendedDirections
+            ? study.recommendedDirections
+            : createDefaultDirectionToggle();
         const nextDuration =
           study.promoted && study.recommendedDurationTicks
             ? study.recommendedDurationTicks
@@ -4059,9 +4346,13 @@ export function useApexHftDesk() {
           symMetrics?.demoTotal ?? 0,
           empiricalSlippageFeedbackEnabled
         );
+        const symQuote = payoutQuotesRef.current[sym];
         const btOpts = {
           enabledStrategies: nextStrategies,
-          payoutPctOverride: payoutQuotesRef.current[sym]?.payoutPct,
+          enabledDirections: nextDirections,
+          payoutPctOverride: symQuote?.payoutPct,
+          callPayoutPctOverride: symQuote?.callPayoutPct,
+          putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
           horizonSeconds: getStudyHorizonSeconds(study),
           blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
@@ -4087,6 +4378,7 @@ export function useApexHftDesk() {
 
         const prevProfile = normalizeLearningProfile(sym, learningProfilesRef.current[sym]);
         const liveAutopsies = prevProfile.recentAutopsies.filter((a) => a.source === 'LIVE');
+        const merged = mergeLiveAutopsiesIntoStudyProfile(study, liveAutopsies);
         const nextOptimalTicks =
           study.promoted &&
           study.recommendedDurationTicks &&
@@ -4107,6 +4399,7 @@ export function useApexHftDesk() {
           status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
           offsets: study.promoted ? study.candidateOffsets : createEmptyAdaptiveOffsets(),
           enabledStrategies: nextStrategies,
+          enabledDirections: nextDirections,
           optimalDurationTicks: nextOptimalTicks,
           optimalDurationUnit: nextOptimalUnit,
           optimalDurationValue: nextOptimalValue,
@@ -4114,19 +4407,15 @@ export function useApexHftDesk() {
           portfolioScore: study.portfolioScore ?? 50,
           allocationMultiplier: study.allocationMultiplier ?? 1.0,
           empiricalPriorByStrategy: study.empiricalPriorByStrategy,
-          featureBuckets: study.featureBuckets,
-          causeStats: study.causeStats,
-          totalAutopsies: study.baselineIS.totalTrades + liveAutopsies.length,
-          wins:
-            study.baselineIS.wins +
-            liveAutopsies.filter((a) => a.outcome === 'WON').length,
-          losses:
-            study.baselineIS.losses +
-            liveAutopsies.filter((a) => a.outcome === 'LOST').length,
-          draws: liveAutopsies.filter((a) => a.outcome === 'DRAW').length,
+          featureBuckets: merged.featureBuckets,
+          causeStats: merged.causeStats,
+          totalAutopsies: merged.totalAutopsies,
+          wins: merged.wins,
+          losses: merged.losses,
+          draws: merged.draws,
           lastStudy: study,
           driftAssessment: null,
-          recentAutopsies: [...liveAutopsies, ...study.autopsiesSample].slice(0, 40),
+          recentAutopsies: merged.recentAutopsies,
           updatedAt: study.analyzedAt,
         };
       }
@@ -4296,6 +4585,7 @@ export function useApexHftDesk() {
     toggleRunning,
     emergencyStop,
     resetSession,
+    clearAllApexData,
     statusMessage,
     lastGuardBlock,
     dataSourceLabel,
@@ -4350,7 +4640,9 @@ export function useApexHftDesk() {
     applyLossPauseToAll,
     resumeAssetFromLossPause,
     resumeAllFromLossPause,
+    resumeAssetFromDrift,
     setAssetStrategyEnabled,
+    setAssetDirectionEnabled,
     toggleAssetBlockedUtcSession,
     payoutQuotesBySymbol,
     isProbingPayout,
