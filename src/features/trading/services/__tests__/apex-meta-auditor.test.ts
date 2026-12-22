@@ -238,10 +238,86 @@ describe('apex-meta-auditor', () => {
       metaAuditHistory: [],
     });
 
-    expect(master.schemaVersion).toBe('apex-master-postmortem-v1');
+    expect(master.schemaVersion).toBe('apex-master-postmortem-v2');
+    expect(master.deskVersion).toBe('v7.0');
     expect(master.perAssetDossiers['1HZ10V']).toBeDefined();
     expect(master.crossAssetSlices).toBeDefined();
     expect(master.consolidatedDiagnostic).toBeDefined();
     expect(master.executiveSummaryMarkdown).toContain('Relatório Mestre Unificado Pós-Mortem');
+    expect(master.executiveSummaryMarkdown).toContain('v7.0');
+  });
+
+  it('proposes SWAP_DEAD_ASSET for noisy zero-trade symbols and DISABLE_IMPULSE_ON_REVERSION when Impulse bleeds', () => {
+    const noisyProfile = createEmptyAssetLearningProfile('R_100');
+    let impulseBleedProfile = createEmptyAssetLearningProfile('1HZ25V');
+    impulseBleedProfile.enabledStrategies = {
+      IMPULSE_CONTINUATION: true,
+      SNAPBACK_REVERSION: true,
+    };
+    for (let i = 0; i < 4; i++) {
+      impulseBleedProfile = applyAutopsyToProfile(
+        impulseBleedProfile,
+        runTradeAutopsy({
+          id: `imp_loss_${i}`,
+          timestamp: `2026-12-22T10:0${i}:00.000Z`,
+          source: 'LIVE',
+          symbol: '1HZ25V',
+          entryPrice: 100,
+          exitPrice: 99.6,
+          pnl: -1,
+          outcome: 'LOST',
+          fingerprint: makeFp({
+            strategy: 'IMPULSE_CONTINUATION',
+            regime: 'TREND_PERSISTENT',
+            direction: 'CALL',
+            vr4: 1.24,
+            ofiScore: 0.6,
+            zStretch: 1.35,
+          }),
+        }),
+        0.8,
+        0.53
+      );
+    }
+
+    const report = runAutonomousMetaAudit({
+      trigger: 'AUTO_BLOCK',
+      symbols: ['R_100', '1HZ25V'],
+      profilesBySymbol: {
+        R_100: noisyProfile,
+        '1HZ25V': impulseBleedProfile,
+      },
+      vetoFunnelBySymbol: {
+        R_100: { REGIME_NOISE: 600, REGIME_EDGE: 300 },
+        '1HZ25V': { NO_EXHAUSTION: 40 },
+      },
+      droughtStateBySymbol: {
+        R_100: { factor: 1, stageLabel: 'Exploração Segura', idleSeconds: 300, idleTicks: 300 },
+        '1HZ25V': { factor: 0, stageLabel: 'Sniper', idleSeconds: 10, idleTicks: 10 },
+      },
+      regimeShiftBySymbol: {
+        R_100: detectFastRegimeShift('R_100', [], [], 0.535),
+        '1HZ25V': detectFastRegimeShift('1HZ25V', [], impulseBleedProfile.recentAutopsies, 0.535),
+      },
+      ticksBySymbol: { R_100: [], '1HZ25V': [] },
+      payoutPctBySymbol: { R_100: 95, '1HZ25V': 95 },
+      config: DEFAULT_APEX_HFT_CONFIG,
+      autoApplyEnabled: true,
+      autoRotateDeadAssets: true,
+      replacementCandidates: [{ symbol: 'R_75', rankingScore: 82, portfolioScore: 76 }],
+      openSymbols: [],
+    });
+
+    const swapProp = report.proposals.find((p) => p.kind === 'SWAP_DEAD_ASSET');
+    expect(swapProp).toBeDefined();
+    expect(swapProp?.symbol).toBe('R_100');
+    expect(swapProp?.swapReplacementSymbol).toBe('R_75');
+    expect(swapProp?.status).toBe('APPLIED');
+
+    const disableImpProp = report.proposals.find((p) => p.kind === 'DISABLE_IMPULSE_ON_REVERSION');
+    expect(disableImpProp).toBeDefined();
+    expect(disableImpProp?.symbol).toBe('1HZ25V');
+    expect(disableImpProp?.strategyTogglePatch?.IMPULSE_CONTINUATION).toBe(false);
+    expect(disableImpProp?.status).toBe('APPLIED');
   });
 });

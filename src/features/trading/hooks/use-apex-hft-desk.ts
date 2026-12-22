@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDerivApiV2 } from '@/features/trading/hooks/use-deriv-api-v2';
 import {
+  APEX_DESK_VERSION,
+  APEX_PERSISTED_SCHEMA_VERSION,
   analyzeMicrostructure,
   buildEntryFingerprint,
   classifyApexAssetClass,
@@ -278,6 +280,7 @@ export interface ApexMonitoredAssetState {
 }
 
 interface PersistedApexState {
+  schemaVersion?: number;
   config: ApexHftConfig;
   selectedSymbols: string[];
   armedSymbols: string[];
@@ -292,6 +295,7 @@ interface PersistedApexState {
   autoStartAfterTop8Scan: boolean;
   droughtRelaxationEnabled?: boolean;
   metaAuditorAutoApply?: boolean;
+  autoRotateDeadAssets?: boolean;
   studyGranularity: ApexStudyGranularity;
   lossPauseBySymbol: Record<string, AssetLossPauseRule>;
   consecutiveLossesBySymbol: Record<string, number>;
@@ -304,6 +308,17 @@ interface PersistedApexState {
 }
 
 const STORAGE_KEY = 'claritas_apex_hft_desk_v3';
+const CLEAN_VOLATILITY_FALLBACK_POOL = [
+  '1HZ10V',
+  '1HZ25V',
+  '1HZ50V',
+  '1HZ75V',
+  'R_50',
+  'R_75',
+  'R_25',
+  'R_10',
+  '1HZ90V',
+];
 
 function createEmptyPerSymbolStats(): ApexPerSymbolStats {
   return {
@@ -320,6 +335,69 @@ function createEmptyPerSymbolStats(): ApexPerSymbolStats {
   };
 }
 
+function isAsymmetricSpikeSymbol(sym: string): boolean {
+  return /^(BOOM|CRASH)/i.test((sym || '').trim());
+}
+
+/**
+ * Migração automática única para schema v7.0:
+ *  - Remove símbolos assimétricos BOOM/CRASH do radar salvo (substituindo por Volatility limpo)
+ *  - Migra duração legada intocada 5t -> 7t (mantém qualquer escolha manual futura após salvar v7)
+ *  - Re-clampa offsets legados (ex.: zRevertMinOffset > 0.20) para dentro da banda elástica v7.0
+ */
+function migratePersistedState(raw: Partial<PersistedApexState>): Partial<PersistedApexState> {
+  const prevVersion = typeof raw.schemaVersion === 'number' ? raw.schemaVersion : 0;
+  if (prevVersion >= APEX_PERSISTED_SCHEMA_VERSION) {
+    return raw;
+  }
+
+  const migrated: Partial<PersistedApexState> = { ...raw };
+
+  if (migrated.config && migrated.config.durationTicks === 5) {
+    migrated.config = { ...migrated.config, durationTicks: DEFAULT_APEX_HFT_CONFIG.durationTicks };
+  }
+
+  if (Array.isArray(migrated.selectedSymbols) && migrated.selectedSymbols.length > 0) {
+    const cleaned = Array.from(new Set(migrated.selectedSymbols)).filter(
+      (s) => !isAsymmetricSpikeSymbol(s)
+    );
+    const desiredLen = Math.min(MAX_APEX_WATCHED_ASSETS, Math.max(4, migrated.selectedSymbols.length));
+    for (const candidate of CLEAN_VOLATILITY_FALLBACK_POOL) {
+      if (cleaned.length >= desiredLen) break;
+      if (!cleaned.includes(candidate)) cleaned.push(candidate);
+    }
+    migrated.selectedSymbols = cleaned.slice(0, MAX_APEX_WATCHED_ASSETS);
+
+    if (Array.isArray(migrated.armedSymbols)) {
+      const cleanedArmed = migrated.armedSymbols.filter(
+        (s) => !isAsymmetricSpikeSymbol(s) && migrated.selectedSymbols!.includes(s)
+      );
+      // Arma automaticamente eventuais substitutos adicionados no lugar de BOOM/CRASH
+      for (const s of migrated.selectedSymbols) {
+        if (!raw.selectedSymbols?.includes(s) && !cleanedArmed.includes(s)) {
+          cleanedArmed.push(s);
+        }
+      }
+      migrated.armedSymbols = cleanedArmed;
+    }
+  }
+
+  if (migrated.learningProfilesBySymbol && typeof migrated.learningProfilesBySymbol === 'object') {
+    const clampedProfiles: Record<string, ApexAssetLearningProfile> = {};
+    for (const [sym, prof] of Object.entries(migrated.learningProfilesBySymbol)) {
+      if (isAsymmetricSpikeSymbol(sym)) continue;
+      const norm = normalizeLearningProfile(sym, prof);
+      clampedProfiles[sym] = {
+        ...norm,
+        offsets: clampAdaptiveOffsets(norm.offsets),
+      };
+    }
+    migrated.learningProfilesBySymbol = clampedProfiles;
+  }
+
+  return migrated;
+}
+
 function loadPersistedState(): Partial<PersistedApexState> {
   if (typeof window === 'undefined') return {};
   try {
@@ -329,7 +407,7 @@ function loadPersistedState(): Partial<PersistedApexState> {
       window.localStorage.getItem('claritas_apex_hft_desk_v1');
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<PersistedApexState>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return parsed && typeof parsed === 'object' ? migratePersistedState(parsed) : {};
   } catch {
     return {};
   }
@@ -539,6 +617,11 @@ export function useApexHftDesk() {
     return typeof saved.metaAuditorAutoApply === 'boolean' ? saved.metaAuditorAutoApply : true;
   });
 
+  const [autoRotateDeadAssets, setAutoRotateDeadAssets] = useState<boolean>(() => {
+    const saved = loadPersistedState();
+    return typeof saved.autoRotateDeadAssets === 'boolean' ? saved.autoRotateDeadAssets : true;
+  });
+
   const [latestMetaAudit, setLatestMetaAudit] = useState<ApexMetaAuditReport | null>(null);
   const [metaAuditHistory, setMetaAuditHistory] = useState<ApexMetaAuditReport[]>([]);
 
@@ -682,10 +765,12 @@ export function useApexHftDesk() {
   const lastFastShiftRecalMsBySymbolRef = useRef<Record<string, number>>({});
   const lastFastShiftAuditMsBySymbolRef = useRef<Record<string, number>>({});
   const lastFastShiftTradeCountBySymbolRef = useRef<Record<string, number>>({});
+  const lastGlobalRegimeShiftAuditMsRef = useRef<number>(0);
   const globalCooldownUntilMsRef = useRef<number>(0);
   const lastMetaAuditLiveCountRef = useRef<number>(0);
   const lastStarvationAuditMsRef = useRef<number>(0);
   const seriesBySymbolRef = useRef<Record<string, TickData[]>>({});
+  const deepTickHistoryBySymbolRef = useRef<Record<string, TickData[]>>({});
 
   const sessionStatsRef = useRef(sessionStats);
   sessionStatsRef.current = sessionStats;
@@ -715,11 +800,12 @@ export function useApexHftDesk() {
     setWatchedTickSymbols(selectedSymbols);
   }, [selectedSymbols, setWatchedTickSymbols]);
 
-  // Persistência no localStorage
+  // Persistência no localStorage (versionada com schemaVersion v7)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
       const payload: PersistedApexState = {
+        schemaVersion: APEX_PERSISTED_SCHEMA_VERSION,
         config,
         selectedSymbols,
         armedSymbols,
@@ -734,6 +820,7 @@ export function useApexHftDesk() {
         autoStartAfterTop8Scan,
         droughtRelaxationEnabled,
         metaAuditorAutoApply,
+        autoRotateDeadAssets,
         studyGranularity,
         lossPauseBySymbol,
         consecutiveLossesBySymbol,
@@ -763,6 +850,7 @@ export function useApexHftDesk() {
     autoStartAfterTop8Scan,
     droughtRelaxationEnabled,
     metaAuditorAutoApply,
+    autoRotateDeadAssets,
     studyGranularity,
     lossPauseBySymbol,
     consecutiveLossesBySymbol,
@@ -1202,6 +1290,17 @@ export function useApexHftDesk() {
       };
 
       seriesBySymbolRef.current[sym] = series;
+      // Alimenta buffer profundo de ticks (até 1.200 ticks/ativo) para validação OOS real do Meta-Auditor
+      if (series.length > 0) {
+        const prevDeep = deepTickHistoryBySymbolRef.current[sym] ?? [];
+        const lastDeepEpoch = prevDeep.length > 0 ? prevDeep[prevDeep.length - 1].epoch : 0;
+        const freshPoints = series.filter((pt) => pt.epoch > lastDeepEpoch);
+        if (freshPoints.length > 0) {
+          deepTickHistoryBySymbolRef.current[sym] = [...prevDeep, ...freshPoints].slice(-1200);
+        } else if (prevDeep.length === 0) {
+          deepTickHistoryBySymbolRef.current[sym] = series.slice(-1200);
+        }
+      }
       const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
       const analysisSeries =
         effectiveDurationUnit !== 't'
@@ -3151,9 +3250,14 @@ export function useApexHftDesk() {
         endEpoch = earliestEpoch - 1;
       }
 
-      return Array.from(collected.values())
+      const sorted = Array.from(collected.values())
         .sort((a, b) => a.epoch - b.epoch)
         .slice(-targetCount);
+      if (sorted.length > 0) {
+        // Semeia o buffer profundo do Meta-Auditor com os últimos 1.200 ticks reais da corretora
+        deepTickHistoryBySymbolRef.current[symbol] = sorted.slice(-1200);
+      }
+      return sorted;
     },
     [getHistoricalData]
   );
@@ -3231,6 +3335,7 @@ export function useApexHftDesk() {
     lastFastShiftRecalMsBySymbolRef.current = {};
     lastFastShiftAuditMsBySymbolRef.current = {};
     lastFastShiftTradeCountBySymbolRef.current = {};
+    lastGlobalRegimeShiftAuditMsRef.current = 0;
     globalCooldownUntilMsRef.current = 0;
     lastTradeMsBySymbolRef.current = {};
     idleTicksBySymbolRef.current = {};
@@ -4225,7 +4330,7 @@ export function useApexHftDesk() {
     runAdaptiveStudy,
   ]);
 
-  // 2b) Meta-Auditor Estatístico Autônomo ("Meditar -> Validar OOS -> Auto-Promover")
+  // 2b) Meta-Auditor Estatístico Autônomo v7.0 ("Meditar -> Validar OOS Profundo -> Auto-Promover & Auto-Rodízio")
   const runMetaAuditNow = useCallback(
     (trigger: ApexMetaAuditReport['trigger'] = 'MANUAL') => {
       const droughtMap: Record<string, ApexDroughtRelaxationState> = {};
@@ -4237,13 +4342,42 @@ export function useApexHftDesk() {
         droughtMap[st.symbol] = st.droughtRelaxation;
         shiftMap[st.symbol] = st.regimeShift;
         payoutMap[st.symbol] = st.effectivePayoutPct;
-        ticksMap[st.symbol] = seriesBySymbolRef.current[st.symbol] ?? [];
+        const deep = deepTickHistoryBySymbolRef.current[st.symbol] ?? [];
+        const live = seriesBySymbolRef.current[st.symbol] ?? [];
+        ticksMap[st.symbol] = deep.length >= live.length ? deep : live;
       }
 
       const stakeLookup: Record<string, number> = {};
       for (const row of ledgerRef.current) {
         stakeLookup[`aut_${row.id}`] = row.stake;
       }
+
+      const openSymbols =
+        mode === 'SHADOW'
+          ? Object.keys(openShadowPositionsRef.current)
+          : ledgerRef.current
+              .filter((e) => e.mode === 'DEMO_LIVE' && e.status === 'open')
+              .map((e) => e.symbol);
+
+      // Candidatos limpos para Auto-Rodízio de ativos mortos/ruidosos (prioriza Scanner Top 8, fallback Volatility)
+      const currentSet = new Set(selectedSymbolsRef.current);
+      const scannedCandidates = brokerScanResults
+        .filter((r) => !currentSet.has(r.symbol) && !isAsymmetricSpikeSymbol(r.symbol))
+        .sort((a, b) => b.rankingScore - a.rankingScore)
+        .map((r) => ({
+          symbol: r.symbol,
+          rankingScore: r.rankingScore,
+          portfolioScore: r.portfolioScore,
+        }));
+      const seenCand = new Set(scannedCandidates.map((c) => c.symbol));
+      const fallbackCandidates = CLEAN_VOLATILITY_FALLBACK_POOL.filter(
+        (sym) => !currentSet.has(sym) && !seenCand.has(sym)
+      ).map((sym, idx) => ({
+        symbol: sym,
+        rankingScore: 40 - idx,
+        portfolioScore: 50,
+      }));
+      const replacementCandidates = [...scannedCandidates, ...fallbackCandidates];
 
       const report = runAutonomousMetaAudit({
         trigger,
@@ -4256,58 +4390,93 @@ export function useApexHftDesk() {
         payoutPctBySymbol: payoutMap,
         config: configRef.current,
         autoApplyEnabled: metaAuditorAutoApply,
+        autoRotateDeadAssets,
+        replacementCandidates,
+        openSymbols,
         stakeLookupByAutopsyId: stakeLookup,
       });
 
       const appliedProposals = report.proposals.filter((p) => p.status === 'APPLIED');
       if (appliedProposals.length > 0) {
         const recalTargets: string[] = [];
-        setLearningProfilesBySymbol((prev) => {
-          const next = { ...prev };
-          for (const prop of appliedProposals) {
-            const base = normalizeLearningProfile(prop.symbol, next[prop.symbol]);
-            const nextOffsets = prop.offsetDelta
-              ? clampAdaptiveOffsets({
-                  ofiMinOffset: base.offsets.ofiMinOffset + (prop.offsetDelta.ofiMinOffset ?? 0),
-                  zTrendMinOffset:
-                    base.offsets.zTrendMinOffset + (prop.offsetDelta.zTrendMinOffset ?? 0),
-                  zTrendMaxOffset:
-                    base.offsets.zTrendMaxOffset + (prop.offsetDelta.zTrendMaxOffset ?? 0),
-                  zRevertMinOffset:
-                    base.offsets.zRevertMinOffset + (prop.offsetDelta.zRevertMinOffset ?? 0),
-                  volRatioMaxOffset:
-                    base.offsets.volRatioMaxOffset + (prop.offsetDelta.volRatioMaxOffset ?? 0),
-                  vrEdgeMinOffset:
-                    base.offsets.vrEdgeMinOffset + (prop.offsetDelta.vrEdgeMinOffset ?? 0),
-                })
-              : base.offsets;
-            const nextStrategies = prop.strategyTogglePatch
-              ? { ...base.enabledStrategies, ...prop.strategyTogglePatch }
-              : base.enabledStrategies;
-            const nextDirections = prop.directionTogglePatch
-              ? { ...(base.enabledDirections ?? createDefaultDirectionToggle()), ...prop.directionTogglePatch }
-              : base.enabledDirections;
+        const swapProposals = appliedProposals.filter(
+          (p) => p.kind === 'SWAP_DEAD_ASSET' && p.swapReplacementSymbol
+        );
+        const profileProposals = appliedProposals.filter((p) => p.kind !== 'SWAP_DEAD_ASSET');
 
-            next[prop.symbol] = {
-              ...base,
-              status:
-                base.status === 'OOS_VALIDATED'
-                  ? 'OOS_VALIDATED'
-                  : hasActiveAdaptiveOffsets(nextOffsets)
-                    ? 'LEARNING_LIVE'
-                    : base.status,
-              offsets: nextOffsets,
-              enabledStrategies: nextStrategies,
-              enabledDirections: nextDirections,
-              updatedAt: report.timestamp,
-            };
+        if (profileProposals.length > 0) {
+          setLearningProfilesBySymbol((prev) => {
+            const next = { ...prev };
+            for (const prop of profileProposals) {
+              const base = normalizeLearningProfile(prop.symbol, next[prop.symbol]);
+              const nextOffsets = prop.offsetDelta
+                ? clampAdaptiveOffsets({
+                    ofiMinOffset: base.offsets.ofiMinOffset + (prop.offsetDelta.ofiMinOffset ?? 0),
+                    zTrendMinOffset:
+                      base.offsets.zTrendMinOffset + (prop.offsetDelta.zTrendMinOffset ?? 0),
+                    zTrendMaxOffset:
+                      base.offsets.zTrendMaxOffset + (prop.offsetDelta.zTrendMaxOffset ?? 0),
+                    zRevertMinOffset:
+                      base.offsets.zRevertMinOffset + (prop.offsetDelta.zRevertMinOffset ?? 0),
+                    volRatioMaxOffset:
+                      base.offsets.volRatioMaxOffset + (prop.offsetDelta.volRatioMaxOffset ?? 0),
+                    vrEdgeMinOffset:
+                      base.offsets.vrEdgeMinOffset + (prop.offsetDelta.vrEdgeMinOffset ?? 0),
+                  })
+                : base.offsets;
+              const nextStrategies = prop.strategyTogglePatch
+                ? { ...base.enabledStrategies, ...prop.strategyTogglePatch }
+                : base.enabledStrategies;
+              const nextDirections = prop.directionTogglePatch
+                ? {
+                    ...(base.enabledDirections ?? createDefaultDirectionToggle()),
+                    ...prop.directionTogglePatch,
+                  }
+                : base.enabledDirections;
 
-            if (prop.requestRecalibration) {
-              recalTargets.push(prop.symbol);
+              next[prop.symbol] = {
+                ...base,
+                status:
+                  base.status === 'OOS_VALIDATED'
+                    ? 'OOS_VALIDATED'
+                    : hasActiveAdaptiveOffsets(nextOffsets)
+                      ? 'LEARNING_LIVE'
+                      : base.status,
+                offsets: nextOffsets,
+                enabledStrategies: nextStrategies,
+                enabledDirections: nextDirections,
+                updatedAt: report.timestamp,
+              };
+
+              if (prop.requestRecalibration) {
+                recalTargets.push(prop.symbol);
+              }
             }
+            return next;
+          });
+        }
+
+        // Auto-Rodízio de ativo morto/ruidoso (v7.0): troca o símbolo no Radar e enfileira calibragem do substituto
+        for (const swap of swapProposals) {
+          const deadSym = swap.symbol;
+          const freshSym = swap.swapReplacementSymbol!;
+          if (openSymbols.includes(deadSym) || selectedSymbolsRef.current.includes(freshSym)) continue;
+          setSelectedSymbolsState((prev) =>
+            prev.map((s) => (s === deadSym ? freshSym : s)).slice(0, MAX_APEX_WATCHED_ASSETS)
+          );
+          setArmedSymbols((prev) =>
+            prev.includes(deadSym)
+              ? Array.from(new Set([...prev.filter((s) => s !== deadSym), freshSym]))
+              : prev
+          );
+          delete vetoFunnelRef.current[deadSym];
+          setVetoFunnelBySymbol({ ...vetoFunnelRef.current });
+          lastTradeMsBySymbolRef.current[freshSym] = Date.now();
+          idleTicksBySymbolRef.current[freshSym] = 0;
+          if (!pendingCalibrationQueueRef.current.includes(freshSym)) {
+            pendingCalibrationQueueRef.current.push(freshSym);
           }
-          return next;
-        });
+        }
 
         // Dispara recalibragem em Ticks para ativos com quebra rápida de regime (fila real + cooldown independente de 5 min)
         if (isConnected && recalTargets.length > 0) {
@@ -4342,7 +4511,10 @@ export function useApexHftDesk() {
     },
     [
       assetStates,
+      mode,
+      brokerScanResults,
       metaAuditorAutoApply,
+      autoRotateDeadAssets,
       isConnected,
       isStudying,
       isScanningBroker,
@@ -4361,23 +4533,27 @@ export function useApexHftDesk() {
   }, [sessionStats.totalTrades, runMetaAuditNow]);
 
   // Auto-disparo 2: Resposta rápida a quebra de regime (SHIFT_DETECTED) ou seca prolongada de funil
-  // (Debounce separado de 5 min por ativo + exige trade novo para re-disparar EDGE_DECAY_FAST, eliminando loop sem trades novos)
+  // v7.0: Cooldown GLOBAL de 3 min entre auditorias REGIME_SHIFT + 5 min por ativo (elimina spam rotativo entre símbolos)
   useEffect(() => {
     if (!isRunning || !isConnected || isStudying || isScanningBroker || isBacktesting) return;
     const now = Date.now();
 
-    const shiftedAsset = assetStates.find((a) => {
-      if (!a.isArmed || a.regimeShift.severity !== 'SHIFT_DETECTED') return false;
-      const lastAuditMs = lastFastShiftAuditMsBySymbolRef.current[a.symbol] ?? 0;
-      if (now - lastAuditMs < 5 * 60_000) return false;
-      if (a.regimeShift.shiftType === 'EDGE_DECAY_FAST') {
-        const currentSymTrades = a.sessionTrades;
-        const prevAuditedTrades = lastFastShiftTradeCountBySymbolRef.current[a.symbol] ?? -1;
-        if (currentSymTrades <= prevAuditedTrades) return false;
-      }
-      return true;
-    });
+    const globalRegimeShiftReady = now - lastGlobalRegimeShiftAuditMsRef.current >= 3 * 60_000;
+    const shiftedAsset = globalRegimeShiftReady
+      ? assetStates.find((a) => {
+          if (!a.isArmed || a.regimeShift.severity !== 'SHIFT_DETECTED') return false;
+          const lastAuditMs = lastFastShiftAuditMsBySymbolRef.current[a.symbol] ?? 0;
+          if (now - lastAuditMs < 5 * 60_000) return false;
+          if (a.regimeShift.shiftType === 'EDGE_DECAY_FAST') {
+            const currentSymTrades = a.sessionTrades;
+            const prevAuditedTrades = lastFastShiftTradeCountBySymbolRef.current[a.symbol] ?? -1;
+            if (currentSymTrades <= prevAuditedTrades) return false;
+          }
+          return true;
+        })
+      : undefined;
     if (shiftedAsset) {
+      lastGlobalRegimeShiftAuditMsRef.current = now;
       lastFastShiftAuditMsBySymbolRef.current[shiftedAsset.symbol] = now;
       lastFastShiftTradeCountBySymbolRef.current[shiftedAsset.symbol] =
         shiftedAsset.sessionTrades;
@@ -5197,12 +5373,12 @@ export function useApexHftDesk() {
 
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     triggerFileDownload(
-      `apex-hft-MASTER-POSTMORTEM-${stamp}.json`,
+      `apex-hft-${APEX_DESK_VERSION}-MASTER-POSTMORTEM-${stamp}.json`,
       JSON.stringify(masterPayload, null, 2),
       'application/json;charset=utf-8'
     );
     setStatusMessage(
-      `Relatório Mestre Unificado exportado (${allSymbols.length} ativo(s), ${ledger.length} trades, Meta-Auditor e funil de vetos completos).`
+      `Relatório Mestre Unificado ${APEX_DESK_VERSION} exportado (${allSymbols.length} ativo(s), ${ledger.length} trades, Meta-Auditor e funil de vetos completos).`
     );
   }, [
     mode,
@@ -5280,6 +5456,8 @@ export function useApexHftDesk() {
     setDroughtRelaxationEnabled,
     metaAuditorAutoApply,
     setMetaAuditorAutoApply,
+    autoRotateDeadAssets,
+    setAutoRotateDeadAssets,
     latestMetaAudit,
     metaAuditHistory,
     runMetaAuditNow,

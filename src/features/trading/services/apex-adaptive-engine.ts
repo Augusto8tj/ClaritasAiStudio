@@ -193,7 +193,7 @@ export const ADAPTIVE_OFFSET_BOUNDS: Record<
   ofiMinOffset: { min: -0.08, max: 0.16, label: 'OFI Mín.', unit: '' },
   zTrendMinOffset: { min: -0.1, max: 0.25, label: '|Z| Tend. Mín.', unit: 'σ' },
   zTrendMaxOffset: { min: -0.45, max: 0.15, label: '|Z| Tend. Máx.', unit: 'σ' },
-  zRevertMinOffset: { min: -0.15, max: 0.55, label: '|Z| Rev. Mín.', unit: 'σ' },
+  zRevertMinOffset: { min: -0.1, max: 0.2, label: '|Z| Rev. Mín.', unit: 'σ' },
   volRatioMaxOffset: { min: -0.45, max: 0.1, label: 'Vol-of-Vol Máx.', unit: 'x' },
   vrEdgeMinOffset: { min: -0.02, max: 0.08, label: 'Borda VR4', unit: '' },
 };
@@ -884,29 +884,26 @@ export function getEffectiveThresholds(
 ) {
   const safe = clampAdaptiveOffsets(offsets);
   const relax = clamp(droughtRelaxFactor, 0, 1);
-  const baseOfi = (profile === 'aggressive' ? 0.46 : 0.54) - relax * 0.08;
-  const baseZMin = (profile === 'aggressive' ? 0.88 : 1.05) - relax * 0.12;
-  const baseZMax = (profile === 'aggressive' ? 2.45 : 2.18) + relax * 0.14;
-  const baseZRev = (profile === 'aggressive' ? 1.98 : 2.25) - relax * 0.25;
+  const baseOfi = (profile === 'aggressive' ? 0.46 : 0.52) - relax * 0.06;
+  const impulseOfiMax = profile === 'aggressive' ? 0.84 : 0.78;
+  const baseZMin = (profile === 'aggressive' ? 0.85 : 0.95) - relax * 0.1;
+  const baseZMax = (profile === 'aggressive' ? 2.2 : 1.95) + relax * 0.12;
+  const baseZRev = (profile === 'aggressive' ? 1.9 : 1.98) - relax * 0.08;
+  const zRevertMax = profile === 'aggressive' ? 2.52 : 2.38;
   const snapbackOfiMin = 0;
-  const snapbackOfiMax = Number(
-    (
-      (profile === 'aggressive' ? 0.42 : 0.35) +
-      relax * (profile === 'aggressive' ? 0.04 : 0.03)
-    ).toFixed(2)
-  );
-  const baseVol = (profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.15;
+  const snapbackOfiMax = profile === 'aggressive' ? 0.4 : 0.35;
+  const baseVol = (profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.12;
   const baseVrTrend = (profile === 'aggressive' ? 1.14 : 1.16) - relax * 0.03;
   const volMin = profile === 'aggressive' ? 0.95 : 1.0;
-  const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
+  const entropyMax = profile === 'aggressive' ? 0.96 : 0.93;
   const snapbackLag1Max = Number((profile === 'aggressive' ? -0.06 : -0.11 + relax * 0.01).toFixed(2));
 
-  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.32, 0.78).toFixed(2));
-  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.7, 1.5).toFixed(2));
+  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.32, 0.74).toFixed(2));
+  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.7, 1.45).toFixed(2));
   const zTrendMax = Number(
-    clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(2)
+    clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 2.75).toFixed(2)
   );
-  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.8, 2.95).toFixed(2));
+  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.82, 2.22).toFixed(2));
   const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.85).toFixed(2));
   const vrTrendFloor = Number(clamp(baseVrTrend + safe.vrEdgeMinOffset, 1.1, 1.3).toFixed(2));
   const vrRevertCeiling = Number(
@@ -919,9 +916,11 @@ export function getEffectiveThresholds(
 
   return {
     ofiMin,
+    impulseOfiMax,
     zTrendMin,
     zTrendMax,
     zRevertMin,
+    zRevertMax,
     snapbackOfiMin,
     snapbackOfiMax,
     volMin,
@@ -1062,20 +1061,23 @@ export function runTradeAutopsy(params: {
     if (slippageKilledTrade) {
       secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
     }
-    const compressedVolFloor = fingerprint.strategy === 'SNAPBACK_REVERSION' ? 1.0 : 0.85;
+    const compressedVolFloor = fingerprint.strategy === 'SNAPBACK_REVERSION' ? 1.0 : 0.95;
     if (fingerprint.volRatio < compressedVolFloor) {
       secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
     }
     if (fingerprint.volRatio >= 1.38) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
-    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
+    if (
+      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) ||
+      (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.3)
+    ) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
     }
-    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.58) {
+    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.54) {
       secondaryCauseLabels.push(CAUSE_LABELS.WEAK_OFI_DRIFT.label);
     }
     if (
       fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-      (absZ < 2.35 || absOfi > 0.36)
+      (absOfi > 0.35 || absZ < 1.98)
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.FALSE_EXHAUSTION.label);
     }
@@ -1086,7 +1088,7 @@ export function runTradeAutopsy(params: {
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.MARGINAL_REGIME.label);
     }
-    if (fingerprint.signEntropy >= 0.94) {
+    if (fingerprint.signEntropy >= 0.93) {
       secondaryCauseLabels.push(CAUSE_LABELS.NOISY_ENTROPY.label);
     }
 
@@ -1117,7 +1119,11 @@ export function runTradeAutopsy(params: {
       primaryCauseId = 'LATE_OVERSTRETCH';
       lesson = `Entrada tardia com tendência já esticada (|Z|=${absZ.toFixed(2)}). Limite superior de |Z| ajustado para evitar topo/fundo.`;
       suggestedDelta = { zTrendMaxOffset: -0.045 };
-    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.58) {
+    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.3) {
+      primaryCauseId = 'LATE_OVERSTRETCH';
+      lesson = `Ruptura direcional mascarada de reversão (|Z|=${absZ.toFixed(2)} >= 2.30σ). Filtro de VR4 reforçado sem expulsar |Z| do núcleo ótimo [1.98, 2.25].`;
+      suggestedDelta = { vrEdgeMinOffset: 0.006 };
+    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.54) {
       primaryCauseId = 'WEAK_OFI_DRIFT';
       lesson = `Fluxo OFI insuficiente (|OFI|=${absOfi.toFixed(2)}) não sustentou o impulso. Exigência mínima de OFI elevada.`;
       suggestedDelta = {
@@ -1126,14 +1132,14 @@ export function runTradeAutopsy(params: {
       };
     } else if (
       fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-      (absOfi > 0.36 || absZ < 2.35)
+      (absOfi > 0.35 || absZ < 1.98)
     ) {
       primaryCauseId = 'FALSE_EXHAUSTION';
       lesson =
-        absOfi > 0.36
-          ? `Falsa exaustão contra fluxo ativo (|OFI|=${absOfi.toFixed(2)} > 0.36). Snapback agora exige fluxo desacelerado <= 0.35.`
-          : `Falsa exaustão: preço continuou esticando além de |Z|=${absZ.toFixed(2)}. Exigência de esticamento para snapback elevada.`;
-      suggestedDelta = { zRevertMinOffset: 0.05 };
+        absOfi > 0.35
+          ? `Falsa exaustão contra fluxo ativo (|OFI|=${absOfi.toFixed(2)} > 0.35). Teto rígido |OFI| <= 0.35 protege novas entradas; borda VR4 reforçada.`
+          : `Falsa exaustão em esticamento curto (|Z|=${absZ.toFixed(2)} < 1.98σ). Piso mínimo de |Z| ajustado levemente dentro do sweet spot.`;
+      suggestedDelta = absOfi > 0.35 ? { vrEdgeMinOffset: 0.006 } : { zRevertMinOffset: 0.025 };
     } else if (wentPositiveThenReversed) {
       primaryCauseId = 'EXPIRED_TOO_LATE';
       lesson = `Direção correta durante o contrato (MFE +${mfeBps!.toFixed(1)}bps), mas reverteu antes do vencimento em ${durationLabel}. Considere testar expiração menor.`;
@@ -1861,7 +1867,7 @@ export function runSeriesWalkForwardStudy(
     {
       label: 'Exaustão Estrita (Snapback)',
       offsets: clampAdaptiveOffsets({
-        zRevertMinOffset: 0.25,
+        zRevertMinOffset: 0.12,
         vrEdgeMinOffset: 0.025,
       }),
       enabledStrategies: baseEnabled,
@@ -1884,8 +1890,8 @@ export function runSeriesWalkForwardStudy(
       label: 'Seletividade Combinada',
       offsets: clampAdaptiveOffsets({
         ofiMinOffset: lossCounts('WEAK_OFI_DRIFT') + lossCounts('ADVERSE_FROM_START') > 0 ? 0.07 : 0.03,
-        zTrendMaxOffset: lossCounts('LATE_OVERSTRETCH') > 0 ? -0.28 : -0.1,
-        zRevertMinOffset: lossCounts('FALSE_EXHAUSTION') > 0 ? 0.28 : 0.1,
+        zTrendMaxOffset: lossCounts('LATE_OVERSTRETCH') > 0 ? -0.25 : -0.1,
+        zRevertMinOffset: lossCounts('FALSE_EXHAUSTION') > 0 ? 0.12 : 0.05,
         volRatioMaxOffset: lossCounts('VOL_EXPANSION') > 0 ? -0.32 : -0.15,
         vrEdgeMinOffset:
           lossCounts('MARGINAL_REGIME') + lossCounts('NOISY_ENTROPY') + lossCounts('EXPIRED_TOO_LATE') > 0
@@ -1900,9 +1906,9 @@ export function runSeriesWalkForwardStudy(
     {
       label: 'Relaxamento Controlado',
       offsets: clampAdaptiveOffsets({
-        ofiMinOffset: -0.05,
-        zTrendMinOffset: -0.06,
-        zRevertMinOffset: -0.1,
+        ofiMinOffset: -0.04,
+        zTrendMinOffset: -0.05,
+        zRevertMinOffset: -0.06,
       }),
       enabledStrategies: baseEnabled,
       enabledDirections: baseEnabledDirections,
@@ -1911,7 +1917,10 @@ export function runSeriesWalkForwardStudy(
     },
   ];
 
-  // Calibração independente automática por estratégia (ablação quando ambas estão ligadas)
+  // Calibração Dual-Regime automática (v7.0):
+  // - Se ambas estão ligadas: testa ablação (Somente Impulso vs Somente Snapback).
+  // - Se somente Snapback está ligado (padrão seguro): testa Dual-Regime (Snapback + Impulso) e Somente Impulso
+  //   no OOS rigoroso + Holm-Bonferroni, permitindo promover Impulso apenas onde houver edge real fora da amostra.
   if (baseEnabled.IMPULSE_CONTINUATION && baseEnabled.SNAPBACK_REVERSION) {
     candidates.push(
       {
@@ -1926,6 +1935,25 @@ export function runSeriesWalkForwardStudy(
         label: 'Somente Snapback (Impulso OFF)',
         offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
         enabledStrategies: { IMPULSE_CONTINUATION: false, SNAPBACK_REVERSION: true },
+        enabledDirections: baseEnabledDirections,
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      }
+    );
+  } else if (!baseEnabled.IMPULSE_CONTINUATION && baseEnabled.SNAPBACK_REVERSION) {
+    candidates.push(
+      {
+        label: 'Dual-Regime (Snapback + Impulso)',
+        offsets: clampAdaptiveOffsets(isForensics.derivedOffsets),
+        enabledStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: true },
+        enabledDirections: baseEnabledDirections,
+        durationTicks: baseDuration,
+        horizonSeconds: baseHorizonSeconds,
+      },
+      {
+        label: 'Somente Impulso (Tendência)',
+        offsets: createEmptyAdaptiveOffsets(),
+        enabledStrategies: { IMPULSE_CONTINUATION: true, SNAPBACK_REVERSION: false },
         enabledDirections: baseEnabledDirections,
         durationTicks: baseDuration,
         horizonSeconds: baseHorizonSeconds,

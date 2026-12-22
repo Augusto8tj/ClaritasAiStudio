@@ -1,6 +1,8 @@
 // /src/features/trading/services/apex-meta-auditor.ts
 import type { TickData } from '@/lib/types';
 import {
+  APEX_DESK_RELEASE_NAME,
+  APEX_DESK_VERSION,
   analyzeMicrostructure,
   computeLag1Autocorr,
   computeVarianceRatio,
@@ -99,8 +101,10 @@ export type ApexMetaProposalKind =
   | 'TIGHTEN_BLEEDING_OFFSET'
   | 'DISABLE_BLEEDING_DIRECTION'
   | 'ENABLE_TREND_IMPULSE_CANDIDATE'
+  | 'DISABLE_IMPULSE_ON_REVERSION'
   | 'NORMALIZE_WINNING_OFFSETS'
-  | 'TRIGGER_REGIME_RECALIBRATION';
+  | 'TRIGGER_REGIME_RECALIBRATION'
+  | 'SWAP_DEAD_ASSET';
 
 export type ApexMetaProposalStatus = 'PROPOSED' | 'APPLIED' | 'REJECTED_OOS' | 'ADVISORY';
 
@@ -116,6 +120,7 @@ export interface ApexMetaAuditProposal {
   strategyTogglePatch?: Partial<ApexStrategyToggle>;
   directionTogglePatch?: Partial<ApexDirectionToggle>;
   requestRecalibration?: boolean;
+  swapReplacementSymbol?: string;
 }
 
 export interface ApexCrossAssetSliceMatrix {
@@ -433,15 +438,21 @@ export function buildCrossAssetSliceMatrix(
     dirItems.push({ key: a.direction, label: a.direction, won, pnl: a.pnl, stake });
 
     const zKey =
-      absZ < 2.0 ? 'z_lt_2.0' : absZ < 2.25 ? 'z_2.0_2.25' : absZ < 2.45 ? 'z_2.25_2.45' : 'z_gte_2.45';
-    const zLabel =
-      absZ < 2.0
-        ? '|Z| < 2.00σ'
+      absZ < 1.98
+        ? 'z_lt_1.98'
         : absZ < 2.25
-          ? '2.00–2.25σ'
-          : absZ < 2.45
-            ? '2.25–2.45σ'
-            : '|Z| >= 2.45σ';
+          ? 'z_1.98_2.25'
+          : absZ < 2.38
+            ? 'z_2.25_2.38'
+            : 'z_gte_2.38';
+    const zLabel =
+      absZ < 1.98
+        ? '|Z| < 1.98σ'
+        : absZ < 2.25
+          ? '1.98–2.25σ (Sweet Spot)'
+          : absZ < 2.38
+            ? '2.25–2.38σ (Borda Alta)'
+            : '|Z| >= 2.38σ (Ruptura)';
     zItems.push({ key: zKey, label: zLabel, won, pnl: a.pnl, stake });
 
     const ofiKey =
@@ -516,22 +527,35 @@ export function validateMetaProposalOnTicks(
   payoutPctOverride?: number
 ): { accepted: boolean; summary: string } {
   const clean = ticks.filter((t) => Number.isFinite(t.price) && t.price > 0);
-  if (clean.length < 160) {
+  if (proposal.kind === 'SWAP_DEAD_ASSET') {
+    return {
+      accepted: Boolean(proposal.swapReplacementSymbol),
+      summary: proposal.swapReplacementSymbol
+        ? `Rodízio aprovado: substituir ativo ruidoso ${symbol} por ${proposal.swapReplacementSymbol}.`
+        : 'Nenhum substituto elegível disponível no radar/scanner.',
+    };
+  }
+  if (clean.length < 140) {
     // Sem série longa de ticks para replay OOS: aceita apenas ajustes conservadores de alívio de seca ou aperto por perda real
     const safeWithoutReplay =
       proposal.kind === 'RELAX_STARVED_OFFSET' ||
       proposal.kind === 'TIGHTEN_BLEEDING_OFFSET' ||
       proposal.kind === 'NORMALIZE_WINNING_OFFSETS' ||
-      proposal.kind === 'DISABLE_BLEEDING_DIRECTION';
+      proposal.kind === 'DISABLE_BLEEDING_DIRECTION' ||
+      proposal.kind === 'DISABLE_IMPULSE_ON_REVERSION';
     return {
       accepted: safeWithoutReplay,
       summary: safeWithoutReplay
         ? 'Aplicado dentro dos guardrails (amostra de ticks em aquecimento).'
-        : 'Aguardando >= 160 ticks para validação OOS.',
+        : 'Aguardando >= 140 ticks para validação OOS.',
     };
   }
 
-  const oosTicks = clean.slice(Math.floor(clean.length * 0.55));
+  // v7.0: Janela OOS adaptada ao warmup de 80 ticks do backtest (evita fatia vazia de 28 barras!)
+  // - Com buffer profundo (>= 300 ticks): usa últimos 50% (150–600 ticks -> 70–520 barras reais!)
+  // - Com buffer médio (140–299 ticks): usa a série completa (60–219 barras simuladas após warmup)
+  const oosTicks =
+    clean.length >= 300 ? clean.slice(Math.floor(clean.length * 0.5)) : clean;
   const candidateOffsets = proposal.offsetDelta
     ? clampAdaptiveOffsets({
         ofiMinOffset: currentProfile.offsets.ofiMinOffset + (proposal.offsetDelta.ofiMinOffset ?? 0),
@@ -582,15 +606,26 @@ export function validateMetaProposalOnTicks(
   }
 
   if (proposal.kind === 'ENABLE_TREND_IMPULSE_CANDIDATE') {
+    const addedTrades = candBt.totalTrades - baseBt.totalTrades;
     const accepted =
-      candBt.totalTrades >= 3 &&
-      candBt.netPnL > baseBt.netPnL &&
-      candBt.winRate >= candBt.breakevenWinRate;
+      (addedTrades >= 2 || candBt.totalTrades >= 3) &&
+      candBt.netPnL > baseBt.netPnL + 0.01 &&
+      candBt.winRate >= candBt.breakevenWinRate - 0.01;
     return {
       accepted,
       summary: accepted
-        ? `Impulso validado no OOS rápido (${candBt.wins}/${candBt.totalTrades}, P&L +$${candBt.netPnL.toFixed(2)} vs $${baseBt.netPnL.toFixed(2)}).`
-        : `Impulso rejeitado no OOS rápido (${candBt.wins}/${candBt.totalTrades}, P&L $${candBt.netPnL.toFixed(2)}). Mantido desligado.`,
+        ? `Impulso validado no OOS (${oosTicks.length}t: ${candBt.wins}/${candBt.totalTrades}, +${addedTrades}t, P&L +$${candBt.netPnL.toFixed(2)} vs $${baseBt.netPnL.toFixed(2)}).`
+        : `Impulso rejeitado no OOS (${oosTicks.length}t: ${candBt.wins}/${candBt.totalTrades}, P&L $${candBt.netPnL.toFixed(2)} vs $${baseBt.netPnL.toFixed(2)}). Mantido desligado.`,
+    };
+  }
+
+  if (proposal.kind === 'DISABLE_IMPULSE_ON_REVERSION') {
+    const accepted = candBt.totalTrades === 0 || candBt.netPnL >= baseBt.netPnL - 0.05;
+    return {
+      accepted,
+      summary: accepted
+        ? `Desativação de Impulso validada no OOS (${oosTicks.length}t: P&L $${candBt.netPnL.toFixed(2)} vs $${baseBt.netPnL.toFixed(2)}).`
+        : `Impulso preservado no OOS (P&L cairia de $${baseBt.netPnL.toFixed(2)} para $${candBt.netPnL.toFixed(2)}).`,
     };
   }
 
@@ -604,7 +639,7 @@ export function validateMetaProposalOnTicks(
   return {
     accepted,
     summary: accepted
-      ? `OOS rápido validado (${candBt.wins}/${candBt.totalTrades}, Exp $${candBt.expectancyPerTrade.toFixed(2)} vs base $${baseBt.expectancyPerTrade.toFixed(2)}).`
+      ? `OOS rápido validado (${oosTicks.length}t: ${candBt.wins}/${candBt.totalTrades}, Exp $${candBt.expectancyPerTrade.toFixed(2)} vs base $${baseBt.expectancyPerTrade.toFixed(2)}).`
       : `Rejeitado no OOS rápido (Exp caiu $${baseBt.expectancyPerTrade.toFixed(2)} → $${candBt.expectancyPerTrade.toFixed(2)}).`,
   };
 }
@@ -620,6 +655,9 @@ export interface RunAutonomousMetaAuditInput {
   payoutPctBySymbol: Record<string, number | undefined>;
   config: ApexHftConfig;
   autoApplyEnabled: boolean;
+  autoRotateDeadAssets?: boolean;
+  replacementCandidates?: Array<{ symbol: string; rankingScore: number; portfolioScore: number }>;
+  openSymbols?: string[];
   stakeLookupByAutopsyId?: Record<string, number>;
 }
 
@@ -640,6 +678,13 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
   const proposals: ApexMetaAuditProposal[] = [];
   const keyFindings: string[] = [];
 
+  const openSymbolsSet = new Set(input.openSymbols ?? []);
+  const activeSymbolsSet = new Set(input.symbols);
+  let swapProposedThisCycle = false;
+  const availableReplacements = (input.replacementCandidates ?? []).filter(
+    (c) => !activeSymbolsSet.has(c.symbol) && !/^(BOOM|CRASH)/i.test(c.symbol)
+  );
+
   for (const sym of input.symbols) {
     const profile = normalizeLearningProfile(sym, input.profilesBySymbol[sym]);
     const live = profile.recentAutopsies.filter((a) => a.source === 'LIVE');
@@ -652,7 +697,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       regimeShifts.push(shift);
     }
 
-    // 1) Checagem de funil estrangulado (seca / overfitting de filtros)
+    // 1) Checagem de funil estrangulado (seca / overfitting de filtros) e ativos mortos/ruidosos
     const funnel = input.vetoFunnelBySymbol[sym] ?? {};
     let totalVetoes = 0;
     let topVetoCode: ApexVetoCode | 'NONE' = 'NONE';
@@ -670,11 +715,36 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       (input.payoutPctBySymbol[sym] !== undefined &&
         (input.payoutPctBySymbol[sym]! < 65 || input.payoutPctBySymbol[sym]! > 115)) ||
       /^(BOOM|CRASH)/i.test(sym);
+
+    // 1b) Auto-Rodízio de ativo morto/ruidoso (v7.0): >= 800 vetos, 0 trades LIVE e >= 45% REGIME_NOISE
+    const noiseShare = totalVetoes > 0 ? (funnel.REGIME_NOISE ?? 0) / totalVetoes : 0;
+    if (
+      !swapProposedThisCycle &&
+      !isAsymmetricPayoutSymbol &&
+      !openSymbolsSet.has(sym) &&
+      totalVetoes >= 800 &&
+      live.length === 0 &&
+      noiseShare >= 0.45 &&
+      availableReplacements.length > 0
+    ) {
+      const replacement = availableReplacements[0];
+      swapProposedThisCycle = true;
+      proposals.push({
+        id: `${id}_swap_${sym}`,
+        symbol: sym,
+        kind: 'SWAP_DEAD_ASSET',
+        title: `Rodízio automático: ${sym} → ${replacement.symbol}`,
+        evidence: `${sym} acumulou ${totalVetoes} vetos com 0 trades (${Math.round(noiseShare * 100)}% REGIME_NOISE). Substituto ${replacement.symbol} tem score ${replacement.portfolioScore}.`,
+        status: 'PROPOSED',
+        swapReplacementSymbol: replacement.symbol,
+      });
+    }
+
     if (totalVetoes >= 90 && live.length === 0 && !isAsymmetricPayoutSymbol) {
       const share = totalVetoes > 0 ? Number((topVetoCount / totalVetoes).toFixed(3)) : 0;
       const diag =
         topVetoCode === 'NO_EXHAUSTION'
-          ? `Funil estreito: ${topVetoCount} vetos sem exaustão (|Z| alto demais para a amplitude atual de ${sym}).`
+          ? `Funil estreito: ${topVetoCount} vetos sem exaustão (|Z| fora da banda elástica em ${sym}).`
           : topVetoCode === 'OFI_WEAK'
             ? `Funil estreito: ${topVetoCount} vetos por |OFI| fraco em ${sym}.`
             : topVetoCode === 'LOW_EV'
@@ -694,7 +764,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       // Propõe alívio cirúrgico de offset quando há estrangulamento claro de |Z| ou |OFI|
       if (
         (topVetoCode === 'NO_EXHAUSTION' || topVetoCode === 'OFI_WEAK') &&
-        (profile.offsets.zRevertMinOffset > -0.1 || profile.offsets.ofiMinOffset > -0.04)
+        (profile.offsets.zRevertMinOffset > -0.06 || profile.offsets.ofiMinOffset > -0.04)
       ) {
         proposals.push({
           id: `${id}_starve_${sym}`,
@@ -705,8 +775,8 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
           status: 'PROPOSED',
           offsetDelta:
             topVetoCode === 'NO_EXHAUSTION'
-              ? { zRevertMinOffset: -0.06 }
-              : { ofiMinOffset: -0.02, zRevertMinOffset: -0.04 },
+              ? { zRevertMinOffset: -0.04 }
+              : { ofiMinOffset: -0.02, zRevertMinOffset: -0.03 },
         });
       }
     }
@@ -716,16 +786,19 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
     const liveLosses = resolvedLive.filter((a) => a.outcome === 'LOST');
     const liveWins = resolvedLive.filter((a) => a.outcome === 'WON');
 
-    const falseExhaustionLosses = liveLosses.filter((a) => a.primaryCauseId === 'FALSE_EXHAUSTION');
-    if (falseExhaustionLosses.length >= 2 && profile.offsets.zRevertMinOffset < 0.25) {
+    // v7.0: só eleva zRevertMinOffset em perdas de exaustão CURTA (|Z| < 1.98), jamais expulsando do sweet spot [1.98, 2.25]!
+    const shallowFalseExhaustionLosses = liveLosses.filter(
+      (a) => a.primaryCauseId === 'FALSE_EXHAUSTION' && Math.abs(a.fingerprint.zStretch) < 1.98
+    );
+    if (shallowFalseExhaustionLosses.length >= 2 && profile.offsets.zRevertMinOffset < 0.14) {
       proposals.push({
         id: `${id}_fe_${sym}`,
         symbol: sym,
         kind: 'TIGHTEN_BLEEDING_OFFSET',
-        title: `Elevar |Z| de Snapback em ${sym}`,
-        evidence: `${falseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão em ${sym}.`,
+        title: `Ajustar piso |Z| de Snapback em ${sym}`,
+        evidence: `${shallowFalseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão curta (|Z| < 1.98σ) em ${sym}.`,
         status: 'PROPOSED',
-        offsetDelta: { zRevertMinOffset: 0.06 },
+        offsetDelta: { zRevertMinOffset: 0.03 },
       });
     }
 
@@ -776,7 +849,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
     if (
       resolvedLive.length >= 4 &&
       liveWins.length / resolvedLive.length >= 0.65 &&
-      (profile.offsets.zRevertMinOffset >= 0.08 || profile.offsets.ofiMinOffset >= 0.03)
+      (profile.offsets.zRevertMinOffset >= 0.06 || profile.offsets.ofiMinOffset >= 0.03)
     ) {
       proposals.push({
         id: `${id}_win_norm_${sym}`,
@@ -792,7 +865,30 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       });
     }
 
-    // Quebra estrutural para tendência persistente -> testar liberação de Impulso via OOS rápido
+    // Auto-Desativação de Impulso quando o regime vira para reversão OU Impulso sangra ao vivo (v7.0 Dual-Regime)
+    const impulseLive = resolvedLive.filter((a) => a.strategy === 'IMPULSE_CONTINUATION');
+    const impulseLiveWins = impulseLive.filter((a) => a.outcome === 'WON').length;
+    const impulseBleeding =
+      impulseLive.length >= 4 && impulseLiveWins / impulseLive.length <= 0.35;
+    if (
+      profile.enabledStrategies.IMPULSE_CONTINUATION &&
+      (impulseBleeding ||
+        (shift?.severity === 'SHIFT_DETECTED' && shift.shiftType === 'REVERSION_FLIP'))
+    ) {
+      proposals.push({
+        id: `${id}_imp_off_${sym}`,
+        symbol: sym,
+        kind: 'DISABLE_IMPULSE_ON_REVERSION',
+        title: `Desligar Impulso em ${sym} (${impulseBleeding ? 'baixo acerto' : 'virada reversiva'})`,
+        evidence: impulseBleeding
+          ? `Impulso em ${impulseLiveWins}/${impulseLive.length} (${Math.round((impulseLiveWins / impulseLive.length) * 100)}%) ao vivo. Retornando foco para Snapback.`
+          : shift!.summary,
+        status: 'PROPOSED',
+        strategyTogglePatch: { IMPULSE_CONTINUATION: false, SNAPBACK_REVERSION: true },
+      });
+    }
+
+    // Quebra estrutural para tendência persistente -> testar liberação de Impulso via OOS profundo
     if (
       shift?.severity === 'SHIFT_DETECTED' &&
       shift.shiftType === 'TREND_BREAKOUT' &&
@@ -832,6 +928,18 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
         validationSummary: input.autoApplyEnabled
           ? 'Recalibragem em Ticks agendada automaticamente.'
           : 'Modo consultivo: clique em Estudar 70/30 no ativo.',
+      };
+    }
+    if (prop.kind === 'SWAP_DEAD_ASSET') {
+      const canAutoSwap = Boolean(
+        input.autoApplyEnabled && (input.autoRotateDeadAssets ?? true) && prop.swapReplacementSymbol
+      );
+      return {
+        ...prop,
+        status: (canAutoSwap ? 'APPLIED' : 'ADVISORY') as ApexMetaProposalStatus,
+        validationSummary: canAutoSwap
+          ? `Auto-rodízio executado: ${prop.symbol} substituído por ${prop.swapReplacementSymbol}.`
+          : `Sugestão de rodízio: trocar ${prop.symbol} por ${prop.swapReplacementSymbol ?? 'outro Volatility'}.`,
       };
     }
     const profile = normalizeLearningProfile(prop.symbol, input.profilesBySymbol[prop.symbol]);
@@ -1060,8 +1168,8 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
   );
 
   const mdLines = [
-    `# Apex HFT Desk — Relatório Mestre Unificado Pós-Mortem`,
-    `- Exportado em: ${exportedAt}`,
+    `# Apex HFT Desk ${APEX_DESK_VERSION} (${APEX_DESK_RELEASE_NAME}) — Relatório Mestre Unificado Pós-Mortem`,
+    `- Versão do Motor: ${APEX_DESK_VERSION} · Exportado em: ${exportedAt}`,
     `- Modo: ${input.mode} · Granularidade Estudo: ${input.studyGranularity} · Perfil: ${input.config.profile}`,
     `- Radar Ativo (${input.selectedSymbols.length}): ${input.selectedSymbols.join(', ')}`,
     `- Sessão Global: ${input.sessionStats.totalTrades} trades | ${input.sessionStats.wins}W / ${input.sessionStats.losses}L | WR ${(wr * 100).toFixed(1)}% (Wilson 95%: ${(wilson95 * 100).toFixed(1)}%) | P&L ${input.sessionStats.sessionPnL >= 0 ? '+' : ''}$${input.sessionStats.sessionPnL.toFixed(2)}`,
@@ -1072,9 +1180,12 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
   ];
 
   return {
-    schemaVersion: 'apex-master-postmortem-v1' as const,
+    schemaVersion: 'apex-master-postmortem-v2' as const,
+    deskVersion: APEX_DESK_VERSION,
+    deskReleaseName: APEX_DESK_RELEASE_NAME,
     exportedAt,
     sessionOverview: {
+      deskVersion: APEX_DESK_VERSION,
       mode: input.mode,
       studyGranularity: input.studyGranularity,
       config: input.config,

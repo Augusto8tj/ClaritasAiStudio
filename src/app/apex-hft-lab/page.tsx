@@ -43,6 +43,11 @@ import { ApexControlsAndReplay } from '@/features/trading/components/apex-hft/ap
 import { ApexAutopsyPanel } from '@/features/trading/components/apex-hft/apex-autopsy-panel';
 import { ApexMetaAuditorPanel } from '@/features/trading/components/apex-hft/apex-meta-auditor-panel';
 import { ApexExecutionLedger } from '@/features/trading/components/apex-hft/apex-execution-ledger';
+import {
+  APEX_DESK_RELEASE_NAME,
+  APEX_DESK_VERSION,
+  computeHwmActivationThreshold,
+} from '@/features/trading/services/apex-hft-engine';
 import { cn } from '@/lib/utils';
 
 function formatSignedUsd(value: number): string {
@@ -172,6 +177,8 @@ function ApexHftWorkspace() {
     setDroughtRelaxationEnabled,
     metaAuditorAutoApply,
     setMetaAuditorAutoApply,
+    autoRotateDeadAssets,
+    setAutoRotateDeadAssets,
     latestMetaAudit,
     metaAuditHistory,
     runMetaAuditNow,
@@ -206,7 +213,7 @@ function ApexHftWorkspace() {
 
   const handleCopySummary = async () => {
     const lines = [
-      `Apex HFT Desk Multi-Ativo · ${selectedSymbols.join(', ')} (${mode})`,
+      `Apex HFT Desk ${APEX_DESK_VERSION} Multi-Ativo · ${selectedSymbols.join(', ')} (${mode})`,
       `Sessão Global: ${sessionStats.totalTrades} trades | Acerto ${formatPct(winRate)} (Wilson 95%: ${formatPct(decision.wilsonLower95)}) | P&L ${formatSignedUsd(sessionStats.sessionPnL)}`,
       `Foco (${focusedAssetState.symbol}): ${snapshot.regimeLabel} | VR(4)=${snapshot.vr4.toFixed(2)} | ρ1=${snapshot.lag1Autocorr.toFixed(2)} | OFI=${snapshot.ofiScore.toFixed(2)} | Z=${snapshot.zStretch.toFixed(2)}`,
       backtestResult
@@ -247,10 +254,16 @@ function ApexHftWorkspace() {
               <span className="truncate">Convexidade HFT Multi-Ativo</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
               <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline text-foreground leading-none">
                 Apex HFT Desk
               </h1>
+              <span
+                title={`${APEX_DESK_VERSION} — ${APEX_DESK_RELEASE_NAME}`}
+                className="rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 text-[11px] font-mono font-semibold text-primary leading-none"
+              >
+                {APEX_DESK_VERSION}
+              </span>
               <span
                 role="status"
                 className={cn(
@@ -674,7 +687,7 @@ function ApexHftWorkspace() {
             Pico {formatSignedUsd(sessionStats.peakPnL)} ·{' '}
             {decision.hwmFloor !== null
               ? `Piso HWM ${formatSignedUsd(decision.hwmFloor)}`
-              : `HWM arma em +$${(config.dailyProfitTarget * 0.4).toFixed(2)}`}
+              : `HWM arma em +$${computeHwmActivationThreshold(config.dailyProfitTarget, config.baseStake).toFixed(2)}`}
           </p>
         </div>
 
@@ -895,6 +908,8 @@ function ApexHftWorkspace() {
         onToggleDroughtRelaxation={setDroughtRelaxationEnabled}
         metaAuditorAutoApply={metaAuditorAutoApply}
         onToggleMetaAuditorAutoApply={setMetaAuditorAutoApply}
+        autoRotateDeadAssets={autoRotateDeadAssets}
+        onToggleAutoRotateDeadAssets={setAutoRotateDeadAssets}
         latestMetaAudit={latestMetaAudit}
         metaAuditHistory={metaAuditHistory}
         onRunMetaAuditNow={() => runMetaAuditNow('MANUAL')}

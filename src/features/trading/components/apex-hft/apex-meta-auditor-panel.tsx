@@ -20,6 +20,7 @@ import type {
   ApexMetaAuditReport,
   ApexRegimeShiftType,
 } from '@/features/trading/services/apex-meta-auditor';
+import { APEX_DESK_VERSION } from '@/features/trading/services/apex-hft-engine';
 import { cn } from '@/lib/utils';
 
 interface ApexMetaAuditorPanelProps {
@@ -28,6 +29,8 @@ interface ApexMetaAuditorPanelProps {
   onToggleDroughtRelaxation: (enabled: boolean) => void;
   metaAuditorAutoApply: boolean;
   onToggleMetaAuditorAutoApply: (enabled: boolean) => void;
+  autoRotateDeadAssets: boolean;
+  onToggleAutoRotateDeadAssets: (enabled: boolean) => void;
   latestMetaAudit: ApexMetaAuditReport | null;
   metaAuditHistory: ApexMetaAuditReport[];
   onRunMetaAuditNow: () => void;
@@ -58,6 +61,8 @@ export function ApexMetaAuditorPanel({
   onToggleDroughtRelaxation,
   metaAuditorAutoApply,
   onToggleMetaAuditorAutoApply,
+  autoRotateDeadAssets,
+  onToggleAutoRotateDeadAssets,
   latestMetaAudit,
   metaAuditHistory,
   onRunMetaAuditNow,
@@ -84,6 +89,9 @@ export function ApexMetaAuditorPanel({
             <h2 className="text-base font-semibold font-headline text-foreground">
               Meta-Auditor Autônomo &amp; Detector de Mudança de Regime
             </h2>
+            <span className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-primary leading-none">
+              {APEX_DESK_VERSION}
+            </span>
             {latestMetaAudit && (
               <span
                 className={cn(
@@ -100,8 +108,7 @@ export function ApexMetaAuditorPanel({
             )}
           </div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Relaxa gradualmente filtros por ativo durante secas (Sniper → Exploração Segura dentro de pisos rígidos),
-            detecta mudanças de regime em tempo real e valida ajustes fora da amostra (OOS) antes de promover.
+            Banda fechada de elasticidade |Z| [1.98–2.38σ], teto rígido |OFI| ≤ 0.35, Dual-Regime validado no OOS profundo e auto-rodízio de ativos presos em ruído.
           </p>
         </div>
 
@@ -123,6 +130,16 @@ export function ApexMetaAuditorPanel({
             />
             <span className="font-medium text-foreground whitespace-nowrap">
               Auto-Promover OOS
+            </span>
+          </label>
+
+          <label className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs cursor-pointer">
+            <Switch
+              checked={autoRotateDeadAssets}
+              onCheckedChange={onToggleAutoRotateDeadAssets}
+            />
+            <span className="font-medium text-foreground whitespace-nowrap">
+              Auto-Rodízio Ruído
             </span>
           </label>
 
@@ -244,7 +261,12 @@ export function ApexMetaAuditorPanel({
                 <div className="flex items-center justify-between text-[10px] font-mono text-muted-foreground tabular-nums">
                   <span>
                     ΔVR4 {shift.metrics.deltaVr4 >= 0 ? '+' : ''}
-                    {shift.metrics.deltaVr4.toFixed(2)} · Vol {shift.metrics.volExpansionRatio.toFixed(2)}x
+                    {shift.metrics.deltaVr4.toFixed(2)} ·{' '}
+                    {st.enabledStrategies.IMPULSE_CONTINUATION && st.enabledStrategies.SNAPBACK_REVERSION
+                      ? 'Dual'
+                      : st.enabledStrategies.IMPULSE_CONTINUATION
+                        ? 'IMP'
+                        : 'SB'}
                   </span>
                   <span>
                     {st.sessionTrades}t / {totalVetoes}v

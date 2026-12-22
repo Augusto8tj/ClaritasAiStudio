@@ -306,7 +306,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.status).toBe('LEARNING_LIVE');
     expect(profile.offsets.ofiMinOffset).toBe(ADAPTIVE_OFFSET_BOUNDS.ofiMinOffset.max);
     const eff = getEffectiveThresholds('balanced', profile.offsets);
-    expect(eff.ofiMin).toBeCloseTo(0.70, 2);
+    expect(eff.ofiMin).toBeCloseTo(0.68, 2);
   });
 
   it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series', () => {
