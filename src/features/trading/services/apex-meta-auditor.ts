@@ -226,7 +226,7 @@ export function detectFastRegimeShift(
   const nowIso = new Date().toISOString();
   const clean = ticks
     .filter((t) => Number.isFinite(t.price) && t.price > 0 && Number.isFinite(t.epoch))
-    .slice(-130);
+    .slice(-160);
 
   let baseVr4 = 1;
   let recentVr4 = 1;
@@ -235,12 +235,13 @@ export function detectFastRegimeShift(
   let baseLag1 = 0;
   let recentLag1 = 0;
 
-  if (clean.length >= 65) {
+  // Janela anti-ruído (Rodada 6): 45+ ticks recentes vs 45+ ticks base (reduz falsos REVERSION_FLIP em série curta)
+  if (clean.length >= 90) {
     const returns: number[] = [];
     for (let i = 1; i < clean.length; i++) {
       returns.push(Math.log(clean[i].price / clean[i - 1].price));
     }
-    const splitIdx = Math.max(28, returns.length - 32);
+    const splitIdx = Math.max(44, returns.length - 45);
     const baseReturns = returns.slice(0, splitIdx);
     const recentReturns = returns.slice(splitIdx);
 
@@ -291,34 +292,34 @@ export function detectFastRegimeShift(
     confidence = Number(clamp(0.62 + (phScore - 1.2) * 0.22, 0.62, 0.96).toFixed(2));
     summary = `Queda rápida de edge ao vivo (${recentLiveWins}/${recentLiveTotal} recentes · PH=${phScore.toFixed(2)}). Recalibragem em Ticks recomendada.`;
     recommendedAction = 'RECALIBRATE_TICKS';
-  } else if (deltaVr4 >= 0.28 && recentVr4 >= 1.12 && baseVr4 <= 0.96) {
+  } else if (deltaVr4 >= 0.34 && recentVr4 >= 1.15 && baseVr4 <= 0.96) {
     severity = 'SHIFT_DETECTED';
     shiftType = 'TREND_BREAKOUT';
-    confidence = Number(clamp(0.58 + (deltaVr4 - 0.28) * 0.7, 0.58, 0.94).toFixed(2));
-    summary = `Ruptura para persistência direcional (VR4 saltou ${baseVr4.toFixed(2)} → ${recentVr4.toFixed(2)}). Avaliar Impulso ou recalibrar.`;
+    confidence = Number(clamp(0.6 + (deltaVr4 - 0.34) * 0.65, 0.6, 0.95).toFixed(2));
+    summary = `Ruptura sustentada para persistência direcional (VR4 saltou ${baseVr4.toFixed(2)} → ${recentVr4.toFixed(2)}). Avaliar Impulso ou recalibrar.`;
     recommendedAction = 'TEST_STRATEGY_SWITCH';
-  } else if (deltaVr4 <= -0.28 && recentVr4 <= 0.86 && baseVr4 >= 1.04) {
+  } else if (deltaVr4 <= -0.34 && recentVr4 <= 0.8 && baseVr4 >= 1.06 && recentLag1 <= -0.08) {
     severity = 'SHIFT_DETECTED';
     shiftType = 'REVERSION_FLIP';
-    confidence = Number(clamp(0.58 + (Math.abs(deltaVr4) - 0.28) * 0.7, 0.58, 0.94).toFixed(2));
-    summary = `Virada para regime elástico reversivo (VR4 caiu ${baseVr4.toFixed(2)} → ${recentVr4.toFixed(2)}). Favorece Snapback.`;
+    confidence = Number(clamp(0.6 + (Math.abs(deltaVr4) - 0.34) * 0.65, 0.6, 0.95).toFixed(2));
+    summary = `Virada estrutural para regime elástico reversivo (VR4 ${baseVr4.toFixed(2)} → ${recentVr4.toFixed(2)}, ρ1=${recentLag1.toFixed(2)}). Favorece Snapback.`;
     recommendedAction = 'RECALIBRATE_TICKS';
-  } else if (volExpansionRatio >= 1.8) {
+  } else if (volExpansionRatio >= 1.85) {
     severity = 'SHIFT_DETECTED';
     shiftType = 'VOL_REGIME_JUMP';
-    confidence = Number(clamp(0.6 + (volExpansionRatio - 1.8) * 0.25, 0.6, 0.95).toFixed(2));
+    confidence = Number(clamp(0.62 + (volExpansionRatio - 1.85) * 0.25, 0.62, 0.95).toFixed(2));
     summary = `Salto abrupto de volatilidade (${volExpansionRatio.toFixed(2)}x vs base). Proteger stake e recalibrar.`;
     recommendedAction = 'DEFENSIVE_STAKE';
-  } else if (volExpansionRatio <= 0.5 && clean.length >= 65) {
+  } else if (volExpansionRatio <= 0.5 && clean.length >= 90) {
     severity = 'TRANSITION';
     shiftType = 'VOL_REGIME_COLLAPSE';
     confidence = Number(clamp(0.55 + (0.5 - volExpansionRatio) * 0.9, 0.55, 0.88).toFixed(2));
     summary = `Compressão súbita de volatilidade (${volExpansionRatio.toFixed(2)}x vs base). Aguardando retomada de amplitude.`;
     recommendedAction = 'NONE';
-  } else if (Math.abs(deltaVr4) >= 0.18 || (recentLiveTotal >= 4 && phScore >= 0.85)) {
+  } else if (Math.abs(deltaVr4) >= 0.22 || (recentLiveTotal >= 4 && phScore >= 0.9)) {
     severity = 'TRANSITION';
     shiftType =
-      recentLiveTotal >= 4 && phScore >= 0.85
+      recentLiveTotal >= 4 && phScore >= 0.9
         ? 'EDGE_DECAY_FAST'
         : deltaVr4 > 0
           ? 'TREND_BREAKOUT'
@@ -462,12 +463,12 @@ export function buildCrossAssetSliceMatrix(
     ofiItems.push({ key: ofiKey, label: ofiLabel, won, pnl: a.pnl, stake });
 
     const volKey =
-      vol < 0.85 ? 'vol_lt_0.85' : vol < 1.35 ? 'vol_0.85_1.35' : vol < 1.55 ? 'vol_1.35_1.55' : 'vol_gte_1.55';
+      vol < 1.0 ? 'vol_lt_1.00' : vol < 1.35 ? 'vol_1.00_1.35' : vol < 1.55 ? 'vol_1.35_1.55' : 'vol_gte_1.55';
     const volLabel =
-      vol < 0.85
-        ? 'Vol < 0.85x'
+      vol < 1.0
+        ? 'Vol < 1.00x'
         : vol < 1.35
-          ? '0.85–1.35x'
+          ? '1.00–1.35x'
           : vol < 1.55
             ? '1.35–1.55x'
             : 'Vol >= 1.55x';
@@ -665,7 +666,11 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       }
     }
     const drought = input.droughtStateBySymbol[sym];
-    if (totalVetoes >= 90 && live.length === 0) {
+    const isAsymmetricPayoutSymbol =
+      (input.payoutPctBySymbol[sym] !== undefined &&
+        (input.payoutPctBySymbol[sym]! < 65 || input.payoutPctBySymbol[sym]! > 115)) ||
+      /^(BOOM|CRASH)/i.test(sym);
+    if (totalVetoes >= 90 && live.length === 0 && !isAsymmetricPayoutSymbol) {
       const share = totalVetoes > 0 ? Number((topVetoCount / totalVetoes).toFixed(3)) : 0;
       const diag =
         topVetoCode === 'NO_EXHAUSTION'
@@ -887,6 +892,15 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
   if (worstCause) {
     keyFindings.push(
       `Principal dreno identificado: ${worstCause.label} (${worstCause.total}x · $${worstCause.pnl.toFixed(2)}).`
+    );
+  }
+  const slippageLosses = liveResolved.filter(
+    (a) => a.outcome === 'LOST' && a.primaryCauseId === 'SLIPPAGE_EXECUTION_LOSS'
+  );
+  if (slippageLosses.length >= 2) {
+    const slipPnL = slippageLosses.reduce((s, a) => s + a.pnl, 0);
+    keyFindings.push(
+      `Imposto de slippage/latência: ${slippageLosses.length} perda(s) por preenchimento adverso ($${slipPnL.toFixed(2)}). Guardião de Slippage e horizonte 7t+ ativos.`
     );
   }
   if (keyFindings.length === 0) {

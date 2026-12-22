@@ -887,29 +887,34 @@ export function getEffectiveThresholds(
   const baseOfi = (profile === 'aggressive' ? 0.46 : 0.54) - relax * 0.08;
   const baseZMin = (profile === 'aggressive' ? 0.88 : 1.05) - relax * 0.12;
   const baseZMax = (profile === 'aggressive' ? 2.45 : 2.18) + relax * 0.14;
-  const baseZRev = (profile === 'aggressive' ? 1.98 : 2.25) - relax * 0.27;
-  const snapbackOfiMin = Math.max(
-    0.14,
-    Number(((profile === 'aggressive' ? 0.22 : 0.3) - relax * 0.12).toFixed(2))
-  );
+  const baseZRev = (profile === 'aggressive' ? 1.98 : 2.25) - relax * 0.25;
+  const snapbackOfiMin = 0;
   const snapbackOfiMax = Number(
-    ((profile === 'aggressive' ? 0.78 : 0.68) + relax * 0.08).toFixed(2)
+    (
+      (profile === 'aggressive' ? 0.42 : 0.35) +
+      relax * (profile === 'aggressive' ? 0.04 : 0.03)
+    ).toFixed(2)
   );
-  const baseVol = (profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.2;
+  const baseVol = (profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.15;
   const baseVrTrend = (profile === 'aggressive' ? 1.14 : 1.16) - relax * 0.03;
-  const volMin = profile === 'aggressive' ? 0.78 : 0.85;
+  const volMin = profile === 'aggressive' ? 0.95 : 1.0;
   const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
+  const snapbackLag1Max = Number((profile === 'aggressive' ? -0.06 : -0.11 + relax * 0.01).toFixed(2));
 
   const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.32, 0.78).toFixed(2));
   const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.7, 1.5).toFixed(2));
   const zTrendMax = Number(
     clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(2)
   );
-  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.75, 2.95).toFixed(2));
-  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.9).toFixed(2));
+  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.8, 2.95).toFixed(2));
+  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.85).toFixed(2));
   const vrTrendFloor = Number(clamp(baseVrTrend + safe.vrEdgeMinOffset, 1.1, 1.3).toFixed(2));
   const vrRevertCeiling = Number(
-    clamp(0.88 - safe.vrEdgeMinOffset + relax * 0.025, 0.74, 0.91).toFixed(2)
+    (
+      profile === 'aggressive'
+        ? clamp(0.82 - safe.vrEdgeMinOffset + relax * 0.02, 0.72, 0.84)
+        : clamp(0.79 - safe.vrEdgeMinOffset + relax * 0.015, 0.7, 0.805)
+    ).toFixed(2)
   );
 
   return {
@@ -924,6 +929,7 @@ export function getEffectiveThresholds(
     entropyMax,
     vrTrendFloor,
     vrRevertCeiling,
+    snapbackLag1Max,
   };
 }
 
@@ -1056,7 +1062,10 @@ export function runTradeAutopsy(params: {
     if (slippageKilledTrade) {
       secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
     }
-    if (fingerprint.volRatio < 0.85) secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
+    const compressedVolFloor = fingerprint.strategy === 'SNAPBACK_REVERSION' ? 1.0 : 0.85;
+    if (fingerprint.volRatio < compressedVolFloor) {
+      secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
+    }
     if (fingerprint.volRatio >= 1.38) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.95) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
@@ -1064,12 +1073,16 @@ export function runTradeAutopsy(params: {
     if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.58) {
       secondaryCauseLabels.push(CAUSE_LABELS.WEAK_OFI_DRIFT.label);
     }
-    if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.45) {
+    if (
+      fingerprint.strategy === 'SNAPBACK_REVERSION' &&
+      (absZ < 2.35 || absOfi > 0.36)
+    ) {
       secondaryCauseLabels.push(CAUSE_LABELS.FALSE_EXHAUSTION.label);
     }
     if (
       (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.06) ||
-      (fingerprint.strategy === 'SNAPBACK_REVERSION' && vrRevertMargin < 0.06)
+      (fingerprint.strategy === 'SNAPBACK_REVERSION' &&
+        (fingerprint.vr4 > 0.78 || fingerprint.lag1Autocorr > -0.11))
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.MARGINAL_REGIME.label);
     }
@@ -1092,9 +1105,9 @@ export function runTradeAutopsy(params: {
       primaryCauseId = 'SLIPPAGE_EXECUTION_LOSS';
       lesson = `Slippage adverso na execução (+${slippageBps!.toFixed(1)}bps${shadowMirrorWon ? ' · Shadow teria vencido' : ''}) anulou o edge do sinal. Offsets do sinal mantidos intactos; penalidade delegada ao drag empírico do Gate 5.`;
       suggestedDelta = {};
-    } else if (fingerprint.volRatio < 0.85) {
+    } else if (fingerprint.volRatio < compressedVolFloor) {
       primaryCauseId = 'COMPRESSED_VOL_TRAP';
-      lesson = `Volatilidade comprimida (${fingerprint.volRatio.toFixed(2)}x < 0.85x) gerou amplitude insuficiente frente ao ruído e latência. Bloqueada pelo piso do Gate 3.`;
+      lesson = `Volatilidade comprimida (${fingerprint.volRatio.toFixed(2)}x < ${compressedVolFloor.toFixed(2)}x) gerou amplitude insuficiente frente ao ruído e latência. Bloqueada pelo piso do Gate 3.`;
       suggestedDelta = {};
     } else if (fingerprint.volRatio >= 1.38) {
       primaryCauseId = 'VOL_EXPANSION';
@@ -1111,9 +1124,15 @@ export function runTradeAutopsy(params: {
         ofiMinOffset: 0.014,
         ...(absZ < 0.9 ? { zTrendMinOffset: 0.012 } : {}),
       };
-    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ < 2.45) {
+    } else if (
+      fingerprint.strategy === 'SNAPBACK_REVERSION' &&
+      (absOfi > 0.36 || absZ < 2.35)
+    ) {
       primaryCauseId = 'FALSE_EXHAUSTION';
-      lesson = `Falsa exaustão: preço continuou esticando além de |Z|=${absZ.toFixed(2)}. Exigência de esticamento para snapback elevada.`;
+      lesson =
+        absOfi > 0.36
+          ? `Falsa exaustão contra fluxo ativo (|OFI|=${absOfi.toFixed(2)} > 0.36). Snapback agora exige fluxo desacelerado <= 0.35.`
+          : `Falsa exaustão: preço continuou esticando além de |Z|=${absZ.toFixed(2)}. Exigência de esticamento para snapback elevada.`;
       suggestedDelta = { zRevertMinOffset: 0.05 };
     } else if (wentPositiveThenReversed) {
       primaryCauseId = 'EXPIRED_TOO_LATE';
@@ -1131,10 +1150,11 @@ export function runTradeAutopsy(params: {
       };
     } else if (
       (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.06) ||
-      (fingerprint.strategy === 'SNAPBACK_REVERSION' && vrRevertMargin < 0.06)
+      (fingerprint.strategy === 'SNAPBACK_REVERSION' &&
+        (fingerprint.vr4 > 0.78 || fingerprint.lag1Autocorr > -0.11))
     ) {
       primaryCauseId = 'MARGINAL_REGIME';
-      lesson = `Regime limítrofe (VR4=${fingerprint.vr4.toFixed(2)}) próximo ao passeio aleatório (1.00). Filtro de distância VR4 endurecido.`;
+      lesson = `Regime limítrofe (VR4=${fingerprint.vr4.toFixed(2)}, ρ1=${fingerprint.lag1Autocorr.toFixed(2)}) próximo ao passeio aleatório. Filtro de distância VR4 endurecido.`;
       suggestedDelta = { vrEdgeMinOffset: 0.008 };
     } else if (fingerprint.signEntropy >= 0.94) {
       primaryCauseId = 'NOISY_ENTROPY';
@@ -2094,8 +2114,8 @@ export function runSeriesWalkForwardStudy(
       )
     : baselineOOS;
 
-  // Portão Anti-Overfitting endurecido + Significância Holm-Bonferroni rigorosa
-  const minRequiredOosTrades = outOfSampleBars >= 1200 ? 8 : 6;
+  // Portão Anti-Overfitting calibrado para alta seletividade (Rodada 6) + Significância Holm-Bonferroni
+  const minRequiredOosTrades = outOfSampleBars >= 1200 ? 6 : 5;
   const enoughOOSTrades = adaptiveOOS.totalTrades >= minRequiredOosTrades;
   const ddSafe = adaptiveOOS.maxDrawdown <= baselineOOS.maxDrawdown * 1.15 + 2.5;
   const pnlBeat = adaptiveOOS.netPnL > baselineOOS.netPnL + 0.01;
@@ -2110,7 +2130,7 @@ export function runSeriesWalkForwardStudy(
   const oosBeat = pnlBeat || ddBeat || expBeat;
   const strongOosEdge =
     adaptiveOOS.profitFactor >= 1.25 &&
-    adaptiveOOS.totalTrades >= Math.max(8, minRequiredOosTrades) &&
+    adaptiveOOS.totalTrades >= minRequiredOosTrades &&
     adaptiveOOS.netPnL > baselineOOS.netPnL + 0.5;
   const holmOk =
     holmAdjustedPValue <= 0.25 ||

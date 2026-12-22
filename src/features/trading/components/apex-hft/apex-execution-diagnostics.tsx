@@ -47,6 +47,8 @@ const VETO_LABELS: Record<Exclude<ApexVetoCode, 'NONE'>, string> = {
   UNSUPPORTED_CONTRACT: 'Regra/Duração Deriv',
   DRIFT_PAUSED: 'Pausa por Drift',
   DIRECTION_DISABLED: 'Direção Desligada',
+  SLIPPAGE_GUARD: 'Guardião de Slippage',
+  GLOBAL_COOLDOWN: 'Cooldown Global (Perdas)',
 };
 
 export function ApexExecutionDiagnostics({

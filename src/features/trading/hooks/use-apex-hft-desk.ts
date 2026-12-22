@@ -19,6 +19,7 @@ import {
   getAllowedStudyHorizons,
   getAllowedStudyTimeHorizonsSeconds,
   getUtcSessionFromEpoch,
+  isAsymmetricPayoutQuote,
   parseDerivSymbolContractRules,
   recordDurationRejectionOnRules,
   resampleSeriesForHorizon,
@@ -679,6 +680,9 @@ export function useApexHftDesk() {
   const lastTradeMsBySymbolRef = useRef<Record<string, number>>({});
   const idleTicksBySymbolRef = useRef<Record<string, number>>({});
   const lastFastShiftRecalMsBySymbolRef = useRef<Record<string, number>>({});
+  const lastFastShiftAuditMsBySymbolRef = useRef<Record<string, number>>({});
+  const lastFastShiftTradeCountBySymbolRef = useRef<Record<string, number>>({});
+  const globalCooldownUntilMsRef = useRef<number>(0);
   const lastMetaAuditLiveCountRef = useRef<number>(0);
   const lastStarvationAuditMsRef = useRef<number>(0);
   const seriesBySymbolRef = useRef<Record<string, TickData[]>>({});
@@ -1957,15 +1961,31 @@ export function useApexHftDesk() {
         )
       );
 
-      // Atualiza estatística global e calcula novo HWM floor a partir do pico atualizado
+      // Atualiza estatística global e calcula novo HWM floor progressivo (arma a partir de 2.5x baseStake)
       const prevGlobal = sessionStatsRef.current;
       const nextGlobalPnL = Number((prevGlobal.sessionPnL + pnl).toFixed(2));
       const nextGlobalPeak = Math.max(prevGlobal.peakPnL, nextGlobalPnL);
+      const nextGlobalConsecLosses = won ? 0 : prevGlobal.consecutiveLosses + 1;
       const nextHwmFloor = computeHwmFloor(
         nextGlobalPeak,
         configRef.current.dailyProfitTarget,
-        configRef.current.hwmLockEnabled
+        configRef.current.hwmLockEnabled,
+        configRef.current.baseStake
       );
+
+      // Circuit-Breaker Global (Rodada 6): 4 perdas consecutivas na mesa inteira disparam cooldown de 3 min + recalibração
+      if (!won && nextGlobalConsecLosses >= 4 && nextGlobalConsecLosses % 4 === 0) {
+        globalCooldownUntilMsRef.current = Date.now() + 3 * 60_000;
+        if (!pendingCalibrationQueueRef.current.includes(entry.symbol)) {
+          pendingCalibrationQueueRef.current.push(entry.symbol);
+        }
+        setLastGuardBlock(
+          `Circuit-breaker global: ${nextGlobalConsecLosses} perdas consecutivas na mesa. Cooldown de 3 min + recalibração em ${entry.symbol}.`
+        );
+        setStatusMessage(
+          `Cooldown global ativado (3 min) após ${nextGlobalConsecLosses} perdas seguidas — recalibrando antes de retomar.`
+        );
+      }
 
       setSessionStats((prev) => {
         const nextPnL = Number((prev.sessionPnL + pnl).toFixed(2));
@@ -2401,8 +2421,19 @@ export function useApexHftDesk() {
           const nextHwm = computeHwmFloor(
             nextPeak,
             currentConfig.dailyProfitTarget,
-            currentConfig.hwmLockEnabled
+            currentConfig.hwmLockEnabled,
+            currentConfig.baseStake
           );
+          const nextGlobalLossStreak = !won && !draw ? workingSession.consecutiveLosses + 1 : 0;
+          if (!won && !draw && nextGlobalLossStreak >= 4 && nextGlobalLossStreak % 4 === 0) {
+            globalCooldownUntilMsRef.current = Date.now() + 3 * 60_000;
+            if (!pendingCalibrationQueueRef.current.includes(sym)) {
+              pendingCalibrationQueueRef.current.push(sym);
+            }
+            setLastGuardBlock(
+              `Circuit-breaker global: ${nextGlobalLossStreak} perdas seguidas na mesa. Cooldown de 3 min ativado.`
+            );
+          }
 
           workingSession = {
             totalTrades: workingSession.totalTrades + 1,
@@ -2411,7 +2442,7 @@ export function useApexHftDesk() {
             sessionPnL: nextPnL,
             peakPnL: nextPeak,
             consecutiveWins: won ? workingSession.consecutiveWins + 1 : 0,
-            consecutiveLosses: !won && !draw ? workingSession.consecutiveLosses + 1 : 0,
+            consecutiveLosses: nextGlobalLossStreak,
             strategyStats: {
               ...workingSession.strategyStats,
               [openShadow.strategy]: {
@@ -2491,6 +2522,12 @@ export function useApexHftDesk() {
       // Aguarda conclusão da autocalibragem do ativo antes de abrir novas entradas
       if (calibratingSymbolsRef.current[sym]) continue;
 
+      // Circuit-Breaker Global (Rodada 6): pausa todas as novas entradas durante cooldown após 4 perdas seguidas
+      if (Date.now() < globalCooldownUntilMsRef.current) {
+        recordVeto(sym, 'GLOBAL_COOLDOWN');
+        continue;
+      }
+
       const symLossRule = getAssetLossPauseRule(sym);
       const symLossCount = workingLossStreaks[sym] ?? 0;
       if (symLossRule.enabled && symLossCount >= symLossRule.maxConsecutiveLosses) {
@@ -2539,6 +2576,30 @@ export function useApexHftDesk() {
       const symBlockedUtcSessions = symProfile?.blockedUtcSessions ?? [];
 
       const symMetrics = executionMetricsBySymbolRef.current[sym];
+      // Guardião de Slippage Adverso (Rodada 6): veta temporariamente ativo com slippage sistemático >= 0.75bps nos últimos 3 preenchimentos Demo
+      if (mode === 'DEMO_LIVE' && empiricalSlippageFeedbackEnabled && (symMetrics?.demoTotal ?? 0) >= 3) {
+        const recentDemoSlips = currentLedger
+          .filter(
+            (l) =>
+              l.mode === 'DEMO_LIVE' &&
+              l.symbol === sym &&
+              l.status !== 'open' &&
+              typeof l.slippageBps === 'number' &&
+              Number.isFinite(l.slippageBps)
+          )
+          .slice(0, 3)
+          .map((l) => l.slippageBps as number);
+        if (recentDemoSlips.length >= 3) {
+          const adverseCount = recentDemoSlips.filter((s) => s >= 0.5).length;
+          const avgRecentSlip =
+            recentDemoSlips.reduce((sum, v) => sum + v, 0) / recentDemoSlips.length;
+          if (adverseCount >= 2 && avgRecentSlip >= 0.75) {
+            recordVeto(sym, 'SLIPPAGE_GUARD');
+            continue;
+          }
+        }
+      }
+
       const symDragInfo = computeEmpiricalLatencyDragPct(
         currentConfig.latencyDragPct,
         symMetrics?.avgLatencyMs,
@@ -3168,6 +3229,9 @@ export function useApexHftDesk() {
     lastEntryMsBySymbolRef.current = {};
     lastDriftRecalMsBySymbolRef.current = {};
     lastFastShiftRecalMsBySymbolRef.current = {};
+    lastFastShiftAuditMsBySymbolRef.current = {};
+    lastFastShiftTradeCountBySymbolRef.current = {};
+    globalCooldownUntilMsRef.current = 0;
     lastTradeMsBySymbolRef.current = {};
     idleTicksBySymbolRef.current = {};
     runningStartedAtMsRef.current = Date.now();
@@ -4245,16 +4309,26 @@ export function useApexHftDesk() {
           return next;
         });
 
-        // Dispara recalibragem em Ticks para ativos com quebra rápida de regime (respeitando cooldown de 3 min)
-        if (isConnected && !isStudying && !isScanningBroker && !isBacktesting) {
+        // Dispara recalibragem em Ticks para ativos com quebra rápida de regime (fila real + cooldown independente de 5 min)
+        if (isConnected && recalTargets.length > 0) {
           const now = Date.now();
-          const firstRecal = recalTargets.find(
-            (s) => now - (lastFastShiftRecalMsBySymbolRef.current[s] ?? 0) >= 3 * 60_000
+          const eligibleRecals = recalTargets.filter(
+            (s) => now - (lastFastShiftRecalMsBySymbolRef.current[s] ?? 0) >= 5 * 60_000
           );
-          if (firstRecal) {
-            lastFastShiftRecalMsBySymbolRef.current[firstRecal] = now;
-            setLastAutoRecalibrationAt(new Date(now).toISOString());
-            void runAdaptiveStudy(firstRecal, { silent: true });
+          if (eligibleRecals.length > 0) {
+            const firstRecal = eligibleRecals[0];
+            for (const extra of eligibleRecals.slice(1)) {
+              if (!pendingCalibrationQueueRef.current.includes(extra)) {
+                pendingCalibrationQueueRef.current.push(extra);
+              }
+            }
+            if (!isStudying && !isScanningBroker && !isBacktesting) {
+              lastFastShiftRecalMsBySymbolRef.current[firstRecal] = now;
+              setLastAutoRecalibrationAt(new Date(now).toISOString());
+              void runAdaptiveStudy(firstRecal, { silent: true });
+            } else if (!pendingCalibrationQueueRef.current.includes(firstRecal)) {
+              pendingCalibrationQueueRef.current.push(firstRecal);
+            }
           }
         }
       }
@@ -4287,18 +4361,26 @@ export function useApexHftDesk() {
   }, [sessionStats.totalTrades, runMetaAuditNow]);
 
   // Auto-disparo 2: Resposta rápida a quebra de regime (SHIFT_DETECTED) ou seca prolongada de funil
+  // (Debounce separado de 5 min por ativo + exige trade novo para re-disparar EDGE_DECAY_FAST, eliminando loop sem trades novos)
   useEffect(() => {
     if (!isRunning || !isConnected || isStudying || isScanningBroker || isBacktesting) return;
     const now = Date.now();
 
-    const shiftedAsset = assetStates.find(
-      (a) =>
-        a.isArmed &&
-        a.regimeShift.severity === 'SHIFT_DETECTED' &&
-        now - (lastFastShiftRecalMsBySymbolRef.current[a.symbol] ?? 0) >= 3 * 60_000
-    );
+    const shiftedAsset = assetStates.find((a) => {
+      if (!a.isArmed || a.regimeShift.severity !== 'SHIFT_DETECTED') return false;
+      const lastAuditMs = lastFastShiftAuditMsBySymbolRef.current[a.symbol] ?? 0;
+      if (now - lastAuditMs < 5 * 60_000) return false;
+      if (a.regimeShift.shiftType === 'EDGE_DECAY_FAST') {
+        const currentSymTrades = a.sessionTrades;
+        const prevAuditedTrades = lastFastShiftTradeCountBySymbolRef.current[a.symbol] ?? -1;
+        if (currentSymTrades <= prevAuditedTrades) return false;
+      }
+      return true;
+    });
     if (shiftedAsset) {
-      lastFastShiftRecalMsBySymbolRef.current[shiftedAsset.symbol] = now;
+      lastFastShiftAuditMsBySymbolRef.current[shiftedAsset.symbol] = now;
+      lastFastShiftTradeCountBySymbolRef.current[shiftedAsset.symbol] =
+        shiftedAsset.sessionTrades;
       runMetaAuditNow('REGIME_SHIFT');
       return;
     }
@@ -4502,6 +4584,12 @@ export function useApexHftDesk() {
           batch.map(async (item): Promise<ScannedCandidate | null> => {
             if (scannerAbortRef.current) return null;
             try {
+              // Filtro automático Rodada 6: exclui instrumentos de spike assimétrico (Crash/Boom) do Scanner HFT simétrico
+              if (/^(BOOM|CRASH)/i.test(item.symbol)) {
+                skippedIncompatibleCount += 1;
+                return null;
+              }
+
               // Pré-validação das regras oficiais da Deriv (contracts_for): aceita ticks (`t`) E segundos/minutos (`s`/`m`)!
               const rules = await fetchSymbolContractRules(item.symbol);
               const allowedDurationTicks = rules.supportsRiseFallTicks
@@ -4521,6 +4609,17 @@ export function useApexHftDesk() {
               if (!symQuote) {
                 const probed = await probePayoutForSymbols([item.symbol]);
                 symQuote = probed[item.symbol] ?? payoutQuotesRef.current[item.symbol];
+              }
+              if (
+                symQuote &&
+                isAsymmetricPayoutQuote(
+                  symQuote.callPayoutPct,
+                  symQuote.putPayoutPct,
+                  symQuote.payoutPct
+                )
+              ) {
+                skippedIncompatibleCount += 1;
+                return null;
               }
               const payoutOverride = symQuote?.payoutPct;
               const symMetrics = executionMetricsBySymbolRef.current[item.symbol];
