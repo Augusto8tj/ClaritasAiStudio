@@ -438,51 +438,51 @@ export function buildCrossAssetSliceMatrix(
     dirItems.push({ key: a.direction, label: a.direction, won, pnl: a.pnl, stake });
 
     const zKey =
-      absZ < 1.98
-        ? 'z_lt_1.98'
+      absZ < 1.92
+        ? 'z_lt_1.92'
         : absZ < 2.25
-          ? 'z_1.98_2.25'
-          : absZ < 2.38
-            ? 'z_2.25_2.38'
-            : 'z_gte_2.38';
+          ? 'z_1.92_2.25'
+          : absZ < 2.4
+            ? 'z_2.25_2.40'
+            : 'z_gte_2.40';
     const zLabel =
-      absZ < 1.98
-        ? '|Z| < 1.98σ'
+      absZ < 1.92
+        ? '|Z| < 1.92σ'
         : absZ < 2.25
-          ? '1.98–2.25σ (Sweet Spot)'
-          : absZ < 2.38
-            ? '2.25–2.38σ (Borda Alta)'
-            : '|Z| >= 2.38σ (Ruptura)';
+          ? '1.92–2.25σ (Sweet Spot)'
+          : absZ < 2.4
+            ? '2.25–2.40σ (Borda Alta)'
+            : '|Z| >= 2.40σ (Ruptura)';
     zItems.push({ key: zKey, label: zLabel, won, pnl: a.pnl, stake });
 
     const ofiKey =
-      absOfi < 0.25
-        ? 'ofi_lt_0.25'
-        : absOfi < 0.35
-          ? 'ofi_0.25_0.35'
-          : absOfi < 0.58
-            ? 'ofi_0.35_0.58'
-            : 'ofi_gte_0.58';
+      absOfi < 0.2
+        ? 'ofi_lt_0.20'
+        : absOfi < 0.38
+          ? 'ofi_0.20_0.38'
+          : absOfi < 0.55
+            ? 'ofi_0.38_0.55'
+            : 'ofi_gte_0.55';
     const ofiLabel =
-      absOfi < 0.25
-        ? '|OFI| < 0.25'
-        : absOfi < 0.35
-          ? '0.25–0.35'
-          : absOfi < 0.58
-            ? '0.35–0.58'
-            : '|OFI| >= 0.58';
+      absOfi < 0.2
+        ? '|OFI| < 0.20 (Ruído)'
+        : absOfi < 0.38
+          ? '0.20–0.38 (Sweet Spot)'
+          : absOfi < 0.55
+            ? '0.38–0.55'
+            : '|OFI| >= 0.55';
     ofiItems.push({ key: ofiKey, label: ofiLabel, won, pnl: a.pnl, stake });
 
     const volKey =
-      vol < 1.0 ? 'vol_lt_1.00' : vol < 1.35 ? 'vol_1.00_1.35' : vol < 1.55 ? 'vol_1.35_1.55' : 'vol_gte_1.55';
+      vol < 0.9 ? 'vol_lt_0.90' : vol < 1.35 ? 'vol_0.90_1.35' : vol < 1.58 ? 'vol_1.35_1.58' : 'vol_gte_1.58';
     const volLabel =
-      vol < 1.0
-        ? 'Vol < 1.00x'
+      vol < 0.9
+        ? 'Vol < 0.90x'
         : vol < 1.35
-          ? '1.00–1.35x'
-          : vol < 1.55
-            ? '1.35–1.55x'
-            : 'Vol >= 1.55x';
+          ? '0.90–1.35x'
+          : vol < 1.58
+            ? '1.35–1.58x'
+            : 'Vol >= 1.58x';
     volItems.push({ key: volKey, label: volLabel, won, pnl: a.pnl, stake });
 
     const evKey = ev < 0.015 ? 'ev_lt_1.5' : ev < 0.03 ? 'ev_1.5_3.0' : 'ev_gte_3.0';
@@ -608,7 +608,7 @@ export function validateMetaProposalOnTicks(
   if (proposal.kind === 'ENABLE_TREND_IMPULSE_CANDIDATE') {
     const addedTrades = candBt.totalTrades - baseBt.totalTrades;
     const accepted =
-      (addedTrades >= 2 || candBt.totalTrades >= 3) &&
+      (addedTrades >= 2 || candBt.totalTrades >= 2) &&
       candBt.netPnL > baseBt.netPnL + 0.01 &&
       candBt.winRate >= candBt.breakevenWinRate - 0.01;
     return {
@@ -716,15 +716,23 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
         (input.payoutPctBySymbol[sym]! < 65 || input.payoutPctBySymbol[sym]! > 115)) ||
       /^(BOOM|CRASH)/i.test(sym);
 
-    // 1b) Auto-Rodízio de ativo morto/ruidoso (v7.0): >= 800 vetos, 0 trades LIVE e >= 45% REGIME_NOISE
+    // 1b) Auto-Rodízio de ativo morto/ruidoso (v8.0): >= 350 vetos, 0 trades LIVE e >= 45% REGIME_NOISE ou >= 75% seca estrutural
     const noiseShare = totalVetoes > 0 ? (funnel.REGIME_NOISE ?? 0) / totalVetoes : 0;
+    const starvationShare =
+      totalVetoes > 0
+        ? ((funnel.REGIME_NOISE ?? 0) +
+            (funnel.NO_EXHAUSTION ?? 0) +
+            (funnel.OFI_WEAK ?? 0) +
+            (funnel.VOL_COMPRESSED ?? 0)) /
+          totalVetoes
+        : 0;
     if (
       !swapProposedThisCycle &&
       !isAsymmetricPayoutSymbol &&
       !openSymbolsSet.has(sym) &&
-      totalVetoes >= 800 &&
+      totalVetoes >= 350 &&
       live.length === 0 &&
-      noiseShare >= 0.45 &&
+      (noiseShare >= 0.45 || starvationShare >= 0.75) &&
       availableReplacements.length > 0
     ) {
       const replacement = availableReplacements[0];
@@ -734,7 +742,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
         symbol: sym,
         kind: 'SWAP_DEAD_ASSET',
         title: `Rodízio automático: ${sym} → ${replacement.symbol}`,
-        evidence: `${sym} acumulou ${totalVetoes} vetos com 0 trades (${Math.round(noiseShare * 100)}% REGIME_NOISE). Substituto ${replacement.symbol} tem score ${replacement.portfolioScore}.`,
+        evidence: `${sym} acumulou ${totalVetoes} vetos com 0 trades (${Math.round(noiseShare * 100)}% REGIME_NOISE · ${Math.round(starvationShare * 100)}% seca). Substituto ${replacement.symbol} tem score ${replacement.portfolioScore}.`,
         status: 'PROPOSED',
         swapReplacementSymbol: replacement.symbol,
       });
@@ -786,9 +794,9 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
     const liveLosses = resolvedLive.filter((a) => a.outcome === 'LOST');
     const liveWins = resolvedLive.filter((a) => a.outcome === 'WON');
 
-    // v7.0: só eleva zRevertMinOffset em perdas de exaustão CURTA (|Z| < 1.98), jamais expulsando do sweet spot [1.98, 2.25]!
+    // v8.0: só eleva zRevertMinOffset em perdas de exaustão CURTA (|Z| < 1.92), jamais expulsando do sweet spot [1.92, 2.25]!
     const shallowFalseExhaustionLosses = liveLosses.filter(
-      (a) => a.primaryCauseId === 'FALSE_EXHAUSTION' && Math.abs(a.fingerprint.zStretch) < 1.98
+      (a) => a.primaryCauseId === 'FALSE_EXHAUSTION' && Math.abs(a.fingerprint.zStretch) < 1.92
     );
     if (shallowFalseExhaustionLosses.length >= 2 && profile.offsets.zRevertMinOffset < 0.14) {
       proposals.push({
@@ -796,7 +804,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
         symbol: sym,
         kind: 'TIGHTEN_BLEEDING_OFFSET',
         title: `Ajustar piso |Z| de Snapback em ${sym}`,
-        evidence: `${shallowFalseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão curta (|Z| < 1.98σ) em ${sym}.`,
+        evidence: `${shallowFalseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão curta (|Z| < 1.92σ) em ${sym}.`,
         status: 'PROPOSED',
         offsetDelta: { zRevertMinOffset: 0.03 },
       });
@@ -888,18 +896,25 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
       });
     }
 
-    // Quebra estrutural para tendência persistente -> testar liberação de Impulso via OOS profundo
+    // Quebra estrutural para tendência persistente OU acúmulo de vetos STRATEGY_DISABLED (>= 20) -> testar liberação de Impulso via OOS profundo
+    const trendBreakoutDetected =
+      shift?.severity === 'SHIFT_DETECTED' && shift.shiftType === 'TREND_BREAKOUT';
+    const impulseStarvedInTrend =
+      (funnel.STRATEGY_DISABLED ?? 0) >= 20 && (input.ticksBySymbol[sym]?.length ?? 0) >= 140;
     if (
-      shift?.severity === 'SHIFT_DETECTED' &&
-      shift.shiftType === 'TREND_BREAKOUT' &&
-      !profile.enabledStrategies.IMPULSE_CONTINUATION
+      !profile.enabledStrategies.IMPULSE_CONTINUATION &&
+      (trendBreakoutDetected || impulseStarvedInTrend)
     ) {
       proposals.push({
         id: `${id}_trend_${sym}`,
         symbol: sym,
         kind: 'ENABLE_TREND_IMPULSE_CANDIDATE',
-        title: `Avaliar Impulso em ${sym} após ruptura de tendência`,
-        evidence: shift.summary,
+        title: trendBreakoutDetected
+          ? `Avaliar Impulso em ${sym} após ruptura de tendência`
+          : `Avaliar Impulso em ${sym} (${funnel.STRATEGY_DISABLED ?? 0} vetos STRATEGY_DISABLED)`,
+        evidence: trendBreakoutDetected
+          ? shift!.summary
+          : `${sym} registrou ${funnel.STRATEGY_DISABLED ?? 0} oportunidades de tendência vetadas por Impulso desligado.`,
         status: 'PROPOSED',
         strategyTogglePatch: { IMPULSE_CONTINUATION: true },
       });
@@ -1108,6 +1123,31 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
     const totalVetoes = Object.values(funnel).reduce((s, n) => s + (n ?? 0), 0);
     const winningMemory = computeWinningFingerprintMemory(profile.recentAutopsies);
 
+    // Combina funil de vetos do último estudo Walk-Forward (IS + OOS) para diagnóstico completo mesmo após reload
+    const backtestVetoBreakdown: Partial<Record<ApexVetoCode, number>> = {};
+    let backtestEvaluatedBars = 0;
+    if (profile.lastStudy) {
+      const isBt = profile.lastStudy.promoted
+        ? profile.lastStudy.adaptiveIS
+        : profile.lastStudy.baselineIS;
+      const oosBt = profile.lastStudy.promoted
+        ? profile.lastStudy.adaptiveOOS
+        : profile.lastStudy.baselineOOS;
+      backtestEvaluatedBars =
+        (isBt.totalEvaluatedBars ?? 0) + (oosBt.totalEvaluatedBars ?? 0);
+      for (const src of [isBt.vetoFunnel, oosBt.vetoFunnel]) {
+        if (!src) continue;
+        for (const [k, v] of Object.entries(src)) {
+          const code = k as ApexVetoCode;
+          backtestVetoBreakdown[code] = (backtestVetoBreakdown[code] ?? 0) + (v ?? 0);
+        }
+      }
+    }
+    const backtestTotalVetoes = Object.values(backtestVetoBreakdown).reduce(
+      (s, n) => s + (n ?? 0),
+      0
+    );
+
     perAssetDossiers[sym] = {
       symbol: sym,
       inActiveRadar: input.selectedSymbols.includes(sym),
@@ -1128,6 +1168,13 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
         totalVetoes,
         breakdown: funnel,
       },
+      backtestVetoFunnel: {
+        evaluatedBars: backtestEvaluatedBars,
+        totalVetoes: backtestTotalVetoes,
+        breakdown: backtestVetoBreakdown,
+      },
+      microstructureProfile: profile.lastStudy?.microstructureProfile ?? null,
+      evaluatedCandidates: profile.lastStudy?.evaluatedCandidates ?? [],
       winningFingerprintMemory: winningMemory,
       totals: {
         totalAutopsies: profile.totalAutopsies,
@@ -1180,7 +1227,7 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
   ];
 
   return {
-    schemaVersion: 'apex-master-postmortem-v2' as const,
+    schemaVersion: 'apex-master-postmortem-v3' as const,
     deskVersion: APEX_DESK_VERSION,
     deskReleaseName: APEX_DESK_RELEASE_NAME,
     exportedAt,

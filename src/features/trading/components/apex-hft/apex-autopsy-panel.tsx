@@ -35,6 +35,7 @@ import type {
   ApexMonitoredAssetState,
   ApexRecalibrationIntervalMin,
   ApexStudyGranularity,
+  ApexStudyHistoryDepth,
 } from '@/features/trading/hooks/use-apex-hft-desk';
 import {
   classifyApexAssetClass,
@@ -61,6 +62,8 @@ interface ApexAutopsyPanelProps {
   onToggleAutoRegulation: (enabled: boolean) => void;
   studyGranularity: ApexStudyGranularity;
   onChangeStudyGranularity: (g: ApexStudyGranularity) => void;
+  studyHistoryDepth: ApexStudyHistoryDepth;
+  onChangeStudyHistoryDepth: (d: ApexStudyHistoryDepth) => void;
   onToggleStrategy: (symbol: string, strategy: keyof ApexStrategyToggle, enabled: boolean) => void;
   onToggleDirection: (symbol: string, direction: keyof ApexDirectionToggle, enabled: boolean) => void;
   onResumeFromDrift: (symbol: string) => void;
@@ -150,6 +153,8 @@ export function ApexAutopsyPanel({
   onToggleAutoRegulation,
   studyGranularity,
   onChangeStudyGranularity,
+  studyHistoryDepth,
+  onChangeStudyHistoryDepth,
   onToggleStrategy,
   onToggleDirection,
   onResumeFromDrift,
@@ -383,8 +388,7 @@ export function ApexAutopsyPanel({
                 </span>
               </div>
               <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
-                Validação Walk-Forward 70/30 sobre {watchedCount} ativo{watchedCount === 1 ? '' : 's'} do Radar em{' '}
-                {studyGranularity === 'ticks' ? 'ticks reais' : 'velas 1m'} com controle anti-overfitting. Foco atual:{' '}
+                Validação Walk-Forward 70/30 profunda ({studyGranularity === 'ticks' ? (studyHistoryDepth === 'deep' ? '18.000 ticks' : '8.000 ticks') : (studyHistoryDepth === 'deep' ? '3.600 velas 1m' : '1.800 velas 1m')}) sobre {watchedCount} ativo{watchedCount === 1 ? '' : 's'} do Radar com perfil P10/P50/P90 e controle anti-overfitting. Foco:{' '}
                 <span className="font-mono text-foreground">{symbol}</span>.
               </p>
             </div>
@@ -478,6 +482,29 @@ export function ApexAutopsyPanel({
                 </ToggleGroupItem>
                 <ToggleGroupItem value="1m" className="h-7 px-2.5 text-xs whitespace-nowrap">
                   Velas 1m
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
+                Profundidade
+              </span>
+              <ToggleGroup
+                type="single"
+                value={studyHistoryDepth}
+                onValueChange={(v) => {
+                  if (v === 'standard' || v === 'deep') onChangeStudyHistoryDepth(v);
+                }}
+                size="sm"
+                aria-label="Profundidade do histórico"
+                className="border border-border/60 rounded-lg p-1 bg-muted/60"
+              >
+                <ToggleGroupItem value="standard" className="h-7 px-2.5 text-xs font-mono whitespace-nowrap">
+                  {studyGranularity === 'ticks' ? 'Padrão (8k)' : 'Padrão (1.8k)'}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="deep" className="h-7 px-2.5 text-xs font-mono whitespace-nowrap">
+                  {studyGranularity === 'ticks' ? 'Profundo (18k)' : 'Profundo (3.6k)'}
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
@@ -994,6 +1021,127 @@ export function ApexAutopsyPanel({
                       </tbody>
                     </table>
                   </div>
+
+                  {/* Assinatura Microestrutural P10 / P50 / P90 (v8.0) */}
+                  {study.microstructureProfile && study.microstructureProfile.sampleBars > 0 && (
+                    <div className="rounded-lg border border-border bg-muted/20 p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-foreground">
+                          Assinatura Microestrutural (P10 / P50 / P90)
+                        </span>
+                        <span className="font-mono tabular-nums text-muted-foreground">
+                          {study.microstructureProfile.sampleBars.toLocaleString('pt-BR')} barras ·{' '}
+                          MR {study.microstructureProfile.regimeSharePct.MEAN_REVERTING.toFixed(1)}% ·{' '}
+                          TP {study.microstructureProfile.regimeSharePct.TREND_PERSISTENT.toFixed(1)}% ·{' '}
+                          Ruído {study.microstructureProfile.regimeSharePct.PURE_NOISE.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">
+                        {[
+                          { label: 'VR(4)', q: study.microstructureProfile.vr4, d: 2 },
+                          { label: 'ρ1', q: study.microstructureProfile.lag1Autocorr, d: 2 },
+                          { label: '|Z|', q: study.microstructureProfile.absZ, d: 2 },
+                          { label: '|OFI|', q: study.microstructureProfile.absOfi, d: 2 },
+                          { label: 'Vol', q: study.microstructureProfile.volRatio, d: 2 },
+                          { label: 'Entropia', q: study.microstructureProfile.signEntropy, d: 3 },
+                        ].map((m) => (
+                          <div
+                            key={`micro-${m.label}`}
+                            className="rounded border border-border/70 bg-background px-2.5 py-1.5 space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                              <span className="font-sans font-medium text-foreground">{m.label}</span>
+                              <span>P50 {m.q.p50.toFixed(m.d)}</span>
+                            </div>
+                            <div className="text-[10px] text-muted-foreground">
+                              {m.q.p10.toFixed(m.d)} — {m.q.p90.toFixed(m.d)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Placar de Candidatos Avaliados no Walk-Forward (v8.0) */}
+                  {study.evaluatedCandidates && study.evaluatedCandidates.length > 0 && (
+                    <div className="rounded-lg border border-border overflow-hidden">
+                      <div className="px-3 py-2 bg-muted/25 border-b border-border flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-foreground">
+                          Placar Walk-Forward ({study.evaluatedCandidates.length} candidatos)
+                        </span>
+                        <span className="font-mono text-muted-foreground">
+                          IS 70% → OOS 30%
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-[11px]">
+                          <thead>
+                            <tr className="border-b border-border text-muted-foreground bg-muted/10">
+                              <th className="text-left py-1.5 px-2.5 font-medium">Candidato</th>
+                              <th className="text-right py-1.5 px-2 font-medium">Horiz.</th>
+                              <th className="text-right py-1.5 px-2 font-medium">IS</th>
+                              <th className="text-right py-1.5 px-2 font-medium">OOS</th>
+                              <th className="text-right py-1.5 px-2.5 font-medium">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border font-mono tabular-nums">
+                            {study.evaluatedCandidates.slice(0, 8).map((cand, idx) => (
+                              <tr
+                                key={`wf-cand-${idx}-${cand.label}`}
+                                className={cn(
+                                  cand.promoted && 'bg-emerald-500/[0.05]'
+                                )}
+                              >
+                                <td className="py-1.5 px-2.5 font-sans text-foreground max-w-[165px] truncate">
+                                  {cand.label}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
+                                  {cand.durationLabel} ·{' '}
+                                  {cand.enabledStrategies.IMPULSE_CONTINUATION && cand.enabledStrategies.SNAPBACK_REVERSION
+                                    ? 'Dual'
+                                    : cand.enabledStrategies.IMPULSE_CONTINUATION
+                                      ? 'IMP'
+                                      : 'SB'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-muted-foreground whitespace-nowrap">
+                                  {cand.isTrades}t · {fmtPct(cand.isWinRate)} · {fmtUsd(cand.isPnL)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                                  {typeof cand.oosTrades === 'number' ? (
+                                    <span
+                                      className={cn(
+                                        'font-semibold',
+                                        (cand.oosPnL ?? 0) >= 0
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : 'text-destructive'
+                                      )}
+                                    >
+                                      {cand.oosTrades}t · {fmtPct(cand.oosWinRate)} · {fmtUsd(cand.oosPnL)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-muted-foreground">—</span>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
+                                  {cand.promoted ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                                      Promovido
+                                    </span>
+                                  ) : cand.selectedAsBest ? (
+                                    <span className="text-primary font-semibold">
+                                      Melhor IS
+                                    </span>
+                                  ) : (
+                                    <span className="text-muted-foreground">—</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>

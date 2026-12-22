@@ -7,12 +7,18 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  BookOpen,
+  Brain,
+  Compass,
   Download,
+  FlaskConical,
+  LayoutGrid,
   Minus,
   OctagonX,
   Pause,
   Play,
   Plus,
+  Radar,
   RotateCcw,
   ShieldAlert,
   Trash2,
@@ -130,6 +136,8 @@ function ApexHftWorkspace() {
     cancelBrokerScan,
     studyGranularity,
     setStudyGranularity,
+    studyHistoryDepth,
+    setStudyHistoryDepth,
     addMonitoredSymbol,
     removeMonitoredSymbol,
     toggleSymbolArmed,
@@ -179,6 +187,11 @@ function ApexHftWorkspace() {
     setMetaAuditorAutoApply,
     autoRotateDeadAssets,
     setAutoRotateDeadAssets,
+    opportunityHunterEnabled,
+    setOpportunityHunterEnabled,
+    isHuntingOpportunities,
+    lastOpportunityHuntAt,
+    runOpportunityHuntNow,
     latestMetaAudit,
     metaAuditHistory,
     runMetaAuditNow,
@@ -187,9 +200,17 @@ function ApexHftWorkspace() {
 
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [lossPauseOpen, setLossPauseOpen] = useState(false);
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<
+    'cockpit' | 'auditor' | 'calibration' | 'ledger' | 'all'
+  >('cockpit');
 
   const enabledLossPauseCount = useMemo(
     () => assetStates.filter((a) => a.lossPauseRule.enabled).length,
+    [assetStates]
+  );
+
+  const activeRegimeShiftsCount = useMemo(
+    () => assetStates.filter((a) => a.regimeShift.severity === 'SHIFT_DETECTED').length,
     [assetStates]
   );
 
@@ -254,13 +275,13 @@ function ApexHftWorkspace() {
               <span className="truncate">Convexidade HFT Multi-Ativo</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
               <h1 className="text-xl sm:text-2xl font-bold tracking-tight font-headline text-foreground leading-none">
                 Apex HFT Desk
               </h1>
               <span
                 title={`${APEX_DESK_VERSION} — ${APEX_DESK_RELEASE_NAME}`}
-                className="rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 text-[11px] font-mono font-semibold text-primary leading-none"
+                className="text-xs font-mono font-semibold text-primary leading-none"
               >
                 {APEX_DESK_VERSION}
               </span>
@@ -726,243 +747,435 @@ function ApexHftWorkspace() {
         </div>
       </section>
 
-      {/* Radar Multi-Ativo Simultâneo */}
-      <ApexMultiAssetRadar
-        assetStates={assetStates}
-        selectedSymbols={selectedSymbols}
-        assetGroups={assetGroups}
-        isAssetsLoading={isAssetsLoading}
-        isConnected={isConnected}
-        isScanningBroker={isScanningBroker}
-        brokerScanProgress={brokerScanProgress}
-        brokerScanResults={brokerScanResults}
-        brokerScanError={brokerScanError}
-        autoStartAfterTop8Scan={autoStartAfterTop8Scan}
-        onSetAutoStartAfterTop8Scan={setAutoStartAfterTop8Scan}
-        onRunBrokerTop8Scanner={() => void runBrokerTop8Scanner()}
-        onCancelBrokerScan={cancelBrokerScan}
-        onApplyWatchlistPreset={applyWatchlistPreset}
-        onAddMonitoredSymbol={addMonitoredSymbol}
-        onRemoveMonitoredSymbol={removeMonitoredSymbol}
-        onToggleSymbolArmed={toggleSymbolArmed}
-        onFocusSymbol={focusSymbol}
-        onResumeAssetFromLossPause={resumeAssetFromLossPause}
-        onResumeAssetFromDrift={resumeAssetFromDrift}
-      />
-
-      {/* Workspace Principal 12 colunas */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Coluna Esquerda (8 cols): Gráfico + Telemetria/Equity */}
-        <div className="lg:col-span-8 space-y-5 min-w-0">
-          {/* Gráfico Deriv Ao Vivo */}
-          <section className="bg-card border border-border rounded-xl overflow-hidden">
-            <div className="p-4 sm:px-5 sm:py-3.5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
-                  aria-hidden="true"
-                >
-                  <Activity className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-sm sm:text-base font-semibold font-headline tracking-tight text-foreground truncate">
-                    Gráfico em Foco · {focusedAssetState.label}{' '}
-                    <span className="font-mono text-xs text-muted-foreground">
-                      ({focusedAssetState.symbol})
-                    </span>
-                  </h2>
-                </div>
-              </div>
-              <p className="text-xs text-muted-foreground truncate max-w-full sm:max-w-md pl-10 sm:pl-0">
-                {statusMessage}
-              </p>
-            </div>
-
-            {openPositionsList.length > 0 && (
-              <div className="px-4 py-2.5 bg-primary/5 border-b border-border flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs font-mono tabular-nums">
-                <span className="font-semibold text-foreground">
-                  Posições em curso ({openPositionsList.length}/{maxConcurrentPositions}):
-                </span>
-                {mode === 'SHADOW'
-                  ? Object.values(activeShadowPositions).map((pos) => (
-                      <button
-                        key={pos.id}
-                        type="button"
-                        onClick={() => focusSymbol(pos.symbol)}
-                        className="inline-flex items-center gap-1 hover:underline text-foreground"
-                      >
-                        {pos.direction === 'CALL' ? (
-                          <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                        ) : (
-                          <ArrowDownRight className="h-3.5 w-3.5 text-destructive" />
-                        )}
-                        <span>
-                          {pos.symbol} {pos.direction} (
-                          {pos.durationUnit === 't'
-                            ? `${pos.ticksRemaining}/${pos.targetTicks}t`
-                            : `${pos.ticksRemaining}s`}{' '}
-                          · ${pos.stake.toFixed(2)})
-                        </span>
-                      </button>
-                    ))
-                  : ledger
-                      .filter((l) => l.mode === 'DEMO_LIVE' && l.status === 'open')
-                      .map((pos) => (
-                        <button
-                          key={pos.id}
-                          type="button"
-                          onClick={() => focusSymbol(pos.symbol)}
-                          className="inline-flex items-center gap-1 hover:underline text-foreground"
-                        >
-                          {pos.direction === 'CALL' ? (
-                            <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                          ) : (
-                            <ArrowDownRight className="h-3.5 w-3.5 text-destructive" />
-                          )}
-                          <span>
-                            {pos.symbol} {pos.direction} (${pos.stake.toFixed(2)})
-                          </span>
-                        </button>
-                      ))}
-              </div>
-            )}
-
-            <div className="p-3">
-              <MarketChart
-                activeSymbol={activeSymbol || ''}
-                chartData={chartData}
-                isChartLoading={isChartLoading}
-                chartError={chartError}
-                chartType={chartType}
-                setChartType={setChartType}
-                timePeriod={timePeriod}
-                setTimePeriod={setTimePeriod}
-                operations={operationsLog}
-                indicators={null}
-                tradeAnnotations={tradeAnnotations}
-              />
-            </div>
-          </section>
-
-          {/* Painel de Telemetria Estatística & Curva de Equity */}
-          <ApexTelemetryPanel
-            focusedAssetState={focusedAssetState}
-            snapshot={snapshot}
-            decision={decision}
-            equityHistory={equityHistory}
-            isProbingPayout={isProbingPayout}
-            isConnected={isConnected}
-            correlationGuardEnabled={correlationGuardEnabled}
-            onProbePayout={() => void probePayoutForSymbols()}
-          />
+      {/* Barra de Navegação Segmentada do Cockpit (Responsiva e Sem Rolagem Excessiva) */}
+      <nav
+        aria-label="Seções do Apex HFT Desk"
+        data-tip="apex-hft-workspace-tabs"
+        className="flex items-center justify-between gap-3 overflow-x-auto pb-0.5"
+      >
+        <div className="inline-flex items-center gap-1 rounded-xl border border-border bg-card p-1 shrink-0">
+          {[
+            {
+              id: 'cockpit' as const,
+              label: 'Operação & Radar',
+              icon: Radar,
+              meta: `${armedSymbols.length}/${selectedSymbols.length}`,
+            },
+            {
+              id: 'auditor' as const,
+              label: 'Meta-Auditor & Caçador',
+              icon: Brain,
+              meta: latestMetaAudit
+                ? `${latestMetaAudit.healthScore}/100`
+                : activeRegimeShiftsCount > 0
+                  ? `${activeRegimeShiftsCount} shift`
+                  : undefined,
+            },
+            {
+              id: 'calibration' as const,
+              label: 'Calibração 20k & Autópsia',
+              icon: FlaskConical,
+              meta: `${activeAdaptiveAssetsCount}/${selectedSymbols.length}`,
+            },
+            {
+              id: 'ledger' as const,
+              label: 'Livro & Relatórios',
+              icon: BookOpen,
+              meta: ledger.length > 0 ? String(ledger.length) : undefined,
+            },
+            {
+              id: 'all' as const,
+              label: 'Visão Completa',
+              icon: LayoutGrid,
+              meta: undefined,
+            },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeWorkspaceTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveWorkspaceTab(tab.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors shrink-0',
+                  isActive
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                )}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{tab.label}</span>
+                {tab.meta && (
+                  <span
+                    className={cn(
+                      'font-mono text-[11px] tabular-nums',
+                      isActive ? 'text-primary-foreground/85' : 'text-muted-foreground'
+                    )}
+                  >
+                    · {tab.meta}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Coluna Direita (4 cols): Controle de Risco + Replay Histórico */}
-        <ApexControlsAndReplay
-          mode={mode}
-          onSetMode={setMode}
-          accountType={accountType}
-          config={config}
-          onUpdateConfig={updateConfig}
-          maxConcurrentPositions={maxConcurrentPositions}
-          onSetMaxConcurrentPositions={setMaxConcurrentPositions}
-          correlationGuardEnabled={correlationGuardEnabled}
-          onSetCorrelationGuardEnabled={setCorrelationGuardEnabled}
-          portfolioAllocationEnabled={portfolioAllocationEnabled}
-          onSetPortfolioAllocationEnabled={setPortfolioAllocationEnabled}
-          sessionFilterEnabled={sessionFilterEnabled}
-          onSetSessionFilterEnabled={setSessionFilterEnabled}
-          autoRecalibrationIntervalMin={autoRecalibrationIntervalMin}
-          onSetAutoRecalibrationIntervalMin={setAutoRecalibrationIntervalMin}
-          autoRecalibrateOnDrift={autoRecalibrateOnDrift}
-          onSetAutoRecalibrateOnDrift={setAutoRecalibrateOnDrift}
-          autoCalibrateOnAssetSelect={autoCalibrateOnAssetSelect}
-          onSetAutoCalibrateOnAssetSelect={setAutoCalibrateOnAssetSelect}
-          empiricalSlippageFeedbackEnabled={empiricalSlippageFeedbackEnabled}
-          onSetEmpiricalSlippageFeedbackEnabled={setEmpiricalSlippageFeedbackEnabled}
-          nextAutoRecalibrationAt={nextAutoRecalibrationAt}
-          decision={decision}
-          focusedSymbol={focusedAssetState.symbol}
-          selectedSymbolsCount={selectedSymbols.length}
-          studyGranularity={studyGranularity}
-          onSetStudyGranularity={setStudyGranularity}
+        <div className="hidden xl:flex items-center gap-2 text-xs font-mono tabular-nums text-muted-foreground shrink-0">
+          <span>
+            Profundidade: <strong className="text-foreground">{studyHistoryDepth === 'deep' ? '18k' : '8k'}</strong>
+          </span>
+          <span>·</span>
+          <span>
+            Caçador: <strong className="text-foreground">{opportunityHunterEnabled ? 'Ativo' : 'Off'}</strong>
+          </span>
+        </div>
+      </nav>
+
+      {/* ABA 1: Operação & Radar */}
+      {(activeWorkspaceTab === 'cockpit' || activeWorkspaceTab === 'all') && (
+        <>
+          {/* Radar Multi-Ativo Simultâneo */}
+          <ApexMultiAssetRadar
+            assetStates={assetStates}
+            selectedSymbols={selectedSymbols}
+            assetGroups={assetGroups}
+            isAssetsLoading={isAssetsLoading}
+            isConnected={isConnected}
+            isScanningBroker={isScanningBroker}
+            brokerScanProgress={brokerScanProgress}
+            brokerScanResults={brokerScanResults}
+            brokerScanError={brokerScanError}
+            autoStartAfterTop8Scan={autoStartAfterTop8Scan}
+            onSetAutoStartAfterTop8Scan={setAutoStartAfterTop8Scan}
+            onRunBrokerTop8Scanner={() => void runBrokerTop8Scanner()}
+            onCancelBrokerScan={cancelBrokerScan}
+            onApplyWatchlistPreset={applyWatchlistPreset}
+            onAddMonitoredSymbol={addMonitoredSymbol}
+            onRemoveMonitoredSymbol={removeMonitoredSymbol}
+            onToggleSymbolArmed={toggleSymbolArmed}
+            onFocusSymbol={focusSymbol}
+            onResumeAssetFromLossPause={resumeAssetFromLossPause}
+            onResumeAssetFromDrift={resumeAssetFromDrift}
+          />
+
+          {/* Workspace Principal 12 colunas */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Coluna Esquerda (8 cols): Gráfico + Telemetria/Equity */}
+            <div className="lg:col-span-8 space-y-5 min-w-0">
+              {/* Gráfico Deriv Ao Vivo */}
+              <section className="bg-card border border-border rounded-xl overflow-hidden">
+                <div className="p-4 sm:px-5 sm:py-3.5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
+                      aria-hidden="true"
+                    >
+                      <Activity className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="text-sm sm:text-base font-semibold font-headline tracking-tight text-foreground truncate">
+                        Gráfico em Foco · {focusedAssetState.label}{' '}
+                        <span className="font-mono text-xs text-muted-foreground">
+                          ({focusedAssetState.symbol})
+                        </span>
+                      </h2>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground truncate max-w-full sm:max-w-md pl-10 sm:pl-0">
+                    {statusMessage}
+                  </p>
+                </div>
+
+                {openPositionsList.length > 0 && (
+                  <div className="px-4 py-2.5 bg-primary/5 border-b border-border flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs font-mono tabular-nums">
+                    <span className="font-semibold text-foreground">
+                      Posições em curso ({openPositionsList.length}/{maxConcurrentPositions}):
+                    </span>
+                    {mode === 'SHADOW'
+                      ? Object.values(activeShadowPositions).map((pos) => (
+                          <button
+                            key={pos.id}
+                            type="button"
+                            onClick={() => focusSymbol(pos.symbol)}
+                            className="inline-flex items-center gap-1 hover:underline text-foreground"
+                          >
+                            {pos.direction === 'CALL' ? (
+                              <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            ) : (
+                              <ArrowDownRight className="h-3.5 w-3.5 text-destructive" />
+                            )}
+                            <span>
+                              {pos.symbol} {pos.direction} (
+                              {pos.durationUnit === 't'
+                                ? `${pos.ticksRemaining}/${pos.targetTicks}t`
+                                : `${pos.ticksRemaining}s`}{' '}
+                              · ${pos.stake.toFixed(2)})
+                            </span>
+                          </button>
+                        ))
+                      : ledger
+                          .filter((l) => l.mode === 'DEMO_LIVE' && l.status === 'open')
+                          .map((pos) => (
+                            <button
+                              key={pos.id}
+                              type="button"
+                              onClick={() => focusSymbol(pos.symbol)}
+                              className="inline-flex items-center gap-1 hover:underline text-foreground"
+                            >
+                              {pos.direction === 'CALL' ? (
+                                <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <ArrowDownRight className="h-3.5 w-3.5 text-destructive" />
+                              )}
+                              <span>
+                                {pos.symbol} {pos.direction} (${pos.stake.toFixed(2)})
+                              </span>
+                            </button>
+                          ))}
+                  </div>
+                )}
+
+                <div className="p-3">
+                  <MarketChart
+                    activeSymbol={activeSymbol || ''}
+                    chartData={chartData}
+                    isChartLoading={isChartLoading}
+                    chartError={chartError}
+                    chartType={chartType}
+                    setChartType={setChartType}
+                    timePeriod={timePeriod}
+                    setTimePeriod={setTimePeriod}
+                    operations={operationsLog}
+                    indicators={null}
+                    tradeAnnotations={tradeAnnotations}
+                  />
+                </div>
+              </section>
+
+              {/* Painel de Telemetria Estatística & Curva de Equity */}
+              <ApexTelemetryPanel
+                focusedAssetState={focusedAssetState}
+                snapshot={snapshot}
+                decision={decision}
+                equityHistory={equityHistory}
+                isProbingPayout={isProbingPayout}
+                isConnected={isConnected}
+                correlationGuardEnabled={correlationGuardEnabled}
+                onProbePayout={() => void probePayoutForSymbols()}
+              />
+            </div>
+
+            {/* Coluna Direita (4 cols): Controle de Risco + Replay Histórico */}
+            <ApexControlsAndReplay
+              mode={mode}
+              onSetMode={setMode}
+              accountType={accountType}
+              config={config}
+              onUpdateConfig={updateConfig}
+              maxConcurrentPositions={maxConcurrentPositions}
+              onSetMaxConcurrentPositions={setMaxConcurrentPositions}
+              correlationGuardEnabled={correlationGuardEnabled}
+              onSetCorrelationGuardEnabled={setCorrelationGuardEnabled}
+              portfolioAllocationEnabled={portfolioAllocationEnabled}
+              onSetPortfolioAllocationEnabled={setPortfolioAllocationEnabled}
+              sessionFilterEnabled={sessionFilterEnabled}
+              onSetSessionFilterEnabled={setSessionFilterEnabled}
+              autoRecalibrationIntervalMin={autoRecalibrationIntervalMin}
+              onSetAutoRecalibrationIntervalMin={setAutoRecalibrationIntervalMin}
+              autoRecalibrateOnDrift={autoRecalibrateOnDrift}
+              onSetAutoRecalibrateOnDrift={setAutoRecalibrateOnDrift}
+              autoCalibrateOnAssetSelect={autoCalibrateOnAssetSelect}
+              onSetAutoCalibrateOnAssetSelect={setAutoCalibrateOnAssetSelect}
+              empiricalSlippageFeedbackEnabled={empiricalSlippageFeedbackEnabled}
+              onSetEmpiricalSlippageFeedbackEnabled={setEmpiricalSlippageFeedbackEnabled}
+              nextAutoRecalibrationAt={nextAutoRecalibrationAt}
+              decision={decision}
+              focusedSymbol={focusedAssetState.symbol}
+              selectedSymbolsCount={selectedSymbols.length}
+              studyGranularity={studyGranularity}
+              onSetStudyGranularity={setStudyGranularity}
+              studyHistoryDepth={studyHistoryDepth}
+              onSetStudyHistoryDepth={setStudyHistoryDepth}
+              isConnected={isConnected}
+              isBacktesting={isBacktesting}
+              backtestProgressLabel={backtestProgressLabel}
+              backtestError={backtestError}
+              backtestResult={backtestResult}
+              rankedBacktests={rankedBacktests}
+              isStudying={isStudying}
+              studyProgressLabel={studyProgressLabel}
+              onRunInstantBacktest={(sym) => void runInstantBacktest(sym)}
+              onRunAllBacktests={() => void runAllBacktests()}
+              onRunAllAdaptiveStudies={() => void runAllAdaptiveStudies()}
+              onFocusSymbol={focusSymbol}
+            />
+          </div>
+
+          {/* Faixa Resumo de Inteligência & Atalho Rápido quando no modo Cockpit focado */}
+          {activeWorkspaceTab === 'cockpit' && (
+            <section className="rounded-xl border border-border bg-card p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                  <Brain className="h-4 w-4 text-primary shrink-0" />
+                  Meta-Auditor {APEX_DESK_VERSION}
+                </span>
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  Saúde:{' '}
+                  <strong className="text-foreground">
+                    {latestMetaAudit ? `${latestMetaAudit.healthScore}/100` : 'Aguardando ciclo'}
+                  </strong>
+                </span>
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  Quebras de Regime:{' '}
+                  <strong className="text-foreground">{activeRegimeShiftsCount}</strong>
+                </span>
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  Calibrados 20k:{' '}
+                  <strong className="text-foreground">
+                    {activeAdaptiveAssetsCount}/{selectedSymbols.length}
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono tabular-nums text-muted-foreground">
+                  <Compass className="h-3.5 w-3.5 text-primary shrink-0" />
+                  Caçador: <strong className="text-foreground">{opportunityHunterEnabled ? 'Ativo' : 'Off'}</strong>
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setActiveWorkspaceTab('auditor')}
+                  className="h-8 text-xs whitespace-nowrap"
+                >
+                  Abrir Meta-Auditor
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setActiveWorkspaceTab('calibration')}
+                  className="h-8 text-xs whitespace-nowrap"
+                >
+                  Abrir Calibração 20k
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setActiveWorkspaceTab('ledger')}
+                  className="h-8 text-xs whitespace-nowrap"
+                >
+                  Livro ({ledger.length})
+                </Button>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {/* ABA 2: Meta-Auditor & Caçador de Oportunidades */}
+      {(activeWorkspaceTab === 'auditor' || activeWorkspaceTab === 'all') && (
+        <ApexMetaAuditorPanel
+          assetStates={assetStates}
+          droughtRelaxationEnabled={droughtRelaxationEnabled}
+          onToggleDroughtRelaxation={setDroughtRelaxationEnabled}
+          metaAuditorAutoApply={metaAuditorAutoApply}
+          onToggleMetaAuditorAutoApply={setMetaAuditorAutoApply}
+          autoRotateDeadAssets={autoRotateDeadAssets}
+          onToggleAutoRotateDeadAssets={setAutoRotateDeadAssets}
+          opportunityHunterEnabled={opportunityHunterEnabled}
+          onToggleOpportunityHunter={setOpportunityHunterEnabled}
+          isHuntingOpportunities={isHuntingOpportunities}
+          lastOpportunityHuntAt={lastOpportunityHuntAt}
+          onRunOpportunityHuntNow={() => void runOpportunityHuntNow()}
           isConnected={isConnected}
-          isBacktesting={isBacktesting}
-          backtestProgressLabel={backtestProgressLabel}
-          backtestError={backtestError}
-          backtestResult={backtestResult}
-          rankedBacktests={rankedBacktests}
-          isStudying={isStudying}
-          studyProgressLabel={studyProgressLabel}
-          onRunInstantBacktest={(sym) => void runInstantBacktest(sym)}
-          onRunAllBacktests={() => void runAllBacktests()}
-          onRunAllAdaptiveStudies={() => void runAllAdaptiveStudies()}
+          latestMetaAudit={latestMetaAudit}
+          metaAuditHistory={metaAuditHistory}
+          onRunMetaAuditNow={() => runMetaAuditNow('MANUAL')}
+          onExportUnifiedMasterReport={exportUnifiedMasterReport}
           onFocusSymbol={focusSymbol}
         />
-      </div>
+      )}
 
-      {/* Meta-Auditor Autônomo, Detector Rápido de Regime & Relaxamento Progressivo */}
-      <ApexMetaAuditorPanel
-        assetStates={assetStates}
-        droughtRelaxationEnabled={droughtRelaxationEnabled}
-        onToggleDroughtRelaxation={setDroughtRelaxationEnabled}
-        metaAuditorAutoApply={metaAuditorAutoApply}
-        onToggleMetaAuditorAutoApply={setMetaAuditorAutoApply}
-        autoRotateDeadAssets={autoRotateDeadAssets}
-        onToggleAutoRotateDeadAssets={setAutoRotateDeadAssets}
-        latestMetaAudit={latestMetaAudit}
-        metaAuditHistory={metaAuditHistory}
-        onRunMetaAuditNow={() => runMetaAuditNow('MANUAL')}
-        onExportUnifiedMasterReport={exportUnifiedMasterReport}
-        onFocusSymbol={focusSymbol}
-      />
+      {/* ABA 3: Laboratório de Autópsia & Calibração Profunda 20k */}
+      {(activeWorkspaceTab === 'calibration' || activeWorkspaceTab === 'all') && (
+        <ApexAutopsyPanel
+          symbol={focusedAssetState.symbol}
+          baseProfile={config.profile}
+          learningProfile={focusedLearningProfile}
+          radarSymbols={selectedSymbols}
+          assetStates={assetStates}
+          learningProfilesBySymbol={learningProfilesBySymbol}
+          onFocusSymbol={focusSymbol}
+          autoRegulationEnabled={autoRegulationEnabled}
+          onToggleAutoRegulation={toggleAutoRegulation}
+          studyGranularity={studyGranularity}
+          onChangeStudyGranularity={setStudyGranularity}
+          studyHistoryDepth={studyHistoryDepth}
+          onChangeStudyHistoryDepth={setStudyHistoryDepth}
+          onToggleStrategy={setAssetStrategyEnabled}
+          onToggleDirection={setAssetDirectionEnabled}
+          onResumeFromDrift={resumeAssetFromDrift}
+          onToggleBlockedUtcSession={toggleAssetBlockedUtcSession}
+          portfolioAllocationEnabled={portfolioAllocationEnabled}
+          sessionFilterEnabled={sessionFilterEnabled}
+          autoRecalibrationIntervalMin={autoRecalibrationIntervalMin}
+          lastAutoRecalibrationAt={lastAutoRecalibrationAt}
+          onRunStudy={(sym) => void runAdaptiveStudy(sym)}
+          onRunAllStudies={() => void runAllAdaptiveStudies()}
+          onRevertToBaseline={revertAssetLearningToBaseline}
+          onResetAssetLearning={resetAssetLearning}
+          onResetAllLearning={resetAllLearning}
+          onExportJson={exportAutopsiesJson}
+          onExportAllJson={exportAllAutopsiesJson}
+          isStudying={isStudying}
+          studyProgressLabel={studyProgressLabel}
+          studyError={studyError}
+          isConnected={isConnected}
+          watchedCount={selectedSymbols.length}
+          activeAdaptiveAssetsCount={activeAdaptiveAssetsCount}
+        />
+      )}
 
-      {/* Laboratório de Autópsia & Auto-Regulação (70/30 Walk-Forward) */}
-      <ApexAutopsyPanel
-        symbol={focusedAssetState.symbol}
-        baseProfile={config.profile}
-        learningProfile={focusedLearningProfile}
-        radarSymbols={selectedSymbols}
-        assetStates={assetStates}
-        learningProfilesBySymbol={learningProfilesBySymbol}
-        onFocusSymbol={focusSymbol}
-        autoRegulationEnabled={autoRegulationEnabled}
-        onToggleAutoRegulation={toggleAutoRegulation}
-        studyGranularity={studyGranularity}
-        onChangeStudyGranularity={setStudyGranularity}
-        onToggleStrategy={setAssetStrategyEnabled}
-        onToggleDirection={setAssetDirectionEnabled}
-        onResumeFromDrift={resumeAssetFromDrift}
-        onToggleBlockedUtcSession={toggleAssetBlockedUtcSession}
-        portfolioAllocationEnabled={portfolioAllocationEnabled}
-        sessionFilterEnabled={sessionFilterEnabled}
-        autoRecalibrationIntervalMin={autoRecalibrationIntervalMin}
-        lastAutoRecalibrationAt={lastAutoRecalibrationAt}
-        onRunStudy={(sym) => void runAdaptiveStudy(sym)}
-        onRunAllStudies={() => void runAllAdaptiveStudies()}
-        onRevertToBaseline={revertAssetLearningToBaseline}
-        onResetAssetLearning={resetAssetLearning}
-        onResetAllLearning={resetAllLearning}
-        onExportJson={exportAutopsiesJson}
-        onExportAllJson={exportAllAutopsiesJson}
-        isStudying={isStudying}
-        studyProgressLabel={studyProgressLabel}
-        studyError={studyError}
-        isConnected={isConnected}
-        watchedCount={selectedSymbols.length}
-        activeAdaptiveAssetsCount={activeAdaptiveAssetsCount}
-      />
+      {/* ABA 4: Livro de Execuções & Central de Relatórios */}
+      {(activeWorkspaceTab === 'ledger' || activeWorkspaceTab === 'all') && (
+        <div className="space-y-4">
+          {activeWorkspaceTab === 'ledger' && (
+            <section className="rounded-xl border border-border bg-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <h2 className="text-sm font-semibold font-headline text-foreground">
+                  Central de Auditoria &amp; Exportação ({APEX_DESK_VERSION})
+                </h2>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  O Relatório Mestre v3 reúne Ledger completo, Autópsias, Estudos Walk-Forward 20k, Placar de Candidatos, Assinatura Microestrutural P10/P50/P90 e Funil de Vetos (Live + Backtest) em um único arquivo JSON.
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={exportUnifiedMasterReport}
+                className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                Baixar Relatório Mestre v3 (.json)
+              </Button>
+            </section>
+          )}
 
-      {/* Livro de Execuções da Sessão */}
-      <ApexExecutionLedger
-        ledger={ledger}
-        focusedSymbol={focusedAssetState.symbol}
-        copiedSummary={copiedSummary}
-        onFocusSymbol={focusSymbol}
-        onExportCsv={exportLedgerCsv}
-        onCopySummary={() => void handleCopySummary()}
-        onResetSession={resetSession}
-      />
+          <ApexExecutionLedger
+            ledger={ledger}
+            focusedSymbol={focusedAssetState.symbol}
+            copiedSummary={copiedSummary}
+            onFocusSymbol={focusSymbol}
+            onExportCsv={exportLedgerCsv}
+            onCopySummary={() => void handleCopySummary()}
+            onResetSession={resetSession}
+          />
+        </div>
+      )}
     </div>
   );
 }

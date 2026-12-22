@@ -6,6 +6,7 @@ import {
   Activity,
   Brain,
   CheckCircle2,
+  Compass,
   Download,
   Gauge,
   RefreshCw,
@@ -31,6 +32,12 @@ interface ApexMetaAuditorPanelProps {
   onToggleMetaAuditorAutoApply: (enabled: boolean) => void;
   autoRotateDeadAssets: boolean;
   onToggleAutoRotateDeadAssets: (enabled: boolean) => void;
+  opportunityHunterEnabled: boolean;
+  onToggleOpportunityHunter: (enabled: boolean) => void;
+  isHuntingOpportunities: boolean;
+  lastOpportunityHuntAt: string | null;
+  onRunOpportunityHuntNow: () => void;
+  isConnected: boolean;
   latestMetaAudit: ApexMetaAuditReport | null;
   metaAuditHistory: ApexMetaAuditReport[];
   onRunMetaAuditNow: () => void;
@@ -63,6 +70,12 @@ export function ApexMetaAuditorPanel({
   onToggleMetaAuditorAutoApply,
   autoRotateDeadAssets,
   onToggleAutoRotateDeadAssets,
+  opportunityHunterEnabled,
+  onToggleOpportunityHunter,
+  isHuntingOpportunities,
+  lastOpportunityHuntAt,
+  onRunOpportunityHuntNow,
+  isConnected,
   latestMetaAudit,
   metaAuditHistory,
   onRunMetaAuditNow,
@@ -81,89 +94,124 @@ export function ApexMetaAuditorPanel({
       data-tip="apex-meta-auditor-panel"
       className="rounded-xl border border-border bg-card overflow-hidden"
     >
-      {/* Cabeçalho do Meta-Auditor Autônomo */}
-      <div className="p-4 sm:p-5 border-b border-border flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Brain className="h-4 w-4 text-primary shrink-0" />
-            <h2 className="text-base font-semibold font-headline text-foreground">
-              Meta-Auditor Autônomo &amp; Detector de Mudança de Regime
-            </h2>
-            <span className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-primary leading-none">
-              {APEX_DESK_VERSION}
-            </span>
-            {latestMetaAudit && (
-              <span
-                className={cn(
-                  'rounded px-1.5 py-0.5 text-[11px] font-mono font-semibold tabular-nums',
-                  latestMetaAudit.healthScore >= 70
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : latestMetaAudit.healthScore >= 45
-                      ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                      : 'bg-destructive/15 text-destructive'
-                )}
-              >
-                Saúde {latestMetaAudit.healthScore}/100
+      {/* Cabeçalho do Meta-Auditor Autônomo & Caçador de Oportunidades */}
+      <div className="p-4 sm:p-5 border-b border-border space-y-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              <div className="inline-flex items-center gap-2 min-w-0">
+                <Brain className="h-4 w-4 text-primary shrink-0" />
+                <h2 className="text-base font-semibold font-headline text-foreground tracking-tight">
+                  Meta-Auditor Autônomo &amp; Caçador de Oportunidades
+                </h2>
+              </div>
+              <span className="text-xs font-mono font-semibold text-primary">
+                {APEX_DESK_VERSION}
               </span>
-            )}
+              {latestMetaAudit && (
+                <span
+                  className={cn(
+                    'text-xs font-mono font-semibold tabular-nums',
+                    latestMetaAudit.healthScore >= 70
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : latestMetaAudit.healthScore >= 45
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-destructive'
+                  )}
+                >
+                  · Saúde {latestMetaAudit.healthScore}/100
+                </span>
+              )}
+              {lastOpportunityHuntAt && (
+                <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                  · Última caça {new Date(lastOpportunityHuntAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hour12: false })}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground leading-relaxed max-w-3xl">
+              Fluxo limpo |Z| [1.92–2.40σ], |OFI| [0.20–0.38], Vol ≥ 0.90x, auto-rodízio rápido a partir de 350 vetos e sondagem em segundo plano de novos ativos da Deriv.
+            </p>
           </div>
-          <p className="text-xs text-muted-foreground leading-relaxed">
-            Banda fechada de elasticidade |Z| [1.98–2.38σ], teto rígido |OFI| ≤ 0.35, Dual-Regime validado no OOS profundo e auto-rodízio de ativos presos em ruído.
-          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 lg:flex lg:flex-wrap items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onRunOpportunityHuntNow}
+              disabled={!isConnected || isHuntingOpportunities}
+              className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center"
+              title="Sondar agora até 6 ativos fora do Radar (1.200 ticks cada) para alimentar o rodízio automático"
+            >
+              <Compass className={cn('h-3.5 w-3.5 shrink-0', isHuntingOpportunities && 'animate-spin')} />
+              {isHuntingOpportunities ? 'Caçando Ativos...' : 'Caçar Agora'}
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onRunMetaAuditNow}
+              className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center"
+            >
+              <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+              Meditar &amp; Auditar
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              onClick={onExportUnifiedMasterReport}
+              className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center"
+              title="Exporta 1 único JSON v3 completo com Ledger, Autópsias, Estudos 70/30, Placar de Candidatos, Perfil P10/P50/P90, Funil de Vetos e Meta-Auditor"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              Relatório Mestre v3
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <label className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs cursor-pointer">
+        {/* Faixa de Controles Autônomos (Grid limpo e responsivo) */}
+        <div className="pt-3 border-t border-border/70 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+          <label className="flex items-center justify-between gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs cursor-pointer">
+            <span className="font-medium text-foreground truncate">
+              Relaxamento Seca
+            </span>
             <Switch
               checked={droughtRelaxationEnabled}
               onCheckedChange={onToggleDroughtRelaxation}
             />
-            <span className="font-medium text-foreground whitespace-nowrap">
-              Relaxamento Seca
-            </span>
           </label>
 
-          <label className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs cursor-pointer">
+          <label className="flex items-center justify-between gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs cursor-pointer">
+            <span className="font-medium text-foreground truncate">
+              Auto-Promover OOS
+            </span>
             <Switch
               checked={metaAuditorAutoApply}
               onCheckedChange={onToggleMetaAuditorAutoApply}
             />
-            <span className="font-medium text-foreground whitespace-nowrap">
-              Auto-Promover OOS
-            </span>
           </label>
 
-          <label className="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs cursor-pointer">
+          <label className="flex items-center justify-between gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs cursor-pointer">
+            <span className="font-medium text-foreground truncate">
+              Auto-Rodízio Ruído (350v)
+            </span>
             <Switch
               checked={autoRotateDeadAssets}
               onCheckedChange={onToggleAutoRotateDeadAssets}
             />
-            <span className="font-medium text-foreground whitespace-nowrap">
-              Auto-Rodízio Ruído
-            </span>
           </label>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={onRunMetaAuditNow}
-            className="h-9 gap-1.5 text-xs whitespace-nowrap"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Meditar &amp; Auditar Agora
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            onClick={onExportUnifiedMasterReport}
-            className="h-9 gap-1.5 text-xs whitespace-nowrap"
-            title="Exporta 1 único JSON completo com Ledger, Autópsias, Estudos 70/30, Funil de Vetos, Mudanças de Regime e Meta-Auditor"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Relatório Mestre Unificado (.json)
-          </Button>
+          <label className="flex items-center justify-between gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs cursor-pointer">
+            <span className="font-medium text-foreground truncate">
+              Caçador em 2º Plano
+            </span>
+            <Switch
+              checked={opportunityHunterEnabled}
+              onCheckedChange={onToggleOpportunityHunter}
+            />
+          </label>
         </div>
       </div>
 

@@ -306,10 +306,13 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.status).toBe('LEARNING_LIVE');
     expect(profile.offsets.ofiMinOffset).toBe(ADAPTIVE_OFFSET_BOUNDS.ofiMinOffset.max);
     const eff = getEffectiveThresholds('balanced', profile.offsets);
-    expect(eff.ofiMin).toBeCloseTo(0.68, 2);
+    expect(eff.ofiMin).toBeCloseTo(0.66, 2);
+    expect(eff.snapbackOfiMin).toBeCloseTo(0.20, 2);
+    expect(eff.snapbackOfiMax).toBeCloseTo(0.38, 2);
+    expect(eff.volMin).toBeCloseTo(0.90, 2);
   });
 
-  it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series', () => {
+  it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series with P10/P50/P90 signature and candidate scoreboard', () => {
     const candles = buildDeterministicCandles(1000);
     const candleStudy = runAdaptiveWalkForwardStudy('SYNTH_1M', candles, DEFAULT_APEX_HFT_CONFIG, 500);
     expect(candleStudy.granularity).toBe('1m');
@@ -317,6 +320,8 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(candleStudy.inSampleBars).toBe(700);
     expect(candleStudy.outOfSampleBars).toBe(300);
     expect(candleStudy.holmAdjustedPValue).toBeDefined();
+    expect(candleStudy.microstructureProfile?.sampleBars).toBeGreaterThan(500);
+    expect((candleStudy.evaluatedCandidates?.length ?? 0)).toBeGreaterThanOrEqual(8);
 
     const ticks = buildDeterministicTicks(1200);
     const tickBt = runApexTickBacktest('SYNTH_T', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
@@ -328,6 +333,8 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(tickStudy.inSampleBars).toBe(840);
     expect(tickStudy.outOfSampleBars).toBe(360);
     expect(tickStudy.empiricalPriorByStrategy).toBeDefined();
+    expect(tickStudy.microstructureProfile?.sampleBars).toBeGreaterThan(800);
+    expect((tickStudy.evaluatedCandidates?.length ?? 0)).toBeGreaterThanOrEqual(10);
   });
 
   it('builds consolidated multi-asset Profit/Loss diagnostic report with Markdown and CSV exports', () => {
@@ -409,9 +416,9 @@ describe('apex-adaptive-engine & upgrades', () => {
   it('includes per-strategy ablation candidates and enforces cross-asset Batch Holm-Bonferroni correction', () => {
     const ticks = buildDeterministicTicks(1200);
     const baseStudy = runAdaptiveTickWalkForwardStudy('1HZ10V', ticks, DEFAULT_APEX_HFT_CONFIG, 500);
-    // 8 offset candidates + 2 strategy-ablation candidates + 2 horizon candidates (3t e 7t)
-    expect(baseStudy.multipleTestsCount).toBe(12);
-    expect([3, 5, 7]).toContain(baseStudy.recommendedDurationTicks);
+    // Candidatos v8.0 (offsets + ablação + Dual-Regime + horizontes 4t/5t/7t/10t)
+    expect(baseStudy.multipleTestsCount).toBeGreaterThanOrEqual(12);
+    expect([4, 5, 7, 10]).toContain(baseStudy.recommendedDurationTicks);
     expect(baseStudy.recommendedStrategies).toBeDefined();
 
     // Simula lote de 4 ativos (40 testes na família):

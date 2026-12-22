@@ -14,6 +14,7 @@ import {
   type ApexExecutionMode,
   type ApexRecalibrationIntervalMin,
   type ApexStudyGranularity,
+  type ApexStudyHistoryDepth,
 } from '@/features/trading/hooks/use-apex-hft-desk';
 import type {
   ApexBacktestResult,
@@ -51,6 +52,8 @@ export interface ApexControlsAndReplayProps {
   selectedSymbolsCount: number;
   studyGranularity: ApexStudyGranularity;
   onSetStudyGranularity: (granularity: ApexStudyGranularity) => void;
+  studyHistoryDepth: ApexStudyHistoryDepth;
+  onSetStudyHistoryDepth: (depth: ApexStudyHistoryDepth) => void;
   isConnected: boolean;
   isBacktesting: boolean;
   backtestProgressLabel: string | null;
@@ -104,6 +107,8 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
   selectedSymbolsCount,
   studyGranularity,
   onSetStudyGranularity,
+  studyHistoryDepth,
+  onSetStudyHistoryDepth,
   isConnected,
   isBacktesting,
   backtestProgressLabel,
@@ -492,8 +497,10 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
               <h2 className="text-sm font-semibold font-headline tracking-tight text-foreground truncate">
                 Replay Histórico
               </h2>
-              <p className="text-[11px] text-muted-foreground truncate">
-                {studyGranularity === 'ticks' ? 'Ticks reais da Deriv' : '1.200 velas 1m'}
+              <p className="text-[11px] text-muted-foreground truncate font-mono tabular-nums">
+                {studyGranularity === 'ticks'
+                  ? `Replay 6k · Estudo ${studyHistoryDepth === 'deep' ? '18k' : '8k'} ticks`
+                  : `Replay 1.8k · Estudo ${studyHistoryDepth === 'deep' ? '3.6k' : '1.8k'} velas`}
               </p>
             </div>
           </div>
@@ -516,6 +523,26 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
         </div>
 
         <div className="p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="text-muted-foreground">Profundidade do Estudo</span>
+            <ToggleGroup
+              type="single"
+              value={studyHistoryDepth}
+              onValueChange={(v) => {
+                if (v === 'standard' || v === 'deep') onSetStudyHistoryDepth(v);
+              }}
+              size="sm"
+              className="border border-border/60 rounded-lg p-0.5 bg-muted/60 shrink-0"
+            >
+              <ToggleGroupItem value="standard" className="h-6 px-2 text-[11px] font-mono">
+                {studyGranularity === 'ticks' ? '8k' : '1.8k'}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="deep" className="h-6 px-2 text-[11px] font-mono">
+                {studyGranularity === 'ticks' ? '18k' : '3.6k'}
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+
           <div className="space-y-2">
             <Button
               type="button"
@@ -527,7 +554,7 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
             >
               {isStudying
                 ? studyProgressLabel || 'Estudando...'
-                : `Estudar Todos 70/30 (${selectedSymbolsCount})`}
+                : `Estudar Todos ${studyHistoryDepth === 'deep' ? '18k' : '8k'} (${selectedSymbolsCount})`}
             </Button>
             <div className="grid grid-cols-2 gap-2">
               <Button

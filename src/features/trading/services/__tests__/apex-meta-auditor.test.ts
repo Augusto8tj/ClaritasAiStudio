@@ -238,13 +238,16 @@ describe('apex-meta-auditor', () => {
       metaAuditHistory: [],
     });
 
-    expect(master.schemaVersion).toBe('apex-master-postmortem-v2');
-    expect(master.deskVersion).toBe('v7.0');
+    expect(master.schemaVersion).toBe('apex-master-postmortem-v3');
+    expect(master.deskVersion).toBe('v8.0');
     expect(master.perAssetDossiers['1HZ10V']).toBeDefined();
+    expect('backtestVetoFunnel' in master.perAssetDossiers['1HZ10V']).toBe(true);
+    expect('microstructureProfile' in master.perAssetDossiers['1HZ10V']).toBe(true);
+    expect(Array.isArray(master.perAssetDossiers['1HZ10V'].evaluatedCandidates)).toBe(true);
     expect(master.crossAssetSlices).toBeDefined();
     expect(master.consolidatedDiagnostic).toBeDefined();
     expect(master.executiveSummaryMarkdown).toContain('Relatório Mestre Unificado Pós-Mortem');
-    expect(master.executiveSummaryMarkdown).toContain('v7.0');
+    expect(master.executiveSummaryMarkdown).toContain('v8.0');
   });
 
   it('proposes SWAP_DEAD_ASSET for noisy zero-trade symbols and DISABLE_IMPULSE_ON_REVERSION when Impulse bleeds', () => {
@@ -288,7 +291,8 @@ describe('apex-meta-auditor', () => {
         '1HZ25V': impulseBleedProfile,
       },
       vetoFunnelBySymbol: {
-        R_100: { REGIME_NOISE: 600, REGIME_EDGE: 300 },
+        // v8.0: gatilho acelerado a partir de 350 vetos sem trades LIVE
+        R_100: { REGIME_NOISE: 240, REGIME_EDGE: 130 },
         '1HZ25V': { NO_EXHAUSTION: 40 },
       },
       droughtStateBySymbol: {
