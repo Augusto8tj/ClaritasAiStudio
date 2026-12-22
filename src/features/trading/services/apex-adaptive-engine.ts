@@ -879,17 +879,24 @@ export function evaluateProfileDrift(
 
 export function getEffectiveThresholds(
   profile: ApexProfile,
-  offsets?: Partial<ApexAdaptiveOffsets>
+  offsets?: Partial<ApexAdaptiveOffsets>,
+  droughtRelaxFactor = 0
 ) {
   const safe = clampAdaptiveOffsets(offsets);
-  const baseOfi = profile === 'aggressive' ? 0.46 : 0.56;
-  const baseZMin = profile === 'aggressive' ? 0.9 : 1.1;
-  const baseZMax = profile === 'aggressive' ? 2.45 : 2.15;
-  const baseZRev = profile === 'aggressive' ? 2.05 : 2.35;
-  const snapbackOfiMin = profile === 'aggressive' ? 0.25 : 0.35;
-  const snapbackOfiMax = profile === 'aggressive' ? 0.78 : 0.65;
-  const baseVol = profile === 'aggressive' ? 1.65 : 1.45;
-  const baseVrTrend = profile === 'aggressive' ? 1.14 : 1.18;
+  const relax = clamp(droughtRelaxFactor, 0, 1);
+  const baseOfi = (profile === 'aggressive' ? 0.46 : 0.54) - relax * 0.08;
+  const baseZMin = (profile === 'aggressive' ? 0.88 : 1.05) - relax * 0.12;
+  const baseZMax = (profile === 'aggressive' ? 2.45 : 2.18) + relax * 0.14;
+  const baseZRev = (profile === 'aggressive' ? 1.98 : 2.25) - relax * 0.27;
+  const snapbackOfiMin = Math.max(
+    0.14,
+    Number(((profile === 'aggressive' ? 0.22 : 0.3) - relax * 0.12).toFixed(2))
+  );
+  const snapbackOfiMax = Number(
+    ((profile === 'aggressive' ? 0.78 : 0.68) + relax * 0.08).toFixed(2)
+  );
+  const baseVol = (profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.2;
+  const baseVrTrend = (profile === 'aggressive' ? 1.14 : 1.16) - relax * 0.03;
   const volMin = profile === 'aggressive' ? 0.78 : 0.85;
   const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
 
@@ -899,9 +906,11 @@ export function getEffectiveThresholds(
     clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 3.0).toFixed(2)
   );
   const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.75, 2.95).toFixed(2));
-  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.85).toFixed(2));
+  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.9).toFixed(2));
   const vrTrendFloor = Number(clamp(baseVrTrend + safe.vrEdgeMinOffset, 1.1, 1.3).toFixed(2));
-  const vrRevertCeiling = Number(clamp(0.88 - safe.vrEdgeMinOffset, 0.74, 0.92).toFixed(2));
+  const vrRevertCeiling = Number(
+    clamp(0.88 - safe.vrEdgeMinOffset + relax * 0.025, 0.74, 0.91).toFixed(2)
+  );
 
   return {
     ofiMin,
@@ -1280,29 +1289,61 @@ export function applyAutopsyToProfile(
   const freezeValidatedOffsets =
     !shouldStayDemoted && profile.status === 'OOS_VALIDATED' && autopsy.source === 'LIVE';
 
+  // Aprendizado bilateral seguro (erros E acertos):
+  // - Em PERDAS: aplica suggestedDelta cirúrgico para endurecer o ponto de falha.
+  // - Em VITÓRIAS consecutivas ao vivo (>= 2 vitórias nos últimos 3 trades LIVE): se o ativo estava
+  //   excessivamente apertado por perdas antigas (offsets positivos > 0), realiza micro-convergência
+  //   limitada de volta em direção à zona vencedora (NUNCA cruzando abaixo de 0 para evitar auto-sabotagem).
+  const recentLive3 = nextRecentAutopsies
+    .filter((a) => a.source === 'LIVE' && a.outcome !== 'DRAW')
+    .slice(0, 3);
+  const recentLiveWins = recentLive3.filter((a) => a.outcome === 'WON').length;
+  const canRecoverFromWin =
+    autopsy.source === 'LIVE' &&
+    autopsy.outcome === 'WON' &&
+    recentLive3.length >= 2 &&
+    recentLiveWins >= 2;
+
+  const recoverPositive = (val: number, step: number): number =>
+    val > 0 ? Math.max(0, Number((val - step).toFixed(4))) : val;
+  const recoverNegative = (val: number, step: number): number =>
+    val < 0 ? Math.min(0, Number((val + step).toFixed(4))) : val;
+
   const nextOffsets = shouldStayDemoted
     ? createEmptyAdaptiveOffsets()
     : freezeValidatedOffsets
       ? clampAdaptiveOffsets(profile.offsets)
-      : clampAdaptiveOffsets({
-          ofiMinOffset:
-            profile.offsets.ofiMinOffset + (autopsy.suggestedDelta.ofiMinOffset ?? 0) * clampedRate,
-          zTrendMinOffset:
-            profile.offsets.zTrendMinOffset +
-            (autopsy.suggestedDelta.zTrendMinOffset ?? 0) * clampedRate,
-          zTrendMaxOffset:
-            profile.offsets.zTrendMaxOffset +
-            (autopsy.suggestedDelta.zTrendMaxOffset ?? 0) * clampedRate,
-          zRevertMinOffset:
-            profile.offsets.zRevertMinOffset +
-            (autopsy.suggestedDelta.zRevertMinOffset ?? 0) * clampedRate,
-          volRatioMaxOffset:
-            profile.offsets.volRatioMaxOffset +
-            (autopsy.suggestedDelta.volRatioMaxOffset ?? 0) * clampedRate,
-          vrEdgeMinOffset:
-            profile.offsets.vrEdgeMinOffset +
-            (autopsy.suggestedDelta.vrEdgeMinOffset ?? 0) * clampedRate,
-        });
+      : canRecoverFromWin
+        ? clampAdaptiveOffsets({
+            ofiMinOffset: recoverPositive(profile.offsets.ofiMinOffset, 0.008 * clampedRate),
+            zTrendMinOffset: recoverPositive(profile.offsets.zTrendMinOffset, 0.015 * clampedRate),
+            zTrendMaxOffset: recoverNegative(profile.offsets.zTrendMaxOffset, 0.02 * clampedRate),
+            zRevertMinOffset: recoverPositive(profile.offsets.zRevertMinOffset, 0.025 * clampedRate),
+            volRatioMaxOffset: recoverNegative(
+              profile.offsets.volRatioMaxOffset,
+              0.025 * clampedRate
+            ),
+            vrEdgeMinOffset: recoverPositive(profile.offsets.vrEdgeMinOffset, 0.003 * clampedRate),
+          })
+        : clampAdaptiveOffsets({
+            ofiMinOffset:
+              profile.offsets.ofiMinOffset + (autopsy.suggestedDelta.ofiMinOffset ?? 0) * clampedRate,
+            zTrendMinOffset:
+              profile.offsets.zTrendMinOffset +
+              (autopsy.suggestedDelta.zTrendMinOffset ?? 0) * clampedRate,
+            zTrendMaxOffset:
+              profile.offsets.zTrendMaxOffset +
+              (autopsy.suggestedDelta.zTrendMaxOffset ?? 0) * clampedRate,
+            zRevertMinOffset:
+              profile.offsets.zRevertMinOffset +
+              (autopsy.suggestedDelta.zRevertMinOffset ?? 0) * clampedRate,
+            volRatioMaxOffset:
+              profile.offsets.volRatioMaxOffset +
+              (autopsy.suggestedDelta.volRatioMaxOffset ?? 0) * clampedRate,
+            vrEdgeMinOffset:
+              profile.offsets.vrEdgeMinOffset +
+              (autopsy.suggestedDelta.vrEdgeMinOffset ?? 0) * clampedRate,
+          });
 
   const nextStatus: ApexAssetLearningProfile['status'] = shouldStayDemoted
     ? 'DRIFT_PAUSED'

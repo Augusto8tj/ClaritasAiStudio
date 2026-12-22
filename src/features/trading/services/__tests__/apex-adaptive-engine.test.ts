@@ -306,7 +306,7 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.status).toBe('LEARNING_LIVE');
     expect(profile.offsets.ofiMinOffset).toBe(ADAPTIVE_OFFSET_BOUNDS.ofiMinOffset.max);
     const eff = getEffectiveThresholds('balanced', profile.offsets);
-    expect(eff.ofiMin).toBeCloseTo(0.72, 2);
+    expect(eff.ofiMin).toBeCloseTo(0.70, 2);
   });
 
   it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series', () => {
@@ -1002,5 +1002,45 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(demotedBatch[0].recommendedDurationValue).toBe(5);
     expect(demotedBatch[0].recommendedDirections).toEqual({ CALL: true, PUT: true });
     expect(demotedBatch[0].autoDisabledDirection).toBeNull();
+  });
+
+  it('converges over-tightened LEARNING_LIVE offsets safely toward baseline on consecutive live wins without crossing past zero', () => {
+    let profile = createEmptyAssetLearningProfile('1HZ75V');
+    profile.status = 'LEARNING_LIVE';
+    profile.offsets = {
+      ...profile.offsets,
+      ofiMinOffset: 0.08,
+      zRevertMinOffset: 0.14,
+      volRatioMaxOffset: -0.1,
+    };
+
+    for (let i = 0; i < 4; i++) {
+      const win = runTradeAutopsy({
+        id: `bilateral_win_${i}`,
+        timestamp: `2026-12-21T12:0${i}:00.000Z`,
+        source: 'LIVE',
+        symbol: '1HZ75V',
+        entryPrice: 100,
+        exitPrice: 101,
+        pnl: 1.85,
+        outcome: 'WON',
+        fingerprint: makeFingerprint({
+          strategy: 'SNAPBACK_REVERSION',
+          regime: 'MEAN_REVERTING',
+          zStretch: 2.35,
+          ofiScore: 0.42,
+          volRatio: 1.05,
+        }),
+      });
+      profile = applyAutopsyToProfile(profile, win, 1.0, 0.53);
+    }
+
+    // Converge em direção a 0 sem jamais ultrapassar o baseline seguro
+    expect(profile.offsets.ofiMinOffset).toBeLessThan(0.08);
+    expect(profile.offsets.ofiMinOffset).toBeGreaterThanOrEqual(0);
+    expect(profile.offsets.zRevertMinOffset).toBeLessThan(0.14);
+    expect(profile.offsets.zRevertMinOffset).toBeGreaterThanOrEqual(0);
+    expect(profile.offsets.volRatioMaxOffset).toBeGreaterThan(-0.1);
+    expect(profile.offsets.volRatioMaxOffset).toBeLessThanOrEqual(0);
   });
 });

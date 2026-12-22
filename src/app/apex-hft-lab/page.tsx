@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Download,
   Minus,
   OctagonX,
   Pause,
@@ -40,6 +41,7 @@ import { ApexMultiAssetRadar } from '@/features/trading/components/apex-hft/apex
 import { ApexTelemetryPanel } from '@/features/trading/components/apex-hft/apex-telemetry-panel';
 import { ApexControlsAndReplay } from '@/features/trading/components/apex-hft/apex-controls-and-replay';
 import { ApexAutopsyPanel } from '@/features/trading/components/apex-hft/apex-autopsy-panel';
+import { ApexMetaAuditorPanel } from '@/features/trading/components/apex-hft/apex-meta-auditor-panel';
 import { ApexExecutionLedger } from '@/features/trading/components/apex-hft/apex-execution-ledger';
 import { cn } from '@/lib/utils';
 
@@ -166,6 +168,14 @@ function ApexHftWorkspace() {
     exportLedgerCsv,
     exportAutopsiesJson,
     exportAllAutopsiesJson,
+    droughtRelaxationEnabled,
+    setDroughtRelaxationEnabled,
+    metaAuditorAutoApply,
+    setMetaAuditorAutoApply,
+    latestMetaAudit,
+    metaAuditHistory,
+    runMetaAuditNow,
+    exportUnifiedMasterReport,
   } = useApexHftDesk();
 
   const [copiedSummary, setCopiedSummary] = useState(false);
@@ -476,6 +486,20 @@ function ApexHftWorkspace() {
                 </div>
               </PopoverContent>
             </Popover>
+
+            {/* Exportação do Relatório Mestre Unificado (.json) */}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={exportUnifiedMasterReport}
+              data-tip="apex-hft-master-report"
+              className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center border-primary/40 text-primary hover:bg-primary/10"
+              title="Baixar o Relatório Mestre Unificado (.json) com Ledger, Autópsias, Estudos 70/30, Funis de Veto, Meta-Auditor, Regime-Shifts e Sumário Executivo"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              <span>Relatório Mestre</span>
+            </Button>
 
             {/* Limpeza Total para Estudo Comparativo Sem Contaminação */}
             <AlertDialog>
@@ -863,6 +887,20 @@ function ApexHftWorkspace() {
           onFocusSymbol={focusSymbol}
         />
       </div>
+
+      {/* Meta-Auditor Autônomo, Detector Rápido de Regime & Relaxamento Progressivo */}
+      <ApexMetaAuditorPanel
+        assetStates={assetStates}
+        droughtRelaxationEnabled={droughtRelaxationEnabled}
+        onToggleDroughtRelaxation={setDroughtRelaxationEnabled}
+        metaAuditorAutoApply={metaAuditorAutoApply}
+        onToggleMetaAuditorAutoApply={setMetaAuditorAutoApply}
+        latestMetaAudit={latestMetaAudit}
+        metaAuditHistory={metaAuditHistory}
+        onRunMetaAuditNow={() => runMetaAuditNow('MANUAL')}
+        onExportUnifiedMasterReport={exportUnifiedMasterReport}
+        onFocusSymbol={focusSymbol}
+      />
 
       {/* Laboratório de Autópsia & Auto-Regulação (70/30 Walk-Forward) */}
       <ApexAutopsyPanel

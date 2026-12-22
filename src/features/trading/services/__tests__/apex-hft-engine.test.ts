@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeMicrostructure,
+  computeDroughtRelaxation,
   computeHwmFloor,
   computeLag1Autocorr,
   computeSignEntropy,
@@ -273,7 +274,7 @@ describe('apex-hft-engine', () => {
     );
   });
 
-  it('enforces Round 4 precision calibration: Snapback |Z|>=2.35 & |OFI| climax band, Vol<=1.45x, EV>=3%, and Crash/Boom >115% payout guard', () => {
+  it('enforces Round 5 Sniper calibration: Snapback |Z|>=2.25 & |OFI| climax band, Vol<=1.55x, EV>=1.8%, and Crash/Boom >115% payout guard', () => {
     const snapbackSnap = {
       sampleSize: 90,
       lastPrice: 1000,
@@ -294,13 +295,13 @@ describe('apex-hft-engine', () => {
     };
     const session = createEmptyApexSessionStats();
 
-    // 1) Snapback válido no sweet spot (|Z|=2.48, |OFI|=0.45, Vol=1.05x) -> PUT com EV >= 3%
+    // 1) Snapback válido no sweet spot (|Z|=2.48, |OFI|=0.45, Vol=1.05x) -> PUT com EV >= 1.8%
     const validSb = evaluateApexSignal(snapbackSnap, DEFAULT_APEX_HFT_CONFIG, session, 500);
     expect(validSb.strategy).toBe('SNAPBACK_REVERSION');
     expect(validSb.direction).toBe('PUT');
-    expect(validSb.netExpectedValuePerDollar).toBeGreaterThanOrEqual(0.03);
+    expect(validSb.netExpectedValuePerDollar).toBeGreaterThanOrEqual(0.018);
 
-    // 2) |Z| < 2.35 em balanced -> bloqueado por NO_EXHAUSTION (evita FALSE_EXHAUSTION)
+    // 2) |Z| < 2.25 em balanced Sniper (relax=0) -> bloqueado por NO_EXHAUSTION
     const prematureZ = evaluateApexSignal(
       { ...snapbackSnap, zStretch: 2.18 },
       DEFAULT_APEX_HFT_CONFIG,
@@ -310,7 +311,7 @@ describe('apex-hft-engine', () => {
     expect(prematureZ.direction).toBe('HOLD');
     expect(prematureZ.vetoCode).toBe('NO_EXHAUSTION');
 
-    // 3) |OFI| < 0.35 em Snapback -> bloqueado por OFI_WEAK (sem clímax de exaustão)
+    // 3) |OFI| < 0.30 em Snapback Sniper (relax=0) -> bloqueado por OFI_WEAK
     const weakOfiSb = evaluateApexSignal(
       { ...snapbackSnap, ofiScore: 0.22, ofiPrevScore: 0.25 },
       DEFAULT_APEX_HFT_CONFIG,
@@ -320,9 +321,9 @@ describe('apex-hft-engine', () => {
     expect(weakOfiSb.direction).toBe('HOLD');
     expect(weakOfiSb.vetoCode).toBe('OFI_WEAK');
 
-    // 4) Vol-of-Vol > 1.45x -> bloqueado por VOL_SHOCK
+    // 4) Vol-of-Vol > 1.55x em Sniper -> bloqueado por VOL_SHOCK
     const elevatedVol = evaluateApexSignal(
-      { ...snapbackSnap, volRatio: 1.52 },
+      { ...snapbackSnap, volRatio: 1.62 },
       DEFAULT_APEX_HFT_CONFIG,
       session,
       500
@@ -330,7 +331,7 @@ describe('apex-hft-engine', () => {
     expect(elevatedVol.direction).toBe('HOLD');
     expect(elevatedVol.vetoCode).toBe('VOL_SHOCK');
 
-    // 5) Crash/Boom spike com payout extremo (450%) -> bloqueado por LOW_PAYOUT e SEM EV falso (+200%)
+    // 5) Crash/Boom spike com payout extremo (450%) -> bloqueado por LOW_PAYOUT e SEM EV falso
     const boomSpikeTrap = evaluateApexSignal(
       snapbackSnap,
       DEFAULT_APEX_HFT_CONFIG,
@@ -342,5 +343,79 @@ describe('apex-hft-engine', () => {
     expect(boomSpikeTrap.direction).toBe('HOLD');
     expect(boomSpikeTrap.vetoCode).toBe('LOW_PAYOUT');
     expect(boomSpikeTrap.netExpectedValuePerDollar).toBeLessThan(0.5);
+  });
+
+  it('progressively relaxes per-asset thresholds during drought while strictly preserving hard safety invariants', () => {
+    const sniper = computeDroughtRelaxation(15, 15, true);
+    expect(sniper.factor).toBe(0);
+    expect(sniper.stageLabel).toBe('Sniper');
+
+    const mid = computeDroughtRelaxation(125, 125, true);
+    expect(mid.factor).toBeGreaterThan(0.3);
+    expect(mid.factor).toBeLessThan(0.8);
+
+    const maxRelax = computeDroughtRelaxation(240, 240, true);
+    expect(maxRelax.factor).toBe(1);
+    expect(maxRelax.stageLabel).toBe('Exploração Segura');
+
+    const disabled = computeDroughtRelaxation(240, 240, false);
+    expect(disabled.factor).toBe(0);
+
+    const borderlineSnap = {
+      sampleSize: 90,
+      lastPrice: 1000,
+      lastEpoch: 1_700_000_090,
+      vr2: 0.85,
+      vr4: 0.74,
+      vr8: 0.78,
+      lag1Autocorr: -0.18,
+      signEntropy: 0.95,
+      tickRatePerSec: 1.0,
+      ofiScore: 0.24,
+      ofiPrevScore: 0.28,
+      zStretch: 2.08,
+      volRatio: 1.05,
+      regime: 'MEAN_REVERTING' as const,
+      regimeLabel: 'Reversão Elástica',
+      regimeReason: 'Anti-persistência ativa',
+    };
+    const session = createEmptyApexSessionStats();
+
+    // Em Sniper (relax=0), |Z|=2.08 e |OFI|=0.24 ficam bloqueados
+    const blockedAtSniper = evaluateApexSignal(borderlineSnap, DEFAULT_APEX_HFT_CONFIG, session, 500, undefined, {
+      droughtRelaxFactor: 0,
+    });
+    expect(blockedAtSniper.direction).toBe('HOLD');
+
+    // Em Exploração Segura (relax=1.0), o mesmo setup válido é destravado com segurança
+    const unlockedAtRelax = evaluateApexSignal(borderlineSnap, DEFAULT_APEX_HFT_CONFIG, session, 500, undefined, {
+      droughtRelaxFactor: 1.0,
+    });
+    expect(unlockedAtRelax.strategy).toBe('SNAPBACK_REVERSION');
+    expect(unlockedAtRelax.direction).toBe('PUT');
+    expect(unlockedAtRelax.droughtRelaxFactor).toBe(1);
+
+    // Invariantes duros JAMAIS relaxam, mesmo com droughtRelaxFactor = 1.0
+    const compressedStillBlocked = evaluateApexSignal(
+      { ...borderlineSnap, volRatio: 0.72 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { droughtRelaxFactor: 1.0 }
+    );
+    expect(compressedStillBlocked.direction).toBe('HOLD');
+    expect(compressedStillBlocked.vetoCode).toBe('VOL_COMPRESSED');
+
+    const spikePayoutStillBlocked = evaluateApexSignal(
+      borderlineSnap,
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { droughtRelaxFactor: 1.0, callPayoutPctOverride: 15, putPayoutPctOverride: 450 }
+    );
+    expect(spikePayoutStillBlocked.direction).toBe('HOLD');
+    expect(spikePayoutStillBlocked.vetoCode).toBe('LOW_PAYOUT');
   });
 });

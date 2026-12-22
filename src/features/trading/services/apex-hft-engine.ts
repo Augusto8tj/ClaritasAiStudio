@@ -79,6 +79,11 @@ export interface ApexSignalOptions {
   isOosValidated?: boolean;
   /** Piso mínimo de payout direcional real aceito pela corretora (padrão 65%) */
   minDirectionalPayoutPct?: number;
+  /**
+   * Relaxamento progressivo por ativo (0 = Modo Sniper restritivo, 1 = relaxamento máximo seguro)
+   * usado após seca prolongada de entradas para desbloquear o primeiro trade e alimentar aprendizado ao vivo.
+   */
+  droughtRelaxFactor?: number;
 }
 
 export interface ApexHftConfig {
@@ -164,6 +169,44 @@ export interface ApexSignalDecision {
   rationale: string;
   vetoReason: string | null;
   vetoCode: ApexVetoCode;
+  /** Relaxamento progressivo aplicado nesta avaliação (0 = Sniper, até 1 = Exploração Segura) */
+  droughtRelaxFactor?: number;
+}
+
+export interface ApexDroughtRelaxationState {
+  factor: number; // 0..1
+  stageLabel: string;
+  idleSeconds: number;
+  idleTicks: number;
+}
+
+/**
+ * Calcula o relaxamento progressivo de seletividade por ativo quando há seca de entradas.
+ * - Primeiros 35s / 35 ticks: Modo Sniper puro (factor = 0)
+ * - De 35s a 210s (ou 35 a 210 ticks): rampa suave até 1.0 dentro dos pisos matemáticos de segurança
+ * - Zera instantaneamente para 0 assim que o ativo executa um trade ao vivo.
+ */
+export function computeDroughtRelaxation(
+  idleSeconds: number,
+  idleTicks: number,
+  enabled = true
+): ApexDroughtRelaxationState {
+  const safeSec = Number.isFinite(idleSeconds) ? Math.max(0, Math.round(idleSeconds)) : 0;
+  const safeTicks = Number.isFinite(idleTicks) ? Math.max(0, Math.round(idleTicks)) : 0;
+  if (!enabled) {
+    return { factor: 0, stageLabel: 'Sniper Fixo', idleSeconds: safeSec, idleTicks: safeTicks };
+  }
+  const progressUnit = Math.max(safeSec, safeTicks);
+  const startThreshold = 35;
+  const fullThreshold = 210;
+  if (progressUnit <= startThreshold) {
+    return { factor: 0, stageLabel: 'Sniper', idleSeconds: safeSec, idleTicks: safeTicks };
+  }
+  const raw = (progressUnit - startThreshold) / (fullThreshold - startThreshold);
+  const factor = Number(Math.max(0, Math.min(1, raw)).toFixed(3));
+  const stageLabel =
+    factor < 0.4 ? 'Flexível I' : factor < 0.8 ? 'Flexível II' : 'Exploração Segura';
+  return { factor, stageLabel, idleSeconds: safeSec, idleTicks: safeTicks };
 }
 
 export interface ApexAdaptiveOffsets {
@@ -794,16 +837,25 @@ export function evaluateApexSignal(
   );
   const hwmLocked = hwmFloor !== null && session.sessionPnL <= hwmFloor;
 
-  // Thresholds calibrados empiricamente (Rodada 4: Snapback |Z|>=2.35σ + clímax |OFI| [0.35,0.65], Vol-of-Vol <= 1.45x, Impulso seletivo)
-  const baseOfiMin = config.profile === 'aggressive' ? 0.46 : 0.56;
-  const baseZTrendMin = config.profile === 'aggressive' ? 0.9 : 1.1;
-  const baseZTrendMax = config.profile === 'aggressive' ? 2.45 : 2.15;
-  const baseZRevertMin = config.profile === 'aggressive' ? 2.05 : 2.35;
-  const snapbackOfiMin = config.profile === 'aggressive' ? 0.25 : 0.35;
-  const snapbackOfiMax = config.profile === 'aggressive' ? 0.78 : 0.65;
+  // Relaxamento progressivo por ativo (0 = Sniper restritivo -> 1 = exploração segura dentro de pisos rígidos)
+  const relax = clampVal(options?.droughtRelaxFactor ?? 0, 0, 1);
+
+  // Thresholds calibrados empiricamente (Rodada 5: Sniper equilibrado + relaxamento progressivo por ativo)
+  // Pisos rígidos nunca quebram: volMin >= 0.85x, payout [65%,115%], EV líquido sempre > 0, sem PURE_NOISE/VOL_SHOCK.
+  const baseOfiMin = (config.profile === 'aggressive' ? 0.46 : 0.54) - relax * 0.08;
+  const baseZTrendMin = (config.profile === 'aggressive' ? 0.88 : 1.05) - relax * 0.12;
+  const baseZTrendMax = (config.profile === 'aggressive' ? 2.45 : 2.18) + relax * 0.14;
+  const baseZRevertMin = (config.profile === 'aggressive' ? 1.98 : 2.25) - relax * 0.27;
+  const snapbackOfiMin = Math.max(
+    0.14,
+    Number(((config.profile === 'aggressive' ? 0.22 : 0.3) - relax * 0.12).toFixed(3))
+  );
+  const snapbackOfiMax = Number(
+    ((config.profile === 'aggressive' ? 0.78 : 0.68) + relax * 0.08).toFixed(3)
+  );
   const baseVolMin = config.profile === 'aggressive' ? 0.78 : 0.85;
-  const baseVolMax = config.profile === 'aggressive' ? 1.65 : 1.45;
-  const baseVrTrendFloor = config.profile === 'aggressive' ? 1.14 : 1.18;
+  const baseVolMax = (config.profile === 'aggressive' ? 1.7 : 1.55) + relax * 0.2;
+  const baseVrTrendFloor = (config.profile === 'aggressive' ? 1.14 : 1.16) - relax * 0.03;
   const impulseEntropyMax = config.profile === 'aggressive' ? 0.96 : 0.94;
 
   const ofiMinOffset = clampVal(adaptiveOffsets?.ofiMinOffset ?? 0, -0.08, 0.16);
@@ -820,9 +872,11 @@ export function evaluateApexSignal(
   );
   const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.75, 2.95).toFixed(3));
   const volMin = baseVolMin;
-  const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.25, 1.85).toFixed(2));
+  const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.25, 1.9).toFixed(2));
   const vrTrendFloor = Number(clampVal(baseVrTrendFloor + vrEdgeMinOffset, 1.1, 1.3).toFixed(3));
-  const vrRevertCeiling = Number(clampVal(0.88 - vrEdgeMinOffset, 0.74, 0.92).toFixed(3));
+  const vrRevertCeiling = Number(
+    clampVal(0.88 - vrEdgeMinOffset + relax * 0.025, 0.74, 0.91).toFixed(3)
+  );
 
   const adaptiveActive =
     Math.abs(ofiMinOffset) > 0.001 ||
@@ -1162,11 +1216,15 @@ export function evaluateApexSignal(
     (estimatedWinProb * effectivePayoutRate - (1 - estimatedWinProb)).toFixed(4)
   );
 
-  // Gate 5: Banda de Payout Direcional Simétrico [65%, 115%] + Piso de EV Líquido (>= 3.0% balanced / >= 1.5% aggressive)
+  // Gate 5: Banda de Payout Direcional Simétrico [65%, 115%] + Piso de EV Líquido (1.8% Sniper -> 0.6% após seca prolongada)
   const payoutTooLow = direction !== 'HOLD' && effectivePayoutPct < minDirectionalPayoutPct;
   const payoutTooAsymmetric = direction !== 'HOLD' && effectivePayoutPct > maxSymmetricPayoutPct;
   const payoutAdequate = !payoutTooLow && !payoutTooAsymmetric;
-  const minNetEv = config.profile === 'aggressive' ? 0.015 : 0.03;
+  const baseMinNetEv = config.profile === 'aggressive' ? 0.01 : 0.018;
+  const floorMinNetEv = config.profile === 'aggressive' ? 0.004 : 0.006;
+  const minNetEv = Number(
+    Math.max(floorMinNetEv, baseMinNetEv - relax * (baseMinNetEv - floorMinNetEv)).toFixed(4)
+  );
   const hasEmpiricalDrag =
     options?.latencyDragPctOverride !== undefined &&
     Math.abs(effectiveLatencyDragPct - config.latencyDragPct) >= 0.15;
@@ -1230,6 +1288,7 @@ export function evaluateApexSignal(
     rationale: vetoReason ?? rationale,
     vetoReason,
     vetoCode: direction === 'HOLD' ? vetoCode : 'NONE',
+    droughtRelaxFactor: relax,
   };
 }
 

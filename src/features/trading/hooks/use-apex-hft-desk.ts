@@ -7,6 +7,7 @@ import {
   analyzeMicrostructure,
   buildEntryFingerprint,
   classifyApexAssetClass,
+  computeDroughtRelaxation,
   computeEmpiricalLatencyDragPct,
   computeHwmFloor,
   computePathExcursionsBps,
@@ -27,6 +28,7 @@ import {
   type ApexAssetClass,
   type ApexBacktestResult,
   type ApexDirectionToggle,
+  type ApexDroughtRelaxationState,
   type ApexDurationUnit,
   type ApexEntryFingerprint,
   type ApexHftConfig,
@@ -44,6 +46,7 @@ import {
   applyAutopsyToProfile,
   applyBatchHolmBonferroni,
   buildProfitLossDiagnosticReport,
+  clampAdaptiveOffsets,
   computePortfolioAllocationFactor,
   createDefaultDirectionToggle,
   createDefaultStrategyToggle,
@@ -60,6 +63,13 @@ import {
   type ApexAutopsyRecord,
   type ApexWalkForwardStudy,
 } from '@/features/trading/services/apex-adaptive-engine';
+import {
+  buildUnifiedMasterPostMortemReport,
+  detectFastRegimeShift,
+  runAutonomousMetaAudit,
+  type ApexMetaAuditReport,
+  type ApexRegimeShiftState,
+} from '@/features/trading/services/apex-meta-auditor';
 import { evaluatePreTradeSafety } from '@/features/trading/services/execution-safety-guard';
 import type { CandleData, TickData } from '@/lib/types';
 
@@ -262,6 +272,8 @@ export interface ApexMonitoredAssetState {
   correlatedWithSymbol: string | null;
   executionMetrics: ApexExecutionMetrics;
   vetoCounts: Partial<Record<ApexVetoCode, number>>;
+  droughtRelaxation: ApexDroughtRelaxationState;
+  regimeShift: ApexRegimeShiftState;
 }
 
 interface PersistedApexState {
@@ -277,6 +289,8 @@ interface PersistedApexState {
   autoCalibrateOnAssetSelect: boolean;
   empiricalSlippageFeedbackEnabled: boolean;
   autoStartAfterTop8Scan: boolean;
+  droughtRelaxationEnabled?: boolean;
+  metaAuditorAutoApply?: boolean;
   studyGranularity: ApexStudyGranularity;
   lossPauseBySymbol: Record<string, AssetLossPauseRule>;
   consecutiveLossesBySymbol: Record<string, number>;
@@ -512,6 +526,21 @@ export function useApexHftDesk() {
     return typeof saved.autoStartAfterTop8Scan === 'boolean' ? saved.autoStartAfterTop8Scan : true;
   });
 
+  const [droughtRelaxationEnabled, setDroughtRelaxationEnabled] = useState<boolean>(() => {
+    const saved = loadPersistedState();
+    return typeof saved.droughtRelaxationEnabled === 'boolean'
+      ? saved.droughtRelaxationEnabled
+      : true;
+  });
+
+  const [metaAuditorAutoApply, setMetaAuditorAutoApply] = useState<boolean>(() => {
+    const saved = loadPersistedState();
+    return typeof saved.metaAuditorAutoApply === 'boolean' ? saved.metaAuditorAutoApply : true;
+  });
+
+  const [latestMetaAudit, setLatestMetaAudit] = useState<ApexMetaAuditReport | null>(null);
+  const [metaAuditHistory, setMetaAuditHistory] = useState<ApexMetaAuditReport[]>([]);
+
   const [studyGranularity, setStudyGranularity] = useState<ApexStudyGranularity>(() => {
     const saved = loadPersistedState();
     return saved.studyGranularity === '1m' ? '1m' : 'ticks';
@@ -646,6 +675,13 @@ export function useApexHftDesk() {
   const executionMetricsBySymbolRef = useRef<Record<string, ApexExecutionMetrics>>({});
   const wsRttMsRef = useRef<number | null>(null);
   const probingPayoutSymbolsRef = useRef<Set<string>>(new Set());
+  const runningStartedAtMsRef = useRef<number>(Date.now());
+  const lastTradeMsBySymbolRef = useRef<Record<string, number>>({});
+  const idleTicksBySymbolRef = useRef<Record<string, number>>({});
+  const lastFastShiftRecalMsBySymbolRef = useRef<Record<string, number>>({});
+  const lastMetaAuditLiveCountRef = useRef<number>(0);
+  const lastStarvationAuditMsRef = useRef<number>(0);
+  const seriesBySymbolRef = useRef<Record<string, TickData[]>>({});
 
   const sessionStatsRef = useRef(sessionStats);
   sessionStatsRef.current = sessionStats;
@@ -692,6 +728,8 @@ export function useApexHftDesk() {
         autoCalibrateOnAssetSelect,
         empiricalSlippageFeedbackEnabled,
         autoStartAfterTop8Scan,
+        droughtRelaxationEnabled,
+        metaAuditorAutoApply,
         studyGranularity,
         lossPauseBySymbol,
         consecutiveLossesBySymbol,
@@ -719,6 +757,8 @@ export function useApexHftDesk() {
     autoCalibrateOnAssetSelect,
     empiricalSlippageFeedbackEnabled,
     autoStartAfterTop8Scan,
+    droughtRelaxationEnabled,
+    metaAuditorAutoApply,
     studyGranularity,
     lossPauseBySymbol,
     consecutiveLossesBySymbol,
@@ -1157,6 +1197,7 @@ export function useApexHftDesk() {
         strategyStats: symStats.strategyStats,
       };
 
+      seriesBySymbolRef.current[sym] = series;
       const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
       const analysisSeries =
         effectiveDurationUnit !== 't'
@@ -1164,6 +1205,25 @@ export function useApexHftDesk() {
           : series;
       const snap = analyzeMicrostructure(analysisSeries, 120);
       const currentUtcSession = getUtcSessionFromEpoch(snap.lastEpoch);
+      const lastRefMs = lastTradeMsBySymbolRef.current[sym] ?? runningStartedAtMsRef.current;
+      const idleSec = isRunning ? Math.max(0, Math.floor((Date.now() - lastRefMs) / 1000)) : 0;
+      const idleTicks = isRunning ? idleTicksBySymbolRef.current[sym] ?? 0 : 0;
+      const droughtRelaxation = computeDroughtRelaxation(
+        idleSec,
+        idleTicks,
+        droughtRelaxationEnabled && isRunning
+      );
+      const effPayoutRate = Math.max(
+        0.1,
+        (effectivePayoutPct - dragInfo.effectiveLatencyDragPct) / 100
+      );
+      const symBeRate = 1 / (1 + effPayoutRate);
+      const regimeShift = detectFastRegimeShift(
+        sym,
+        analysisSeries,
+        symProfile?.recentAutopsies ?? [],
+        symBeRate
+      );
       const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance, symOffsets, {
         enabledStrategies,
         enabledDirections,
@@ -1177,6 +1237,7 @@ export function useApexHftDesk() {
         blockedUtcSessions,
         sessionFilterEnabled,
         isOosValidated: symProfile?.status === 'OOS_VALIDATED',
+        droughtRelaxFactor: droughtRelaxation.factor,
       });
 
       const openDemoEntry =
@@ -1238,6 +1299,8 @@ export function useApexHftDesk() {
         correlatedWithSymbol,
         executionMetrics: metrics,
         vetoCounts: vetoFunnelBySymbol[sym] ?? {},
+        droughtRelaxation,
+        regimeShift,
       };
     });
   }, [
@@ -1247,6 +1310,8 @@ export function useApexHftDesk() {
     priceTicks,
     botCandleData,
     mode,
+    isRunning,
+    droughtRelaxationEnabled,
     config,
     sessionStats,
     effectiveBalance,
@@ -1353,6 +1418,17 @@ export function useApexHftDesk() {
         : fallbackSeries;
     const snap = analyzeMicrostructure(analysisSeries, 120);
     const currentUtcSession = getUtcSessionFromEpoch(snap.lastEpoch);
+    const droughtRelaxation = computeDroughtRelaxation(0, 0, droughtRelaxationEnabled && isRunning);
+    const effPayoutRate = Math.max(
+      0.1,
+      (effectivePayoutPct - dragInfo.effectiveLatencyDragPct) / 100
+    );
+    const regimeShift = detectFastRegimeShift(
+      sym,
+      analysisSeries,
+      symProfile?.recentAutopsies ?? [],
+      1 / (1 + effPayoutRate)
+    );
     const dec = evaluateApexSignal(snap, symConfig, symSession, effectiveBalance, symOffsets, {
       enabledStrategies,
       enabledDirections,
@@ -1366,6 +1442,7 @@ export function useApexHftDesk() {
       blockedUtcSessions,
       sessionFilterEnabled,
       isOosValidated: symProfile?.status === 'OOS_VALIDATED',
+      droughtRelaxFactor: droughtRelaxation.factor,
     });
     const meta = activeSymbol ? assetMetaMap[activeSymbol] : undefined;
 
@@ -1412,6 +1489,8 @@ export function useApexHftDesk() {
       correlatedWithSymbol: null,
       executionMetrics: metrics,
       vetoCounts: vetoFunnelBySymbol[sym] ?? {},
+      droughtRelaxation,
+      regimeShift,
     };
   }, [
     assetStates,
@@ -2482,6 +2561,16 @@ export function useApexHftDesk() {
         consecutiveLosses: symLossCount,
         strategyStats: symStats.strategyStats,
       };
+      // Atualiza contador individual de ticks ociosos e calcula relaxamento progressivo seguro por ativo
+      idleTicksBySymbolRef.current[sym] = (idleTicksBySymbolRef.current[sym] ?? 0) + 1;
+      const symLastTradeMs = lastTradeMsBySymbolRef.current[sym] ?? runningStartedAtMsRef.current;
+      const symIdleSec = Math.max(0, Math.floor((Date.now() - symLastTradeMs) / 1000));
+      const symDrought = computeDroughtRelaxation(
+        symIdleSec,
+        idleTicksBySymbolRef.current[sym],
+        droughtRelaxationEnabled
+      );
+
       const symOffsets = autoRegulationEnabled ? symProfile?.offsets : undefined;
       const symAnalysisSeries =
         symDurationUnit !== 't'
@@ -2507,6 +2596,7 @@ export function useApexHftDesk() {
           blockedUtcSessions: symBlockedUtcSessions,
           sessionFilterEnabled,
           isOosValidated: symProfile?.status === 'OOS_VALIDATED',
+          droughtRelaxFactor: symDrought.factor,
         }
       );
 
@@ -2652,6 +2742,9 @@ export function useApexHftDesk() {
         };
         nextShadowMap[sym] = pos;
         shadowMapDirty = true;
+        // Reseta seca deste ativo para voltar imediatamente ao Modo Sniper após abrir entrada
+        lastTradeMsBySymbolRef.current[sym] = Date.now();
+        idleTicksBySymbolRef.current[sym] = 0;
 
         newLedgerEntries.push({
           id,
@@ -2675,7 +2768,7 @@ export function useApexHftDesk() {
           fingerprint: entryFingerprint,
         });
         setStatusMessage(
-          `Shadow ${symDecision.direction} aberto em ${sym} ($${symDecision.recommendedStake.toFixed(2)} · ${symDurationLabel} · ${symAlloc.allocationMultiplier.toFixed(2)}x) · ${symDecision.strategyLabel}.`
+          `Shadow ${symDecision.direction} aberto em ${sym} ($${symDecision.recommendedStake.toFixed(2)} · ${symDurationLabel} · ${symAlloc.allocationMultiplier.toFixed(2)}x${symDrought.factor > 0 ? ` · ${symDrought.stageLabel}` : ''}) · ${symDecision.strategyLabel}.`
         );
       } else {
         if (accountType !== 'demo') continue;
@@ -2711,6 +2804,9 @@ export function useApexHftDesk() {
 
         inFlightDemoSymbolsRef.current.add(sym);
         openDemoCount += 1;
+        // Reseta seca deste ativo para retornar ao Modo Sniper após disparo real
+        lastTradeMsBySymbolRef.current[sym] = Date.now();
+        idleTicksBySymbolRef.current[sym] = 0;
 
         const dir = symDecision.direction;
         const strat = symDecision.strategy;
@@ -2962,6 +3058,7 @@ export function useApexHftDesk() {
     portfolioAllocationEnabled,
     sessionFilterEnabled,
     empiricalSlippageFeedbackEnabled,
+    droughtRelaxationEnabled,
   ]);
 
   // Helper paginado para buscar ticks reais na Deriv (usa até 5000 ticks em 1 única chamada para evitar RateLimit)
@@ -3014,6 +3111,8 @@ export function useApexHftDesk() {
         setLastGuardBlock('Modo Demo Live bloqueado fora da conta Demo.');
         return;
       }
+      runningStartedAtMsRef.current = Date.now();
+      idleTicksBySymbolRef.current = {};
       setLastGuardBlock(null);
       setIsRunning(true);
       setStatusMessage(
@@ -3068,6 +3167,12 @@ export function useApexHftDesk() {
     inFlightDemoSymbolsRef.current.clear();
     lastEntryMsBySymbolRef.current = {};
     lastDriftRecalMsBySymbolRef.current = {};
+    lastFastShiftRecalMsBySymbolRef.current = {};
+    lastTradeMsBySymbolRef.current = {};
+    idleTicksBySymbolRef.current = {};
+    runningStartedAtMsRef.current = Date.now();
+    lastMetaAuditLiveCountRef.current = 0;
+    lastStarvationAuditMsRef.current = 0;
     pendingCalibrationQueueRef.current = [];
     autoCalibratedOnceSetRef.current.clear();
     vetoFunnelRef.current = {};
@@ -3092,6 +3197,8 @@ export function useApexHftDesk() {
     setLastBrokerScanAt(null);
     setLastAutoRecalibrationAt(null);
     setNextAutoRecalibrationAt(null);
+    setLatestMetaAudit(null);
+    setMetaAuditHistory([]);
     setStudyGranularity('ticks');
 
     // Atualiza referências legadas (92% / 2.0%) para o padrão realista Deriv (88.5% / 2.5%) e re-sonda payouts reais
@@ -4054,6 +4161,175 @@ export function useApexHftDesk() {
     runAdaptiveStudy,
   ]);
 
+  // 2b) Meta-Auditor Estatístico Autônomo ("Meditar -> Validar OOS -> Auto-Promover")
+  const runMetaAuditNow = useCallback(
+    (trigger: ApexMetaAuditReport['trigger'] = 'MANUAL') => {
+      const droughtMap: Record<string, ApexDroughtRelaxationState> = {};
+      const shiftMap: Record<string, ApexRegimeShiftState> = {};
+      const payoutMap: Record<string, number | undefined> = {};
+      const ticksMap: Record<string, TickData[]> = {};
+
+      for (const st of assetStates) {
+        droughtMap[st.symbol] = st.droughtRelaxation;
+        shiftMap[st.symbol] = st.regimeShift;
+        payoutMap[st.symbol] = st.effectivePayoutPct;
+        ticksMap[st.symbol] = seriesBySymbolRef.current[st.symbol] ?? [];
+      }
+
+      const stakeLookup: Record<string, number> = {};
+      for (const row of ledgerRef.current) {
+        stakeLookup[`aut_${row.id}`] = row.stake;
+      }
+
+      const report = runAutonomousMetaAudit({
+        trigger,
+        symbols: selectedSymbolsRef.current,
+        profilesBySymbol: learningProfilesRef.current,
+        vetoFunnelBySymbol: vetoFunnelRef.current,
+        droughtStateBySymbol: droughtMap,
+        regimeShiftBySymbol: shiftMap,
+        ticksBySymbol: ticksMap,
+        payoutPctBySymbol: payoutMap,
+        config: configRef.current,
+        autoApplyEnabled: metaAuditorAutoApply,
+        stakeLookupByAutopsyId: stakeLookup,
+      });
+
+      const appliedProposals = report.proposals.filter((p) => p.status === 'APPLIED');
+      if (appliedProposals.length > 0) {
+        const recalTargets: string[] = [];
+        setLearningProfilesBySymbol((prev) => {
+          const next = { ...prev };
+          for (const prop of appliedProposals) {
+            const base = normalizeLearningProfile(prop.symbol, next[prop.symbol]);
+            const nextOffsets = prop.offsetDelta
+              ? clampAdaptiveOffsets({
+                  ofiMinOffset: base.offsets.ofiMinOffset + (prop.offsetDelta.ofiMinOffset ?? 0),
+                  zTrendMinOffset:
+                    base.offsets.zTrendMinOffset + (prop.offsetDelta.zTrendMinOffset ?? 0),
+                  zTrendMaxOffset:
+                    base.offsets.zTrendMaxOffset + (prop.offsetDelta.zTrendMaxOffset ?? 0),
+                  zRevertMinOffset:
+                    base.offsets.zRevertMinOffset + (prop.offsetDelta.zRevertMinOffset ?? 0),
+                  volRatioMaxOffset:
+                    base.offsets.volRatioMaxOffset + (prop.offsetDelta.volRatioMaxOffset ?? 0),
+                  vrEdgeMinOffset:
+                    base.offsets.vrEdgeMinOffset + (prop.offsetDelta.vrEdgeMinOffset ?? 0),
+                })
+              : base.offsets;
+            const nextStrategies = prop.strategyTogglePatch
+              ? { ...base.enabledStrategies, ...prop.strategyTogglePatch }
+              : base.enabledStrategies;
+            const nextDirections = prop.directionTogglePatch
+              ? { ...(base.enabledDirections ?? createDefaultDirectionToggle()), ...prop.directionTogglePatch }
+              : base.enabledDirections;
+
+            next[prop.symbol] = {
+              ...base,
+              status:
+                base.status === 'OOS_VALIDATED'
+                  ? 'OOS_VALIDATED'
+                  : hasActiveAdaptiveOffsets(nextOffsets)
+                    ? 'LEARNING_LIVE'
+                    : base.status,
+              offsets: nextOffsets,
+              enabledStrategies: nextStrategies,
+              enabledDirections: nextDirections,
+              updatedAt: report.timestamp,
+            };
+
+            if (prop.requestRecalibration) {
+              recalTargets.push(prop.symbol);
+            }
+          }
+          return next;
+        });
+
+        // Dispara recalibragem em Ticks para ativos com quebra rápida de regime (respeitando cooldown de 3 min)
+        if (isConnected && !isStudying && !isScanningBroker && !isBacktesting) {
+          const now = Date.now();
+          const firstRecal = recalTargets.find(
+            (s) => now - (lastFastShiftRecalMsBySymbolRef.current[s] ?? 0) >= 3 * 60_000
+          );
+          if (firstRecal) {
+            lastFastShiftRecalMsBySymbolRef.current[firstRecal] = now;
+            setLastAutoRecalibrationAt(new Date(now).toISOString());
+            void runAdaptiveStudy(firstRecal, { silent: true });
+          }
+        }
+      }
+
+      setLatestMetaAudit(report);
+      setMetaAuditHistory((prev) => [report, ...prev].slice(0, 12));
+      if (trigger === 'MANUAL' || appliedProposals.length > 0) {
+        setStatusMessage(report.summary);
+      }
+      return report;
+    },
+    [
+      assetStates,
+      metaAuditorAutoApply,
+      isConnected,
+      isStudying,
+      isScanningBroker,
+      isBacktesting,
+      runAdaptiveStudy,
+    ]
+  );
+
+  // Auto-disparo 1: Meta-Auditoria a cada bloco de 4 trades resolvidos ao vivo (4, 8, 12...)
+  useEffect(() => {
+    const totalResolved = sessionStats.totalTrades;
+    if (totalResolved >= 4 && totalResolved - lastMetaAuditLiveCountRef.current >= 4) {
+      lastMetaAuditLiveCountRef.current = totalResolved;
+      runMetaAuditNow('AUTO_BLOCK');
+    }
+  }, [sessionStats.totalTrades, runMetaAuditNow]);
+
+  // Auto-disparo 2: Resposta rápida a quebra de regime (SHIFT_DETECTED) ou seca prolongada de funil
+  useEffect(() => {
+    if (!isRunning || !isConnected || isStudying || isScanningBroker || isBacktesting) return;
+    const now = Date.now();
+
+    const shiftedAsset = assetStates.find(
+      (a) =>
+        a.isArmed &&
+        a.regimeShift.severity === 'SHIFT_DETECTED' &&
+        now - (lastFastShiftRecalMsBySymbolRef.current[a.symbol] ?? 0) >= 3 * 60_000
+    );
+    if (shiftedAsset) {
+      lastFastShiftRecalMsBySymbolRef.current[shiftedAsset.symbol] = now;
+      runMetaAuditNow('REGIME_SHIFT');
+      return;
+    }
+
+    // Checagem de funil estrangulado (seca >= 90s e >= 120 vetos sem trades)
+    const runningSec = Math.floor((now - runningStartedAtMsRef.current) / 1000);
+    if (
+      runningSec >= 90 &&
+      sessionStats.totalTrades === 0 &&
+      now - lastStarvationAuditMsRef.current >= 3 * 60_000
+    ) {
+      const anyStarved = assetStates.some((a) => {
+        const totalV = Object.values(a.vetoCounts).reduce((s, n) => s + (n ?? 0), 0);
+        return a.isArmed && totalV >= 120;
+      });
+      if (anyStarved) {
+        lastStarvationAuditMsRef.current = now;
+        runMetaAuditNow('STARVATION');
+      }
+    }
+  }, [
+    isRunning,
+    isConnected,
+    isStudying,
+    isScanningBroker,
+    isBacktesting,
+    assetStates,
+    sessionStats.totalTrades,
+    runMetaAuditNow,
+  ]);
+
   // 3) Autocalibragem automática ao escolher novos ativos (ou ativos ainda sem estudo 70/30)
   useEffect(() => {
     if (
@@ -4770,6 +5046,83 @@ export function useApexHftDesk() {
     executionMetricsBySymbol,
   ]);
 
+  // Relatório Mestre Unificado Pós-Mortem (1 único arquivo JSON com tudo: ledger, autópsias, estudos, funil de vetos, Meta-Auditor, mudanças de regime e matriz completa)
+  const exportUnifiedMasterReport = useCallback(() => {
+    const symbolSet = new Set<string>([
+      ...selectedSymbols,
+      ...Object.keys(learningProfilesBySymbol),
+      ...ledger.map((entry) => entry.symbol),
+    ]);
+    const allSymbols = Array.from(symbolSet).filter(Boolean);
+    const consolidatedDiagnostic = buildProfitLossDiagnosticReport(
+      allSymbols,
+      learningProfilesBySymbol,
+      {
+        scopeSymbol: null,
+        sourceFilter: 'ALL',
+      }
+    );
+
+    const droughtStateBySymbol: Record<string, ApexDroughtRelaxationState> = {};
+    const regimeShiftBySymbol: Record<string, ApexRegimeShiftState> = {};
+    const snapshotsBySymbol: Record<string, MicrostructureSnapshot | undefined> = {};
+    for (const st of assetStates) {
+      droughtStateBySymbol[st.symbol] = st.droughtRelaxation;
+      regimeShiftBySymbol[st.symbol] = st.regimeShift;
+      snapshotsBySymbol[st.symbol] = st.snapshot;
+    }
+
+    // Garante Meta-Auditoria atualizada no instante da exportação
+    const freshAudit = latestMetaAudit ?? runMetaAuditNow('MANUAL');
+
+    const masterPayload = buildUnifiedMasterPostMortemReport({
+      mode,
+      studyGranularity,
+      config,
+      selectedSymbols,
+      armedSymbols,
+      sessionStats,
+      learningProfilesBySymbol,
+      consolidatedDiagnostic,
+      ledger: ledger as unknown as Array<Record<string, unknown>>,
+      executionMetricsBySymbol,
+      vetoFunnelBySymbol: vetoFunnelRef.current,
+      droughtStateBySymbol,
+      regimeShiftBySymbol,
+      snapshotsBySymbol,
+      payoutQuotesBySymbol,
+      brokerScanResults,
+      latestMetaAudit: freshAudit,
+      metaAuditHistory: metaAuditHistory.length > 0 ? metaAuditHistory : freshAudit ? [freshAudit] : [],
+    });
+
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    triggerFileDownload(
+      `apex-hft-MASTER-POSTMORTEM-${stamp}.json`,
+      JSON.stringify(masterPayload, null, 2),
+      'application/json;charset=utf-8'
+    );
+    setStatusMessage(
+      `Relatório Mestre Unificado exportado (${allSymbols.length} ativo(s), ${ledger.length} trades, Meta-Auditor e funil de vetos completos).`
+    );
+  }, [
+    mode,
+    studyGranularity,
+    config,
+    selectedSymbols,
+    armedSymbols,
+    sessionStats,
+    learningProfilesBySymbol,
+    ledger,
+    executionMetricsBySymbol,
+    assetStates,
+    payoutQuotesBySymbol,
+    brokerScanResults,
+    latestMetaAudit,
+    metaAuditHistory,
+    runMetaAuditNow,
+  ]);
+
   const backtestResult = backtestResultsBySymbol[focusedAssetState.symbol] ?? null;
   const focusedLearningProfile = normalizeLearningProfile(
     focusedAssetState.symbol,
@@ -4824,6 +5177,13 @@ export function useApexHftDesk() {
     nextAutoRecalibrationAt,
     autoStartAfterTop8Scan,
     setAutoStartAfterTop8Scan,
+    droughtRelaxationEnabled,
+    setDroughtRelaxationEnabled,
+    metaAuditorAutoApply,
+    setMetaAuditorAutoApply,
+    latestMetaAudit,
+    metaAuditHistory,
+    runMetaAuditNow,
     isScanningBroker,
     brokerScanProgress,
     brokerScanResults,
@@ -4880,5 +5240,6 @@ export function useApexHftDesk() {
     exportLedgerCsv,
     exportAutopsiesJson,
     exportAllAutopsiesJson,
+    exportUnifiedMasterReport,
   };
 }
