@@ -296,7 +296,7 @@ describe('apex-adaptive-engine & upgrades', () => {
         exitPrice: 99,
         pnl: -2,
         outcome: 'LOST',
-        fingerprint: makeFingerprint({ ofiScore: 0.49, zStretch: 1.1, volRatio: 1.0 }),
+        fingerprint: makeFingerprint({ ofiScore: 0.41, zStretch: 1.1, volRatio: 1.0 }),
       });
       profile = applyAutopsyToProfile(profile, autopsy, 1.0);
     }
@@ -306,10 +306,11 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.status).toBe('LEARNING_LIVE');
     expect(profile.offsets.ofiMinOffset).toBe(ADAPTIVE_OFFSET_BOUNDS.ofiMinOffset.max);
     const eff = getEffectiveThresholds('balanced', profile.offsets);
-    expect(eff.ofiMin).toBeCloseTo(0.66, 2);
-    expect(eff.snapbackOfiMin).toBeCloseTo(0.20, 2);
-    expect(eff.snapbackOfiMax).toBeCloseTo(0.38, 2);
-    expect(eff.volMin).toBeCloseTo(0.90, 2);
+    expect(eff.ofiMin).toBeCloseTo(0.60, 2);
+    expect(eff.snapbackOfiMin).toBeCloseTo(0.18, 2);
+    expect(eff.snapbackOfiMax).toBeCloseTo(0.42, 2);
+    expect(eff.volMin).toBeCloseTo(0.78, 2);
+    expect(eff.entropyMax).toBeCloseTo(0.975, 3);
   });
 
   it('runs deterministic 70/30 Walk-Forward study on both 1m candles and real tick series with P10/P50/P90 signature and candidate scoreboard', () => {

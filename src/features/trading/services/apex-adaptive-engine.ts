@@ -915,38 +915,42 @@ export function getEffectiveThresholds(
 ) {
   const safe = clampAdaptiveOffsets(offsets);
   const relax = clamp(droughtRelaxFactor, 0, 1);
-  // v8.0: Sincronizado 1:1 com evaluateApexSignal
-  const baseOfi = (profile === 'aggressive' ? 0.45 : 0.5) - relax * 0.05;
-  const impulseOfiMax = profile === 'aggressive' ? 0.84 : 0.8;
-  const baseZMin = (profile === 'aggressive' ? 0.84 : 0.92) - relax * 0.08;
-  const baseZMax = (profile === 'aggressive' ? 2.2 : 1.98) + relax * 0.12;
-  const baseZRev = (profile === 'aggressive' ? 1.84 : 1.92) - relax * 0.08;
-  const zRevertMax = profile === 'aggressive' ? 2.54 : 2.4;
+  // v8.1: Sincronizado 1:1 com evaluateApexSignal
+  const baseOfi = (profile === 'aggressive' ? 0.4 : 0.44) - relax * 0.05;
+  const impulseOfiMax = profile === 'aggressive' ? 0.86 : 0.82;
+  const baseZMin = (profile === 'aggressive' ? 0.78 : 0.84) - relax * 0.08;
+  const baseZMax = (profile === 'aggressive' ? 2.25 : 2.05) + relax * 0.12;
+  const baseZRev = (profile === 'aggressive' ? 1.68 : 1.76) - relax * 0.08;
+  const zRevertMax = profile === 'aggressive' ? 2.55 : 2.42;
   const snapbackOfiMin = Number(
-    clamp((profile === 'aggressive' ? 0.16 : 0.2) - relax * 0.04, 0.14, 0.24).toFixed(2)
+    clamp((profile === 'aggressive' ? 0.14 : 0.18) - relax * 0.04, 0.12, 0.22).toFixed(2)
   );
-  const snapbackOfiMax = profile === 'aggressive' ? 0.42 : 0.38;
-  const baseVol = (profile === 'aggressive' ? 1.72 : 1.58) + relax * 0.12;
-  const baseVrTrend = (profile === 'aggressive' ? 1.13 : 1.15) - relax * 0.03;
-  const volMin = profile === 'aggressive' ? 0.84 : 0.9;
-  const entropyMax = profile === 'aggressive' ? 0.96 : 0.94;
+  const snapbackOfiMax = profile === 'aggressive' ? 0.46 : 0.42;
+  const baseVol = (profile === 'aggressive' ? 1.75 : 1.6) + relax * 0.12;
+  const baseVrTrend = (profile === 'aggressive' ? 1.12 : 1.14) - relax * 0.025;
+  const volMin = Number(
+    clamp((profile === 'aggressive' ? 0.74 : 0.78) - relax * 0.04, 0.72, 0.86).toFixed(2)
+  );
+  const entropyMax = Number(
+    clamp((profile === 'aggressive' ? 0.985 : 0.975) + relax * 0.01, 0.94, 0.99).toFixed(3)
+  );
   const snapbackLag1Max = Number(
-    (profile === 'aggressive' ? -0.06 : -0.1 + relax * 0.015).toFixed(2)
+    (profile === 'aggressive' ? -0.05 : -0.07 + relax * 0.015).toFixed(2)
   );
 
-  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.32, 0.74).toFixed(2));
-  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.7, 1.45).toFixed(2));
+  const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.3, 0.74).toFixed(2));
+  const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.65, 1.45).toFixed(2));
   const zTrendMax = Number(
     clamp(baseZMax + safe.zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 2.75).toFixed(2)
   );
-  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.78, 2.22).toFixed(2));
-  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.85).toFixed(2));
+  const zRevertMin = Number(clamp(baseZRev + safe.zRevertMinOffset, 1.62, 2.18).toFixed(2));
+  const volMax = Number(clamp(baseVol + safe.volRatioMaxOffset, 1.25, 1.88).toFixed(2));
   const vrTrendFloor = Number(clamp(baseVrTrend + safe.vrEdgeMinOffset, 1.09, 1.3).toFixed(2));
   const vrRevertCeiling = Number(
     (
       profile === 'aggressive'
-        ? clamp(0.83 - safe.vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
-        : clamp(0.8 - safe.vrEdgeMinOffset + relax * 0.015, 0.7, 0.82)
+        ? clamp(0.85 - safe.vrEdgeMinOffset + relax * 0.02, 0.74, 0.87)
+        : clamp(0.83 - safe.vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
     ).toFixed(2)
   );
 
@@ -1097,34 +1101,34 @@ export function runTradeAutopsy(params: {
     if (slippageKilledTrade) {
       secondaryCauseLabels.push(CAUSE_LABELS.SLIPPAGE_EXECUTION_LOSS.label);
     }
-    const compressedVolFloor = 0.9;
+    const compressedVolFloor = 0.78;
     if (fingerprint.volRatio < compressedVolFloor) {
       secondaryCauseLabels.push(CAUSE_LABELS.COMPRESSED_VOL_TRAP.label);
     }
-    if (fingerprint.volRatio >= 1.42) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
+    if (fingerprint.volRatio >= 1.45) secondaryCauseLabels.push(CAUSE_LABELS.VOL_EXPANSION.label);
     if (
-      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.98) ||
-      (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.32)
+      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 2.05) ||
+      (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.35)
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.LATE_OVERSTRETCH.label);
     }
-    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.5) {
+    if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.44) {
       secondaryCauseLabels.push(CAUSE_LABELS.WEAK_OFI_DRIFT.label);
     }
     if (
       fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-      (absOfi > 0.38 || absZ < 1.92)
+      (absOfi > 0.42 || absZ < 1.76)
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.FALSE_EXHAUSTION.label);
     }
     if (
-      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.05) ||
+      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.04) ||
       (fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-        (fingerprint.vr4 > 0.8 || fingerprint.lag1Autocorr > -0.1))
+        (fingerprint.vr4 > 0.83 || fingerprint.lag1Autocorr > -0.07))
     ) {
       secondaryCauseLabels.push(CAUSE_LABELS.MARGINAL_REGIME.label);
     }
-    if (fingerprint.signEntropy >= 0.94) {
+    if (fingerprint.signEntropy >= 0.975) {
       secondaryCauseLabels.push(CAUSE_LABELS.NOISY_ENTROPY.label);
     }
 
@@ -1140,8 +1144,8 @@ export function runTradeAutopsy(params: {
       maeBps <= -1.2;
     const snapbackCoinFlipChop =
       fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-      absOfi < 0.22 &&
-      fingerprint.signEntropy >= 0.96;
+      absOfi < 0.2 &&
+      fingerprint.signEntropy >= 0.996;
 
     if (slippageKilledTrade) {
       primaryCauseId = 'SLIPPAGE_EXECUTION_LOSS';
@@ -1153,37 +1157,37 @@ export function runTradeAutopsy(params: {
       suggestedDelta = {};
     } else if (snapbackCoinFlipChop) {
       primaryCauseId = 'NOISY_ENTROPY';
-      lesson = `Ruído 50/50 sem fluxo direcional prévio (|OFI|=${absOfi.toFixed(2)} < 0.22, H=${fingerprint.signEntropy.toFixed(2)}). Bloqueado pelo piso de fluxo Snapback v8.0 sem distorcer |Z|.`;
+      lesson = `Ruído 50/50 sem fluxo direcional prévio (|OFI|=${absOfi.toFixed(2)} < 0.20, H=${fingerprint.signEntropy.toFixed(2)}). Bloqueado pelo piso de fluxo Snapback v8.1 sem distorcer |Z|.`;
       suggestedDelta = {};
-    } else if (fingerprint.volRatio >= 1.42) {
+    } else if (fingerprint.volRatio >= 1.45) {
       primaryCauseId = 'VOL_EXPANSION';
       lesson = `Vol-of-Vol elevado (${fingerprint.volRatio.toFixed(2)}x) ampliou ruído de expiração. Teto de volatilidade levemente reduzido.`;
       suggestedDelta = { volRatioMaxOffset: -0.05 };
-    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 1.98) {
+    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absZ >= 2.05) {
       primaryCauseId = 'LATE_OVERSTRETCH';
       lesson = `Entrada tardia com tendência já esticada (|Z|=${absZ.toFixed(2)}). Limite superior de |Z| ajustado para evitar topo/fundo.`;
       suggestedDelta = { zTrendMaxOffset: -0.045 };
-    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.32) {
+    } else if (fingerprint.strategy === 'SNAPBACK_REVERSION' && absZ >= 2.35) {
       primaryCauseId = 'LATE_OVERSTRETCH';
-      lesson = `Ruptura direcional mascarada de reversão (|Z|=${absZ.toFixed(2)} >= 2.32σ). Filtro de VR4 reforçado sem expulsar |Z| do núcleo ótimo [1.92, 2.25].`;
+      lesson = `Ruptura direcional mascarada de reversão (|Z|=${absZ.toFixed(2)} >= 2.35σ). Filtro de VR4 reforçado sem expulsar |Z| do núcleo ótimo [1.76, 2.25].`;
       suggestedDelta = { vrEdgeMinOffset: 0.006 };
-    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.5) {
+    } else if (fingerprint.strategy === 'IMPULSE_CONTINUATION' && absOfi < 0.44) {
       primaryCauseId = 'WEAK_OFI_DRIFT';
       lesson = `Fluxo OFI insuficiente (|OFI|=${absOfi.toFixed(2)}) não sustentou o impulso. Exigência mínima de OFI elevada.`;
       suggestedDelta = {
         ofiMinOffset: 0.014,
-        ...(absZ < 0.9 ? { zTrendMinOffset: 0.012 } : {}),
+        ...(absZ < 0.85 ? { zTrendMinOffset: 0.012 } : {}),
       };
     } else if (
       fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-      (absOfi > 0.38 || absZ < 1.92)
+      (absOfi > 0.42 || absZ < 1.76)
     ) {
       primaryCauseId = 'FALSE_EXHAUSTION';
       lesson =
-        absOfi > 0.38
-          ? `Falsa exaustão contra fluxo ativo (|OFI|=${absOfi.toFixed(2)} > 0.38). Teto rígido |OFI| <= 0.38 protege novas entradas; borda VR4 reforçada.`
-          : `Falsa exaustão em esticamento curto (|Z|=${absZ.toFixed(2)} < 1.92σ). Piso mínimo de |Z| ajustado levemente dentro do sweet spot.`;
-      suggestedDelta = absOfi > 0.38 ? { vrEdgeMinOffset: 0.006 } : { zRevertMinOffset: 0.025 };
+        absOfi > 0.42
+          ? `Falsa exaustão contra fluxo ativo (|OFI|=${absOfi.toFixed(2)} > 0.42). Teto rígido |OFI| <= 0.42 protege novas entradas; borda VR4 reforçada.`
+          : `Falsa exaustão em esticamento curto (|Z|=${absZ.toFixed(2)} < 1.76σ). Piso mínimo de |Z| ajustado levemente dentro do sweet spot.`;
+      suggestedDelta = absOfi > 0.42 ? { vrEdgeMinOffset: 0.006 } : { zRevertMinOffset: 0.025 };
     } else if (wentPositiveThenReversed) {
       primaryCauseId = 'EXPIRED_TOO_LATE';
       lesson = `Direção correta durante o contrato (MFE +${mfeBps!.toFixed(1)}bps), mas reverteu antes do vencimento em ${durationLabel}. Considere testar expiração menor.`;
@@ -1199,14 +1203,14 @@ export function runTradeAutopsy(params: {
           : {}),
       };
     } else if (
-      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.05) ||
+      (fingerprint.strategy === 'IMPULSE_CONTINUATION' && vrTrendMargin < 0.04) ||
       (fingerprint.strategy === 'SNAPBACK_REVERSION' &&
-        (fingerprint.vr4 > 0.8 || fingerprint.lag1Autocorr > -0.1))
+        (fingerprint.vr4 > 0.83 || fingerprint.lag1Autocorr > -0.07))
     ) {
       primaryCauseId = 'MARGINAL_REGIME';
       lesson = `Regime limítrofe (VR4=${fingerprint.vr4.toFixed(2)}, ρ1=${fingerprint.lag1Autocorr.toFixed(2)}) próximo ao passeio aleatório. Filtro de distância VR4 endurecido.`;
       suggestedDelta = { vrEdgeMinOffset: 0.008 };
-    } else if (fingerprint.signEntropy >= 0.94) {
+    } else if (fingerprint.signEntropy >= 0.975) {
       primaryCauseId = 'NOISY_ENTROPY';
       lesson = `Entropia elevada (${fingerprint.signEntropy.toFixed(2)}) indicou disputa 50/50 de direção. Reforçando seletividade de fluxo e regime.`;
       suggestedDelta = { vrEdgeMinOffset: 0.005, ofiMinOffset: 0.008 };

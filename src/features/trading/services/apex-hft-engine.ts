@@ -9,9 +9,9 @@
 import type { CandleData, TickData } from '@/lib/types';
 import { clampSafeStake } from '@/features/trading/services/execution-safety-guard';
 
-export const APEX_DESK_VERSION = 'v8.0';
-export const APEX_DESK_RELEASE_NAME = 'Calibração Profunda 20k, Fluxo Limpo & Cockpit Responsivo';
-export const APEX_PERSISTED_SCHEMA_VERSION = 8;
+export const APEX_DESK_VERSION = 'v8.1';
+export const APEX_DESK_RELEASE_NAME = 'Imunidade a Gaps Ao Vivo & Banda Empírica Calibrada';
+export const APEX_PERSISTED_SCHEMA_VERSION = 9;
 
 export type ApexRegime =
   | 'TREND_PERSISTENT'
@@ -598,12 +598,58 @@ export function resampleSeriesForHorizon(
 }
 
 /**
+ * Isola o segmento contíguo mais recente de uma série de ticks/velas, descartando saltos
+ * temporais anômalos (ex.: reconexão WebSocket ou pausa de aba do navegador) que de outra forma
+ * injetariam um retorno sintético gigante corrompendo Vol-of-Vol, VR4, Z-Stretch e taxa de ticks.
+ */
+export function sanitizeContiguousTickSegment(series: TickData[], maxWindow = 120): TickData[] {
+  const valid = series
+    .filter((pt) => Number.isFinite(pt.price) && pt.price > 0 && Number.isFinite(pt.epoch))
+    .slice(-maxWindow);
+
+  if (valid.length <= 2) return valid;
+
+  // Garante ordenação estritamente crescente de epoch (remove duplicados/fora de ordem)
+  const monotonic: TickData[] = [valid[0]];
+  for (let i = 1; i < valid.length; i++) {
+    const prev = monotonic[monotonic.length - 1];
+    if (valid[i].epoch > prev.epoch) {
+      monotonic.push(valid[i]);
+    } else if (valid[i].epoch === prev.epoch) {
+      monotonic[monotonic.length - 1] = valid[i];
+    }
+  }
+  if (monotonic.length <= 2) return monotonic;
+
+  const dts: number[] = [];
+  for (let i = 1; i < monotonic.length; i++) {
+    const dt = monotonic[i].epoch - monotonic[i - 1].epoch;
+    if (dt > 0) dts.push(dt);
+  }
+  if (dts.length === 0) return monotonic;
+
+  const sortedDts = [...dts].sort((a, b) => a - b);
+  const medianDt = sortedDts[Math.floor(sortedDts.length / 2)] || 1;
+  // Limiar adaptativo: 15s mínimo para ticks 1s, 24s para ticks 2s, 720s (12m) para velas 1m
+  const gapThresholdSec = Math.max(15, medianDt * 12);
+
+  let segmentStart = 0;
+  for (let i = monotonic.length - 1; i >= 1; i--) {
+    const dt = monotonic[i].epoch - monotonic[i - 1].epoch;
+    if (dt > gapThresholdSec) {
+      segmentStart = i;
+      break;
+    }
+  }
+
+  return segmentStart > 0 ? monotonic.slice(segmentStart) : monotonic;
+}
+
+/**
  * Camada 1: Analisa a janela deslizante de ticks (ou fechamentos) e classifica o regime real.
  */
 export function analyzeMicrostructure(series: TickData[], maxWindow = 120): MicrostructureSnapshot {
-  const clean = series
-    .filter((pt) => Number.isFinite(pt.price) && pt.price > 0 && Number.isFinite(pt.epoch))
-    .slice(-maxWindow);
+  const clean = sanitizeContiguousTickSegment(series, maxWindow);
 
   const sampleSize = clean.length;
   const lastPoint = clean[sampleSize - 1] ?? { epoch: 0, price: 0 };
@@ -918,29 +964,35 @@ export function evaluateApexSignal(
   // Relaxamento progressivo por ativo (0 = Sniper restritivo -> 1 = exploração segura dentro de pisos rígidos)
   const relax = clampVal(options?.droughtRelaxFactor ?? 0, 0, 1);
 
-  // Thresholds calibrados empiricamente (v8.0 — Fluxo Limpo & Calibração Profunda 20k):
-  //  - Piso de exaustão real no Snapback: |OFI| ∈ [0.20, 0.38] (estudo v7.0 provou 75% WR em [0.25, 0.35] vs 0% WR em |OFI| < 0.25!)
-  //  - Banda FECHADA de Snapback |Z| ∈ [1.92, 2.40] (abre volume saudável sem entrar em rompimentos > 2.40σ)
-  //  - Piso Vol-of-Vol >= 0.90x (desbloqueia setups limpos em volatilidade ativa normal mantendo bloqueio à compressão morta)
-  //  - Impulso limpo (VR4 >= 1.15, |OFI| ∈ [0.50, 0.80], |Z| ∈ [0.92, 1.98], H <= 0.93) para Dual-Regime produtivo
-  const baseOfiMin = (config.profile === 'aggressive' ? 0.45 : 0.5) - relax * 0.05;
-  const impulseOfiMax = config.profile === 'aggressive' ? 0.84 : 0.8;
-  const baseZTrendMin = (config.profile === 'aggressive' ? 0.84 : 0.92) - relax * 0.08;
-  const baseZTrendMax = (config.profile === 'aggressive' ? 2.22 : 1.98) + relax * 0.12;
-  const baseZRevertMin = (config.profile === 'aggressive' ? 1.84 : 1.92) - relax * 0.08;
-  const zRevertMax = config.profile === 'aggressive' ? 2.54 : 2.4;
+  // Thresholds calibrados empiricamente (v8.1 — Distribuição Empírica Real dos Sintéticos sem Overfitting):
+  //  - Quantis reais observados (Relatório Mestre v3): volRatio P10=0.69 / P50=0.97; |Z| P90=1.87; signEntropy P10=0.934 / P50=0.993
+  //  - Piso Vol-of-Vol >= 0.78x (bloqueia compressão morta no fundo ~18% sem matar 37% das barras saudáveis)
+  //  - Banda FECHADA de Snapback |Z| ∈ [1.76, 2.42] e |OFI| ∈ [0.18, 0.42] (preserva teto anti-rompimento com 2–3x mais amostras OOS)
+  //  - Impulso calibrado à entropia real (H <= 0.975, VR4 >= 1.14, |OFI| ∈ [0.44, 0.82], |Z| ∈ [0.84, 2.05])
+  const baseOfiMin = (config.profile === 'aggressive' ? 0.4 : 0.44) - relax * 0.05;
+  const impulseOfiMax = config.profile === 'aggressive' ? 0.86 : 0.82;
+  const baseZTrendMin = (config.profile === 'aggressive' ? 0.78 : 0.84) - relax * 0.08;
+  const baseZTrendMax = (config.profile === 'aggressive' ? 2.25 : 2.05) + relax * 0.12;
+  const baseZRevertMin = (config.profile === 'aggressive' ? 1.68 : 1.76) - relax * 0.08;
+  const zRevertMax = config.profile === 'aggressive' ? 2.55 : 2.42;
   const snapbackOfiMin = Number(
-    clampVal((config.profile === 'aggressive' ? 0.16 : 0.2) - relax * 0.04, 0.14, 0.24).toFixed(3)
+    clampVal((config.profile === 'aggressive' ? 0.14 : 0.18) - relax * 0.04, 0.12, 0.22).toFixed(3)
   );
-  const snapbackOfiMax = config.profile === 'aggressive' ? 0.42 : 0.38;
-  const impulseVolMin = config.profile === 'aggressive' ? 0.84 : 0.9;
-  const snapbackVolMin = config.profile === 'aggressive' ? 0.84 : 0.9;
+  const snapbackOfiMax = config.profile === 'aggressive' ? 0.46 : 0.42;
+  const impulseVolMin = Number(
+    clampVal((config.profile === 'aggressive' ? 0.74 : 0.78) - relax * 0.04, 0.72, 0.86).toFixed(2)
+  );
+  const snapbackVolMin = Number(
+    clampVal((config.profile === 'aggressive' ? 0.74 : 0.78) - relax * 0.04, 0.72, 0.86).toFixed(2)
+  );
   const baseVolMin = snapshot.regime === 'MEAN_REVERTING' ? snapbackVolMin : impulseVolMin;
-  const baseVolMax = (config.profile === 'aggressive' ? 1.72 : 1.58) + relax * 0.12;
-  const baseVrTrendFloor = (config.profile === 'aggressive' ? 1.13 : 1.15) - relax * 0.025;
-  const impulseEntropyMax = config.profile === 'aggressive' ? 0.96 : 0.93;
+  const baseVolMax = (config.profile === 'aggressive' ? 1.75 : 1.6) + relax * 0.12;
+  const baseVrTrendFloor = (config.profile === 'aggressive' ? 1.12 : 1.14) - relax * 0.025;
+  const impulseEntropyMax = Number(
+    clampVal((config.profile === 'aggressive' ? 0.985 : 0.975) + relax * 0.01, 0.94, 0.99).toFixed(3)
+  );
   const snapbackLag1Max = Number(
-    (config.profile === 'aggressive' ? -0.06 : -0.1 + relax * 0.015).toFixed(3)
+    (config.profile === 'aggressive' ? -0.05 : -0.07 + relax * 0.015).toFixed(3)
   );
 
   const ofiMinOffset = clampVal(adaptiveOffsets?.ofiMinOffset ?? 0, -0.08, 0.16);
@@ -950,20 +1002,20 @@ export function evaluateApexSignal(
   const volRatioMaxOffset = clampVal(adaptiveOffsets?.volRatioMaxOffset ?? 0, -0.35, 0.15);
   const vrEdgeMinOffset = clampVal(adaptiveOffsets?.vrEdgeMinOffset ?? 0, -0.02, 0.08);
 
-  const ofiMin = Number(clampVal(baseOfiMin + ofiMinOffset, 0.32, 0.74).toFixed(3));
-  const zTrendMin = Number(clampVal(baseZTrendMin + zTrendMinOffset, 0.7, 1.45).toFixed(3));
+  const ofiMin = Number(clampVal(baseOfiMin + ofiMinOffset, 0.3, 0.74).toFixed(3));
+  const zTrendMin = Number(clampVal(baseZTrendMin + zTrendMinOffset, 0.65, 1.45).toFixed(3));
   const zTrendMax = Number(
     clampVal(baseZTrendMax + zTrendMaxOffset, Math.max(zTrendMin + 0.35, 1.55), 2.75).toFixed(3)
   );
-  const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.78, 2.22).toFixed(3));
+  const zRevertMin = Number(clampVal(baseZRevertMin + zRevertMinOffset, 1.62, 2.18).toFixed(3));
   const volMin = baseVolMin;
-  const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.25, 1.85).toFixed(2));
-  const vrTrendFloor = Number(clampVal(baseVrTrendFloor + vrEdgeMinOffset, 1.1, 1.3).toFixed(3));
+  const volMax = Number(clampVal(baseVolMax + volRatioMaxOffset, 1.25, 1.88).toFixed(2));
+  const vrTrendFloor = Number(clampVal(baseVrTrendFloor + vrEdgeMinOffset, 1.09, 1.3).toFixed(3));
   const vrRevertCeiling = Number(
     (
       config.profile === 'aggressive'
-        ? clampVal(0.83 - vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
-        : clampVal(0.8 - vrEdgeMinOffset + relax * 0.015, 0.7, 0.815)
+        ? clampVal(0.85 - vrEdgeMinOffset + relax * 0.02, 0.74, 0.87)
+        : clampVal(0.83 - vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
     ).toFixed(3)
   );
 
@@ -1063,7 +1115,7 @@ export function evaluateApexSignal(
   // Cálculo do stake assimétrico (Anti-Martingale travado a ativos OOS_VALIDATED e vol saudável >= 0.90x)
   // + Ponderação por Qualidade OOS de Portfólio (limitada a <= 1.0x quando não validado no OOS)
   const oosValidatedForScaling = options?.isOosValidated ?? true;
-  const volHealthyForScaling = snapshot.volRatio >= 0.9;
+  const volHealthyForScaling = snapshot.volRatio >= 0.85;
   let baseStreakMultiplier = 1.0;
   if (session.consecutiveLosses >= 2) {
     baseStreakMultiplier = 0.75;
@@ -1146,7 +1198,7 @@ export function evaluateApexSignal(
       const aligned = Math.sign(snapshot.ofiScore) === Math.sign(snapshot.zStretch);
       const entropyOk = snapshot.signEntropy <= impulseEntropyMax;
       // Confirmação multi-escala (VR8): veta impulso quando o horizonte maior está fortemente anti-persistente
-      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 >= 0.86 : snapshot.vr8 >= 0.96;
+      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 >= 0.84 : snapshot.vr8 >= 0.92;
       const ofiInBand = absOfi >= ofiMin && absOfi <= impulseOfiMax;
 
       if (ofiInBand && absZ >= zTrendMin && absZ <= zTrendMax && aligned && entropyOk && multiScaleOk) {
@@ -1157,28 +1209,28 @@ export function evaluateApexSignal(
         } else {
           direction = candidateDir;
           const vrExcess = Math.min(0.35, Math.max(0, snapshot.vr4 - 1.12));
-          const vr8Bonus = snapshot.vr8 >= 1.12 ? Math.min(0.014, (snapshot.vr8 - 1.12) * 0.04) : -0.008;
-          const entropyBonus = snapshot.signEntropy < 0.88 ? (0.88 - snapshot.signEntropy) * 0.035 : 0;
-          // Curva em sino para |OFI|: zona ótima [0.52, 0.70]; penaliza exaustão extrema (> 0.72) em Volatility
-          const ofiDistanceFromSweetSpot = Math.abs(absOfi - 0.6);
+          const vr8Bonus = snapshot.vr8 >= 1.1 ? Math.min(0.014, (snapshot.vr8 - 1.1) * 0.04) : -0.004;
+          const entropyBonus = snapshot.signEntropy < 0.95 ? (0.95 - snapshot.signEntropy) * 0.05 : 0;
+          // Curva em sino para |OFI|: zona ótima [0.48, 0.70]; penaliza exaustão extrema (> 0.74) em Volatility
+          const ofiDistanceFromSweetSpot = Math.abs(absOfi - 0.58);
           const ofiBellBonus =
-            absOfi <= 0.72
-              ? Math.max(0, 0.016 - ofiDistanceFromSweetSpot * 0.08)
-              : -Math.min(0.022, (absOfi - 0.72) * 0.085);
-          // Bônus para volatilidade ativa equilibrada [0.95, 1.32] e cautela perto do piso
+            absOfi <= 0.74
+              ? Math.max(0, 0.016 - ofiDistanceFromSweetSpot * 0.07)
+              : -Math.min(0.022, (absOfi - 0.74) * 0.085);
+          // Bônus para volatilidade ativa equilibrada [0.92, 1.38] e neutro em [0.78, 0.92)
           const volQualityAdj =
-            snapshot.volRatio >= 0.98 && snapshot.volRatio <= 1.35
+            snapshot.volRatio >= 0.92 && snapshot.volRatio <= 1.38
               ? 0.009
-              : snapshot.volRatio < 0.95
-                ? -0.008
-                : 0;
+              : snapshot.volRatio >= 0.78
+                ? 0.003
+                : -0.008;
           const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
           const rawBoost =
             0.032 + vrExcess * 0.06 + ofiBellBonus + vr8Bonus + entropyBonus + volQualityAdj + ratePenalty;
           structuralEdgeBoost = options?.conservativePrior
             ? clampVal(rawBoost * 0.6, 0.008, 0.05)
             : clampVal(rawBoost, 0.012, 0.072);
-          rationale = `Impulso persistente validado (v8.0): VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}, H=${snapshot.signEntropy.toFixed(2)}.`;
+          rationale = `Impulso persistente validado (v8.1): VR4=${snapshot.vr4.toFixed(2)}, VR8=${snapshot.vr8.toFixed(2)}, OFI=${snapshot.ofiScore.toFixed(2)}, Z=${snapshot.zStretch.toFixed(2)}, H=${snapshot.signEntropy.toFixed(2)}.`;
         }
       } else if (!entropyOk) {
         vetoCode = 'HIGH_ENTROPY';
@@ -1206,18 +1258,18 @@ export function evaluateApexSignal(
       const absZ = Math.abs(snapshot.zStretch);
       const absOfi = Math.abs(snapshot.ofiScore);
       const decelerating =
-        (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.04) ||
-        (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.04);
-      // v8.0: Exaustão real com fluxo prévio válido |OFI| ∈ [snapbackOfiMin, snapbackOfiMax]
-      // + Banda FECHADA |Z| ∈ [zRevertMin, zRevertMax] + guarda contra ruído 50/50 (entropia >= 0.995 com fluxo raso)
+        (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.06) ||
+        (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.06);
+      // v8.1: Exaustão real com fluxo prévio válido |OFI| ∈ [snapbackOfiMin, snapbackOfiMax]
+      // + Banda FECHADA |Z| ∈ [zRevertMin, zRevertMax] + guarda contra ruído 50/50 extremo
       const ofiTooWeak = absOfi < snapbackOfiMin;
       const ofiTooStrong = absOfi > snapbackOfiMax;
       const ofiFadingOk = !ofiTooWeak && !ofiTooStrong;
       const zInClosedBand = absZ >= zRevertMin && absZ <= zRevertMax;
       const coinFlipNoiseChop =
-        config.profile !== 'aggressive' && absOfi < 0.24 && snapshot.signEntropy >= 0.995;
+        config.profile !== 'aggressive' && absOfi < 0.2 && snapshot.signEntropy >= 0.996;
       // Confirmação multi-escala (VR8): evita apostar contra tendência estrutural forte
-      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.24 : snapshot.vr8 <= 1.12;
+      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.25 : snapshot.vr8 <= 1.15;
 
       if (zInClosedBand && decelerating && multiScaleOk && ofiFadingOk && !coinFlipNoiseChop) {
         const candidateDir: 'CALL' | 'PUT' = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
@@ -1226,30 +1278,28 @@ export function evaluateApexSignal(
           vetoReason = `Direção ${candidateDir} desativada para este ativo pelo estudo de assimetria.`;
         } else {
           direction = candidateDir;
-          const vrDeficit = Math.min(0.28, Math.max(0, 0.82 - snapshot.vr4));
-          const vr8Bonus = snapshot.vr8 <= 0.85 ? Math.min(0.014, (0.85 - snapshot.vr8) * 0.04) : -0.008;
-          const lag1Bonus = snapshot.lag1Autocorr <= -0.15 ? 0.008 : 0;
-          // Curva de probabilidade recalibrada (v8.0):
-          //  - Premia exaustão genuína em |OFI| ∈ [0.24, 0.35] (75% WR empírico na v7.0 vs 0% abaixo de 0.25!)
-          //  - Curva em SINO de |Z| centrada em 2.15σ
+          const vrDeficit = Math.min(0.28, Math.max(0, 0.85 - snapshot.vr4));
+          const vr8Bonus = snapshot.vr8 <= 0.9 ? Math.min(0.014, (0.9 - snapshot.vr8) * 0.04) : -0.004;
+          const lag1Bonus = snapshot.lag1Autocorr <= -0.12 ? 0.008 : 0;
+          // Curva de probabilidade recalibrada (v8.1): alinhada à banda empírica [1.76, 2.42] e Vol >= 0.78x
           const ofiExhaustionBonus =
-            absOfi >= 0.25 && absOfi <= 0.35
+            absOfi >= 0.22 && absOfi <= 0.36
               ? 0.016
-              : absOfi >= 0.2 && absOfi <= 0.38
-                ? 0.007
-                : -0.012;
+              : absOfi >= 0.18 && absOfi <= 0.42
+                ? 0.009
+                : -0.01;
           const volQualityAdj =
-            snapshot.volRatio >= 1.0 && snapshot.volRatio <= 1.45
+            snapshot.volRatio >= 0.92 && snapshot.volRatio <= 1.45
               ? 0.012
-              : snapshot.volRatio >= 0.9
+              : snapshot.volRatio >= 0.78
                 ? 0.005
-                : -0.014;
+                : -0.012;
           const zSweetSpotBonus = Number(
-            Math.max(-0.006, 0.015 - Math.abs(absZ - 2.15) * 0.055).toFixed(4)
+            Math.max(-0.004, 0.015 - Math.abs(absZ - 2.05) * 0.042).toFixed(4)
           );
           const ratePenalty = snapshot.tickRatePerSec > 0 && snapshot.tickRatePerSec < 0.08 ? -0.008 : 0;
           const rawBoost =
-            0.016 +
+            0.02 +
             vrDeficit * 0.075 +
             zSweetSpotBonus +
             ofiExhaustionBonus +
@@ -1260,7 +1310,7 @@ export function evaluateApexSignal(
           structuralEdgeBoost = options?.conservativePrior
             ? clampVal(rawBoost * 0.65, 0.008, 0.056)
             : clampVal(rawBoost, 0.012, 0.082);
-          rationale = `Snapback elástico validado (v8.0): VR4=${snapshot.vr4.toFixed(2)}, ρ1=${snapshot.lag1Autocorr.toFixed(2)}, |Z|=${absZ.toFixed(2)}∈[${zRevertMin},${zRevertMax}], |OFI|=${absOfi.toFixed(2)}∈[${snapbackOfiMin},${snapbackOfiMax}], Vol=${snapshot.volRatio.toFixed(2)}x.`;
+          rationale = `Snapback elástico validado (v8.1): VR4=${snapshot.vr4.toFixed(2)}, ρ1=${snapshot.lag1Autocorr.toFixed(2)}, |Z|=${absZ.toFixed(2)}∈[${zRevertMin},${zRevertMax}], |OFI|=${absOfi.toFixed(2)}∈[${snapbackOfiMin},${snapbackOfiMax}], Vol=${snapshot.volRatio.toFixed(2)}x.`;
         }
       } else if (!multiScaleOk) {
         vetoCode = 'REGIME_EDGE';
@@ -1337,8 +1387,8 @@ export function evaluateApexSignal(
   const payoutTooLow = direction !== 'HOLD' && effectivePayoutPct < minDirectionalPayoutPct;
   const payoutTooAsymmetric = direction !== 'HOLD' && effectivePayoutPct > maxSymmetricPayoutPct;
   const payoutAdequate = !payoutTooLow && !payoutTooAsymmetric;
-  const baseMinNetEv = config.profile === 'aggressive' ? 0.01 : 0.018;
-  const floorMinNetEv = config.profile === 'aggressive' ? 0.004 : 0.006;
+  const baseMinNetEv = config.profile === 'aggressive' ? 0.008 : 0.014;
+  const floorMinNetEv = config.profile === 'aggressive' ? 0.003 : 0.005;
   const minNetEv = Number(
     Math.max(floorMinNetEv, baseMinNetEv - relax * (baseMinNetEv - floorMinNetEv)).toFixed(4)
   );

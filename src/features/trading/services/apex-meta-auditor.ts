@@ -8,6 +8,7 @@ import {
   computeVarianceRatio,
   computeWilsonLowerBound,
   runApexTickBacktest,
+  sanitizeContiguousTickSegment,
   type ApexAdaptiveOffsets,
   type ApexDirectionToggle,
   type ApexDroughtRelaxationState,
@@ -229,9 +230,7 @@ export function detectFastRegimeShift(
   breakevenWinRate = 0.535
 ): ApexRegimeShiftState {
   const nowIso = new Date().toISOString();
-  const clean = ticks
-    .filter((t) => Number.isFinite(t.price) && t.price > 0 && Number.isFinite(t.epoch))
-    .slice(-160);
+  const clean = sanitizeContiguousTickSegment(ticks, 160);
 
   let baseVr4 = 1;
   let recentVr4 = 1;
@@ -794,9 +793,9 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
     const liveLosses = resolvedLive.filter((a) => a.outcome === 'LOST');
     const liveWins = resolvedLive.filter((a) => a.outcome === 'WON');
 
-    // v8.0: só eleva zRevertMinOffset em perdas de exaustão CURTA (|Z| < 1.92), jamais expulsando do sweet spot [1.92, 2.25]!
+    // v8.1: só eleva zRevertMinOffset em perdas de exaustão CURTA (|Z| < 1.76), jamais expulsando do sweet spot [1.76, 2.25]!
     const shallowFalseExhaustionLosses = liveLosses.filter(
-      (a) => a.primaryCauseId === 'FALSE_EXHAUSTION' && Math.abs(a.fingerprint.zStretch) < 1.92
+      (a) => a.primaryCauseId === 'FALSE_EXHAUSTION' && Math.abs(a.fingerprint.zStretch) < 1.76
     );
     if (shallowFalseExhaustionLosses.length >= 2 && profile.offsets.zRevertMinOffset < 0.14) {
       proposals.push({
@@ -804,7 +803,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
         symbol: sym,
         kind: 'TIGHTEN_BLEEDING_OFFSET',
         title: `Ajustar piso |Z| de Snapback em ${sym}`,
-        evidence: `${shallowFalseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão curta (|Z| < 1.92σ) em ${sym}.`,
+        evidence: `${shallowFalseExhaustionLosses.length} perdas ao vivo por Falsa Exaustão curta (|Z| < 1.76σ) em ${sym}.`,
         status: 'PROPOSED',
         offsetDelta: { zRevertMinOffset: 0.03 },
       });

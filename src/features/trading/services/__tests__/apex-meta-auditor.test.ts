@@ -124,6 +124,18 @@ describe('apex-meta-auditor', () => {
     expect(decayShift.shiftType).toBe('EDGE_DECAY_FAST');
     expect(decayShift.severity).toBe('SHIFT_DETECTED');
     expect(decayShift.recommendedAction).toBe('RECALIBRATE_TICKS');
+
+    // Imunidade a gaps temporais (v8.1): salto de 20 min no meio da série não pode gerar falso VOL_REGIME_JUMP 4.5x+
+    const gappedSeries: TickData[] = [];
+    for (let i = 0; i < 80; i++) {
+      gappedSeries.push({ epoch: 1_700_000_000 + i, price: 1000 + (i % 2 === 0 ? 0.2 : -0.2) });
+    }
+    for (let i = 0; i < 40; i++) {
+      gappedSeries.push({ epoch: 1_700_001_500 + i, price: 1025 + (i % 2 === 0 ? 0.2 : -0.2) });
+    }
+    const gapShift = detectFastRegimeShift('1HZ10V', gappedSeries, [], 0.535);
+    expect(gapShift.shiftType).not.toBe('VOL_REGIME_JUMP');
+    expect(gapShift.metrics.volExpansionRatio).toBeLessThan(1.5);
   });
 
   it('detects funnel starvation and directional bleed in runAutonomousMetaAudit and proposes bounded fixes', () => {
@@ -239,7 +251,7 @@ describe('apex-meta-auditor', () => {
     });
 
     expect(master.schemaVersion).toBe('apex-master-postmortem-v3');
-    expect(master.deskVersion).toBe('v8.0');
+    expect(master.deskVersion).toBe('v8.1');
     expect(master.perAssetDossiers['1HZ10V']).toBeDefined();
     expect('backtestVetoFunnel' in master.perAssetDossiers['1HZ10V']).toBe(true);
     expect('microstructureProfile' in master.perAssetDossiers['1HZ10V']).toBe(true);
@@ -247,7 +259,7 @@ describe('apex-meta-auditor', () => {
     expect(master.crossAssetSlices).toBeDefined();
     expect(master.consolidatedDiagnostic).toBeDefined();
     expect(master.executiveSummaryMarkdown).toContain('Relatório Mestre Unificado Pós-Mortem');
-    expect(master.executiveSummaryMarkdown).toContain('v8.0');
+    expect(master.executiveSummaryMarkdown).toContain('v8.1');
   });
 
   it('proposes SWAP_DEAD_ASSET for noisy zero-trade symbols and DISABLE_IMPULSE_ON_REVERSION when Impulse bleeds', () => {

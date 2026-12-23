@@ -619,19 +619,39 @@ export function useDerivApiV2State() {
             }
         }
 
+        const nowEpochSec = Math.floor(Date.now() / 1000);
+        const MAX_STALE_TICK_AGE_SEC = 30;
+        const MAX_LIVE_TICK_GAP_SEC = 45;
+
         for (const symbol of symbols) {
             const existingTicks = multiAssetTicksRef.current[symbol] || [];
-            if (existingTicks.length < 30) {
+            const lastExistingEpoch =
+                existingTicks.length > 0 ? existingTicks[existingTicks.length - 1].epoch : 0;
+            const isBufferStale =
+                existingTicks.length === 0 ||
+                nowEpochSec - lastExistingEpoch > MAX_STALE_TICK_AGE_SEC;
+
+            if (existingTicks.length < 30 || isBufferStale) {
                 try {
                     const tickHist = await getHistoricalData(symbol, 'ticks', 140);
                     const formatted: TickData[] = tickHist
                         .filter((h) => typeof h.price === 'number' && typeof h.epoch === 'number')
-                        .map((h) => ({ epoch: h.epoch, price: h.price! }));
+                        .map((h) => ({ epoch: h.epoch, price: h.price! }))
+                        .sort((a, b) => a.epoch - b.epoch);
                     if (formatted.length > 0) {
-                        setMultiAssetTicks((prev) => ({
-                            ...prev,
-                            [symbol]: formatted.slice(-240),
-                        }));
+                        const lastHistEpoch = formatted[formatted.length - 1].epoch;
+                        setMultiAssetTicks((prev) => {
+                            const incoming = (prev[symbol] || []).filter(
+                                (t) =>
+                                    t.epoch > lastHistEpoch &&
+                                    t.epoch - lastHistEpoch <= MAX_LIVE_TICK_GAP_SEC
+                            );
+                            const merged = [...formatted, ...incoming];
+                            return {
+                                ...prev,
+                                [symbol]: merged.slice(-240),
+                            };
+                        });
                     }
                 } catch (e) {
                     console.error(`[MultiTicks] Falha ao carregar histórico de ticks ${symbol}:`, e);
@@ -1310,6 +1330,13 @@ export function useDerivApiV2State() {
                             if (tick.symbol === activeSymbolRef.current) {
                                 if (chartTypeRef.current === 'Area') setChartData(prev => addDataPoint(prev, newTick));
                                 setPriceTicks(prev => {
+                                    const last = prev[prev.length - 1];
+                                    if (last && newTick.epoch < last.epoch) return prev;
+                                    if (last && newTick.epoch === last.epoch && newTick.price === last.price) return prev;
+                                    // Descontinuidade temporal (>45s): descarta cauda obsoleta para evitar falso salto de volatilidade
+                                    if (last && newTick.epoch - last.epoch > 45) {
+                                        return [newTick];
+                                    }
                                     const newTicks = [...prev, newTick];
                                     return newTicks.length > MAX_DATA_POINTS ? newTicks.slice(1) : newTicks;
                                 });
@@ -1319,8 +1346,18 @@ export function useDerivApiV2State() {
                                 setMultiAssetTicks(prev => {
                                     const curr = prev[tick.symbol] || [];
                                     const last = curr[curr.length - 1];
+                                    if (last && newTick.epoch < last.epoch) {
+                                        return prev;
+                                    }
                                     if (last && last.epoch === newTick.epoch && last.price === newTick.price) {
                                         return prev;
+                                    }
+                                    // Descontinuidade temporal (>45s): reinicia segmento contíguo em vez de colar preço de minutos atrás
+                                    if (last && newTick.epoch - last.epoch > 45) {
+                                        return {
+                                            ...prev,
+                                            [tick.symbol]: [newTick],
+                                        };
                                     }
                                     const next = [...curr, newTick];
                                     return {

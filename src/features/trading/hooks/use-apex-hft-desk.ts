@@ -361,6 +361,11 @@ function migratePersistedState(raw: Partial<PersistedApexState>): Partial<Persis
 
   const migrated: Partial<PersistedApexState> = { ...raw };
 
+  // Migração v8.1 (schema 9): garante retorno ao estudo em Ticks (18k pontos) para evitar escassez OOS em velas 1m
+  if (prevVersion < 9 && migrated.studyGranularity === '1m') {
+    migrated.studyGranularity = 'ticks';
+  }
+
   if (migrated.config && migrated.config.durationTicks === 5) {
     migrated.config = { ...migrated.config, durationTicks: DEFAULT_APEX_HFT_CONFIG.durationTicks };
   }
