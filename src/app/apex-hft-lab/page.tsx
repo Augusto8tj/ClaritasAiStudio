@@ -261,13 +261,14 @@ function ApexHftWorkspace() {
 
   return (
     <div className="max-w-[1440px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-5">
-      {/* Cabeçalho Institucional — Layout em 2 Faixas Alinhadas e Responsivas */}
+      {/* Cabeçalho Institucional — 2 Faixas Simétricas, Responsivas e Amigáveis */}
       <header
         data-tip="apex-hft-header"
-        className="rounded-xl border border-border bg-card p-4 sm:p-5 space-y-4"
+        className="rounded-xl border border-border bg-card overflow-hidden"
       >
-        {/* Faixa 1: Identidade do Desk + Ações Primárias de Execução */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+        {/* Faixa 1: Identidade do Desk + Conta/Banca + Ações Primárias de Execução */}
+        <div className="p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          {/* Bloco Esquerdo: Identidade & Status */}
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               <span className="truncate">Suíte Quant Oficial</span>
@@ -308,7 +309,111 @@ function ApexHftWorkspace() {
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 lg:shrink-0">
+          {/* Bloco Direito: Conta/Saldo + Controles de Execução */}
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center lg:justify-end gap-2.5 lg:shrink-0">
+            <div className="flex items-center justify-between sm:justify-start gap-2">
+              <ToggleGroup
+                type="single"
+                value={accountType}
+                onValueChange={(v) => {
+                  if (v === 'demo' || v === 'real') setAccountType(v);
+                }}
+                size="sm"
+                aria-label="Conta Deriv"
+                className="h-9 border border-border rounded-lg p-1 bg-background shrink-0"
+              >
+                <ToggleGroupItem value="demo" className="text-xs px-2.5 h-7">
+                  Demo
+                </ToggleGroupItem>
+                <ToggleGroupItem value="real" className="text-xs px-2.5 h-7">
+                  Real
+                </ToggleGroupItem>
+              </ToggleGroup>
+
+              <div className="inline-flex items-center gap-2 h-9 px-3 rounded-lg border border-border bg-muted/35 shrink-0">
+                <span className="text-[11px] text-muted-foreground whitespace-nowrap">
+                  {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
+                </span>
+                <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+                <span className="text-xs sm:text-sm font-semibold font-mono tabular-nums text-foreground whitespace-nowrap">
+                  {effectiveBalance !== null
+                    ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—'}
+                </span>
+              </div>
+            </div>
+
+            <span className="hidden xl:block h-6 w-px bg-border shrink-0" aria-hidden="true" />
+
+            <div className="grid grid-cols-2 sm:inline-flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                onClick={toggleRunning}
+                disabled={!isConnected || selectedSymbols.length === 0}
+                className="h-9 px-3.5 w-full sm:w-auto whitespace-nowrap shrink-0"
+                variant={isRunning ? 'secondary' : 'default'}
+              >
+                {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                {isRunning
+                  ? 'Pausar'
+                  : mode === 'SHADOW'
+                    ? `Shadow (${armedSymbols.length})`
+                    : `Demo (${armedSymbols.length})`}
+              </Button>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={emergencyStop}
+                disabled={!isRunning && totalOpenPositionsCount === 0}
+                className="h-9 px-3.5 w-full sm:w-auto whitespace-nowrap shrink-0"
+                title="Parada imediata do motor e cancelamento das posições Shadow abertas"
+              >
+                <OctagonX className="h-4 w-4" />
+                Kill-Switch
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        {/* Faixa 2: Ativo em Foco + Conexão (Esquerda) | Utilitários de Sessão (Direita) */}
+        <div className="px-4 py-3 sm:px-5 border-t border-border/70 bg-muted/20 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          {/* Ativo & Status de Conexão */}
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 w-full sm:w-auto">
+              <div className="flex-1 sm:flex-none sm:w-[260px] min-w-0">
+                <AssetSelectorV2
+                  selectedAsset={activeSymbol || ''}
+                  onAssetChange={(asset) => setActiveSymbol(asset)}
+                  assetGroups={assetGroups}
+                  isAssetsLoading={isAssetsLoading}
+                  className="w-full sm:w-full h-9 text-xs bg-background"
+                />
+              </div>
+              {activeSymbol && !isFocusedInRadar && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => addMonitoredSymbol(activeSymbol)}
+                  className="h-9 text-xs whitespace-nowrap shrink-0 bg-background"
+                  title={`Adicionar ${activeSymbol} ao Radar Multi-Ativo`}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Fixar no Radar
+                </Button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-start shrink-0">
+              <ApiStatusIndicatorV2 />
+            </div>
+          </div>
+
+          {/* Utilitários da Sessão: Pausa Perdas, Relatório Mestre e Limpar Dados */}
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 xl:justify-end shrink-0">
             {/* Controle de Pausa por Prejuízo Sequencial (Por Ativo) */}
             <Popover open={lossPauseOpen} onOpenChange={setLossPauseOpen}>
               <PopoverTrigger asChild>
@@ -318,7 +423,7 @@ function ApexHftWorkspace() {
                   variant="outline"
                   data-tip="apex-hft-loss-pause"
                   className={cn(
-                    'h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center',
+                    'h-8 sm:h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center bg-background',
                     pausedByLossSymbols.length > 0 &&
                       'border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300'
                   )}
@@ -328,14 +433,15 @@ function ApexHftWorkspace() {
                   <span>Pausa Perdas</span>
                   <span
                     className={cn(
-                      'rounded px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold leading-none',
+                      'font-mono tabular-nums text-[11px] font-semibold',
                       pausedByLossSymbols.length > 0
-                        ? 'bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                        ? 'text-amber-800 dark:text-amber-200'
                         : enabledLossPauseCount > 0
-                          ? 'bg-muted text-foreground'
-                          : 'bg-muted text-muted-foreground'
+                          ? 'text-foreground'
+                          : 'text-muted-foreground'
                     )}
                   >
+                    ·{' '}
                     {pausedByLossSymbols.length > 0
                       ? `${pausedByLossSymbols.length} pausado${pausedByLossSymbols.length > 1 ? 's' : ''}`
                       : enabledLossPauseCount > 0
@@ -521,151 +627,58 @@ function ApexHftWorkspace() {
               </PopoverContent>
             </Popover>
 
-            {/* Exportação do Relatório Mestre Unificado (.json) */}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={exportUnifiedMasterReport}
-              data-tip="apex-hft-master-report"
-              className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center border-primary/40 text-primary hover:bg-primary/10"
-              title="Baixar o Relatório Mestre Unificado (.json) com Ledger, Autópsias, Estudos 70/30, Funis de Veto, Meta-Auditor, Regime-Shifts e Sumário Executivo"
-            >
-              <Download className="h-3.5 w-3.5 shrink-0" />
-              <span>Relatório Mestre</span>
-            </Button>
-
-            {/* Limpeza Total para Estudo Comparativo Sem Contaminação */}
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-tip="apex-hft-clear-all-data"
-                  className="h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center text-muted-foreground hover:text-destructive hover:border-destructive/40"
-                  title="Zerar todos os relatórios, autópsias, estudos 70/30, replays e métricas para iniciar um estudo limpo"
-                >
-                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>Limpar Dados</span>
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Limpar todos os dados do Apex HFT Desk?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    Esta ação zera completamente o Livro de Execuções, Curva de Equity, Funil de
-                    Vetos, métricas empíricas de latência/slippage, Autópsias, Relatórios de Lucros
-                    &amp; Prejuízos, Estudos Walk-Forward 70/30, Replays históricos, Ranking Top 8 e
-                    pausas por drift/perdas. Sua conexão com a Deriv, a lista de ativos do Radar e
-                    as configurações base de risco serão preservadas.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancelar</AlertDialogCancel>
-                  <AlertDialogAction
-                    onClick={clearAllApexData}
-                    className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                  >
-                    Sim, zerar tudo
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-
-            <Button
-              type="button"
-              size="sm"
-              onClick={toggleRunning}
-              disabled={!isConnected || selectedSymbols.length === 0}
-              className="h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
-              variant={isRunning ? 'secondary' : 'default'}
-            >
-              {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-              {isRunning
-                ? 'Pausar'
-                : mode === 'SHADOW'
-                  ? `Shadow (${armedSymbols.length})`
-                  : `Demo (${armedSymbols.length})`}
-            </Button>
-
-            <Button
-              type="button"
-              size="sm"
-              variant="destructive"
-              onClick={emergencyStop}
-              disabled={!isRunning && totalOpenPositionsCount === 0}
-              className="h-9 w-full sm:w-auto whitespace-nowrap shrink-0"
-              title="Parada imediata do motor e cancelamento das posições Shadow abertas"
-            >
-              <OctagonX className="h-4 w-4" />
-              Kill-Switch
-            </Button>
-          </div>
-        </div>
-
-        {/* Faixa 2: Seletor de Ativo + Conexão + Conta + Banca */}
-        <div className="pt-3.5 border-t border-border/70 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 min-w-0 w-full xl:w-auto">
-            <div className="flex-1 xl:flex-none xl:w-[250px] min-w-0">
-              <AssetSelectorV2
-                selectedAsset={activeSymbol || ''}
-                onAssetChange={(asset) => setActiveSymbol(asset)}
-                assetGroups={assetGroups}
-                isAssetsLoading={isAssetsLoading}
-                className="w-full sm:w-full h-9 text-xs"
-              />
-            </div>
-            {activeSymbol && !isFocusedInRadar && (
+            <div className="grid grid-cols-2 sm:inline-flex items-center gap-2">
+              {/* Exportação do Relatório Mestre Unificado (.json) */}
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => addMonitoredSymbol(activeSymbol)}
-                className="h-9 text-xs whitespace-nowrap shrink-0"
-                title={`Adicionar ${activeSymbol} ao Radar Multi-Ativo`}
+                onClick={exportUnifiedMasterReport}
+                data-tip="apex-hft-master-report"
+                className="h-8 sm:h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center bg-background border-primary/40 text-primary hover:bg-primary/10"
+                title="Baixar o Relatório Mestre Unificado (.json) com Ledger, Autópsias, Estudos 70/30, Funis de Veto, Meta-Auditor, Regime-Shifts e Sumário Executivo"
               >
-                <Plus className="h-3.5 w-3.5" />
-                Fixar no Radar
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                <span>Relatório Mestre</span>
               </Button>
-            )}
-          </div>
 
-          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between xl:justify-end gap-2 w-full xl:w-auto">
-            <div className="flex items-center justify-center sm:justify-start">
-              <ApiStatusIndicatorV2 />
-            </div>
-
-            <div className="flex items-center justify-between sm:justify-end gap-2">
-              <ToggleGroup
-                type="single"
-                value={accountType}
-                onValueChange={(v) => {
-                  if (v === 'demo' || v === 'real') setAccountType(v);
-                }}
-                size="sm"
-                aria-label="Conta Deriv"
-                className="h-9 border border-border rounded-lg p-1 bg-background shrink-0"
-              >
-                <ToggleGroupItem value="demo" className="text-xs px-2.5 h-7">
-                  Demo
-                </ToggleGroupItem>
-                <ToggleGroupItem value="real" className="text-xs px-2.5 h-7">
-                  Real
-                </ToggleGroupItem>
-              </ToggleGroup>
-
-              <div className="inline-flex items-center gap-2 h-9 px-3 rounded-lg border border-border bg-muted/40 shrink-0">
-                <span className="text-[11px] text-muted-foreground whitespace-nowrap">
-                  {mode === 'SHADOW' ? 'Banca Ref.' : `Saldo ${accountType.toUpperCase()}`}
-                </span>
-                <span className="h-3.5 w-px bg-border" aria-hidden="true" />
-                <span className="text-xs sm:text-sm font-semibold font-mono tabular-nums text-foreground whitespace-nowrap">
-                  {effectiveBalance !== null
-                    ? `$${effectiveBalance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                    : '—'}
-                </span>
-              </div>
+              {/* Limpeza Total para Estudo Comparativo Sem Contaminação */}
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-tip="apex-hft-clear-all-data"
+                    className="h-8 sm:h-9 gap-1.5 text-xs whitespace-nowrap shrink-0 justify-center bg-background text-muted-foreground hover:text-destructive hover:border-destructive/40"
+                    title="Zerar todos os relatórios, autópsias, estudos 70/30, replays e métricas para iniciar um estudo limpo"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Limpar Dados</span>
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Limpar todos os dados do Apex HFT Desk?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Esta ação zera completamente o Livro de Execuções, Curva de Equity, Funil de
+                      Vetos, métricas empíricas de latência/slippage, Autópsias, Relatórios de Lucros
+                      &amp; Prejuízos, Estudos Walk-Forward 70/30, Replays históricos, Ranking Top 8 e
+                      pausas por drift/perdas. Sua conexão com a Deriv, a lista de ativos do Radar e
+                      as configurações base de risco serão preservadas.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                    <AlertDialogAction
+                      onClick={clearAllApexData}
+                      className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                    >
+                      Sim, zerar tudo
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </div>
           </div>
         </div>
