@@ -38,6 +38,10 @@ export interface ApexControlsAndReplayProps {
   onSetPortfolioAllocationEnabled: (enabled: boolean) => void;
   sessionFilterEnabled: boolean;
   onSetSessionFilterEnabled: (enabled: boolean) => void;
+  rolloverGuardEnabled: boolean;
+  onSetRolloverGuardEnabled: (enabled: boolean) => void;
+  autoDisarmNegativeOos: boolean;
+  onSetAutoDisarmNegativeOos: (enabled: boolean) => void;
   autoRecalibrationIntervalMin: ApexRecalibrationIntervalMin;
   onSetAutoRecalibrationIntervalMin: (min: ApexRecalibrationIntervalMin) => void;
   autoRecalibrateOnDrift: boolean;
@@ -93,6 +97,10 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
   onSetPortfolioAllocationEnabled,
   sessionFilterEnabled,
   onSetSessionFilterEnabled,
+  rolloverGuardEnabled,
+  onSetRolloverGuardEnabled,
+  autoDisarmNegativeOos,
+  onSetAutoDisarmNegativeOos,
   autoRecalibrationIntervalMin,
   onSetAutoRecalibrationIntervalMin,
   autoRecalibrateOnDrift,
@@ -397,6 +405,38 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
               />
             </div>
 
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <Label htmlFor="apex-rollover-guard" className="text-xs font-medium text-foreground">
+                  Escudo Rollover NY (17h ET)
+                </Label>
+                <p className="text-[11px] text-muted-foreground">
+                  Bloqueia Forex/Ouro na janela de spread estourado da virada bancária (DST automático).
+                </p>
+              </div>
+              <Switch
+                id="apex-rollover-guard"
+                checked={rolloverGuardEnabled}
+                onCheckedChange={onSetRolloverGuardEnabled}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <Label htmlFor="apex-auto-disarm-oos" className="text-xs font-medium text-foreground">
+                  Auto-Desarme OOS Negativo (Cirúrgico)
+                </Label>
+                <p className="text-[11px] text-muted-foreground">
+                  Desarma automaticamente qualquer ativo sem vantagem positiva fora da amostra.
+                </p>
+              </div>
+              <Switch
+                id="apex-auto-disarm-oos"
+                checked={autoDisarmNegativeOos}
+                onCheckedChange={onSetAutoDisarmNegativeOos}
+              />
+            </div>
+
             {/* Recalibração Automática (Rolling Walk-Forward) */}
             <div className="space-y-2 pt-2 border-t border-border">
               <div className="flex items-center justify-between gap-2">
@@ -499,8 +539,8 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
               </h2>
               <p className="text-[11px] text-muted-foreground truncate font-mono tabular-nums">
                 {studyGranularity === 'ticks'
-                  ? `Replay 6k · Estudo ${studyHistoryDepth === 'deep' ? '18k' : '8k'} ticks`
-                  : `Replay 1.8k · Estudo ${studyHistoryDepth === 'deep' ? '3.6k' : '1.8k'} velas`}
+                  ? `Replay 6k · Estudo ${studyHistoryDepth === 'deep' ? '18k t / 20k 1m' : '8k t / 6k 1m'}`
+                  : `Replay 1.8k · Estudo ${studyHistoryDepth === 'deep' ? '20k' : '6k'} velas 1m`}
               </p>
             </div>
           </div>
@@ -535,10 +575,10 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
               className="border border-border/60 rounded-lg p-0.5 bg-muted/60 shrink-0"
             >
               <ToggleGroupItem value="standard" className="h-6 px-2 text-[11px] font-mono">
-                {studyGranularity === 'ticks' ? '8k' : '1.8k'}
+                {studyGranularity === 'ticks' ? '8k / 6k' : '6k 1m'}
               </ToggleGroupItem>
               <ToggleGroupItem value="deep" className="h-6 px-2 text-[11px] font-mono">
-                {studyGranularity === 'ticks' ? '18k' : '3.6k'}
+                {studyGranularity === 'ticks' ? '18k / 20k' : '20k 1m'}
               </ToggleGroupItem>
             </ToggleGroup>
           </div>
@@ -554,7 +594,7 @@ export const ApexControlsAndReplay = memo(function ApexControlsAndReplay({
             >
               {isStudying
                 ? studyProgressLabel || 'Estudando...'
-                : `Estudar Todos ${studyHistoryDepth === 'deep' ? '18k' : '8k'} (${selectedSymbolsCount})`}
+                : `Estudar Todos ${studyHistoryDepth === 'deep' ? (studyGranularity === '1m' ? '20k 1m' : '20k/18k') : (studyGranularity === '1m' ? '6k 1m' : '8k/6k')} (${selectedSymbolsCount})`}
             </Button>
             <div className="grid grid-cols-2 gap-2">
               <Button

@@ -183,6 +183,10 @@ export interface ApexWalkForwardStudy {
   autopsiesSample: ApexAutopsyRecord[];
   microstructureProfile?: ApexMicrostructureDistribution;
   evaluatedCandidates?: ApexWalkForwardCandidateSummary[];
+  /** Veredito v8.2 de viabilidade OOS para auto-desarme e triagem de mercados reais */
+  viabilityStatus?: 'VIABLE_OOS' | 'MARGINAL' | 'NO_EDGE_DISARM';
+  /** Quantas barras foram filtradas pela janela de rollover NY 17h ET (Forex/Ouro) */
+  rolloverBarsExcluded?: number;
 }
 
 export interface ApexAssetLearningProfile {
@@ -502,6 +506,16 @@ function normalizeWalkForwardStudy(
     evaluatedCandidates: Array.isArray(raw.evaluatedCandidates)
       ? raw.evaluatedCandidates
       : undefined,
+    viabilityStatus:
+      raw.viabilityStatus === 'VIABLE_OOS' ||
+      raw.viabilityStatus === 'MARGINAL' ||
+      raw.viabilityStatus === 'NO_EDGE_DISARM'
+        ? raw.viabilityStatus
+        : undefined,
+    rolloverBarsExcluded:
+      typeof raw.rolloverBarsExcluded === 'number' && Number.isFinite(raw.rolloverBarsExcluded)
+        ? Math.max(0, Math.round(raw.rolloverBarsExcluded))
+        : undefined,
   };
 }
 
@@ -934,9 +948,8 @@ export function getEffectiveThresholds(
   const entropyMax = Number(
     clamp((profile === 'aggressive' ? 0.985 : 0.975) + relax * 0.01, 0.94, 0.99).toFixed(3)
   );
-  const snapbackLag1Max = Number(
-    (profile === 'aggressive' ? -0.05 : -0.07 + relax * 0.015).toFixed(2)
-  );
+  const snapbackLag1Max = Number((profile === 'aggressive' ? -0.06 : -0.1).toFixed(2));
+  const snapbackEntropyMax = profile === 'aggressive' ? 0.996 : 0.99;
 
   const ofiMin = Number(clamp(baseOfi + safe.ofiMinOffset, 0.3, 0.74).toFixed(2));
   const zTrendMin = Number(clamp(baseZMin + safe.zTrendMinOffset, 0.65, 1.45).toFixed(2));
@@ -949,8 +962,8 @@ export function getEffectiveThresholds(
   const vrRevertCeiling = Number(
     (
       profile === 'aggressive'
-        ? clamp(0.85 - safe.vrEdgeMinOffset + relax * 0.02, 0.74, 0.87)
-        : clamp(0.83 - safe.vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
+        ? clamp(0.82 - safe.vrEdgeMinOffset, 0.72, 0.84)
+        : clamp(0.78 - safe.vrEdgeMinOffset, 0.68, 0.78)
     ).toFixed(2)
   );
 
@@ -966,6 +979,7 @@ export function getEffectiveThresholds(
     volMin,
     volMax,
     entropyMax,
+    snapbackEntropyMax,
     vrTrendFloor,
     vrRevertCeiling,
     snapbackLag1Max,
@@ -1515,7 +1529,8 @@ function collectAutopsiesFromSeries(
   callPayoutPctOverride?: number,
   putPayoutPctOverride?: number,
   enabledDirections?: Partial<ApexDirectionToggle>,
-  precomputedSnapshots?: MicrostructureSnapshot[]
+  precomputedSnapshots?: MicrostructureSnapshot[],
+  rolloverFilterEnabled?: boolean
 ): {
   autopsies: ApexAutopsyRecord[];
   causeStats: Record<string, ApexCauseStat>;
@@ -1593,6 +1608,8 @@ function collectAutopsiesFromSeries(
       callPayoutPctOverride,
       putPayoutPctOverride,
       latencyDragPctOverride,
+      assetClass: classifyApexAssetClass(symbol),
+      rolloverFilterEnabled,
     });
     if (decision.direction === 'HOLD' || decision.strategy === 'NONE') continue;
 
@@ -1727,6 +1744,7 @@ export function runSeriesWalkForwardStudy(
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
+    rolloverFilterEnabled?: boolean;
   }
 ): ApexWalkForwardStudy {
   const cleanSeries = rawSeries.filter(
@@ -1752,7 +1770,7 @@ export function runSeriesWalkForwardStudy(
       ? Array.from(
           new Set(
             options.allowedDurationSeconds
-              .map((s) => Math.max(15, Math.min(900, Math.round(s))))
+              .map((s) => Math.max(15, Math.min(7200, Math.round(s))))
               .filter((s) => Number.isFinite(s) && s >= 15)
           )
         ).sort((a, b) => a - b)
@@ -1797,11 +1815,12 @@ export function runSeriesWalkForwardStudy(
     PUT: options?.enabledDirections?.PUT ?? true,
   };
 
-  // Pré-computa snapshots de microestrutura 1 única vez (acelera 18k–20k ticks em ~10x)
-  const isSnapshots = !isTimeScaleMode
+  // Pré-computa snapshots de microestrutura 1 única vez (acelera 18k–20k ticks ou 20k velas 1m em ~10x)
+  const canPrecomputeBase = !isTimeScaleMode || granularity === '1m';
+  const isSnapshots = canPrecomputeBase
     ? precomputeSeriesSnapshots(inSampleSeries, { granularity, horizonSeconds: baseHorizonSeconds })
     : undefined;
-  const oosSnapshots = !isTimeScaleMode
+  const oosSnapshots = canPrecomputeBase
     ? precomputeSeriesSnapshots(outOfSampleSeries, { granularity, horizonSeconds: baseHorizonSeconds })
     : undefined;
   const microstructureProfile = computeMicrostructureDistribution(cleanSeries);
@@ -1815,6 +1834,7 @@ export function runSeriesWalkForwardStudy(
     putPayoutPctOverride: options?.putPayoutPctOverride,
     latencyDragPctOverride: options?.latencyDragPctOverride,
     horizonSeconds: baseHorizonSeconds,
+    rolloverFilterEnabled: options?.rolloverFilterEnabled,
   };
 
   const baselineIS = runApexSeriesBacktest(
@@ -1848,7 +1868,8 @@ export function runSeriesWalkForwardStudy(
     options?.callPayoutPctOverride,
     options?.putPayoutPctOverride,
     baseEnabledDirections,
-    isSnapshots
+    isSnapshots,
+    options?.rolloverFilterEnabled
   );
 
   const empiricalPriorByStrategy = computeEmpiricalPriorByStrategy(
@@ -2151,7 +2172,8 @@ export function runSeriesWalkForwardStudy(
         ? effectiveConfig
         : { ...effectiveConfig, durationTicks: cand.durationTicks };
     const candBlocked = cand.blockedUtcSessions ?? [];
-    const canReuseSnapshots = !isTimeScaleMode && cand.horizonSeconds === baseHorizonSeconds;
+    const canReuseSnapshots =
+      granularity === '1m' || (!isTimeScaleMode && cand.horizonSeconds === baseHorizonSeconds);
     const res = runApexSeriesBacktest(
       symbol,
       inSampleSeries,
@@ -2214,7 +2236,7 @@ export function runSeriesWalkForwardStudy(
       ? effectiveConfig
       : { ...effectiveConfig, durationTicks: bestCandidate.durationTicks };
   const canReuseBestOosSnapshots =
-    !isTimeScaleMode && bestCandidate.horizonSeconds === baseHorizonSeconds;
+    granularity === '1m' || (!isTimeScaleMode && bestCandidate.horizonSeconds === baseHorizonSeconds);
   const adaptiveOOS = isDifferent
     ? runApexSeriesBacktest(
         symbol,
@@ -2345,7 +2367,8 @@ export function runSeriesWalkForwardStudy(
       ru.durationTicks === baseDuration
         ? effectiveConfig
         : { ...effectiveConfig, durationTicks: ru.durationTicks };
-    const ruReuse = !isTimeScaleMode && ru.horizonSeconds === baseHorizonSeconds;
+    const ruReuse =
+      granularity === '1m' || (!isTimeScaleMode && ru.horizonSeconds === baseHorizonSeconds);
     runnerUpOOS = runApexSeriesBacktest(
       symbol,
       outOfSampleSeries,
@@ -2406,6 +2429,19 @@ export function runSeriesWalkForwardStudy(
     };
   });
 
+  const activeOosForViability = promoted ? adaptiveOOS : baselineOOS;
+  const viabilityStatus: ApexWalkForwardStudy['viabilityStatus'] =
+    activeOosForViability.totalTrades >= 5 &&
+    activeOosForViability.netPnL > 0 &&
+    activeOosForViability.profitFactor >= 1.08
+      ? 'VIABLE_OOS'
+      : activeOosForViability.totalTrades >= 3 && activeOosForViability.netPnL >= 0
+        ? 'MARGINAL'
+        : 'NO_EDGE_DISARM';
+  const rolloverBarsExcluded =
+    (baselineIS.vetoFunnel?.ROLLOVER_WINDOW ?? 0) +
+    (baselineOOS.vetoFunnel?.ROLLOVER_WINDOW ?? 0);
+
   const draftStudy: ApexWalkForwardStudy = {
     symbol,
     granularity,
@@ -2440,6 +2476,8 @@ export function runSeriesWalkForwardStudy(
     autopsiesSample: isForensics.autopsies.slice(-24).reverse(),
     microstructureProfile,
     evaluatedCandidates,
+    viabilityStatus,
+    rolloverBarsExcluded,
   };
 
   const alloc = computePortfolioAllocationFactor(
@@ -2455,6 +2493,19 @@ export function runSeriesWalkForwardStudy(
     portfolioScore: alloc.portfolioScore,
     allocationMultiplier: alloc.allocationMultiplier,
   };
+}
+
+/**
+ * Veredito cirúrgico v8.2: retorna `true` se o ativo deve ser desarmado automaticamente
+ * por apresentar OOS negativo, Profit Factor < 1.0 ou ausência de edge fora da amostra.
+ */
+export function isStudyOosNegativeForAutoDisarm(
+  study: ApexWalkForwardStudy | null | undefined
+): boolean {
+  if (!study) return false;
+  const oos = study.promoted ? study.adaptiveOOS : study.baselineOOS;
+  if (oos.totalTrades < 3) return !study.promoted;
+  return oos.netPnL <= 0 || oos.profitFactor < 1.0;
 }
 
 /**
@@ -2498,9 +2549,18 @@ export function applyBatchHolmBonferroni(
       batchP <= 0.35 || study.adaptiveOOS.wilsonLower95 >= study.adaptiveOOS.breakevenWinRate - 0.025;
 
     if (study.promoted && !batchOk) {
+      const demotedViability: ApexWalkForwardStudy['viabilityStatus'] =
+        study.baselineOOS.totalTrades >= 5 &&
+        study.baselineOOS.netPnL > 0 &&
+        study.baselineOOS.profitFactor >= 1.08
+          ? 'VIABLE_OOS'
+          : study.baselineOOS.totalTrades >= 3 && study.baselineOOS.netPnL >= 0
+            ? 'MARGINAL'
+            : 'NO_EDGE_DISARM';
       const demoted: ApexWalkForwardStudy = {
         ...study,
         promoted: false,
+        viabilityStatus: demotedViability,
         batchHolmAdjustedPValue: batchP,
         batchMultipleTestsCount: totalFamilyTests,
         candidateOffsets: createEmptyAdaptiveOffsets(),
@@ -2552,6 +2612,7 @@ export function runAdaptiveWalkForwardStudy(
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
+    rolloverFilterEnabled?: boolean;
   }
 ): ApexWalkForwardStudy {
   const series: TickData[] = candles
@@ -2577,6 +2638,7 @@ export function runAdaptiveTickWalkForwardStudy(
     latencyDragPctOverride?: number;
     allowedDurationTicks?: number[];
     allowedDurationSeconds?: number[];
+    rolloverFilterEnabled?: boolean;
   }
 ): ApexWalkForwardStudy {
   return runSeriesWalkForwardStudy(symbol, ticks, config, initialBankroll, 'ticks', options);

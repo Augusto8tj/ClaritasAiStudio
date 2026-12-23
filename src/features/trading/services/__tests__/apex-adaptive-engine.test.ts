@@ -36,6 +36,7 @@ import {
   formatProfitLossReportCsv,
   formatProfitLossReportMarkdown,
   getEffectiveThresholds,
+  isStudyOosNegativeForAutoDisarm,
   mergeLiveAutopsiesIntoStudyProfile,
   normalizeLearningProfile,
   runAdaptiveTickWalkForwardStudy,
@@ -44,6 +45,11 @@ import {
   scoreWalkForwardCandidateForRanking,
   type ApexWalkForwardStudy,
 } from '@/features/trading/services/apex-adaptive-engine';
+import {
+  computeAdaptiveAssetStudySpec,
+  detectAnyMarketSymbolFromFilename,
+  importExternalOhlcvFiles,
+} from '@/features/trading/services/apex-market-adapter';
 
 function makeFingerprint(overrides?: Partial<ApexEntryFingerprint>): ApexEntryFingerprint {
   return {
@@ -1050,5 +1056,169 @@ describe('apex-adaptive-engine & upgrades', () => {
     expect(profile.offsets.zRevertMinOffset).toBeGreaterThanOrEqual(0);
     expect(profile.offsets.volRatioMaxOffset).toBeGreaterThan(-0.1);
     expect(profile.offsets.volRatioMaxOffset).toBeLessThanOrEqual(0);
+  });
+
+  it('adapts to Deriv 15m+ Forex rules, detects Multipliers-only Crypto, auto-disarms negative OOS, and imports BMV/Forex CSV files offline (v8.2)', async () => {
+    // 1) Forex Deriv com mínimo oficial 15m (900s), ignorando forward-starting
+    const fx15mRules = parseDerivSymbolContractRules('frxEURUSD', {
+      contracts_for: {
+        available: [
+          {
+            contract_type: 'CALL',
+            contract_category: 'callput',
+            barrier_category: 'euro_atm',
+            start_type: 'spot',
+            min_contract_duration: '15m',
+            max_contract_duration: '365d',
+          },
+          {
+            contract_type: 'PUT',
+            contract_category: 'callput',
+            barrier_category: 'euro_atm',
+            start_type: 'spot',
+            min_contract_duration: '15m',
+            max_contract_duration: '365d',
+          },
+          {
+            contract_type: 'CALL',
+            contract_category: 'callput',
+            barrier_category: 'euro_atm',
+            start_type: 'forward',
+            min_contract_duration: '1m',
+            max_contract_duration: '1d',
+          },
+        ],
+      },
+    });
+    expect(fx15mRules.supportsRiseFallTicks).toBe(false);
+    expect(fx15mRules.supportsRiseFallSeconds).toBe(true);
+    expect(fx15mRules.minSeconds).toBe(900);
+    expect(getAllowedStudyTimeHorizonsSeconds(fx15mRules)).toEqual([900, 1800, 3600]);
+    const fxDur = resolveAdaptiveDurationForSymbol(10, fx15mRules);
+    expect(fxDur.eligible).toBe(true);
+    expect(fxDur.durationUnit).toBe('m');
+    expect(fxDur.duration).toBe(15);
+
+    // 2) Cripto Deriv somente Multipliers (sem Rise/Fall)
+    const btcMultRules = parseDerivSymbolContractRules('cryBTCUSD', {
+      contracts_for: {
+        available: [
+          {
+            contract_type: 'MULTUP',
+            contract_category: 'multiplier',
+            multiplier_range: [50, 100, 200],
+          },
+          {
+            contract_type: 'MULTDOWN',
+            contract_category: 'multiplier',
+            multiplier_range: [50, 100, 200],
+          },
+        ],
+      },
+    });
+    expect(btcMultRules.supportsRiseFallTicks).toBe(false);
+    expect(btcMultRules.supportsRiseFallSeconds).toBe(false);
+    expect(btcMultRules.supportsMultiplier).toBe(true);
+    expect(btcMultRules.multiplierRange).toEqual([50, 100, 200]);
+
+    // 3) Especificação adaptativa por classe de ativo (20k velas 1m p/ Forex vs 18k ticks p/ Sintéticos)
+    const fxSpec = computeAdaptiveAssetStudySpec({
+      symbol: 'frxEURUSD',
+      assetClass: 'FOREX_COMMODITY',
+      supportsRiseFallTicks: false,
+      supportsRiseFallSeconds: true,
+      minSeconds: 900,
+      userGranularity: 'ticks',
+    });
+    expect(fxSpec.preferredGranularity).toBe('1m');
+    expect(fxSpec.deepSampleCount).toBe(20000);
+    expect(fxSpec.applyRolloverGuard).toBe(true);
+
+    const synthSpec = computeAdaptiveAssetStudySpec({
+      symbol: '1HZ10V',
+      assetClass: 'SYNTHETIC',
+      supportsRiseFallTicks: true,
+      supportsRiseFallSeconds: true,
+      userGranularity: 'ticks',
+    });
+    expect(synthSpec.preferredGranularity).toBe('ticks');
+    expect(synthSpec.deepSampleCount).toBe(18000);
+    expect(synthSpec.applyRolloverGuard).toBe(false);
+
+    // 4) Auto-desarme cirúrgico de ativos com OOS negativo
+    const sampleTicks = buildDeterministicTicks(600);
+    const baseStudy = runAdaptiveTickWalkForwardStudy('1HZ10V', sampleTicks, DEFAULT_APEX_HFT_CONFIG, 500);
+    const negativeOosStudy: ApexWalkForwardStudy = {
+      ...baseStudy,
+      promoted: false,
+      baselineOOS: {
+        ...baseStudy.baselineOOS,
+        totalTrades: 12,
+        wins: 4,
+        losses: 8,
+        netPnL: -6.5,
+        profitFactor: 0.55,
+      },
+    };
+    const positiveOosStudy: ApexWalkForwardStudy = {
+      ...baseStudy,
+      promoted: true,
+      adaptiveOOS: {
+        ...baseStudy.adaptiveOOS,
+        totalTrades: 14,
+        wins: 10,
+        losses: 4,
+        netPnL: 8.4,
+        profitFactor: 2.1,
+      },
+    };
+    expect(isStudyOosNegativeForAutoDisarm(negativeOosStudy)).toBe(true);
+    expect(isStudyOosNegativeForAutoDisarm(positiveOosStudy)).toBe(false);
+
+    // 5) Importação offline de históricos externos (BMV WALMEX & Forex EURUSD)
+    expect(detectAnyMarketSymbolFromFilename('WALMEX_1m_2026.csv')).toMatchObject({
+      symbol: 'BMV_WALMEX',
+      assetKind: 'EQUITY_INDEX',
+    });
+    expect(detectAnyMarketSymbolFromFilename('EURUSD_M1_2026.csv')).toMatchObject({
+      symbol: 'frxEURUSD',
+      assetKind: 'FOREX_COMMODITY',
+    });
+
+    const csvRows = ['timestamp,open,high,low,close'];
+    const baseMs = Date.UTC(2026, 2, 2, 14, 30, 0);
+    let px = 64.5;
+    for (let i = 0; i < 260; i++) {
+      const delta = (i % 2 === 0 ? 0.08 : -0.07) + Math.sin(i / 12) * 0.04;
+      const open = px;
+      const close = Number((px + delta).toFixed(4));
+      const high = Number((Math.max(open, close) + 0.03).toFixed(4));
+      const low = Number((Math.min(open, close) - 0.03).toFixed(4));
+      px = close;
+      csvRows.push(`${new Date(baseMs + i * 60_000).toISOString()},${open},${high},${low},${close}`);
+    }
+    const bmvCsvBytes = new TextEncoder().encode(csvRows.join('\n')).buffer;
+    const fakeFile = {
+      name: 'WALMEX_1m_2026.csv',
+      size: bmvCsvBytes.byteLength,
+      arrayBuffer: async () => bmvCsvBytes,
+      text: async () => csvRows.join('\n'),
+    };
+    const imported = await importExternalOhlcvFiles([fakeFile]);
+    expect(imported.errors).toHaveLength(0);
+    expect(imported.datasets).toHaveLength(1);
+    expect(imported.datasets[0].symbol).toBe('BMV_WALMEX');
+    expect(imported.datasets[0].assetKind).toBe('EQUITY_INDEX');
+    expect(imported.datasets[0].candles.length).toBe(260);
+
+    const offlineStudy = runAdaptiveWalkForwardStudy(
+      imported.datasets[0].symbol,
+      imported.datasets[0].candles,
+      DEFAULT_APEX_HFT_CONFIG,
+      500,
+      { allowedDurationSeconds: [900, 1800, 3600] }
+    );
+    expect(offlineStudy.totalBars).toBe(260);
+    expect(offlineStudy.viabilityStatus).toBeDefined();
   });
 });

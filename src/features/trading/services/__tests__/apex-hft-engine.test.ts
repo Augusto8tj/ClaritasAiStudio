@@ -3,6 +3,7 @@ import {
   APEX_DESK_VERSION,
   analyzeMicrostructure,
   computeDroughtRelaxation,
+  computeEmpiricalLatencyDragPct,
   computeHwmActivationThreshold,
   computeHwmFloor,
   computeLag1Autocorr,
@@ -296,8 +297,9 @@ describe('apex-hft-engine', () => {
     );
   });
 
-  it('enforces v8.1 Empirical Band calibration: Snapback |Z| [1.76, 2.42], |OFI| [0.18, 0.42], Vol>=0.78x, coin-flip entropy guard, VR4<=0.83 & ρ1<=-0.07, progressive HWM, and asymmetric payout guard', () => {
-    expect(APEX_DESK_VERSION).toBe('v8.1');
+  it('enforces v8.2 Empirical Band & Surgical calibration: Snapback |Z| [1.76, 2.42], |OFI| [0.18, 0.42], Vol>=0.78x, coin-flip entropy guard, VR4<=0.78 & ρ1<=-0.10, progressive HWM, and asymmetric payout guard', () => {
+    expect(APEX_DESK_VERSION).toBe('v8.2');
+    expect(DEFAULT_APEX_HFT_CONFIG.durationTicks).toBe(10);
     const snapbackSnap = {
       sampleSize: 90,
       lastPrice: 1000,
@@ -575,5 +577,100 @@ describe('apex-hft-engine', () => {
     expect(warmingSnap.sampleSize).toBe(10);
     expect(warmingSnap.regime).toBe('PURE_NOISE');
     expect(warmingSnap.volRatio).toBe(1);
+  });
+
+  it('enforces v8.2 surgical Snapback limits (H < 0.99, VR4 <= 0.78, ρ1 <= -0.10), NY 17h ET DST rollover guard, and 15m+ latency drag scaling', () => {
+    const session = createEmptyApexSessionStats();
+    const baseSnap = {
+      sampleSize: 100,
+      lastPrice: 1.085,
+      lastEpoch: Math.floor(Date.UTC(2026, 6, 15, 14, 0, 0) / 1000), // 14:00 UTC (fora do rollover)
+      vr2: 0.84,
+      vr4: 0.72,
+      vr8: 0.8,
+      lag1Autocorr: -0.16,
+      signEntropy: 0.96,
+      tickRatePerSec: 1.0,
+      ofiScore: 0.28,
+      ofiPrevScore: 0.34,
+      zStretch: 2.02,
+      volRatio: 1.05,
+      regime: 'MEAN_REVERTING' as const,
+      regimeLabel: 'Reversão Elástica',
+      regimeReason: 'Anti-persistência forte',
+    };
+
+    // Entropia >= 0.99 bloqueia Snapback em modo balanced (HIGH_ENTROPY)
+    const highEntropy = evaluateApexSignal(
+      { ...baseSnap, signEntropy: 0.992 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(highEntropy.direction).toBe('HOLD');
+    expect(highEntropy.vetoCode).toBe('HIGH_ENTROPY');
+
+    // VR4 = 0.80 (> 0.78) bloqueado por REGIME_EDGE
+    const weakVr = evaluateApexSignal(
+      { ...baseSnap, vr4: 0.8 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(weakVr.direction).toBe('HOLD');
+    expect(weakVr.vetoCode).toBe('REGIME_EDGE');
+
+    // ρ1 = -0.08 (> -0.10) bloqueado por REGIME_EDGE
+    const weakLag = evaluateApexSignal(
+      { ...baseSnap, lag1Autocorr: -0.08 },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500
+    );
+    expect(weakLag.direction).toBe('HOLD');
+    expect(weakLag.vetoCode).toBe('REGIME_EDGE');
+
+    // Escudo Rollover NY 17h ET (DST automático): verão 21:00 UTC (julho), inverno 22:00 UTC (janeiro)
+    const summerRolloverEpoch = Math.floor(Date.UTC(2026, 6, 15, 21, 5, 0) / 1000);
+    const winterRolloverEpoch = Math.floor(Date.UTC(2026, 0, 15, 22, 5, 0) / 1000);
+
+    const summerFxVeto = evaluateApexSignal(
+      { ...baseSnap, lastEpoch: summerRolloverEpoch },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { assetClass: 'FOREX_COMMODITY', rolloverFilterEnabled: true }
+    );
+    expect(summerFxVeto.direction).toBe('HOLD');
+    expect(summerFxVeto.vetoCode).toBe('ROLLOVER_WINDOW');
+
+    const winterFxVeto = evaluateApexSignal(
+      { ...baseSnap, lastEpoch: winterRolloverEpoch },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { assetClass: 'FOREX_COMMODITY', rolloverFilterEnabled: true }
+    );
+    expect(winterFxVeto.direction).toBe('HOLD');
+    expect(winterFxVeto.vetoCode).toBe('ROLLOVER_WINDOW');
+
+    // Sintéticos 24/7 nunca são vetados por rollover NY
+    const synthNotBlocked = evaluateApexSignal(
+      { ...baseSnap, lastEpoch: summerRolloverEpoch },
+      DEFAULT_APEX_HFT_CONFIG,
+      session,
+      500,
+      undefined,
+      { assetClass: 'SYNTHETIC', rolloverFilterEnabled: true }
+    );
+    expect(synthNotBlocked.vetoCode).not.toBe('ROLLOVER_WINDOW');
+
+    // Drag de latência em contratos 15m (900s) é drasticamente menor que em contratos 5s
+    const drag5s = computeEmpiricalLatencyDragPct(2.5, 450, 2.5, 5, true, 450, 5);
+    const drag15m = computeEmpiricalLatencyDragPct(2.5, 450, 2.5, 5, true, 450, 900);
+    expect(drag15m.effectiveLatencyDragPct).toBeLessThanOrEqual(1.5);
+    expect(drag15m.effectiveLatencyDragPct).toBeLessThan(drag5s.effectiveLatencyDragPct * 0.5);
   });
 });

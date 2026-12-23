@@ -1,20 +1,23 @@
 // /src/features/trading/components/apex-hft/apex-autopsy-panel.tsx
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   BrainCircuit,
   CheckCircle2,
   ChevronDown,
+  Database,
   Download,
   FileBarChart2,
   FlaskConical,
   RotateCcw,
   ShieldCheck,
+  Trash2,
   TrendingDown,
   TrendingUp,
+  Upload,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
@@ -47,6 +50,7 @@ import {
   type ApexStrategyToggle,
   type ApexUtcSession,
 } from '@/features/trading/services/apex-hft-engine';
+import type { ApexExternalMarketDataset } from '@/features/trading/services/apex-market-adapter';
 import { ApexDiagnosticReportModal } from '@/features/trading/components/apex-hft/apex-diagnostic-report-modal';
 import { cn } from '@/lib/utils';
 
@@ -85,6 +89,12 @@ interface ApexAutopsyPanelProps {
   isConnected: boolean;
   watchedCount: number;
   activeAdaptiveAssetsCount: number;
+  externalDatasets?: ApexExternalMarketDataset[];
+  isImportingExternal?: boolean;
+  externalImportError?: string | null;
+  onImportExternalFiles?: (files: File[]) => void;
+  onRunExternalDatasetStudy?: (datasetId: string) => void;
+  onRemoveExternalDataset?: (datasetId: string) => void;
 }
 
 function fmtUsd(value: number | undefined | null): string {
@@ -176,12 +186,19 @@ export function ApexAutopsyPanel({
   isConnected,
   watchedCount,
   activeAdaptiveAssetsCount,
+  externalDatasets = [],
+  isImportingExternal = false,
+  externalImportError = null,
+  onImportExternalFiles,
+  onRunExternalDatasetStudy,
+  onRemoveExternalDataset,
 }: ApexAutopsyPanelProps) {
   const [insightTab, setInsightTab] = useState<'causes' | 'buckets'>('causes');
   const [labScope, setLabScope] = useState<'radar' | 'focused'>('radar');
   const [reportOpen, setReportOpen] = useState(false);
   const [exportAssetOpen, setExportAssetOpen] = useState(false);
   const [feedFilter, setFeedFilter] = useState<'all' | 'live' | 'lost' | 'won'>('all');
+  const externalFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const offsetsActive = hasActiveAdaptiveOffsets(learningProfile.offsets);
   const effective = useMemo(
@@ -388,7 +405,7 @@ export function ApexAutopsyPanel({
                 </span>
               </div>
               <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
-                Validação Walk-Forward 70/30 profunda ({studyGranularity === 'ticks' ? (studyHistoryDepth === 'deep' ? '18.000 ticks' : '8.000 ticks') : (studyHistoryDepth === 'deep' ? '3.600 velas 1m' : '1.800 velas 1m')}) sobre {watchedCount} ativo{watchedCount === 1 ? '' : 's'} do Radar com perfil P10/P50/P90 e controle anti-overfitting. Foco:{' '}
+                Validação Walk-Forward 60/40 profunda ({studyGranularity === 'ticks' ? (studyHistoryDepth === 'deep' ? '18.000 ticks / 20.000 velas 1m em reais' : '8.000 ticks / 6.000 velas 1m') : (studyHistoryDepth === 'deep' ? '20.000 velas 1m' : '6.000 velas 1m')}) adaptada às regras da Deriv por ativo. Foco:{' '}
                 <span className="font-mono text-foreground">{symbol}</span>.
               </p>
             </div>
@@ -501,10 +518,10 @@ export function ApexAutopsyPanel({
                 className="border border-border/60 rounded-lg p-1 bg-muted/60"
               >
                 <ToggleGroupItem value="standard" className="h-7 px-2.5 text-xs font-mono whitespace-nowrap">
-                  {studyGranularity === 'ticks' ? 'Padrão (8k)' : 'Padrão (1.8k)'}
+                  {studyGranularity === 'ticks' ? 'Padrão (8k / 6k 1m)' : 'Padrão (6k 1m)'}
                 </ToggleGroupItem>
                 <ToggleGroupItem value="deep" className="h-7 px-2.5 text-xs font-mono whitespace-nowrap">
-                  {studyGranularity === 'ticks' ? 'Profundo (18k)' : 'Profundo (3.6k)'}
+                  {studyGranularity === 'ticks' ? 'Profundo (18k / 20k 1m)' : 'Profundo (20k 1m)'}
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
@@ -546,6 +563,156 @@ export function ApexAutopsyPanel({
           <p role="alert" className="text-xs text-destructive">
             {studyError}
           </p>
+        )}
+
+        {/* Validador Offline de Históricos Externos (Forex Lab · Dukascopy / HistData / MT4 / Binance / BMV) */}
+        {onImportExternalFiles && (
+          <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Database className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <h3 className="text-xs font-semibold text-foreground">
+                      Histórico Externo &amp; Preparação BMV / Corretoras (CSV / ZIP)
+                    </h3>
+                    <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                      {externalDatasets.length} carregado{externalDatasets.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    Importe velas 1m (Dukascopy, HistData, MT4, Binance ou Yahoo/BMV — ex.: WALMEX, AMXL, IPC) e valide Walk-Forward OOS offline sem depender da Deriv.
+                  </p>
+                </div>
+              </div>
+              <div className="shrink-0">
+                <input
+                  ref={externalFileInputRef}
+                  type="file"
+                  accept=".csv,.zip,.txt"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = e.target.files ? Array.from(e.target.files) : [];
+                    if (files.length > 0) {
+                      onImportExternalFiles(files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isImportingExternal || isStudying}
+                  onClick={() => externalFileInputRef.current?.click()}
+                  className="h-8 px-3 text-xs whitespace-nowrap"
+                >
+                  <Upload className="h-3.5 w-3.5 shrink-0" />
+                  {isImportingExternal ? 'Importando...' : 'Importar CSV / ZIP'}
+                </Button>
+              </div>
+            </div>
+
+            {externalImportError && (
+              <p role="alert" className="text-xs text-destructive">
+                {externalImportError}
+              </p>
+            )}
+
+            {externalDatasets.length > 0 && (
+              <div className="overflow-x-auto rounded-md border border-border bg-background">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/40 text-[11px] text-muted-foreground">
+                      <th className="py-1.5 px-2.5 text-left font-medium">Ativo</th>
+                      <th className="py-1.5 px-2.5 text-left font-medium">Classe / Formato</th>
+                      <th className="py-1.5 px-2.5 text-right font-medium">Velas 1m</th>
+                      <th className="py-1.5 px-2.5 text-left font-medium">Veredito OOS</th>
+                      <th className="py-1.5 px-2.5 text-right font-medium">Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/70">
+                    {externalDatasets.map((ds) => {
+                      const dsStudy = learningProfilesBySymbol[ds.symbol]?.lastStudy;
+                      const dsOos = dsStudy
+                        ? dsStudy.promoted
+                          ? dsStudy.adaptiveOOS
+                          : dsStudy.baselineOOS
+                        : null;
+                      return (
+                        <tr key={ds.id} className="hover:bg-muted/20">
+                          <td className="py-2 px-2.5 font-mono font-semibold text-foreground whitespace-nowrap">
+                            {ds.symbol}
+                          </td>
+                          <td className="py-2 px-2.5 text-muted-foreground whitespace-nowrap">
+                            {ds.assetKind} · {ds.detectedFormat}
+                            {ds.weekendFuse && ds.weekendFuse.gaps.length > 0
+                              ? ` · ${ds.weekendFuse.gaps.length} fds${ds.weekendFuse.suspicious ? ' (fuso?)' : ''}`
+                              : ''}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums text-foreground whitespace-nowrap">
+                            {ds.candles.length.toLocaleString('pt-BR')}
+                          </td>
+                          <td className="py-2 px-2.5 font-mono tabular-nums whitespace-nowrap">
+                            {dsStudy && dsOos ? (
+                              <span
+                                className={cn(
+                                  'font-semibold',
+                                  dsStudy.viabilityStatus === 'VIABLE_OOS'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : dsStudy.viabilityStatus === 'MARGINAL'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-destructive'
+                                )}
+                              >
+                                {dsStudy.viabilityStatus === 'VIABLE_OOS'
+                                  ? 'Viável'
+                                  : dsStudy.viabilityStatus === 'MARGINAL'
+                                    ? 'Marginal'
+                                    : 'Sem Edge'}{' '}
+                                ({fmtUsd(dsOos.netPnL)} · PF {dsOos.profitFactor.toFixed(2)})
+                              </span>
+                            ) : (
+                              <span className="text-muted-foreground">Aguardando estudo</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              {onRunExternalDatasetStudy && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={isStudying}
+                                  onClick={() => onRunExternalDatasetStudy(ds.id)}
+                                  className="h-7 px-2.5 text-[11px] whitespace-nowrap"
+                                >
+                                  Estudar OOS
+                                </Button>
+                              )}
+                              {onRemoveExternalDataset && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => onRemoveExternalDataset(ds.id)}
+                                  className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
+                                  aria-label={`Remover ${ds.symbol}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         )}
 
         {/* Alerta de Drift Estatístico */}

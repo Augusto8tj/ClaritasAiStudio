@@ -183,6 +183,18 @@ function ApexHftWorkspace() {
     exportAllAutopsiesJson,
     droughtRelaxationEnabled,
     setDroughtRelaxationEnabled,
+    autoDisarmNegativeOos,
+    setAutoDisarmNegativeOos,
+    rolloverGuardEnabled,
+    setRolloverGuardEnabled,
+    scannerMarketFocus,
+    setScannerMarketFocus,
+    externalDatasets,
+    isImportingExternal,
+    externalImportError,
+    importExternalMarketFiles,
+    runExternalDatasetStudy,
+    removeExternalDataset,
     metaAuditorAutoApply,
     setMetaAuditorAutoApply,
     autoRotateDeadAssets,
@@ -837,11 +849,21 @@ function ApexHftWorkspace() {
 
         <div className="hidden xl:flex items-center gap-2 text-xs font-mono tabular-nums text-muted-foreground shrink-0">
           <span>
-            Profundidade: <strong className="text-foreground">{studyHistoryDepth === 'deep' ? '18k' : '8k'}</strong>
+            Profundidade:{' '}
+            <strong className="text-foreground">
+              {studyHistoryDepth === 'deep' ? '20k 1m / 18k t' : '6k 1m / 8k t'}
+            </strong>
           </span>
           <span>·</span>
           <span>
-            Caçador: <strong className="text-foreground">{opportunityHunterEnabled ? 'Ativo' : 'Off'}</strong>
+            Foco:{' '}
+            <strong className="text-foreground">
+              {scannerMarketFocus === 'REAL_MARKETS'
+                ? 'Reais'
+                : scannerMarketFocus === 'SYNTHETICS'
+                  ? 'Sintéticos'
+                  : 'Todos'}
+            </strong>
           </span>
         </div>
       </nav>
@@ -862,6 +884,8 @@ function ApexHftWorkspace() {
             brokerScanError={brokerScanError}
             autoStartAfterTop8Scan={autoStartAfterTop8Scan}
             onSetAutoStartAfterTop8Scan={setAutoStartAfterTop8Scan}
+            scannerMarketFocus={scannerMarketFocus}
+            onSetScannerMarketFocus={setScannerMarketFocus}
             onRunBrokerTop8Scanner={() => void runBrokerTop8Scanner()}
             onCancelBrokerScan={cancelBrokerScan}
             onApplyWatchlistPreset={applyWatchlistPreset}
@@ -995,6 +1019,10 @@ function ApexHftWorkspace() {
               onSetPortfolioAllocationEnabled={setPortfolioAllocationEnabled}
               sessionFilterEnabled={sessionFilterEnabled}
               onSetSessionFilterEnabled={setSessionFilterEnabled}
+              rolloverGuardEnabled={rolloverGuardEnabled}
+              onSetRolloverGuardEnabled={setRolloverGuardEnabled}
+              autoDisarmNegativeOos={autoDisarmNegativeOos}
+              onSetAutoDisarmNegativeOos={setAutoDisarmNegativeOos}
               autoRecalibrationIntervalMin={autoRecalibrationIntervalMin}
               onSetAutoRecalibrationIntervalMin={setAutoRecalibrationIntervalMin}
               autoRecalibrateOnDrift={autoRecalibrateOnDrift}
@@ -1150,6 +1178,12 @@ function ApexHftWorkspace() {
           isConnected={isConnected}
           watchedCount={selectedSymbols.length}
           activeAdaptiveAssetsCount={activeAdaptiveAssetsCount}
+          externalDatasets={externalDatasets}
+          isImportingExternal={isImportingExternal}
+          externalImportError={externalImportError}
+          onImportExternalFiles={(files) => void importExternalMarketFiles(files)}
+          onRunExternalDatasetStudy={runExternalDatasetStudy}
+          onRemoveExternalDataset={removeExternalDataset}
         />
       )}
 

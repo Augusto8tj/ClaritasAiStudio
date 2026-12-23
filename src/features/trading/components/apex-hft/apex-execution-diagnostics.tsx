@@ -44,6 +44,7 @@ const VETO_LABELS: Record<Exclude<ApexVetoCode, 'NONE'>, string> = {
   LOSS_PAUSE: 'Pausa Sequencial',
   EXPOSURE_CAP: 'Teto de Exposição',
   SESSION_WINDOW: 'Janela UTC Bloqueada',
+  ROLLOVER_WINDOW: 'Rollover NY 17h (Spread)',
   UNSUPPORTED_CONTRACT: 'Regra/Duração Deriv',
   DRIFT_PAUSED: 'Pausa por Drift',
   DIRECTION_DISABLED: 'Direção Desligada',

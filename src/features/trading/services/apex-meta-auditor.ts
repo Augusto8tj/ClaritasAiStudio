@@ -1022,7 +1022,7 @@ export function runAutonomousMetaAudit(input: RunAutonomousMetaAuditInput): Apex
   if (slippageLosses.length >= 2) {
     const slipPnL = slippageLosses.reduce((s, a) => s + a.pnl, 0);
     keyFindings.push(
-      `Imposto de slippage/latência: ${slippageLosses.length} perda(s) por preenchimento adverso ($${slipPnL.toFixed(2)}). Guardião de Slippage e horizonte 7t+ ativos.`
+      `Imposto de slippage/latência: ${slippageLosses.length} perda(s) por preenchimento adverso ($${slipPnL.toFixed(2)}). Guardião de Slippage e horizonte 10t+ / 15m+ ativos.`
     );
   }
   if (keyFindings.length === 0) {
@@ -1083,6 +1083,14 @@ export interface UnifiedMasterPostMortemInput {
   regimeShiftBySymbol: Record<string, ApexRegimeShiftState>;
   snapshotsBySymbol: Record<string, MicrostructureSnapshot | undefined>;
   payoutQuotesBySymbol: Record<string, unknown>;
+  contractRulesBySymbol?: Record<string, unknown>;
+  externalDatasetsSummary?: Array<Record<string, unknown>>;
+  surgicalOptions?: {
+    droughtRelaxationEnabled: boolean;
+    autoDisarmNegativeOos: boolean;
+    rolloverGuardEnabled: boolean;
+    scannerMarketFocus: string;
+  };
   brokerScanResults: unknown[];
   latestMetaAudit: ApexMetaAuditReport | null;
   metaAuditHistory: ApexMetaAuditReport[];
@@ -1162,6 +1170,8 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
       fastRegimeShift: input.regimeShiftBySymbol[sym] ?? null,
       liveSnapshot: input.snapshotsBySymbol[sym] ?? null,
       payoutQuote: input.payoutQuotesBySymbol[sym] ?? null,
+      contractRules: input.contractRulesBySymbol?.[sym] ?? null,
+      viabilityStatus: profile.lastStudy?.viabilityStatus ?? null,
       executionMetrics: input.executionMetricsBySymbol[sym] ?? null,
       vetoFunnel: {
         totalVetoes,
@@ -1239,6 +1249,8 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
       armedSymbols: input.armedSymbols,
       totalAssetsTracked: allSymbols.length,
       sessionStats: input.sessionStats,
+      surgicalOptions: input.surgicalOptions ?? null,
+      externalDatasetsCount: input.externalDatasetsSummary?.length ?? 0,
       winRate: Number(wr.toFixed(4)),
       wilsonLower95: Number(wilson95.toFixed(4)),
       counts: {
@@ -1258,6 +1270,7 @@ export function buildUnifiedMasterPostMortemReport(input: UnifiedMasterPostMorte
       latestReport: input.latestMetaAudit,
       history: input.metaAuditHistory,
     },
+    externalDatasetsSummary: input.externalDatasetsSummary ?? [],
     perAssetDossiers,
     brokerScanRanking: input.brokerScanResults,
     completeLedger: input.ledger,

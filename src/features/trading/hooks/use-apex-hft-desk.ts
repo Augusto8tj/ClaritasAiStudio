@@ -56,6 +56,7 @@ import {
   createEmptyAdaptiveOffsets,
   createEmptyAssetLearningProfile,
   hasActiveAdaptiveOffsets,
+  isStudyOosNegativeForAutoDisarm,
   mergeLiveAutopsiesIntoStudyProfile,
   normalizeLearningProfile,
   runAdaptiveTickWalkForwardStudy,
@@ -66,6 +67,12 @@ import {
   type ApexAutopsyRecord,
   type ApexWalkForwardStudy,
 } from '@/features/trading/services/apex-adaptive-engine';
+import {
+  computeAdaptiveAssetStudySpec,
+  importExternalOhlcvFiles,
+  type ApexExternalMarketDataset,
+  type ApexScannerMarketFocus,
+} from '@/features/trading/services/apex-market-adapter';
 import {
   buildUnifiedMasterPostMortemReport,
   detectFastRegimeShift,
@@ -102,7 +109,7 @@ export interface ApexBrokerScanResult {
   selectedForTop8: boolean;
 }
 
-export const DEFAULT_APEX_WATCHLIST = ['1HZ10V', '1HZ25V', '1HZ50V', 'R_100'];
+export const DEFAULT_APEX_WATCHLIST = ['frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'frxXAUUSD'];
 export const MAX_APEX_WATCHED_ASSETS = 8;
 export const CORRELATION_GUARD_THRESHOLD = 0.72;
 
@@ -295,6 +302,9 @@ interface PersistedApexState {
   empiricalSlippageFeedbackEnabled: boolean;
   autoStartAfterTop8Scan: boolean;
   droughtRelaxationEnabled?: boolean;
+  autoDisarmNegativeOos?: boolean;
+  rolloverGuardEnabled?: boolean;
+  scannerMarketFocus?: ApexScannerMarketFocus;
   metaAuditorAutoApply?: boolean;
   autoRotateDeadAssets?: boolean;
   opportunityHunterEnabled?: boolean;
@@ -361,12 +371,25 @@ function migratePersistedState(raw: Partial<PersistedApexState>): Partial<Persis
 
   const migrated: Partial<PersistedApexState> = { ...raw };
 
-  // Migração v8.1 (schema 9): garante retorno ao estudo em Ticks (18k pontos) para evitar escassez OOS em velas 1m
+  // Migração v8.2 (schema 10): modo cirúrgico + especialização em mercados reais
+  if (prevVersion < 10) {
+    migrated.droughtRelaxationEnabled = false;
+    migrated.autoDisarmNegativeOos = true;
+    migrated.rolloverGuardEnabled = true;
+    if (!migrated.scannerMarketFocus) {
+      migrated.scannerMarketFocus = 'REAL_MARKETS';
+    }
+  }
+
+  // Migração v8.1 (schema 9): garante retorno ao estudo em Ticks para sintéticos
   if (prevVersion < 9 && migrated.studyGranularity === '1m') {
     migrated.studyGranularity = 'ticks';
   }
 
-  if (migrated.config && migrated.config.durationTicks === 5) {
+  if (
+    migrated.config &&
+    (migrated.config.durationTicks === 5 || migrated.config.durationTicks === 7)
+  ) {
     migrated.config = { ...migrated.config, durationTicks: DEFAULT_APEX_HFT_CONFIG.durationTicks };
   }
 
@@ -622,8 +645,29 @@ export function useApexHftDesk() {
     const saved = loadPersistedState();
     return typeof saved.droughtRelaxationEnabled === 'boolean'
       ? saved.droughtRelaxationEnabled
-      : true;
+      : false;
   });
+
+  const [autoDisarmNegativeOos, setAutoDisarmNegativeOos] = useState<boolean>(() => {
+    const saved = loadPersistedState();
+    return typeof saved.autoDisarmNegativeOos === 'boolean' ? saved.autoDisarmNegativeOos : true;
+  });
+
+  const [rolloverGuardEnabled, setRolloverGuardEnabled] = useState<boolean>(() => {
+    const saved = loadPersistedState();
+    return typeof saved.rolloverGuardEnabled === 'boolean' ? saved.rolloverGuardEnabled : true;
+  });
+
+  const [scannerMarketFocus, setScannerMarketFocus] = useState<ApexScannerMarketFocus>(() => {
+    const saved = loadPersistedState();
+    return saved.scannerMarketFocus === 'ALL' || saved.scannerMarketFocus === 'SYNTHETICS'
+      ? saved.scannerMarketFocus
+      : 'REAL_MARKETS';
+  });
+
+  const [externalDatasets, setExternalDatasets] = useState<ApexExternalMarketDataset[]>([]);
+  const [isImportingExternal, setIsImportingExternal] = useState(false);
+  const [externalImportError, setExternalImportError] = useState<string | null>(null);
 
   const [metaAuditorAutoApply, setMetaAuditorAutoApply] = useState<boolean>(() => {
     const saved = loadPersistedState();
@@ -861,6 +905,9 @@ export function useApexHftDesk() {
         empiricalSlippageFeedbackEnabled,
         autoStartAfterTop8Scan,
         droughtRelaxationEnabled,
+        autoDisarmNegativeOos,
+        rolloverGuardEnabled,
+        scannerMarketFocus,
         metaAuditorAutoApply,
         autoRotateDeadAssets,
         opportunityHunterEnabled,
@@ -896,6 +943,9 @@ export function useApexHftDesk() {
     empiricalSlippageFeedbackEnabled,
     autoStartAfterTop8Scan,
     droughtRelaxationEnabled,
+    autoDisarmNegativeOos,
+    rolloverGuardEnabled,
+    scannerMarketFocus,
     metaAuditorAutoApply,
     autoRotateDeadAssets,
     opportunityHunterEnabled,
@@ -1391,6 +1441,7 @@ export function useApexHftDesk() {
         assetClass,
         blockedUtcSessions,
         sessionFilterEnabled,
+        rolloverFilterEnabled: rolloverGuardEnabled,
         isOosValidated: symProfile?.status === 'OOS_VALIDATED',
         droughtRelaxFactor: droughtRelaxation.factor,
       });
@@ -1487,6 +1538,7 @@ export function useApexHftDesk() {
     vetoFunnelBySymbol,
     portfolioAllocationEnabled,
     sessionFilterEnabled,
+    rolloverGuardEnabled,
   ]);
 
   const focusedAssetState = useMemo(() => {
@@ -1596,6 +1648,7 @@ export function useApexHftDesk() {
       assetClass,
       blockedUtcSessions,
       sessionFilterEnabled,
+      rolloverFilterEnabled: rolloverGuardEnabled,
       isOosValidated: symProfile?.status === 'OOS_VALIDATED',
       droughtRelaxFactor: droughtRelaxation.factor,
     });
@@ -1672,6 +1725,7 @@ export function useApexHftDesk() {
     vetoFunnelBySymbol,
     portfolioAllocationEnabled,
     sessionFilterEnabled,
+    rolloverGuardEnabled,
   ]);
 
   const pausedByLossSymbols = useMemo(
@@ -2807,6 +2861,7 @@ export function useApexHftDesk() {
           assetClass: symAssetClass,
           blockedUtcSessions: symBlockedUtcSessions,
           sessionFilterEnabled,
+          rolloverFilterEnabled: rolloverGuardEnabled,
           isOosValidated: symProfile?.status === 'OOS_VALIDATED',
           droughtRelaxFactor: symDrought.factor,
         }
@@ -3269,6 +3324,7 @@ export function useApexHftDesk() {
     autoRegulationEnabled,
     portfolioAllocationEnabled,
     sessionFilterEnabled,
+    rolloverGuardEnabled,
     empiricalSlippageFeedbackEnabled,
     droughtRelaxationEnabled,
   ]);
@@ -3318,28 +3374,34 @@ export function useApexHftDesk() {
     [getHistoricalData]
   );
 
-  // Helper paginado profundo v8.0 para buscar até 3.600 velas 1m reais na Deriv
+  // Helper paginado profundo v8.2 para buscar até 20.000 velas 1m reais na Deriv (lotes de 4.500 com pausa anti-RateLimit)
   const fetchRealCandleHistory = useCallback(
-    async (symbol: string, targetCount = 3600): Promise<CandleData[]> => {
-      const clampedTarget = Math.max(180, Math.min(4000, Math.round(targetCount)));
+    async (
+      symbol: string,
+      targetCount = 20000,
+      onProgress?: (loaded: number, target: number) => void
+    ): Promise<CandleData[]> => {
+      const clampedTarget = Math.max(180, Math.min(20000, Math.round(targetCount)));
       const collected = new Map<number, CandleData>();
       let endEpoch: number | undefined = undefined;
-      const maxPages = Math.min(5, Math.max(1, Math.ceil(clampedTarget / 950)));
+      const maxPages = Math.min(7, Math.max(1, Math.ceil(clampedTarget / 4000)));
 
       for (let page = 0; page < maxPages; page++) {
         if (page > 0) {
-          await new Promise((resolve) => setTimeout(resolve, 120));
+          await new Promise((resolve) => setTimeout(resolve, 140));
         }
-        const remaining = Math.max(100, clampedTarget - collected.size);
-        const batchCount = Math.min(1000, remaining);
+        const remaining = Math.max(200, clampedTarget - collected.size);
+        const batchCount = Math.min(4500, remaining);
         const batch = await getHistoricalData(symbol, 'candles', batchCount, '1m', endEpoch);
         if (!Array.isArray(batch) || batch.length === 0) break;
 
         let earliestEpoch = Infinity;
+        let addedInPage = 0;
         for (const d of batch) {
           const close = Number(d.close);
           const epoch = Number(d.epoch);
           if (Number.isFinite(close) && close > 0 && Number.isFinite(epoch)) {
+            if (!collected.has(epoch)) addedInPage += 1;
             collected.set(epoch, {
               epoch,
               open: typeof d.open === 'number' && Number.isFinite(d.open) ? d.open : close,
@@ -3350,10 +3412,12 @@ export function useApexHftDesk() {
             if (epoch < earliestEpoch) earliestEpoch = epoch;
           }
         }
-        if (collected.size >= clampedTarget) break;
+        onProgress?.(Math.min(clampedTarget, collected.size), clampedTarget);
+        if (collected.size >= clampedTarget || addedInPage === 0) break;
         if (batch.length < 100 || !Number.isFinite(earliestEpoch) || earliestEpoch === Infinity) {
           break;
         }
+        if (endEpoch !== undefined && earliestEpoch >= endEpoch) break;
         endEpoch = earliestEpoch - 1;
       }
 
@@ -3814,16 +3878,30 @@ export function useApexHftDesk() {
       try {
         const existing = normalizeLearningProfile(sym, learningProfilesRef.current[sym]);
         const symRules = await fetchSymbolContractRules(sym);
-        const allowedDurationTicks = symRules.supportsRiseFallTicks
-          ? getAllowedStudyHorizons(config.durationTicks, symRules)
-          : undefined;
+        const symAssetClass = classifyApexAssetClass(sym);
+        const studySpec = computeAdaptiveAssetStudySpec({
+          symbol: sym,
+          assetClass: symAssetClass,
+          supportsRiseFallTicks: symRules.supportsRiseFallTicks,
+          supportsRiseFallSeconds: symRules.supportsRiseFallSeconds,
+          supportsMultiplier: symRules.supportsMultiplier,
+          minSeconds: symRules.minSeconds ?? undefined,
+          userGranularity: studyGranularity,
+        });
+        const effectiveStudyGranularity = studySpec.preferredGranularity;
+        const allowedDurationTicks =
+          effectiveStudyGranularity === 'ticks' && symRules.supportsRiseFallTicks
+            ? getAllowedStudyHorizons(config.durationTicks, symRules)
+            : undefined;
         const allowedDurationSeconds =
           (!allowedDurationTicks || allowedDurationTicks.length === 0) &&
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
-            : undefined;
+            : !allowedDurationTicks && symRules.supportsMultiplier
+              ? [900, 1800, 3600]
+              : undefined;
         let symQuote = payoutQuotesRef.current[sym];
-        if (!symQuote) {
+        if (!symQuote && (symRules.supportsRiseFallTicks || symRules.supportsRiseFallSeconds)) {
           const probed = await probePayoutForSymbols([sym]);
           symQuote = probed[sym] ?? payoutQuotesRef.current[sym];
         }
@@ -3834,7 +3912,7 @@ export function useApexHftDesk() {
             ? allowedDurationSeconds[0]
             : config.durationTicks;
         const symDrag = computeEmpiricalLatencyDragPct(
-          config.latencyDragPct,
+          Math.min(config.latencyDragPct, studySpec.recommendedLatencyDragPct),
           symMetrics?.avgLatencyMs,
           symMetrics?.avgSlippageBps,
           symMetrics?.demoTotal ?? 0,
@@ -3849,6 +3927,7 @@ export function useApexHftDesk() {
           callPayoutPctOverride: symQuote?.callPayoutPct,
           putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
+          rolloverFilterEnabled: rolloverGuardEnabled && studySpec.applyRolloverGuard,
           allowedDurationTicks:
             allowedDurationTicks && allowedDurationTicks.length > 0
               ? allowedDurationTicks
@@ -3862,14 +3941,16 @@ export function useApexHftDesk() {
         let study: ApexWalkForwardStudy;
         let btResult: ApexBacktestResult;
 
-        const targetStudyTicks = studyHistoryDepth === 'deep' ? 18000 : 8000;
-        const targetStudyCandles = studyHistoryDepth === 'deep' ? 3600 : 1800;
+        const targetStudyCount =
+          studyHistoryDepth === 'deep' ? studySpec.deepSampleCount : studySpec.standardSampleCount;
 
-        if (studyGranularity === 'ticks') {
+        if (effectiveStudyGranularity === 'ticks') {
           if (!silent) {
-            setStudyProgressLabel(`Baixando ${targetStudyTicks.toLocaleString('pt-BR')} ticks de ${sym}...`);
+            setStudyProgressLabel(
+              `Baixando ${targetStudyCount.toLocaleString('pt-BR')} ticks de ${sym}...`
+            );
           }
-          const ticks = await fetchRealTickHistory(sym, targetStudyTicks);
+          const ticks = await fetchRealTickHistory(sym, targetStudyCount);
           if (ticks.length < 240) {
             if (!silent) {
               setStudyError(
@@ -3924,9 +4005,17 @@ export function useApexHftDesk() {
           );
         } else {
           if (!silent) {
-            setStudyProgressLabel(`Baixando ${targetStudyCandles.toLocaleString('pt-BR')} velas 1m de ${sym}...`);
+            setStudyProgressLabel(
+              `Baixando até ${targetStudyCount.toLocaleString('pt-BR')} velas 1m de ${sym} (${studySpec.executionModeNote})...`
+            );
           }
-          const candles = await fetchRealCandleHistory(sym, targetStudyCandles);
+          const candles = await fetchRealCandleHistory(sym, targetStudyCount, (loaded, total) => {
+            if (!silent) {
+              setStudyProgressLabel(
+                `Baixando ${loaded.toLocaleString('pt-BR')}/${total.toLocaleString('pt-BR')} velas 1m de ${sym}...`
+              );
+            }
+          });
           if (candles.length < 180) {
             if (!silent) {
               setStudyError(
@@ -3934,6 +4023,11 @@ export function useApexHftDesk() {
               );
             }
             return;
+          }
+          if (!silent) {
+            setStudyProgressLabel(
+              `Calibrando ${sym} (${candles.length.toLocaleString('pt-BR')} velas 1m · 60/40)...`
+            );
           }
           study = runAdaptiveWalkForwardStudy(
             sym,
@@ -4043,13 +4137,19 @@ export function useApexHftDesk() {
           };
         });
 
+        let autoDisarmNote = '';
+        if (autoDisarmNegativeOos && isStudyOosNegativeForAutoDisarm(study)) {
+          setArmedSymbols((prev) => prev.filter((s) => s !== sym));
+          autoDisarmNote = ' · Desarmado auto (OOS negativo)';
+        }
+
         setStatusMessage(
           silent
             ? `Autocalibragem concluída em ${sym} (${formatApexDuration(
                 study.recommendedDurationValue ?? config.durationTicks,
                 study.recommendedDurationUnit ?? 't'
-              )}): ${study.promoted ? 'Parâmetros OOS promovidos' : 'Baseline validado'}.`
-            : study.promotionReason
+              )}): ${study.promoted ? 'Parâmetros OOS promovidos' : 'Baseline validado'}${autoDisarmNote}.`
+            : `${study.promotionReason}${autoDisarmNote}`
         );
       } catch (err) {
         if (!silent) {
@@ -4075,6 +4175,8 @@ export function useApexHftDesk() {
       config,
       accountBalance.balance,
       sessionFilterEnabled,
+      rolloverGuardEnabled,
+      autoDisarmNegativeOos,
       empiricalSlippageFeedbackEnabled,
     ]
   );
@@ -4105,22 +4207,36 @@ export function useApexHftDesk() {
     try {
       const pendingItems: PendingStudyItem[] = [];
 
-      // Passo 1: coleta séries e executa Walk-Forward 70/30 individual por ativo (ticks ou s/m)
+      // Passo 1: coleta séries e executa Walk-Forward 60/40 individual por ativo (adaptado às regras Deriv)
       for (let i = 0; i < selectedSymbols.length; i++) {
         const sym = selectedSymbols[i];
         setStudyProgressLabel(`${sym} (${i + 1}/${selectedSymbols.length})...`);
         const existing = normalizeLearningProfile(sym, learningProfilesRef.current[sym]);
         const symRules = await fetchSymbolContractRules(sym);
-        const allowedDurationTicks = symRules.supportsRiseFallTicks
-          ? getAllowedStudyHorizons(config.durationTicks, symRules)
-          : undefined;
+        const symAssetClass = classifyApexAssetClass(sym);
+        const studySpec = computeAdaptiveAssetStudySpec({
+          symbol: sym,
+          assetClass: symAssetClass,
+          supportsRiseFallTicks: symRules.supportsRiseFallTicks,
+          supportsRiseFallSeconds: symRules.supportsRiseFallSeconds,
+          supportsMultiplier: symRules.supportsMultiplier,
+          minSeconds: symRules.minSeconds ?? undefined,
+          userGranularity: studyGranularity,
+        });
+        const effectiveStudyGranularity = studySpec.preferredGranularity;
+        const allowedDurationTicks =
+          effectiveStudyGranularity === 'ticks' && symRules.supportsRiseFallTicks
+            ? getAllowedStudyHorizons(config.durationTicks, symRules)
+            : undefined;
         const allowedDurationSeconds =
           (!allowedDurationTicks || allowedDurationTicks.length === 0) &&
           symRules.supportsRiseFallSeconds
             ? getAllowedStudyTimeHorizonsSeconds(symRules)
-            : undefined;
+            : !allowedDurationTicks && symRules.supportsMultiplier
+              ? [900, 1800, 3600]
+              : undefined;
         let symQuote = payoutQuotesRef.current[sym];
-        if (!symQuote) {
+        if (!symQuote && (symRules.supportsRiseFallTicks || symRules.supportsRiseFallSeconds)) {
           const probed = await probePayoutForSymbols([sym]);
           symQuote = probed[sym] ?? payoutQuotesRef.current[sym];
         }
@@ -4131,7 +4247,7 @@ export function useApexHftDesk() {
             ? allowedDurationSeconds[0]
             : config.durationTicks;
         const symDrag = computeEmpiricalLatencyDragPct(
-          config.latencyDragPct,
+          Math.min(config.latencyDragPct, studySpec.recommendedLatencyDragPct),
           symMetrics?.avgLatencyMs,
           symMetrics?.avgSlippageBps,
           symMetrics?.demoTotal ?? 0,
@@ -4146,6 +4262,7 @@ export function useApexHftDesk() {
           callPayoutPctOverride: symQuote?.callPayoutPct,
           putPayoutPctOverride: symQuote?.putPayoutPct,
           latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
+          rolloverFilterEnabled: rolloverGuardEnabled && studySpec.applyRolloverGuard,
           allowedDurationTicks:
             allowedDurationTicks && allowedDurationTicks.length > 0
               ? allowedDurationTicks
@@ -4156,14 +4273,14 @@ export function useApexHftDesk() {
               : undefined,
         };
 
-        const batchStudyTicks = studyHistoryDepth === 'deep' ? 18000 : 8000;
-        const batchStudyCandles = studyHistoryDepth === 'deep' ? 3600 : 1800;
+        const batchTargetCount =
+          studyHistoryDepth === 'deep' ? studySpec.deepSampleCount : studySpec.standardSampleCount;
 
-        if (studyGranularity === 'ticks') {
+        if (effectiveStudyGranularity === 'ticks') {
           setStudyProgressLabel(
-            `${sym} (${i + 1}/${selectedSymbols.length}) · ${Math.round(batchStudyTicks / 1000)}k ticks...`
+            `${sym} (${i + 1}/${selectedSymbols.length}) · ${Math.round(batchTargetCount / 1000)}k ticks...`
           );
-          const ticks = await fetchRealTickHistory(sym, batchStudyTicks);
+          const ticks = await fetchRealTickHistory(sym, batchTargetCount);
           if (ticks.length < 240) continue;
           const rawStudy = runAdaptiveTickWalkForwardStudy(
             sym,
@@ -4175,9 +4292,13 @@ export function useApexHftDesk() {
           pendingItems.push({ sym, rawStudy, ticks, studyOptions });
         } else {
           setStudyProgressLabel(
-            `${sym} (${i + 1}/${selectedSymbols.length}) · ${batchStudyCandles} velas 1m...`
+            `${sym} (${i + 1}/${selectedSymbols.length}) · até ${batchTargetCount.toLocaleString('pt-BR')} velas 1m...`
           );
-          const candles = await fetchRealCandleHistory(sym, batchStudyCandles);
+          const candles = await fetchRealCandleHistory(sym, batchTargetCount, (loaded, total) => {
+            setStudyProgressLabel(
+              `${sym} (${i + 1}/${selectedSymbols.length}) · ${loaded.toLocaleString('pt-BR')}/${total.toLocaleString('pt-BR')} velas 1m...`
+            );
+          });
           if (candles.length < 180) continue;
           const rawStudy = runAdaptiveWalkForwardStudy(
             sym,
@@ -4327,8 +4448,23 @@ export function useApexHftDesk() {
         return next;
       });
 
+      let disarmedCount = 0;
+      if (autoDisarmNegativeOos) {
+        const negativeSymbols = new Set(
+          committedPairs
+            .filter(({ study }) => isStudyOosNegativeForAutoDisarm(study))
+            .map(({ sym }) => sym)
+        );
+        if (negativeSymbols.size > 0) {
+          disarmedCount = negativeSymbols.size;
+          setArmedSymbols((prev) => prev.filter((s) => !negativeSymbols.has(s)));
+        }
+      }
+
+      const disarmMsg =
+        disarmedCount > 0 ? ` · ${disarmedCount} desarmado(s) por OOS negativo` : '';
       setStatusMessage(
-        `Estudo 70/30 em lote (${studyGranularity === 'ticks' ? 'Ticks' : '1m'}) concluído em ${committedPairs.length} ativo(s) · Holm-Bonferroni global (${totalFamilyTests} testes): ${promotedCount} promovido(s).`
+        `Estudo 60/40 em lote concluído em ${committedPairs.length} ativo(s) · Holm-Bonferroni global (${totalFamilyTests} testes): ${promotedCount} promovido(s)${disarmMsg}.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao executar estudo multi-ativo.';
@@ -4349,6 +4485,8 @@ export function useApexHftDesk() {
     config,
     accountBalance.balance,
     sessionFilterEnabled,
+    rolloverGuardEnabled,
+    autoDisarmNegativeOos,
     empiricalSlippageFeedbackEnabled,
   ]);
 
@@ -4931,25 +5069,56 @@ export function useApexHftDesk() {
     }
     if (isScanningBroker || isStudying) return;
 
-    // Coleta todos os ativos abertos na corretora em ordem de liquidez HFT (Sintéticos -> Cripto -> Forex/Commodities)
-    const openCandidates: Array<{ symbol: string; label: string; assetClass: ApexAssetClass; priority: number }> = [];
+    // Coleta ativos abertos na corretora filtrando e priorizando conforme foco de mercado v8.2
+    const allOpen: Array<{ symbol: string; label: string; assetClass: ApexAssetClass; priority: number }> = [];
     const seen = new Set<string>();
+    const REAL_MAJOR_PRIORITY = new Set([
+      'frxEURUSD',
+      'frxGBPUSD',
+      'frxUSDJPY',
+      'frxAUDUSD',
+      'frxXAUUSD',
+      'cryBTCUSD',
+      'cryETHUSD',
+    ]);
     for (const group of assetGroups) {
       for (const opt of group.options) {
         if (!opt.marketIsOpen || !opt.value || seen.has(opt.value)) continue;
         seen.add(opt.value);
         const cls = classifyApexAssetClass(opt.value);
-        let priority = 3;
-        if (opt.value.startsWith('1HZ') || opt.value.startsWith('R_')) priority = 0;
-        else if (cls === 'SYNTHETIC') priority = 1;
-        else if (cls === 'CRYPTO') priority = 2;
-        openCandidates.push({
+        let priority = 4;
+        if (scannerMarketFocus === 'SYNTHETICS') {
+          if (opt.value.startsWith('1HZ') || opt.value.startsWith('R_')) priority = 0;
+          else if (cls === 'SYNTHETIC') priority = 1;
+          else priority = 5;
+        } else {
+          if (REAL_MAJOR_PRIORITY.has(opt.value)) priority = 0;
+          else if (cls === 'FOREX_COMMODITY') priority = 1;
+          else if (cls === 'CRYPTO') priority = 2;
+          else if (opt.value.startsWith('1HZ') || opt.value.startsWith('R_')) priority = 3;
+          else priority = 4;
+        }
+        allOpen.push({
           symbol: opt.value,
           label: opt.label || opt.value,
           assetClass: cls,
           priority,
         });
       }
+    }
+
+    let openCandidates = allOpen.filter((item) => {
+      if (scannerMarketFocus === 'REAL_MARKETS') {
+        return item.assetClass === 'FOREX_COMMODITY' || item.assetClass === 'CRYPTO';
+      }
+      if (scannerMarketFocus === 'SYNTHETICS') {
+        return item.assetClass === 'SYNTHETIC';
+      }
+      return true;
+    });
+    // Fallback gracioso em fim de semana (quando Forex fecha): inclui Cripto/Sintéticos abertos
+    if (openCandidates.length === 0 && allOpen.length > 0) {
+      openCandidates = allOpen;
     }
 
     openCandidates.sort((a, b) => a.priority - b.priority || a.symbol.localeCompare(b.symbol));
@@ -5007,11 +5176,21 @@ export function useApexHftDesk() {
                 return null;
               }
 
-              // Pré-validação das regras oficiais da Deriv (contracts_for): aceita ticks (`t`) E segundos/minutos (`s`/`m`)!
+              // Pré-validação das regras oficiais da Deriv (contracts_for): aceita ticks (`t`) E segundos/minutos (`s`/`m`, incl. 15m+ Forex)!
               const rules = await fetchSymbolContractRules(item.symbol);
-              const allowedDurationTicks = rules.supportsRiseFallTicks
-                ? getAllowedStudyHorizons(config.durationTicks, rules)
-                : [];
+              const studySpec = computeAdaptiveAssetStudySpec({
+                symbol: item.symbol,
+                assetClass: item.assetClass,
+                supportsRiseFallTicks: rules.supportsRiseFallTicks,
+                supportsRiseFallSeconds: rules.supportsRiseFallSeconds,
+                supportsMultiplier: rules.supportsMultiplier,
+                minSeconds: rules.minSeconds ?? undefined,
+                userGranularity: studyGranularity,
+              });
+              const allowedDurationTicks =
+                studySpec.preferredGranularity === 'ticks' && rules.supportsRiseFallTicks
+                  ? getAllowedStudyHorizons(config.durationTicks, rules)
+                  : [];
               const allowedDurationSeconds =
                 allowedDurationTicks.length === 0 && rules.supportsRiseFallSeconds
                   ? getAllowedStudyTimeHorizonsSeconds(rules)
@@ -5043,7 +5222,7 @@ export function useApexHftDesk() {
               const estStudyDurSec =
                 allowedDurationSeconds.length > 0 ? allowedDurationSeconds[0] : config.durationTicks;
               const symDrag = computeEmpiricalLatencyDragPct(
-                config.latencyDragPct,
+                Math.min(config.latencyDragPct, studySpec.recommendedLatencyDragPct),
                 symMetrics?.avgLatencyMs,
                 symMetrics?.avgSlippageBps,
                 symMetrics?.demoTotal ?? 0,
@@ -5058,14 +5237,15 @@ export function useApexHftDesk() {
                 callPayoutPctOverride: symQuote?.callPayoutPct,
                 putPayoutPctOverride: symQuote?.putPayoutPct,
                 latencyDragPctOverride: symDrag.effectiveLatencyDragPct,
+                rolloverFilterEnabled: rolloverGuardEnabled && studySpec.applyRolloverGuard,
                 allowedDurationTicks:
                   allowedDurationTicks.length > 0 ? allowedDurationTicks : undefined,
                 allowedDurationSeconds:
                   allowedDurationSeconds.length > 0 ? allowedDurationSeconds : undefined,
               };
 
-              if (studyGranularity === 'ticks') {
-                // v8.0: 10.000 ticks paginados (6.000 IS / 4.000 OOS) com aceleração por snapshot pré-computado
+              if (studySpec.preferredGranularity === 'ticks') {
+                // v8.2: 10.000 ticks paginados (6.000 IS / 4.000 OOS) com aceleração por snapshot pré-computado
                 const ticks = await fetchRealTickHistory(item.symbol, 10000);
                 if (ticks.length < 240) return null;
                 const rawStudy = runAdaptiveTickWalkForwardStudy(
@@ -5083,7 +5263,8 @@ export function useApexHftDesk() {
                   ticks,
                 };
               } else {
-                const candles = await fetchRealCandleHistory(item.symbol, 2000);
+                // v8.2 Mercados Reais: até 6.000 velas 1m (~4–6 dias reais) no scanner rápido para validar 15m/30m/60m
+                const candles = await fetchRealCandleHistory(item.symbol, 6000);
                 if (candles.length < 180) return null;
                 const rawStudy = runAdaptiveWalkForwardStudy(
                   item.symbol,
@@ -5310,9 +5491,14 @@ export function useApexHftDesk() {
       setBacktestResultsBySymbol((prev) => ({ ...prev, ...nextBacktests }));
       setLearningProfilesBySymbol((prev) => ({ ...prev, ...nextProfilesToCommit }));
 
-      // Carrega o Top 8 no Radar Multi-Ativo, arma todos e foca o #1
+      // Carrega o Top 8 no Radar Multi-Ativo e arma somente ativos viáveis se auto-desarme cirúrgico estiver ativo
+      const symbolsToArm = autoDisarmNegativeOos
+        ? topEntries
+            .filter((e) => !isStudyOosNegativeForAutoDisarm(e.study))
+            .map((e) => e.item.symbol)
+        : topSymbols;
       setSelectedSymbolsState(topSymbols);
-      setArmedSymbols(topSymbols);
+      setArmedSymbols(symbolsToArm);
       if (topSymbols[0]) {
         setActiveSymbol(topSymbols[0]);
       }
@@ -5320,9 +5506,12 @@ export function useApexHftDesk() {
       // Sonda payout real para os 8 selecionados
       void probePayoutForSymbols(topSymbols);
 
-      // Entra imediatamente em operação se habilitado (respeitando trava da conta Real)
-      let launchNote = 'prontos e armados no Radar (aguardando início manual).';
-      if (autoStartAfterTop8Scan) {
+      // Entra imediatamente em operação se habilitado e houver ao menos 1 ativo armado (respeitando trava da conta Real)
+      let launchNote =
+        symbolsToArm.length === 0
+          ? 'todos os ativos ficaram desarmados por OOS negativo (proteção cirúrgica v8.2).'
+          : 'prontos e armados no Radar (aguardando início manual).';
+      if (autoStartAfterTop8Scan && symbolsToArm.length > 0) {
         if (mode === 'DEMO_LIVE' && accountType !== 'demo') {
           setModeState('SHADOW');
           setIsRunning(true);
@@ -5346,8 +5535,12 @@ export function useApexHftDesk() {
           ? ` · ${skippedIncompatibleCount} sem Rise/Fall filtrados`
           : '';
       const timeNote = timeScaleInTop > 0 ? ` · ${timeScaleInTop} em escala s/m` : '';
+      const armedNote =
+        symbolsToArm.length < topSymbols.length
+          ? ` · ${symbolsToArm.length}/${topSymbols.length} armados`
+          : '';
       setStatusMessage(
-        `Top ${topSymbols.length} selecionados entre ${scanned.length} ativos elegíveis (${promotedInTop} promovidos OOS${timeNote}${skippedNote}) — ${launchNote}`
+        `Top ${topSymbols.length} selecionados entre ${scanned.length} ativos elegíveis (${promotedInTop} promovidos OOS${timeNote}${armedNote}${skippedNote}) — ${launchNote}`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao escanear ativos da corretora.';
@@ -5361,6 +5554,7 @@ export function useApexHftDesk() {
     isScanningBroker,
     isStudying,
     assetGroups,
+    scannerMarketFocus,
     studyGranularity,
     fetchRealTickHistory,
     fetchRealCandleHistory,
@@ -5368,6 +5562,8 @@ export function useApexHftDesk() {
     config,
     accountBalance.balance,
     sessionFilterEnabled,
+    rolloverGuardEnabled,
+    autoDisarmNegativeOos,
     empiricalSlippageFeedbackEnabled,
     setActiveSymbol,
     probePayoutForSymbols,
@@ -5553,6 +5749,142 @@ export function useApexHftDesk() {
     executionMetricsBySymbol,
   ]);
 
+  // Importação de históricos externos CSV/ZIP (Forex Lab: Dukascopy, HistData, MT4, Binance, Yahoo/BMV)
+  const importExternalMarketFiles = useCallback(async (files: File[]) => {
+    if (!files || files.length === 0) return;
+    setIsImportingExternal(true);
+    setExternalImportError(null);
+    try {
+      const { datasets, errors } = await importExternalOhlcvFiles(files);
+      if (errors.length > 0) {
+        setExternalImportError(errors.join(' · '));
+      }
+      if (datasets.length > 0) {
+        setExternalDatasets((prev) => {
+          const bySymbol = new Map(prev.map((d) => [d.symbol, d]));
+          for (const ds of datasets) {
+            bySymbol.set(ds.symbol, ds);
+          }
+          return Array.from(bySymbol.values());
+        });
+        const totalCandles = datasets.reduce((sum, d) => sum + d.candles.length, 0);
+        setStatusMessage(
+          `Importado(s) ${datasets.length} dataset(s) externo(s) (${totalCandles.toLocaleString('pt-BR')} velas 1m) prontos para estudo Walk-Forward OOS offline.`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao importar arquivos CSV/ZIP.';
+      setExternalImportError(msg);
+    } finally {
+      setIsImportingExternal(false);
+    }
+  }, []);
+
+  const runExternalDatasetStudy = useCallback(
+    (datasetId: string) => {
+      const ds = externalDatasets.find((d) => d.id === datasetId);
+      if (!ds) return;
+      setIsStudying(true);
+      setStudyError(null);
+      setStudyProgressLabel(
+        `Estudando ${ds.symbol} (${ds.candles.length.toLocaleString('pt-BR')} velas 1m · offline)...`
+      );
+      try {
+        const minH = Math.max(60, ds.studyMinHorizonSeconds || 900);
+        const allowedDurationSeconds = [minH, minH * 2, minH * 4].filter((s) => s <= 7200);
+        const study = runAdaptiveWalkForwardStudy(
+          ds.symbol,
+          ds.candles,
+          config,
+          accountBalance.balance ?? 500,
+          {
+            enabledStrategies: createDefaultStrategyToggle(),
+            enabledDirections: createDefaultDirectionToggle(),
+            payoutPctOverride: ds.simulatedPayoutPct,
+            latencyDragPctOverride: 0.5,
+            allowedDurationSeconds,
+            rolloverFilterEnabled: rolloverGuardEnabled && ds.assetKind === 'FOREX_COMMODITY',
+          }
+        );
+        const btResult = runApexMicroBacktest(
+          ds.symbol,
+          ds.candles,
+          config,
+          accountBalance.balance ?? 500,
+          study.promoted ? study.candidateOffsets : undefined,
+          {
+            enabledStrategies:
+              study.promoted && study.recommendedStrategies
+                ? study.recommendedStrategies
+                : createDefaultStrategyToggle(),
+            enabledDirections:
+              study.promoted && study.recommendedDirections
+                ? study.recommendedDirections
+                : createDefaultDirectionToggle(),
+            payoutPctOverride: ds.simulatedPayoutPct,
+            latencyDragPctOverride: 0.5,
+            horizonSeconds: getStudyHorizonSeconds(study) ?? minH,
+            rolloverFilterEnabled: rolloverGuardEnabled && ds.assetKind === 'FOREX_COMMODITY',
+            blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
+            sessionFilterEnabled,
+          }
+        );
+        setBacktestResultsBySymbol((prev) => ({ ...prev, [ds.symbol]: btResult }));
+        setLearningProfilesBySymbol((prev) => {
+          const prevProfile = normalizeLearningProfile(ds.symbol, prev[ds.symbol]);
+          const liveAutopsies = prevProfile.recentAutopsies.filter((a) => a.source === 'LIVE');
+          const merged = mergeLiveAutopsiesIntoStudyProfile(study, liveAutopsies);
+          return {
+            ...prev,
+            [ds.symbol]: {
+              symbol: ds.symbol,
+              status: study.promoted ? 'OOS_VALIDATED' : 'BASELINE',
+              offsets: study.promoted ? study.candidateOffsets : prevProfile.offsets,
+              enabledStrategies:
+                study.promoted && study.recommendedStrategies
+                  ? study.recommendedStrategies
+                  : createDefaultStrategyToggle(),
+              enabledDirections:
+                study.promoted && study.recommendedDirections
+                  ? study.recommendedDirections
+                  : createDefaultDirectionToggle(),
+              optimalDurationUnit: study.recommendedDurationUnit ?? 'm',
+              optimalDurationValue: study.recommendedDurationValue ?? Math.round(minH / 60),
+              blockedUtcSessions: study.recommendedBlockedUtcSessions ?? [],
+              portfolioScore: study.portfolioScore ?? 45,
+              allocationMultiplier: study.allocationMultiplier ?? 0.5,
+              empiricalPriorByStrategy: study.empiricalPriorByStrategy,
+              featureBuckets: merged.featureBuckets,
+              causeStats: merged.causeStats,
+              totalAutopsies: merged.totalAutopsies,
+              wins: merged.wins,
+              losses: merged.losses,
+              draws: merged.draws,
+              lastStudy: study,
+              driftAssessment: null,
+              recentAutopsies: merged.recentAutopsies,
+              updatedAt: study.analyzedAt,
+            },
+          };
+        });
+        setStatusMessage(
+          `Estudo offline concluído em ${ds.label} (${ds.candles.length.toLocaleString('pt-BR')} velas 1m): ${study.viabilityStatus ?? 'ANALISADO'} — ${study.promotionReason}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao rodar estudo no dataset externo.';
+        setStudyError(msg);
+      } finally {
+        setIsStudying(false);
+        setStudyProgressLabel(null);
+      }
+    },
+    [externalDatasets, config, accountBalance.balance, rolloverGuardEnabled, sessionFilterEnabled]
+  );
+
+  const removeExternalDataset = useCallback((datasetId: string) => {
+    setExternalDatasets((prev) => prev.filter((d) => d.id !== datasetId));
+  }, []);
+
   // Relatório Mestre Unificado Pós-Mortem (1 único arquivo JSON com tudo: ledger, autópsias, estudos, funil de vetos, Meta-Auditor, mudanças de regime e matriz completa)
   const exportUnifiedMasterReport = useCallback(() => {
     const symbolSet = new Set<string>([
@@ -5601,6 +5933,22 @@ export function useApexHftDesk() {
       brokerScanResults,
       latestMetaAudit: freshAudit,
       metaAuditHistory: metaAuditHistory.length > 0 ? metaAuditHistory : freshAudit ? [freshAudit] : [],
+      contractRulesBySymbol: symbolContractRules,
+      externalDatasetsSummary: externalDatasets.map((d) => ({
+        symbol: d.symbol,
+        label: d.label,
+        source: d.source,
+        assetClass: d.assetKind,
+        candlesCount: d.candles.length,
+        detectedFormat: d.detectedFormat,
+        importedAt: d.importedAt,
+      })),
+      surgicalOptions: {
+        droughtRelaxationEnabled,
+        autoDisarmNegativeOos,
+        rolloverGuardEnabled,
+        scannerMarketFocus,
+      },
     });
 
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
@@ -5628,6 +5976,12 @@ export function useApexHftDesk() {
     latestMetaAudit,
     metaAuditHistory,
     runMetaAuditNow,
+    symbolContractRules,
+    externalDatasets,
+    droughtRelaxationEnabled,
+    autoDisarmNegativeOos,
+    rolloverGuardEnabled,
+    scannerMarketFocus,
   ]);
 
   const backtestResult = backtestResultsBySymbol[focusedAssetState.symbol] ?? null;
@@ -5686,6 +6040,18 @@ export function useApexHftDesk() {
     setAutoStartAfterTop8Scan,
     droughtRelaxationEnabled,
     setDroughtRelaxationEnabled,
+    autoDisarmNegativeOos,
+    setAutoDisarmNegativeOos,
+    rolloverGuardEnabled,
+    setRolloverGuardEnabled,
+    scannerMarketFocus,
+    setScannerMarketFocus,
+    externalDatasets,
+    isImportingExternal,
+    externalImportError,
+    importExternalMarketFiles,
+    runExternalDatasetStudy,
+    removeExternalDataset,
     metaAuditorAutoApply,
     setMetaAuditorAutoApply,
     autoRotateDeadAssets,

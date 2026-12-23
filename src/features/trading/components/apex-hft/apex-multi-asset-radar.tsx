@@ -20,6 +20,7 @@ import {
   type ApexBrokerScanResult,
   type ApexMonitoredAssetState,
 } from '@/features/trading/hooks/use-apex-hft-desk';
+import type { ApexScannerMarketFocus } from '@/features/trading/services/apex-market-adapter';
 import { formatApexDuration } from '@/features/trading/services/apex-hft-engine';
 import { cn } from '@/lib/utils';
 
@@ -51,6 +52,8 @@ export interface ApexMultiAssetRadarProps {
   brokerScanError: string | null;
   autoStartAfterTop8Scan: boolean;
   onSetAutoStartAfterTop8Scan: (enabled: boolean) => void;
+  scannerMarketFocus: ApexScannerMarketFocus;
+  onSetScannerMarketFocus: (focus: ApexScannerMarketFocus) => void;
   onRunBrokerTop8Scanner: () => void;
   onCancelBrokerScan: () => void;
   onApplyWatchlistPreset: (symbols: string[]) => void;
@@ -63,9 +66,16 @@ export interface ApexMultiAssetRadarProps {
 }
 
 const WATCHLIST_PRESETS = [
+  { id: 'fx', label: 'Forex Majors', symbols: ['frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'frxAUDUSD'] },
+  { id: 'gold-crypto', label: 'Ouro & Cripto', symbols: ['frxXAUUSD', 'cryBTCUSD', 'cryETHUSD', 'frxEURUSD'] },
   { id: '1hz', label: 'Sintéticos 1HZ', symbols: ['1HZ10V', '1HZ25V', '1HZ50V', '1HZ100V'] },
   { id: 'vol', label: 'Volatilidade', symbols: ['R_10', 'R_25', 'R_50', 'R_75', 'R_100'] },
-  { id: 'crypto', label: 'Cripto 24/7', symbols: ['cryBTCUSD', 'cryETHUSD', '1HZ10V', 'R_100'] },
+];
+
+const SCANNER_FOCUS_OPTIONS: Array<{ id: ApexScannerMarketFocus; label: string }> = [
+  { id: 'REAL_MARKETS', label: 'Reais' },
+  { id: 'ALL', label: 'Todos' },
+  { id: 'SYNTHETICS', label: 'Sintéticos' },
 ];
 
 function formatSignedUsd(value: number): string {
@@ -87,6 +97,8 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
   brokerScanError,
   autoStartAfterTop8Scan,
   onSetAutoStartAfterTop8Scan,
+  scannerMarketFocus,
+  onSetScannerMarketFocus,
   onRunBrokerTop8Scanner,
   onCancelBrokerScan,
   onApplyWatchlistPreset,
@@ -229,8 +241,8 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
           </div>
         </div>
 
-        {/* Faixa 2: Listas Rápidas Segmentadas + Preferência do Scanner */}
-        <div className="pt-3 border-t border-border/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        {/* Faixa 2: Listas Rápidas Segmentadas + Foco & Preferência do Scanner */}
+        <div className="pt-3 border-t border-border/60 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
             <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
               Listas rápidas
@@ -238,7 +250,7 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
             <div
               role="group"
               aria-label="Listas rápidas de ativos"
-              className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-muted/60 border border-border/60"
+              className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-muted/60 border border-border/60"
             >
               {WATCHLIST_PRESETS.map((preset) => {
                 const active = isPresetActive(preset.symbols);
@@ -262,19 +274,52 @@ export const ApexMultiAssetRadar = memo(function ApexMultiAssetRadar({
             </div>
           </div>
 
-          <div className="flex items-center justify-between sm:justify-end gap-2.5 rounded-lg bg-muted/40 border border-border/50 px-3 py-1.5 shrink-0">
-            <Label
-              htmlFor="apex-auto-start-top8"
-              className="text-xs text-muted-foreground cursor-pointer whitespace-nowrap"
-            >
-              Operar Top 8 automaticamente
-            </Label>
-            <Switch
-              id="apex-auto-start-top8"
-              checked={autoStartAfterTop8Scan}
-              onCheckedChange={onSetAutoStartAfterTop8Scan}
-              disabled={isScanningBroker}
-            />
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
+                Foco Scanner
+              </span>
+              <div
+                role="group"
+                aria-label="Foco de mercado do scanner"
+                className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-muted/60 border border-border/60"
+              >
+                {SCANNER_FOCUS_OPTIONS.map((opt) => {
+                  const active = scannerMarketFocus === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isScanningBroker}
+                      onClick={() => onSetScannerMarketFocus(opt.id)}
+                      className={cn(
+                        'px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50',
+                        active
+                          ? 'bg-background text-foreground shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-background/50'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between sm:justify-end gap-2.5 rounded-lg bg-muted/40 border border-border/50 px-3 py-1.5 shrink-0">
+              <Label
+                htmlFor="apex-auto-start-top8"
+                className="text-xs text-muted-foreground cursor-pointer whitespace-nowrap"
+              >
+                Operar Top 8 auto
+              </Label>
+              <Switch
+                id="apex-auto-start-top8"
+                checked={autoStartAfterTop8Scan}
+                onCheckedChange={onSetAutoStartAfterTop8Scan}
+                disabled={isScanningBroker}
+              />
+            </div>
           </div>
         </div>
       </div>

@@ -251,7 +251,7 @@ describe('apex-meta-auditor', () => {
     });
 
     expect(master.schemaVersion).toBe('apex-master-postmortem-v3');
-    expect(master.deskVersion).toBe('v8.1');
+    expect(master.deskVersion).toBe('v8.2');
     expect(master.perAssetDossiers['1HZ10V']).toBeDefined();
     expect('backtestVetoFunnel' in master.perAssetDossiers['1HZ10V']).toBe(true);
     expect('microstructureProfile' in master.perAssetDossiers['1HZ10V']).toBe(true);
@@ -259,7 +259,7 @@ describe('apex-meta-auditor', () => {
     expect(master.crossAssetSlices).toBeDefined();
     expect(master.consolidatedDiagnostic).toBeDefined();
     expect(master.executiveSummaryMarkdown).toContain('Relatório Mestre Unificado Pós-Mortem');
-    expect(master.executiveSummaryMarkdown).toContain('v8.1');
+    expect(master.executiveSummaryMarkdown).toContain('v8.2');
   });
 
   it('proposes SWAP_DEAD_ASSET for noisy zero-trade symbols and DISABLE_IMPULSE_ON_REVERSION when Impulse bleeds', () => {

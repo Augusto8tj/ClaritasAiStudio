@@ -8,10 +8,11 @@
 
 import type { CandleData, TickData } from '@/lib/types';
 import { clampSafeStake } from '@/features/trading/services/execution-safety-guard';
+import { isWithinForexRolloverWindow } from '@/features/trading/services/apex-market-adapter';
 
-export const APEX_DESK_VERSION = 'v8.1';
-export const APEX_DESK_RELEASE_NAME = 'Imunidade a Gaps Ao Vivo & Banda Empírica Calibrada';
-export const APEX_PERSISTED_SCHEMA_VERSION = 9;
+export const APEX_DESK_VERSION = 'v8.2';
+export const APEX_DESK_RELEASE_NAME = 'Mercados Reais 20k, Regras Dinâmicas & Cirúrgico';
+export const APEX_PERSISTED_SCHEMA_VERSION = 10;
 
 export type ApexRegime =
   | 'TREND_PERSISTENT'
@@ -26,7 +27,7 @@ export type ApexDirection = 'CALL' | 'PUT' | 'HOLD';
 
 export type ApexProfile = 'balanced' | 'aggressive';
 
-export type ApexAssetClass = 'SYNTHETIC' | 'CRYPTO' | 'FOREX_COMMODITY';
+export type ApexAssetClass = 'SYNTHETIC' | 'CRYPTO' | 'FOREX_COMMODITY' | 'EQUITY_INDEX';
 
 export type ApexUtcSession = 'ASIA' | 'LONDON' | 'NY_OVERLAP' | 'OFF_HOURS';
 
@@ -40,6 +41,7 @@ export type ApexVetoCode =
   | 'HIGH_ENTROPY'
   | 'LOW_PAYOUT'
   | 'SESSION_WINDOW'
+  | 'ROLLOVER_WINDOW'
   | 'REGIME_NOISE'
   | 'REGIME_EDGE'
   | 'STRATEGY_DISABLED'
@@ -85,6 +87,8 @@ export interface ApexSignalOptions {
   isOosValidated?: boolean;
   /** Piso mínimo de payout direcional real aceito pela corretora (padrão 65%) */
   minDirectionalPayoutPct?: number;
+  /** Filtro de rollover diário NY 17:00 ET (DST automático) para Forex & Ouro */
+  rolloverFilterEnabled?: boolean;
   /**
    * Relaxamento progressivo por ativo (0 = Modo Sniper restritivo, 1 = relaxamento máximo seguro)
    * usado após seca prolongada de entradas para desbloquear o primeiro trade e alimentar aprendizado ao vivo.
@@ -108,7 +112,7 @@ export interface ApexHftConfig {
 export const DEFAULT_APEX_HFT_CONFIG: ApexHftConfig = {
   baseStake: 2,
   payoutPct: 88.5,
-  durationTicks: 7,
+  durationTicks: 10,
   dailyLossLimit: 15,
   dailyProfitTarget: 25,
   maxConsecutiveLosses: 3,
@@ -838,10 +842,20 @@ export function classifyApexAssetClass(symbol: string): ApexAssetClass {
     return 'CRYPTO';
   }
   if (
+    upper.startsWith('BMV_') ||
+    upper.startsWith('IDX_') ||
+    upper.startsWith('EXT_') ||
+    upper.startsWith('OTC_') ||
+    upper.endsWith('.MX')
+  ) {
+    return 'EQUITY_INDEX';
+  }
+  if (
     s.startsWith('frx') ||
     upper.startsWith('FRX') ||
     upper.startsWith('WLD') ||
-    upper.startsWith('OTC_')
+    upper.includes('XAUUSD') ||
+    upper.includes('XAGUSD')
   ) {
     return 'FOREX_COMMODITY';
   }
@@ -991,9 +1005,11 @@ export function evaluateApexSignal(
   const impulseEntropyMax = Number(
     clampVal((config.profile === 'aggressive' ? 0.985 : 0.975) + relax * 0.01, 0.94, 0.99).toFixed(3)
   );
+  // v8.2 Cirúrgico: protege ρ1 <= -0.10 e VR4 <= 0.78 em modo balanced (não relaxa para passeio aleatório)
   const snapbackLag1Max = Number(
-    (config.profile === 'aggressive' ? -0.05 : -0.07 + relax * 0.015).toFixed(3)
+    (config.profile === 'aggressive' ? -0.06 : -0.10).toFixed(3)
   );
+  const snapbackEntropyMax = config.profile === 'aggressive' ? 0.996 : 0.99;
 
   const ofiMinOffset = clampVal(adaptiveOffsets?.ofiMinOffset ?? 0, -0.08, 0.16);
   const zTrendMinOffset = clampVal(adaptiveOffsets?.zTrendMinOffset ?? 0, -0.1, 0.25);
@@ -1014,8 +1030,8 @@ export function evaluateApexSignal(
   const vrRevertCeiling = Number(
     (
       config.profile === 'aggressive'
-        ? clampVal(0.85 - vrEdgeMinOffset + relax * 0.02, 0.74, 0.87)
-        : clampVal(0.83 - vrEdgeMinOffset + relax * 0.02, 0.72, 0.85)
+        ? clampVal(0.82 - vrEdgeMinOffset, 0.72, 0.84)
+        : clampVal(0.78 - vrEdgeMinOffset, 0.68, 0.78)
     ).toFixed(3)
   );
 
@@ -1112,6 +1128,24 @@ export function evaluateApexSignal(
     });
   }
 
+  // Gate 4c: Proteção de Rollover Diário NY 17:00 ET (DST automático via Forex Lab)
+  const appliesRolloverGuard = Boolean(
+    options?.assetClass === 'FOREX_COMMODITY' &&
+      options?.rolloverFilterEnabled !== false &&
+      snapshot.lastEpoch > 0
+  );
+  const inRolloverWindow = appliesRolloverGuard && isWithinForexRolloverWindow(snapshot.lastEpoch);
+  if (appliesRolloverGuard) {
+    gates.push({
+      id: 'rollover',
+      label: 'Rollover NY (17h ET)',
+      passed: !inRolloverWindow,
+      detail: inRolloverWindow
+        ? 'Janela de rollover NY (spread dilatado) — entrada vetada'
+        : 'Fora da janela de rollover diário',
+    });
+  }
+
   // Cálculo do stake assimétrico (Anti-Martingale travado a ativos OOS_VALIDATED e vol saudável >= 0.90x)
   // + Ponderação por Qualidade OOS de Portfólio (limitada a <= 1.0x quando não validado no OOS)
   const oosValidatedForScaling = options?.isOosValidated ?? true;
@@ -1170,9 +1204,12 @@ export function evaluateApexSignal(
     vetoReason = hwmLocked
       ? `Trava High-Water-Mark acionada (P&L $${session.sessionPnL.toFixed(2)} <= piso $${hwmFloor?.toFixed(2)}).`
       : 'Limite de risco diário ou circuit breaker de perdas consecutivas atingido.';
+  } else if (inRolloverWindow) {
+    vetoCode = 'ROLLOVER_WINDOW';
+    vetoReason = 'Janela de rollover diário NY 17:00 ET (spread alargado / liquidez reduzida) — entrada Forex/Ouro vetada.';
   } else if (!sessionWindowOk) {
     vetoCode = 'SESSION_WINDOW';
-    vetoReason = `Janela ${getUtcSessionLabel(currentUtcSession)} bloqueada para este ativo (${options?.assetClass === 'CRYPTO' ? 'Cripto' : 'Forex/Commodities'}).`;
+    vetoReason = `Janela ${getUtcSessionLabel(currentUtcSession)} bloqueada para este ativo (${options?.assetClass === 'CRYPTO' ? 'Cripto' : options?.assetClass === 'EQUITY_INDEX' ? 'BMV/Índice' : 'Forex/Commodities'}).`;
   } else if (volTooLow) {
     vetoCode = 'VOL_COMPRESSED';
     vetoReason = `Volatilidade comprimida (${snapshot.volRatio.toFixed(2)}x < piso ${volMin.toFixed(2)}x) — amplitude insuficiente para superar latência e ruído.`;
@@ -1260,18 +1297,20 @@ export function evaluateApexSignal(
       const decelerating =
         (snapshot.zStretch > 0 && snapshot.ofiScore <= snapshot.ofiPrevScore + 0.06) ||
         (snapshot.zStretch < 0 && snapshot.ofiScore >= snapshot.ofiPrevScore - 0.06);
-      // v8.1: Exaustão real com fluxo prévio válido |OFI| ∈ [snapbackOfiMin, snapbackOfiMax]
-      // + Banda FECHADA |Z| ∈ [zRevertMin, zRevertMax] + guarda contra ruído 50/50 extremo
+      // v8.2 Cirúrgico: Exaustão real |OFI| ∈ [snapbackOfiMin, snapbackOfiMax], banda FECHADA |Z| ∈ [zRevertMin, zRevertMax]
+      // + bloqueio de alta entropia H >= 0.99 em balanced (e H >= 0.996 com VR4 > 0.55 em aggressive)
       const ofiTooWeak = absOfi < snapbackOfiMin;
       const ofiTooStrong = absOfi > snapbackOfiMax;
       const ofiFadingOk = !ofiTooWeak && !ofiTooStrong;
       const zInClosedBand = absZ >= zRevertMin && absZ <= zRevertMax;
-      const coinFlipNoiseChop =
-        config.profile !== 'aggressive' && absOfi < 0.2 && snapshot.signEntropy >= 0.996;
+      const snapbackHighEntropy =
+        config.profile === 'aggressive'
+          ? snapshot.signEntropy >= snapbackEntropyMax && snapshot.vr4 > 0.55
+          : snapshot.signEntropy >= snapbackEntropyMax;
       // Confirmação multi-escala (VR8): evita apostar contra tendência estrutural forte
-      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.25 : snapshot.vr8 <= 1.15;
+      const multiScaleOk = config.profile === 'aggressive' ? snapshot.vr8 <= 1.22 : snapshot.vr8 <= 1.12;
 
-      if (zInClosedBand && decelerating && multiScaleOk && ofiFadingOk && !coinFlipNoiseChop) {
+      if (zInClosedBand && decelerating && multiScaleOk && ofiFadingOk && !snapbackHighEntropy) {
         const candidateDir: 'CALL' | 'PUT' = snapshot.zStretch > 0 ? 'PUT' : 'CALL';
         if ((candidateDir === 'CALL' && !callEnabled) || (candidateDir === 'PUT' && !putEnabled)) {
           vetoCode = 'DIRECTION_DISABLED';
@@ -1281,7 +1320,6 @@ export function evaluateApexSignal(
           const vrDeficit = Math.min(0.28, Math.max(0, 0.85 - snapshot.vr4));
           const vr8Bonus = snapshot.vr8 <= 0.9 ? Math.min(0.014, (0.9 - snapshot.vr8) * 0.04) : -0.004;
           const lag1Bonus = snapshot.lag1Autocorr <= -0.12 ? 0.008 : 0;
-          // Curva de probabilidade recalibrada (v8.1): alinhada à banda empírica [1.76, 2.42] e Vol >= 0.78x
           const ofiExhaustionBonus =
             absOfi >= 0.22 && absOfi <= 0.36
               ? 0.016
@@ -1310,8 +1348,11 @@ export function evaluateApexSignal(
           structuralEdgeBoost = options?.conservativePrior
             ? clampVal(rawBoost * 0.65, 0.008, 0.056)
             : clampVal(rawBoost, 0.012, 0.082);
-          rationale = `Snapback elástico validado (v8.1): VR4=${snapshot.vr4.toFixed(2)}, ρ1=${snapshot.lag1Autocorr.toFixed(2)}, |Z|=${absZ.toFixed(2)}∈[${zRevertMin},${zRevertMax}], |OFI|=${absOfi.toFixed(2)}∈[${snapbackOfiMin},${snapbackOfiMax}], Vol=${snapshot.volRatio.toFixed(2)}x.`;
+          rationale = `Snapback cirúrgico validado (v8.2): VR4=${snapshot.vr4.toFixed(2)}, ρ1=${snapshot.lag1Autocorr.toFixed(2)}, |Z|=${absZ.toFixed(2)}∈[${zRevertMin},${zRevertMax}], |OFI|=${absOfi.toFixed(2)}∈[${snapbackOfiMin},${snapbackOfiMax}], H=${snapshot.signEntropy.toFixed(3)}, Vol=${snapshot.volRatio.toFixed(2)}x.`;
         }
+      } else if (snapbackHighEntropy) {
+        vetoCode = 'HIGH_ENTROPY';
+        vetoReason = `Entropia cirúrgica excedida no Snapback (H=${snapshot.signEntropy.toFixed(3)} ≥ ${snapbackEntropyMax.toFixed(2)}) — ruído 50/50 vetado.`;
       } else if (!multiScaleOk) {
         vetoCode = 'REGIME_EDGE';
         vetoReason = `Tendência estrutural no horizonte maior (VR8=${snapshot.vr8.toFixed(2)}) — Snapback contra-tendência vetado.`;
@@ -1324,9 +1365,6 @@ export function evaluateApexSignal(
       } else if (ofiTooWeak) {
         vetoCode = 'OFI_WEAK';
         vetoReason = `Fluxo prévio raso demais (|OFI|=${absOfi.toFixed(2)} < piso ${snapbackOfiMin.toFixed(2)}) — sem exaustão direcional real para reversão.`;
-      } else if (coinFlipNoiseChop) {
-        vetoCode = 'HIGH_ENTROPY';
-        vetoReason = `Ruído 50/50 de alta entropia (H=${snapshot.signEntropy.toFixed(2)} com |OFI|=${absOfi.toFixed(2)}) — entrada vetada.`;
       } else {
         vetoCode = 'NO_EXHAUSTION';
         vetoReason = `Regime reversivo ativo, aguardando banda elástica |Z| em [${zRevertMin}, ${zRevertMax}] com desaceleração real de fluxo.`;
@@ -1942,6 +1980,9 @@ export interface ApexSymbolContractRules {
   symbol: string;
   supportsRiseFallTicks: boolean;
   supportsRiseFallSeconds: boolean;
+  supportsMultiplier?: boolean;
+  multiplierRange?: number[];
+  availableCategories?: string[];
   minTicks: number | null;
   maxTicks: number | null;
   minSeconds: number | null;
@@ -2004,12 +2045,27 @@ export function computeEmpiricalLatencyDragPct(
   extraDragPct: number;
   empiricalActive: boolean;
 } {
-  const safeBase = clampVal(Number.isFinite(baseLatencyDragPct) ? baseLatencyDragPct : 2.5, 0.25, 12.0);
-  const horizonFactor =
+  const rawBase = clampVal(Number.isFinite(baseLatencyDragPct) ? baseLatencyDragPct : 2.5, 0.25, 12.0);
+  const durSec =
     typeof durationSecondsEstimate === 'number' &&
     Number.isFinite(durationSecondsEstimate) &&
     durationSecondsEstimate > 0
-      ? clampVal(5 / Math.max(3, durationSecondsEstimate), 0.35, 1.25)
+      ? durationSecondsEstimate
+      : null;
+  // v8.2: contratos >= 15m (900s) diluem drasticamente o impacto de ~300ms de latência WS
+  const safeBase =
+    durSec !== null && durSec >= 900
+      ? Math.min(rawBase, 0.65)
+      : durSec !== null && durSec >= 300
+        ? Math.min(rawBase, 1.1)
+        : rawBase;
+  const horizonFactor =
+    durSec !== null
+      ? durSec >= 900
+        ? 0.12
+        : durSec >= 300
+          ? 0.22
+          : clampVal(5 / Math.max(3, durSec), 0.35, 1.25)
       : 1.0;
 
   if (!enabled) {
@@ -2024,7 +2080,7 @@ export function computeEmpiricalLatencyDragPct(
     const rttMs = typeof globalRttMs === 'number' && Number.isFinite(globalRttMs) ? globalRttMs : 0;
     if (rttMs > 300) {
       const coldLatencyPenalty = Math.min(3.5, ((rttMs - 250) / 100) * 0.4) * horizonFactor * 0.6;
-      const effectiveCold = clampVal(safeBase + coldLatencyPenalty, 0.5, 14.0);
+      const effectiveCold = clampVal(safeBase + coldLatencyPenalty, 0.3, 14.0);
       return {
         effectiveLatencyDragPct: Number(effectiveCold.toFixed(2)),
         extraDragPct: Number((effectiveCold - safeBase).toFixed(2)),
@@ -2044,13 +2100,14 @@ export function computeEmpiricalLatencyDragPct(
   // Cada 100ms acima de 250ms soma +0.40% de drag ponderado pela duração do contrato (máx +4.5%)
   const latencyPenalty =
     latMs > 250 ? Math.min(4.5, ((latMs - 250) / 100) * 0.4 * horizonFactor) : 0;
-  // Cada +1 bps de slippage adverso soma +0.65% de drag (máx +6.0%); favorável alivia no máx -0.5%
+  // Slippage também é diluído em horizontes longos (15m+ têm amplitude muito maior que 5t)
+  const slipScale = durSec !== null && durSec >= 900 ? 0.35 : durSec !== null && durSec >= 300 ? 0.55 : 1.0;
   const slippagePenalty =
-    slipBps > 0 ? Math.min(6.0, slipBps * 0.65) : Math.max(-0.5, slipBps * 0.2);
+    slipBps > 0 ? Math.min(6.0, slipBps * 0.65 * slipScale) : Math.max(-0.5, slipBps * 0.2);
 
   const sampleWeight = Math.min(1, demoSampleCount / 5);
   const rawExtra = (latencyPenalty + slippagePenalty) * sampleWeight;
-  const effective = clampVal(safeBase + rawExtra, 0.5, 14.0);
+  const effective = clampVal(safeBase + rawExtra, 0.3, 14.0);
 
   return {
     effectiveLatencyDragPct: Number(effective.toFixed(2)),
@@ -2121,11 +2178,35 @@ export function parseDerivSymbolContractRules(
   }
 
   const available = rawObj.contracts_for.available;
+  const categoriesSet = new Set<string>();
+  const multiplierRangeSet = new Set<number>();
+  let hasMultUp = false;
+  let hasMultDown = false;
+
+  for (const c of available) {
+    const cat = String(c?.contract_category || '').toLowerCase();
+    if (cat) categoriesSet.add(cat);
+    const cType = String(c?.contract_type || '').toUpperCase();
+    if (cType === 'MULTUP') hasMultUp = true;
+    if (cType === 'MULTDOWN') hasMultDown = true;
+    if (Array.isArray(c?.multiplier_range)) {
+      for (const mv of c.multiplier_range) {
+        const n = Number(mv);
+        if (Number.isFinite(n) && n > 0) multiplierRangeSet.add(n);
+      }
+    }
+  }
+  const supportsMultiplier = hasMultUp && hasMultDown;
+  const multiplierRange = Array.from(multiplierRangeSet).sort((a, b) => a - b);
+  const availableCategories = Array.from(categoriesSet).sort();
+
   const riseFall = available.filter((c) => {
     const cType = String(c?.contract_type || '').toUpperCase();
     if (cType !== 'CALL' && cType !== 'PUT') return false;
     const category = String(c?.contract_category || '').toLowerCase();
     const barrierCat = String(c?.barrier_category || '').toLowerCase();
+    const startType = String(c?.start_type || '').toLowerCase();
+    if (startType === 'forward') return false;
     if (barrierCat === 'euro_non_atm') return false;
     if (category && category !== 'callput') return false;
     return true;
@@ -2192,12 +2273,20 @@ export function parseDerivSymbolContractRules(
   } else if (supportsRiseFallSeconds && minSeconds !== null) {
     const pair = formatSecondsAsDurationPair(minSeconds);
     summary = `Escala tempo (mín. ${formatApexDuration(pair.duration, pair.durationUnit)})`;
+  } else if (supportsMultiplier) {
+    summary =
+      multiplierRange.length > 0
+        ? `Apenas Multipliers (${multiplierRange[0]}x–${multiplierRange[multiplierRange.length - 1]}x)`
+        : 'Apenas Multipliers (sem Rise/Fall)';
   }
 
   return {
     symbol,
     supportsRiseFallTicks,
     supportsRiseFallSeconds,
+    supportsMultiplier,
+    multiplierRange: multiplierRange.length > 0 ? multiplierRange : undefined,
+    availableCategories,
     minTicks: supportsRiseFallTicks ? minTicks : null,
     maxTicks: supportsRiseFallTicks ? maxTicks : null,
     minSeconds: supportsRiseFallSeconds ? minSeconds : null,
@@ -2210,8 +2299,8 @@ export function parseDerivSymbolContractRules(
 }
 
 /**
- * Retorna os horizontes em segundos candidatos (ex.: [15, 30, 60] ou [60, 120, 180]) para ativos
- * que a Deriv oferece em escala de tempo (`s`/`m`) em vez de ticks (`t`).
+ * Retorna os horizontes em segundos candidatos (ex.: [15, 30, 60] ou [900, 1800, 3600] para Forex 15m+)
+ * para ativos que a Deriv oferece em escala de tempo (`s`/`m`) em vez de ticks (`t`).
  */
 export function getAllowedStudyTimeHorizonsSeconds(
   rules: ApexSymbolContractRules | null | undefined
@@ -2221,15 +2310,15 @@ export function getAllowedStudyTimeHorizonsSeconds(
   }
   const rejected = new Set(rules.rejectedSecondDurations || []);
   const minS = Math.max(15, rules.minSeconds);
-  const maxS = Math.min(900, rules.maxSeconds);
+  const maxS = Math.min(7200, rules.maxSeconds);
   if (minS > maxS) return [];
 
   const baseCandidates =
     minS < 60
-      ? [minS, Math.max(minS, 30), Math.max(minS, 60)]
-      : minS < 180
+      ? [minS, Math.max(minS, 30), Math.max(minS, 60), Math.max(minS, 120)]
+      : minS < 600
         ? [minS, Math.min(maxS, minS * 2), Math.min(maxS, minS * 3)]
-        : [minS, Math.min(maxS, Math.round(minS * 1.5))];
+        : [minS, Math.min(maxS, minS * 2), Math.min(maxS, minS * 4)];
 
   return Array.from(
     new Set(

@@ -129,7 +129,7 @@ export function ApexMetaAuditorPanel({
               )}
             </div>
             <p className="text-xs text-muted-foreground leading-relaxed max-w-3xl">
-              Fluxo limpo |Z| [1.92–2.40σ], |OFI| [0.20–0.38], Vol ≥ 0.90x, auto-rodízio rápido a partir de 350 vetos e sondagem em segundo plano de novos ativos da Deriv.
+              Modo cirúrgico {APEX_DESK_VERSION}: VR4 ≤ 0.78, ρ1 ≤ -0.10, entropia H &lt; 0.99, escudo Rollover NY 17h ET (DST), contratos 10t+ / 15m+ e auto-desarme de ativos com OOS negativo.
             </p>
           </div>
 
