@@ -16,6 +16,7 @@ import {
   computeKaufmanER,
   computeMicrostructure,
   enrichCandlesWithBands,
+  evaluateHwmAndDailyTarget,
   evaluateMarketSession,
   evaluatePositionManagement,
 } from '@/engines/omni-quant-engine';
@@ -265,7 +266,7 @@ describe('Apex MT5 Omni-Desk v9.0 — Omni Quant Engine', () => {
     expect(levels.stopLoss).toBeLessThan(1420);
     expect(levels.takeProfit).toBeGreaterThan(1420);
 
-    const arena = new ShadowArenaEngine(10000);
+    const arena = new ShadowArenaEngine(50);
     const snap = arena.getSnapshot();
     expect(snap).toHaveLength(3);
     expect(snap.map((s) => s.config.id)).toEqual([
@@ -273,5 +274,119 @@ describe('Apex MT5 Omni-Desk v9.0 — Omni Quant Engine', () => {
       'BALANCED',
       'AGGRESSIVE',
     ]);
+  });
+
+  it('enforces $1 fixed risk and micro-account min-lot safety guard on $10-$100 Deriv bankrolls', () => {
+    const eurSpec = findSymbolSpec('EURUSD');
+    // $50 bankroll, $1.00 fixed risk, 10 pips (100 points) SL -> 0.01 lot costs exactly $1.00
+    const eurMicro = calculatePositionSize({
+      equity: 50,
+      freeMargin: 50,
+      riskPerTradePct: 2,
+      entryPrice: 1.085,
+      stopLossPrice: 1.084,
+      spec: eurSpec,
+      allocatedCapitalCap: 50,
+      riskSizingMode: 'FIXED_AMOUNT',
+      fixedRiskAmount: 1.0,
+      blockIfMinLotExceedsRisk: true,
+      maxMinLotOvershootFactor: 1.5,
+    });
+    expect(eurMicro.feasible).toBe(true);
+    expect(eurMicro.volume).toBe(0.01);
+    expect(eurMicro.riskAmount).toBeCloseTo(1.0, 2);
+    expect(eurMicro.compatibility).toBe('OPTIMAL');
+
+    // XAUUSD with $4.50 stop on 0.01 min lot must be blocked for a $1.00 micro risk budget
+    const xauSpec = findSymbolSpec('XAUUSD');
+    const xauBlocked = calculatePositionSize({
+      equity: 50,
+      freeMargin: 50,
+      riskPerTradePct: 2,
+      entryPrice: 2645.0,
+      stopLossPrice: 2640.5, // 450 ticks * $1.00 * 0.01 = $4.50 min-lot risk
+      spec: xauSpec,
+      allocatedCapitalCap: 50,
+      riskSizingMode: 'FIXED_AMOUNT',
+      fixedRiskAmount: 1.0,
+      blockIfMinLotExceedsRisk: true,
+      maxMinLotOvershootFactor: 1.5,
+    });
+    expect(xauBlocked.feasible).toBe(false);
+    expect(xauBlocked.minLotOvershootBlocked).toBe(true);
+    expect(xauBlocked.compatibility).toBe('BLOCKED');
+  });
+
+  it('caps effective capital to allocatedCapitalCap even when connected to a larger MT5 account', () => {
+    const eurSpec = findSymbolSpec('EURUSD');
+    const capped = calculatePositionSize({
+      equity: 10000,
+      freeMargin: 9800,
+      riskPerTradePct: 2, // 2% of $50 cap = $1.00 (not 2% of $10,000 = $200)
+      entryPrice: 1.085,
+      stopLossPrice: 1.084,
+      spec: eurSpec,
+      allocatedCapitalCap: 50,
+      riskSizingMode: 'PERCENT_EQUITY',
+    });
+    expect(capped.effectiveCapital).toBe(50);
+    expect(capped.targetRiskAmount).toBeCloseTo(1.0, 2);
+    expect(capped.volume).toBe(0.01);
+  });
+
+  it('protects session gains with HWM 50% Profit Lock and Daily Profit Target', () => {
+    const cfg = {
+      ...DEFAULT_RISK_CONFIG,
+      allocatedCapital: 50,
+      riskSizingMode: 'FIXED_AMOUNT' as const,
+      fixedRiskAmount: 1.0,
+      dailyProfitTargetAmount: 10.0,
+      enableHwmProfitLock: true,
+      hwmRetentionPct: 50,
+    };
+
+    // Below 2x risk ($2.00) -> HWM floor stays unarmed (0)
+    const early = evaluateHwmAndDailyTarget({
+      dailyNetPnl: 1.5,
+      prevPeakDailyProfit: 1.5,
+      config: cfg,
+      effectiveCapital: 50,
+    });
+    expect(early.hwmFloorAmount).toBe(0);
+    expect(early.hwmTriggered).toBe(false);
+    expect(early.dailyTargetReached).toBe(false);
+
+    // Peak reaches +$3.00 -> 50% floor arms at +$1.50; pullback to +$1.40 triggers HWM lock
+    const pullback = evaluateHwmAndDailyTarget({
+      dailyNetPnl: 1.4,
+      prevPeakDailyProfit: 3.0,
+      config: cfg,
+      effectiveCapital: 50,
+    });
+    expect(pullback.hwmFloorAmount).toBeCloseTo(1.5, 2);
+    expect(pullback.hwmTriggered).toBe(true);
+
+    // Reaching +$10.00 triggers Daily Profit Target
+    const targetHit = evaluateHwmAndDailyTarget({
+      dailyNetPnl: 10.2,
+      prevPeakDailyProfit: 10.2,
+      config: cfg,
+      effectiveCapital: 50,
+    });
+    expect(targetHit.dailyTargetReached).toBe(true);
+  });
+
+  it('resolves custom MT5 broker tickers via Auto-Spec for both Deriv and B3 contracts', () => {
+    const winCustom = findSymbolSpec('WINM26', 'B3_CVM');
+    expect(winCustom.environment).toBe('B3_CVM');
+    expect(winCustom.symbol).toBe('WINM26');
+    expect(winCustom.volumeStep).toBe(1);
+    expect(winCustom.tickSize).toBe(5);
+
+    const eurCustom = findSymbolSpec('EURUSDm', 'DERIV_MT5');
+    expect(eurCustom.environment).toBe('DERIV_MT5');
+    expect(eurCustom.symbol).toBe('EURUSDm');
+    expect(eurCustom.derivWsSymbol).toBe('frxEURUSD');
+    expect(eurCustom.volumeMin).toBe(0.01);
   });
 });

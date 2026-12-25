@@ -1,17 +1,18 @@
 // /src/engines/omni-quant-engine.ts
-// Motor Matemático Institucional do Apex MT5 Omni-Desk v9.0:
-// - Eficiência Fractal de Kaufman (ER)
-// - Volatilidade Relativa (Wilder ATR14 + ATR Z-Score)
+// Motor Matemático Institucional do Apex MT5 Omni-Desk v9.1:
+// - Eficiência Fractal de Kaufman (ER) + Wilder ATR14 + ATR Z-Score
 // - VWAP + Bandas de Keltner + Z-Score de Preço
 // - Radar de Microestrutura (Tick Imbalance, Aggression Delta, Spread-to-ATR Efficiency Ratio)
 // - Matriz Adaptativa Multi-Regime (Tendência Limpa, Reversão à Média, Exaustão/Spike)
-// - Position Sizing Dinâmico (Deriv fracionado & B3 lotes inteiros 1 / 100)
+// - Position Sizing Institucional com suporte a Contas Micro ($10–$100), Risco Fixo ($1+) e Trava Lote Mínimo
+// - High-Water Mark (HWM) Profit Lock + Daily Target + Daily Max Drawdown Lock
 // - Gestão de Break-Even (1R) e Trailing Stop Dinâmico por ATR
 // - Arena Competitiva Shadow (3 variantes simultâneas em memória)
 
 import {
   SHADOW_VARIANT_PRESETS,
   type MarketRegime,
+  type MicroCompatibilityLevel,
   type MicrostructureSnapshot,
   type Mt5Candle,
   type Mt5Position,
@@ -21,6 +22,7 @@ import {
   type PositionSizeCalculation,
   type RegimeTelemetry,
   type RiskGovernorConfig,
+  type RiskSizingMode,
   type ShadowVariantConfig,
   type ShadowVariantState,
 } from '@/types/mt5-omni-desk';
@@ -116,7 +118,6 @@ export function evaluateMarketSession(
     hour = Number(parts.find((p) => p.type === 'hour')?.value || '12') % 24;
     minute = Number(parts.find((p) => p.type === 'minute')?.value || '0');
   } catch {
-    // fallback UTC-3 caso Intl tz falhe
     const brt = new Date(nowMs - 3 * 3600 * 1000);
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     weekday = days[brt.getUTCDay()];
@@ -128,7 +129,8 @@ export function evaluateMarketSession(
     return {
       sessionOpen: false,
       sessionStatusLabel: 'B3 Fechada (Fim de semana)',
-      sessionBlockReason: 'Pregão B3 encerrado no fim de semana (desative Trava B3 para testar em simulação).',
+      sessionBlockReason:
+        'Pregão B3 encerrado no fim de semana (desative Trava B3 para testar em simulação).',
     };
   }
 
@@ -160,7 +162,6 @@ export function evaluateMarketSession(
 
 /**
  * Kaufman Efficiency Ratio (ER): mede eficiência direcional vs ruído em [0, 1].
- * ER próximo de 1 indica tendência limpa; ER próximo de 0 indica ruído/consolidação.
  */
 export function computeKaufmanER(closes: number[], period = 10): number {
   if (closes.length <= period) return 0.5;
@@ -239,7 +240,10 @@ export function enrichCandlesWithBands(
   let cumPv = 0;
   let cumVol = 0;
   let ema = rawCandles[0].close;
-  let rollingAtr = Math.max(rawCandles[0].high - rawCandles[0].low, rawCandles[0].close * 0.0005);
+  let rollingAtr = Math.max(
+    rawCandles[0].high - rawCandles[0].low,
+    rawCandles[0].close * 0.0005
+  );
 
   return rawCandles.map((c, idx) => {
     const typical = (c.high + c.low + c.close) / 3;
@@ -428,7 +432,6 @@ export function classifyRegimeAndSignal(
     };
   }
 
-  // Bloqueio global de sessão ou spread antes de emitir sinal
   const gateBlocked = !micro.sessionOpen || micro.spreadBlocked || cooldownRemainingSec > 0;
   const gateReason = !micro.sessionOpen
     ? micro.sessionBlockReason || 'Pregão fechado.'
@@ -438,7 +441,7 @@ export function classifyRegimeAndSignal(
         ? `Cooldown ativo (${cooldownRemainingSec}s restantes).`
         : null;
 
-  // 2) Regime de Tendência Limpa (ER > 0.60) -> Breakout de Micro-Estrutura + Trailing ATR
+  // 2) Regime de Tendência Limpa (ER > 0.60)
   if (kaufmanEr > config.erTrendThreshold) {
     let signalSide: OrderSide | null = null;
     let signalStrength = 0;
@@ -485,7 +488,7 @@ export function classifyRegimeAndSignal(
     };
   }
 
-  // 3) Regime de Consolidação / Ruído (ER < 0.30) -> Reversão à Média por Z-Score + Keltner/VWAP
+  // 3) Regime de Consolidação / Ruído (ER < 0.30)
   if (kaufmanEr < config.erRangeThreshold) {
     let signalSide: OrderSide | null = null;
     let signalStrength = 0;
@@ -530,7 +533,7 @@ export function classifyRegimeAndSignal(
     };
   }
 
-  // 4) Zona de Transição (0.30 <= ER <= 0.60)
+  // 4) Zona de Transição
   return {
     regime: 'NEUTRAL_TRANSITION',
     kaufmanEr,
@@ -574,7 +577,10 @@ export function buildOrderLevels(params: {
     const slDist = Math.max(minStopDist, safeAtr * Math.max(1.0, config.atrSlMultiplier * 0.8));
     const meanTarget = (vwap + keltnerMid) / 2;
     const rawTpDist = Math.abs(meanTarget - entryPrice);
-    const tpDist = Math.max(slDist * 1.15, Math.min(safeAtr * 2.0, rawTpDist > minStopDist ? rawTpDist : slDist * 1.4));
+    const tpDist = Math.max(
+      slDist * 1.15,
+      Math.min(safeAtr * 2.0, rawTpDist > minStopDist ? rawTpDist : slDist * 1.4)
+    );
 
     return {
       stopLoss: roundToTick(side === 'BUY' ? entryPrice - slDist : entryPrice + slDist, spec),
@@ -593,9 +599,10 @@ export function buildOrderLevels(params: {
 }
 
 /**
- * Position Sizing Institucional:
- * volume = (Equity * Risk%) / (ticks_at_risk * tick_value)
- * Arredondado ao volumeStep oficial do ativo (0.01/0.001 Deriv ou 1/100 B3) e validado na margem livre.
+ * Position Sizing Institucional com Proteção de Conta Micro ($10–$100):
+ * - Suporta modo Risco Fixo em Moeda (ex.: $1.00 por trade) ou Percentual da Banca (%)
+ * - Aplica Teto de Capital Alocado (allocatedCapital) para nunca superdimensionar contas maiores
+ * - Trava Micro-Account: bloqueia se o lote mínimo do ativo custar mais do que o risco autorizado
  */
 export function calculatePositionSize(params: {
   equity: number;
@@ -604,30 +611,64 @@ export function calculatePositionSize(params: {
   entryPrice: number;
   stopLossPrice: number;
   spec: Mt5SymbolSpec;
+  allocatedCapitalCap?: number;
+  riskSizingMode?: RiskSizingMode;
+  fixedRiskAmount?: number;
+  blockIfMinLotExceedsRisk?: boolean;
+  maxMinLotOvershootFactor?: number;
 }): PositionSizeCalculation {
-  const { equity, freeMargin, riskPerTradePct, entryPrice, stopLossPrice, spec } = params;
+  const {
+    equity,
+    freeMargin,
+    riskPerTradePct,
+    entryPrice,
+    stopLossPrice,
+    spec,
+    allocatedCapitalCap,
+    riskSizingMode = 'PERCENT_EQUITY',
+    fixedRiskAmount = 1.0,
+    blockIfMinLotExceedsRisk = false,
+    maxMinLotOvershootFactor = 1.5,
+  } = params;
+
+  const effectiveCapital =
+    allocatedCapitalCap && allocatedCapitalCap > 0
+      ? Math.min(equity, allocatedCapitalCap)
+      : equity;
+
   const stopDistancePrice = Math.abs(entryPrice - stopLossPrice);
   const tickSize = spec.tickSize > 0 ? spec.tickSize : spec.point;
   const stopDistancePoints = stopDistancePrice / (spec.point > 0 ? spec.point : tickSize);
   const ticksAtRisk = Math.max(1, stopDistancePrice / tickSize);
-
-  const targetRiskMoney = Math.max(0, equity * (riskPerTradePct / 100));
   const riskPerUnitVolume = ticksAtRisk * spec.tickValue;
 
-  if (riskPerUnitVolume <= 0 || equity <= 0) {
+  const targetRiskAmount =
+    riskSizingMode === 'FIXED_AMOUNT'
+      ? Math.max(0.5, Math.min(fixedRiskAmount, effectiveCapital * 0.25))
+      : Math.max(0, effectiveCapital * (riskPerTradePct / 100));
+
+  const minLotRiskAmount = spec.volumeMin * riskPerUnitVolume;
+
+  if (riskPerUnitVolume <= 0 || effectiveCapital <= 0) {
     return {
       volume: spec.volumeMin,
+      targetRiskAmount,
       riskAmount: 0,
+      minLotRiskAmount,
+      riskPctOfEffectiveCapital: 0,
       stopDistancePrice,
       stopDistancePoints,
       ticksAtRisk,
       estimatedMargin: spec.marginPerMinLot,
+      effectiveCapital,
       feasible: false,
-      reason: 'Stop Loss inválido ou patrimônio zerado.',
+      minLotOvershootBlocked: false,
+      compatibility: 'BLOCKED',
+      reason: 'Stop Loss inválido ou banca dedicada zerada.',
     };
   }
 
-  const rawVolume = targetRiskMoney / riskPerUnitVolume;
+  const rawVolume = targetRiskAmount / riskPerUnitVolume;
   const steps = Math.floor(rawVolume / spec.volumeStep);
   let volume = steps * spec.volumeStep;
 
@@ -638,17 +679,15 @@ export function calculatePositionSize(params: {
     volume = spec.volumeMax;
   }
 
-  // Normaliza precisão flutuante
   const volDecimals = spec.volumeStep >= 1 ? 0 : spec.volumeStep < 0.01 ? 3 : 2;
   volume = Number(volume.toFixed(volDecimals));
 
-  const lotsRatio = volume / spec.volumeMin;
-  let estimatedMargin = lotsRatio * spec.marginPerMinLot;
+  const effectiveFreeMargin = Math.min(freeMargin, effectiveCapital);
+  let estimatedMargin = (volume / spec.volumeMin) * spec.marginPerMinLot;
 
-  // Se margem livre for insuficiente, reduz lote até caber com 15% de folga
-  if (estimatedMargin > freeMargin * 0.85 && freeMargin > spec.marginPerMinLot) {
+  if (estimatedMargin > effectiveFreeMargin * 0.85 && effectiveFreeMargin >= spec.marginPerMinLot) {
     const maxAffordableLots = Math.floor(
-      ((freeMargin * 0.85) / spec.marginPerMinLot) * (spec.volumeMin / spec.volumeStep)
+      ((effectiveFreeMargin * 0.85) / spec.marginPerMinLot) * (spec.volumeMin / spec.volumeStep)
     );
     const cappedVolume = Math.max(spec.volumeMin, maxAffordableLots * spec.volumeStep);
     volume = Number(cappedVolume.toFixed(volDecimals));
@@ -656,19 +695,95 @@ export function calculatePositionSize(params: {
   }
 
   const actualRiskAmount = volume * riskPerUnitVolume;
-  const feasible = estimatedMargin <= freeMargin && volume >= spec.volumeMin;
+  const riskPctOfEffectiveCapital =
+    effectiveCapital > 0 ? (actualRiskAmount / effectiveCapital) * 100 : 100;
+
+  const minLotExceedsTolerance =
+    minLotRiskAmount > targetRiskAmount * maxMinLotOvershootFactor ||
+    riskPctOfEffectiveCapital > 20;
+
+  const minLotOvershootBlocked = Boolean(blockIfMinLotExceedsRisk && minLotExceedsTolerance);
+  const marginOk = estimatedMargin <= effectiveFreeMargin;
+  const feasible = marginOk && !minLotOvershootBlocked && volume >= spec.volumeMin;
+
+  let compatibility: MicroCompatibilityLevel = 'OPTIMAL';
+  if (!marginOk || minLotOvershootBlocked) {
+    compatibility = 'BLOCKED';
+  } else if (minLotExceedsTolerance || riskPctOfEffectiveCapital > 10) {
+    compatibility = 'CAUTION';
+  }
+
+  let reason = `Lote ${formatMt5Volume(volume, spec)} · Risco real ${formatMt5Currency(actualRiskAmount, spec.currency)} (${riskPctOfEffectiveCapital.toFixed(1)}% da banca) · Margem ${formatMt5Currency(estimatedMargin, spec.currency)}.`;
+  if (!marginOk) {
+    reason = `Margem insuficiente p/ ${spec.displayName} (requer ${formatMt5Currency(estimatedMargin, spec.currency)}, livre ${formatMt5Currency(effectiveFreeMargin, spec.currency)}). Prefira EUR/USD ou Volatility 10/25 (1s).`;
+  } else if (minLotOvershootBlocked) {
+    reason = `Bloqueado pela Trava Micro: lote mínimo (${spec.volumeMin}) arriscaria ${formatMt5Currency(minLotRiskAmount, spec.currency)} (${riskPctOfEffectiveCapital.toFixed(1)}%), acima do limite de ${formatMt5Currency(targetRiskAmount, spec.currency)}. Use EUR/USD ou Volatility 10/25 (1s).`;
+  } else if (compatibility === 'CAUTION') {
+    reason = `Atenção: lote mínimo (${spec.volumeMin}) arrisca ${formatMt5Currency(actualRiskAmount, spec.currency)} (${riskPctOfEffectiveCapital.toFixed(1)}% da banca).`;
+  }
 
   return {
     volume,
+    targetRiskAmount,
     riskAmount: actualRiskAmount,
+    minLotRiskAmount,
+    riskPctOfEffectiveCapital,
     stopDistancePrice,
     stopDistancePoints,
     ticksAtRisk,
     estimatedMargin,
+    effectiveCapital,
     feasible,
-    reason: feasible
-      ? `Lote ${formatMt5Volume(volume, spec)} dimensionado para risco de ${formatMt5Currency(actualRiskAmount, spec.currency)} (${ticksAtRisk.toFixed(0)} ticks).`
-      : `Margem livre insuficiente (requer ${formatMt5Currency(estimatedMargin, spec.currency)}).`,
+    minLotOvershootBlocked,
+    compatibility,
+    reason,
+  };
+}
+
+/**
+ * Avalia trava High-Water Mark (HWM) de preservação de lucro diário e Meta Diária.
+ * Ex.: com risco alvo $1 e HWM 50%, se o lucro do dia chegar a +$3.00 e recuar para <= +$1.50,
+ * encerra a sessão travando o lucro positivo.
+ */
+export function evaluateHwmAndDailyTarget(params: {
+  dailyNetPnl: number;
+  prevPeakDailyProfit: number;
+  config: RiskGovernorConfig;
+  effectiveCapital: number;
+}): {
+  nextPeakDailyProfit: number;
+  hwmFloorAmount: number;
+  hwmTriggered: boolean;
+  dailyTargetReached: boolean;
+} {
+  const { dailyNetPnl, prevPeakDailyProfit, config, effectiveCapital } = params;
+  const nextPeakDailyProfit = Math.max(prevPeakDailyProfit, Math.max(0, dailyNetPnl));
+  const dailyTargetReached =
+    config.dailyProfitTargetAmount > 0 && dailyNetPnl >= config.dailyProfitTargetAmount;
+
+  const baseRiskUnit =
+    config.riskSizingMode === 'FIXED_AMOUNT'
+      ? Math.max(0.5, config.fixedRiskAmount)
+      : Math.max(0.5, effectiveCapital * (config.riskPerTradePct / 100));
+
+  // Só ativa o piso HWM após acumular pelo menos 2x o risco unitário (evita travar em ruído)
+  const activationThreshold = baseRiskUnit * 2.0;
+  const retention = Math.min(0.9, Math.max(0.2, config.hwmRetentionPct / 100));
+  const hwmFloorAmount =
+    config.enableHwmProfitLock && nextPeakDailyProfit >= activationThreshold
+      ? nextPeakDailyProfit * retention
+      : 0;
+
+  const hwmTriggered =
+    config.enableHwmProfitLock &&
+    hwmFloorAmount > 0 &&
+    dailyNetPnl <= hwmFloorAmount;
+
+  return {
+    nextPeakDailyProfit,
+    hwmFloorAmount,
+    hwmTriggered,
+    dailyTargetReached,
   };
 }
 
@@ -697,7 +812,6 @@ export function evaluatePositionManagement(params: {
       : position.openPrice - markPrice;
   const currentR = favorableMove / riskPrice;
 
-  // 1) Break-Even em 1R (protege entrada + 1 tick de folga)
   if (!position.breakEvenArmed && currentR >= config.breakEvenAtR) {
     const beBuffer = spec.tickSize * 2;
     const targetBe = roundToTick(
@@ -720,7 +834,6 @@ export function evaluatePositionManagement(params: {
     }
   }
 
-  // 2) Trailing Stop Dinâmico por ATR após Break-Even
   if (position.breakEvenArmed && currentR >= config.breakEvenAtR + 0.35) {
     const trailDist = Math.max(spec.tickSize * 4, atrPrice * config.trailingAtrMultiplier);
     const candidateSl = roundToTick(
@@ -746,17 +859,15 @@ export function evaluatePositionManagement(params: {
 }
 
 /**
- * Arena Competitiva Shadow em memória:
- * Roda 3 variantes de parâmetros em paralelo sobre o mesmo fluxo de mercado para
- * validar qual perfil entrega melhor Profit Factor e Expectância antes da promoção.
+ * Arena Competitiva Shadow em memória (3 variantes paralelas respeitando a banca configurada).
  */
 export class ShadowArenaEngine {
   private states: ShadowVariantState[];
   private initialEquity: number;
 
-  constructor(initialEquity = 10000) {
-    this.initialEquity = initialEquity;
-    this.states = this.createFreshStates(initialEquity);
+  constructor(initialEquity = 50) {
+    this.initialEquity = Math.max(10, initialEquity);
+    this.states = this.createFreshStates(this.initialEquity);
   }
 
   private createFreshStates(initialEquity: number): ShadowVariantState[] {
@@ -780,8 +891,8 @@ export class ShadowArenaEngine {
   }
 
   public reset(initialEquity = this.initialEquity): ShadowVariantState[] {
-    this.initialEquity = initialEquity;
-    this.states = this.createFreshStates(initialEquity);
+    this.initialEquity = Math.max(10, initialEquity);
+    this.states = this.createFreshStates(this.initialEquity);
     return this.getSnapshot();
   }
 
@@ -822,7 +933,6 @@ export class ShadowArenaEngine {
         variant.config.minImbalance
       );
 
-      // 1) Atualiza posição shadow aberta (SL / TP / BE / Trailing)
       if (variant.openPosition) {
         const pos = variant.openPosition;
         const mark = pos.side === 'BUY' ? tick.bid : tick.ask;
@@ -839,8 +949,8 @@ export class ShadowArenaEngine {
             spec
           );
           const rMult =
-            ((pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice) /
-              Math.max(pos.initialRiskPrice, spec.tickSize));
+            (pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice) /
+            Math.max(pos.initialRiskPrice, spec.tickSize);
 
           this.recordClosedShadowTrade(variant, realized, rMult);
           variant.openPosition = null;
@@ -849,7 +959,6 @@ export class ShadowArenaEngine {
           continue;
         }
 
-        // Break-Even & Trailing interno da variante shadow
         const fav = pos.side === 'BUY' ? mark - pos.entryPrice : pos.entryPrice - mark;
         const currR = fav / Math.max(pos.initialRiskPrice, spec.tickSize);
         if (!pos.breakEvenArmed && currR >= cfg.breakEvenAtR) {
@@ -879,7 +988,6 @@ export class ShadowArenaEngine {
         continue;
       }
 
-      // 2) Se sem posição shadow e há sinal claro, abre paper trade em memória
       if (evalRegime.signalSide && !micro.spreadBlocked && micro.sessionOpen) {
         const entryPrice = evalRegime.signalSide === 'BUY' ? tick.ask : tick.bid;
         const levels = buildOrderLevels({
@@ -899,6 +1007,10 @@ export class ShadowArenaEngine {
           entryPrice,
           stopLossPrice: levels.stopLoss,
           spec,
+          riskSizingMode: cfg.riskSizingMode,
+          fixedRiskAmount: cfg.fixedRiskAmount,
+          blockIfMinLotExceedsRisk: cfg.blockIfMinLotExceedsRisk,
+          maxMinLotOvershootFactor: cfg.maxMinLotOvershootFactor,
         });
 
         if (sizing.feasible) {
@@ -914,6 +1026,8 @@ export class ShadowArenaEngine {
             openTime: tick.timestamp,
           };
           variant.lastActionNote = `${evalRegime.signalSide} ${formatMt5Volume(sizing.volume, spec)} @ ${formatMt5Price(entryPrice, spec)}`;
+        } else {
+          variant.lastActionNote = 'Bloqueado pela Trava Micro';
         }
       }
     }
@@ -951,7 +1065,6 @@ export class ShadowArenaEngine {
         : variant.grossProfit > 0
           ? 9.99
           : 0;
-    // Média incremental de Expectância em R
     variant.expectancyR =
       variant.tradesCount === 1
         ? rMultiple
@@ -963,8 +1076,8 @@ export class ShadowArenaEngine {
     const eligible = this.states.filter((s) => s.tradesCount >= 2);
     if (eligible.length === 0) return null;
     const sorted = [...eligible].sort((a, b) => {
-      const scoreA = a.expectancyR * 100 + a.netPnl * 0.05 - a.maxDrawdown * 0.03;
-      const scoreB = b.expectancyR * 100 + b.netPnl * 0.05 - b.maxDrawdown * 0.03;
+      const scoreA = a.expectancyR * 100 + a.netPnl * 0.5 - a.maxDrawdown * 0.3;
+      const scoreB = b.expectancyR * 100 + b.netPnl * 0.5 - b.maxDrawdown * 0.3;
       return scoreB - scoreA;
     });
     return sorted[0]?.config || null;

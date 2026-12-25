@@ -1,9 +1,9 @@
 // /src/components/labs/ApexMt5OmniDesk.tsx
-// Suíte Institucional "Apex MT5 Omni-Desk v9.0" para o Claritas:
-// 1. Universal Broker Bridge & Telemetry Engine (Deriv MT5 24/7 + B3/CVM WIN/WDO/Ações)
-// 2. Microstructure & Order Flow Radar (Tick Imbalance, Aggression Delta, Spread-to-ATR Efficiency Ratio)
-// 3. Multi-Regime Adaptive Strategy Matrix (Kaufman ER + ATR Z-Score + Breakout/Reversão/Spike + Arena Shadow 3x)
-// 4. Institutional Risk & Execution Governor (Dynamic Position Sizing, Daily Loss Lock, Cooldown, Magic 900820, Kill Switch)
+// Suíte Institucional "Apex MT5 Omni-Desk v9.1" para o Claritas:
+// 1. Universal Broker Bridge & Telemetry Engine (Deriv.com Ao Vivo Paper + Ponte Python MT5 + B3/CVM)
+// 2. Micro-Account Armor ($10–$100 banca Deriv, risco fixo $1+, Trava Lote Mínimo, HWM 50% Profit Lock, Meta Diária)
+// 3. Microstructure & Order Flow Radar (Tick Imbalance, Aggression Delta, Spread-to-ATR Efficiency Ratio)
+// 4. Multi-Regime Adaptive Strategy Matrix (Kaufman ER + ATR Z-Score + Breakout/Reversão/Spike + Arena Shadow 3x)
 // 5. Cockpit de Alta Densidade + Modal Setup Ponte Windows (Python FastAPI + MetaTrader5)
 'use client';
 
@@ -20,26 +20,32 @@ import {
   Play,
   PlugZap,
   Power,
+  Radio,
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
   Terminal,
   Trophy,
   Unlock,
+  Wallet,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
+  B3_CAPITAL_PRESETS,
   DEFAULT_RISK_CONFIG,
+  DERIV_MICRO_PRESETS,
   OMNI_MAGIC_NUMBER,
   findSymbolSpec,
   getSymbolsForEnvironment,
+  type BankrollPreset,
   type DecisionLogEntry,
   type DecisionLogLevel,
   type MarketRegime,
   type MicrostructureSnapshot,
   type Mt5AccountTelemetry,
   type Mt5BridgeConfig,
+  type Mt5BridgeMode,
   type Mt5BridgeStatus,
   type Mt5Candle,
   type Mt5ClosedTrade,
@@ -60,6 +66,7 @@ import {
   calculatePositionSize,
   classifyRegimeAndSignal,
   computeMicrostructure,
+  evaluateHwmAndDailyTarget,
   evaluatePositionManagement,
   formatMt5Currency,
   formatMt5Price,
@@ -71,7 +78,8 @@ import { Mt5PythonBridgeModal } from './Mt5PythonBridgeModal';
 
 type DeskTab = 'positions' | 'shadow' | 'risk' | 'logs';
 
-const STORAGE_KEY_RISK = 'claritas_mt5_omni_risk_v9';
+const STORAGE_KEY_RISK = 'claritas_mt5_omni_risk_v9_1';
+const DEFAULT_DERIV_MICRO_SYMBOL = 'Volatility 10 (1s) Index';
 
 function formatClock(ts: number): string {
   const d = new Date(ts);
@@ -113,26 +121,36 @@ function getRegimePresentation(regime: MarketRegime): {
 
 export function ApexMt5OmniDesk() {
   const [environment, setEnvironment] = useState<Mt5Environment>('DERIV_MT5');
-  const [symbol, setSymbol] = useState<string>('Volatility 100 (1s) Index');
+  const [symbol, setSymbol] = useState<string>(DEFAULT_DERIV_MICRO_SYMBOL);
+  const [customTickerInput, setCustomTickerInput] = useState<string>('');
   const [spec, setSpec] = useState<Mt5SymbolSpec>(() =>
-    findSymbolSpec('Volatility 100 (1s) Index')
+    findSymbolSpec(DEFAULT_DERIV_MICRO_SYMBOL)
   );
 
   const [bridgeConfig, setBridgeConfig] = useState<Mt5BridgeConfig>({
-    mode: 'SIMULATION',
+    mode: 'DERIV_LIVE_PAPER',
     httpUrl: 'http://127.0.0.1:8765',
     wsUrl: 'ws://127.0.0.1:8765/ws',
     authToken: '',
   });
-  const [bridgeStatus, setBridgeStatus] = useState<Mt5BridgeStatus>('SIMULATED');
-  const [bridgeNote, setBridgeNote] = useState<string>('Simulador Microestrutural Ativo');
+  const [bridgeStatus, setBridgeStatus] = useState<Mt5BridgeStatus>('CONNECTING');
+  const [bridgeNote, setBridgeNote] = useState<string>(
+    'Conectando ao feed real Deriv.com (Paper MT5)...'
+  );
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
 
   const [riskConfig, setRiskConfig] = useState<RiskGovernorConfig>(DEFAULT_RISK_CONFIG);
+  const [capitalInput, setCapitalInput] = useState<string>(
+    String(DEFAULT_RISK_CONFIG.allocatedCapital)
+  );
   const [riskState, setRiskState] = useState<RiskGovernorState>({
     armed: false,
     killSwitchTripped: false,
     dailyLossLocked: false,
+    hwmProfitLocked: false,
+    dailyTargetReached: false,
+    peakDailyProfit: 0,
+    hwmFloorAmount: 0,
     consecutiveLosses: 0,
     cooldownUntilMs: 0,
     dailyDrawdownAmount: 0,
@@ -145,18 +163,18 @@ export function ApexMt5OmniDesk() {
   const [lastTick, setLastTick] = useState<Mt5Tick | null>(null);
   const [account, setAccount] = useState<Mt5AccountTelemetry>({
     environment: 'DERIV_MT5',
-    serverName: 'Deriv-Server-02 (MT5)',
-    accountLogin: '40982150',
+    serverName: 'Deriv.com Live Feed (Paper MT5)',
+    accountLogin: 'MICRO-USD',
     currency: 'USD',
-    balance: 10000,
-    equity: 10000,
+    balance: DEFAULT_RISK_CONFIG.allocatedCapital,
+    equity: DEFAULT_RISK_CONFIG.allocatedCapital,
     margin: 0,
-    freeMargin: 10000,
+    freeMargin: DEFAULT_RISK_CONFIG.allocatedCapital,
     marginLevelPct: 0,
     floatingPnl: 0,
     dailyRealizedPnl: 0,
-    dailyStartBalance: 10000,
-    pingMs: 12,
+    dailyStartBalance: DEFAULT_RISK_CONFIG.allocatedCapital,
+    pingMs: 42,
     lastHeartbeatMs: Date.now(),
     isDemo: true,
   });
@@ -173,9 +191,9 @@ export function ApexMt5OmniDesk() {
     sellVolume: 0,
     tickImbalanceRatio: 0,
     aggressionDelta: 0,
-    spreadPoints: 28,
-    spreadPrice: 0.28,
-    atrPrice: 3.5,
+    spreadPoints: 14,
+    spreadPrice: 0.14,
+    atrPrice: 1.8,
     spreadToAtrRatio: 0.08,
     spreadBlocked: false,
     ticksPerSecond: 0,
@@ -189,17 +207,17 @@ export function ApexMt5OmniDesk() {
     atr14: 0,
     atrZScore: 0,
     priceZScore: 0,
-    vwap: 1420.5,
-    keltnerMid: 1420.5,
-    keltnerUpper: 1425,
-    keltnerLower: 1416,
-    breakoutHigh: 1424,
-    breakoutLow: 1417,
+    vwap: 9240.5,
+    keltnerMid: 9240.5,
+    keltnerUpper: 9245,
+    keltnerLower: 9236,
+    breakoutHigh: 9244,
+    breakoutLow: 9237,
     activeStrategyName: 'Inicializando matriz adaptativa',
     cooldownRemainingSec: 0,
     signalSide: null,
     signalStrength: 0,
-    evaluationReason: 'Carregando velas históricas...',
+    evaluationReason: 'Carregando velas reais da Deriv.com...',
   });
   const [shadowStates, setShadowStates] = useState<ShadowVariantState[]>([]);
 
@@ -214,7 +232,9 @@ export function ApexMt5OmniDesk() {
 
   // Refs mutáveis para acesso zero-stale dentro do callback de ticks
   const adapterRef = useRef<MT5BridgeAdapter | null>(null);
-  const shadowArenaRef = useRef<ShadowArenaEngine>(new ShadowArenaEngine(10000));
+  const shadowArenaRef = useRef<ShadowArenaEngine>(
+    new ShadowArenaEngine(DEFAULT_RISK_CONFIG.allocatedCapital)
+  );
   const ticksWindowRef = useRef<Mt5Tick[]>([]);
   const specRef = useRef<Mt5SymbolSpec>(spec);
   const riskConfigRef = useRef<RiskGovernorConfig>(riskConfig);
@@ -244,13 +264,24 @@ export function ApexMt5OmniDesk() {
     logsPausedRef.current = logsPaused;
   }, [logsPaused]);
 
-  // Carrega calibração de risco persistida
+  // Carrega calibração de risco v9.1 persistida e sincroniza banca paper
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY_RISK);
       if (saved) {
         const parsed = JSON.parse(saved) as Partial<RiskGovernorConfig>;
-        setRiskConfig((prev) => ({ ...prev, ...parsed, magicNumber: OMNI_MAGIC_NUMBER }));
+        const merged: RiskGovernorConfig = {
+          ...DEFAULT_RISK_CONFIG,
+          ...parsed,
+          magicNumber: OMNI_MAGIC_NUMBER,
+        };
+        setRiskConfig(merged);
+        setCapitalInput(String(merged.allocatedCapital));
+        if (adapterRef.current && merged.allocatedCapital > 0) {
+          const updatedAcc = adapterRef.current.setPaperCapital(merged.allocatedCapital);
+          setAccount(updatedAcc);
+          setShadowStates(shadowArenaRef.current.reset(merged.allocatedCapital));
+        }
       }
     } catch {
       // ignore
@@ -273,265 +304,324 @@ export function ApexMt5OmniDesk() {
     []
   );
 
-  // Inicializa adaptador MT5 (Simulação ou Ponte Real)
+  // Inicializa adaptador MT5 (Deriv Ao Vivo Paper, Simulador ou Ponte Real)
   useEffect(() => {
-    const adapter = new MT5BridgeAdapter(symbol, bridgeConfig, {
-      onStatusChange: (st, note) => {
-        setBridgeStatus(st);
-        setBridgeNote(note);
-        pushLog('BRIDGE', st, note);
-      },
-      onSymbolSpecUpdated: (updatedSpec) => {
-        specRef.current = updatedSpec;
-        setSpec(updatedSpec);
-        pushLog(
-          'BRIDGE',
-          'AUTO-SPEC',
-          `Especificação hidratada do MT5: ${updatedSpec.symbol} | Lote mín ${updatedSpec.volumeMin} (passo ${updatedSpec.volumeStep}) | Tick ${updatedSpec.tickSize}`
-        );
-      },
-      onPositionClosed: (closed) => {
-        setClosedTrades((prev) => [closed, ...prev].slice(0, 80));
-        pushLog(
-          'EXEC',
-          closed.exitReason,
-          `#${closed.ticket} ${closed.side} ${closed.symbol} fechado @ ${formatMt5Price(closed.closePrice, specRef.current)} | PnL: ${formatMt5Currency(closed.realizedPnl, specRef.current.currency)} (${closed.rMultiple >= 0 ? '+' : ''}${closed.rMultiple.toFixed(2)}R)`
-        );
+    const adapter = new MT5BridgeAdapter(
+      symbol,
+      bridgeConfig,
+      {
+        onStatusChange: (st, note) => {
+          setBridgeStatus(st);
+          setBridgeNote(note);
+          pushLog('BRIDGE', st, note);
+        },
+        onSymbolSpecUpdated: (updatedSpec) => {
+          specRef.current = updatedSpec;
+          setSpec(updatedSpec);
+          pushLog(
+            'BRIDGE',
+            'AUTO-SPEC',
+            `Especificação hidratada do MT5: ${updatedSpec.symbol} | Lote mín ${updatedSpec.volumeMin} (passo ${updatedSpec.volumeStep}) | Tick ${updatedSpec.tickSize}`
+          );
+        },
+        onPositionClosed: (closed) => {
+          setClosedTrades((prev) => [closed, ...prev].slice(0, 80));
+          pushLog(
+            'EXEC',
+            closed.exitReason,
+            `#${closed.ticket} ${closed.side} ${closed.symbol} fechado @ ${formatMt5Price(closed.closePrice, specRef.current)} | PnL: ${formatMt5Currency(closed.realizedPnl, specRef.current.currency)} (${closed.rMultiple >= 0 ? '+' : ''}${closed.rMultiple.toFixed(2)}R)`
+          );
 
-        // Atualiza circuito de perdas consecutivas e cooldown automático
-        setRiskState((prev) => {
-          const cfg = riskConfigRef.current;
-          if (closed.realizedPnl < 0) {
-            const nextStreak = prev.consecutiveLosses + 1;
-            const triggerCooldown = nextStreak >= cfg.consecutiveLossLimit;
-            const cooldownUntilMs = triggerCooldown
-              ? Date.now() + cfg.cooldownMinutes * 60_000
-              : prev.cooldownUntilMs;
-            if (triggerCooldown) {
-              pushLog(
-                'RISK',
-                'COOLDOWN',
-                `${nextStreak} stops consecutivos atingidos. Motor pausado por ${cfg.cooldownMinutes} min para proteção de capital.`
-              );
+          // Atualiza circuito de perdas consecutivas e cooldown automático
+          setRiskState((prev) => {
+            const cfg = riskConfigRef.current;
+            if (closed.realizedPnl < 0) {
+              const nextStreak = prev.consecutiveLosses + 1;
+              const triggerCooldown = nextStreak >= cfg.consecutiveLossLimit;
+              const cooldownUntilMs = triggerCooldown
+                ? Date.now() + cfg.cooldownMinutes * 60_000
+                : prev.cooldownUntilMs;
+              if (triggerCooldown) {
+                pushLog(
+                  'RISK',
+                  'COOLDOWN',
+                  `${nextStreak} stops consecutivos atingidos. Motor pausado por ${cfg.cooldownMinutes} min para proteção de capital.`
+                );
+              }
+              return {
+                ...prev,
+                consecutiveLosses: nextStreak,
+                cooldownUntilMs,
+                lastBlockReason: triggerCooldown
+                  ? `Cooldown ativo por ${cfg.cooldownMinutes} min (${nextStreak} stops seguidos).`
+                  : prev.lastBlockReason,
+              };
             }
             return {
               ...prev,
-              consecutiveLosses: nextStreak,
-              cooldownUntilMs,
-              lastBlockReason: triggerCooldown
-                ? `Cooldown ativo por ${cfg.cooldownMinutes} min (${nextStreak} stops seguidos).`
-                : prev.lastBlockReason,
+              consecutiveLosses: 0,
             };
+          });
+        },
+        onTick: (tick, nextCandles, nextAccount, nextPositions) => {
+          const currSpec = specRef.current;
+          const currCfg = riskConfigRef.current;
+          const currRisk = riskStateRef.current;
+
+          ticksWindowRef.current = [...ticksWindowRef.current.slice(-79), tick];
+          setLastTick(tick);
+          setCandles(nextCandles);
+          setAccount(nextAccount);
+          setPositions(nextPositions);
+
+          // 1) Atualiza Drawdown Diário, Meta Diária e High-Water Mark (HWM 50%) Profit Lock
+          const dailyNet = nextAccount.dailyRealizedPnl + nextAccount.floatingPnl;
+          const effectiveCap =
+            currCfg.allocatedCapital > 0
+              ? Math.min(nextAccount.dailyStartBalance, currCfg.allocatedCapital)
+              : nextAccount.dailyStartBalance;
+          const dailyDrawdownAmount = Math.max(0, -dailyNet);
+          const dailyDrawdownPct =
+            effectiveCap > 0 ? (dailyDrawdownAmount / effectiveCap) * 100 : 0;
+
+          const hwmEval = evaluateHwmAndDailyTarget({
+            dailyNetPnl: dailyNet,
+            prevPeakDailyProfit: currRisk.peakDailyProfit,
+            config: currCfg,
+            effectiveCapital: effectiveCap,
+          });
+
+          if (
+            !currRisk.dailyLossLocked &&
+            dailyDrawdownAmount >= currCfg.maxDailyLossAmount
+          ) {
+            pushLog(
+              'RISK',
+              'DAILY LOCK',
+              `Perda diária atingiu ${formatMt5Currency(dailyDrawdownAmount, currSpec.currency)} (teto ${formatMt5Currency(currCfg.maxDailyLossAmount, currSpec.currency)}). Executando POSITION_CLOSE_ALL e travando robô.`
+            );
+            setRiskState((prev) => ({
+              ...prev,
+              armed: false,
+              dailyLossLocked: true,
+              dailyDrawdownAmount,
+              dailyDrawdownPct,
+              peakDailyProfit: hwmEval.nextPeakDailyProfit,
+              hwmFloorAmount: hwmEval.hwmFloorAmount,
+              lastBlockReason: 'Daily Max Drawdown Lock disparado.',
+            }));
+            void adapterRef.current?.closeAllPositions('DAILY_LOCK');
+          } else if (!currRisk.dailyTargetReached && hwmEval.dailyTargetReached) {
+            pushLog(
+              'RISK',
+              'META DIÁRIA',
+              `Meta de lucro diário atingida (${formatMt5Currency(dailyNet, currSpec.currency)} >= ${formatMt5Currency(currCfg.dailyProfitTargetAmount, currSpec.currency)}). Lucro protegido e motor desarmado.`
+            );
+            setRiskState((prev) => ({
+              ...prev,
+              armed: false,
+              dailyTargetReached: true,
+              dailyDrawdownAmount,
+              dailyDrawdownPct,
+              peakDailyProfit: hwmEval.nextPeakDailyProfit,
+              hwmFloorAmount: hwmEval.hwmFloorAmount,
+              lastBlockReason: 'Meta de lucro diário batida e protegida.',
+            }));
+            void adapterRef.current?.closeAllPositions('DAILY_TARGET');
+          } else if (!currRisk.hwmProfitLocked && hwmEval.hwmTriggered) {
+            pushLog(
+              'RISK',
+              'HWM LOCK',
+              `Trava High-Water Mark (${currCfg.hwmRetentionPct}%) acionada: pico diário ${formatMt5Currency(hwmEval.nextPeakDailyProfit, currSpec.currency)} protegido no piso ${formatMt5Currency(hwmEval.hwmFloorAmount, currSpec.currency)}.`
+            );
+            setRiskState((prev) => ({
+              ...prev,
+              armed: false,
+              hwmProfitLocked: true,
+              dailyDrawdownAmount,
+              dailyDrawdownPct,
+              peakDailyProfit: hwmEval.nextPeakDailyProfit,
+              hwmFloorAmount: hwmEval.hwmFloorAmount,
+              lastBlockReason: `HWM Profit Lock travou lucro em ${formatMt5Currency(dailyNet, currSpec.currency)}.`,
+            }));
+            void adapterRef.current?.closeAllPositions('HWM_LOCK');
+          } else {
+            setRiskState((prev) => ({
+              ...prev,
+              dailyDrawdownAmount,
+              dailyDrawdownPct,
+              peakDailyProfit: hwmEval.nextPeakDailyProfit,
+              hwmFloorAmount: hwmEval.hwmFloorAmount,
+            }));
           }
-          return {
-            ...prev,
-            consecutiveLosses: 0,
+
+          // 2) Calcula Microestrutura & Regime Quantitativo
+          const prelimAtr =
+            nextCandles.length >= 2
+              ? Math.max(
+                  currSpec.tickSize * 2,
+                  (nextCandles[nextCandles.length - 1].keltnerUpper -
+                    nextCandles[nextCandles.length - 1].keltnerLower) /
+                    3.6
+                )
+              : currSpec.tickSize * 10;
+
+          const nextMicro = computeMicrostructure(
+            ticksWindowRef.current,
+            prelimAtr,
+            currSpec,
+            currCfg,
+            tick.timestamp
+          );
+          const cooldownRemSec = Math.max(
+            0,
+            Math.ceil((currRisk.cooldownUntilMs - tick.timestamp) / 1000)
+          );
+          const nextRegime = classifyRegimeAndSignal(
+            nextCandles,
+            nextMicro,
+            currCfg,
+            cooldownRemSec
+          );
+          // Recalcula razão Spread/ATR com ATR14 exato
+          const refinedMicro: MicrostructureSnapshot = {
+            ...nextMicro,
+            atrPrice: Math.max(nextRegime.atr14, currSpec.point * 2),
+            spreadToAtrRatio:
+              nextMicro.spreadPrice / Math.max(nextRegime.atr14, currSpec.point * 2),
+            spreadBlocked:
+              nextMicro.spreadPrice / Math.max(nextRegime.atr14, currSpec.point * 2) >
+              currCfg.maxSpreadToAtrRatio,
           };
-        });
-      },
-      onTick: (tick, nextCandles, nextAccount, nextPositions) => {
-        const currSpec = specRef.current;
-        const currCfg = riskConfigRef.current;
-        const currRisk = riskStateRef.current;
 
-        ticksWindowRef.current = [...ticksWindowRef.current.slice(-79), tick];
-        setLastTick(tick);
-        setCandles(nextCandles);
-        setAccount(nextAccount);
-        setPositions(nextPositions);
+          setMicro(refinedMicro);
+          setRegime(nextRegime);
 
-        // 1) Atualiza Drawdown Diário e Circuit Breaker de Perda Máxima Diária
-        const dailyNet = nextAccount.dailyRealizedPnl + nextAccount.floatingPnl;
-        const dailyDrawdownAmount = Math.max(0, -dailyNet);
-        const dailyDrawdownPct =
-          nextAccount.dailyStartBalance > 0
-            ? (dailyDrawdownAmount / nextAccount.dailyStartBalance) * 100
-            : 0;
+          if (
+            nextRegime.regime !== lastRegimeRef.current &&
+            nextRegime.regime !== 'INSUFFICIENT_DATA'
+          ) {
+            lastRegimeRef.current = nextRegime.regime;
+            pushLog(
+              'REGIME',
+              nextRegime.regime,
+              `REGIME: ${nextRegime.regime} (ER=${nextRegime.kaufmanEr.toFixed(2)}, Z=${nextRegime.priceZScore.toFixed(2)}) | ${nextRegime.activeStrategyName}`
+            );
+          }
 
-        if (
-          !currRisk.dailyLossLocked &&
-          dailyDrawdownAmount >= currCfg.maxDailyLossAmount
-        ) {
-          pushLog(
-            'RISK',
-            'DAILY LOCK',
-            `Perda diária atingiu ${formatMt5Currency(dailyDrawdownAmount, currSpec.currency)} (teto ${formatMt5Currency(currCfg.maxDailyLossAmount, currSpec.currency)}). Executando POSITION_CLOSE_ALL e travando robô.`
-          );
-          setRiskState((prev) => ({
-            ...prev,
-            armed: false,
-            dailyLossLocked: true,
-            dailyDrawdownAmount,
-            dailyDrawdownPct,
-            lastBlockReason: 'Daily Max Drawdown Lock disparado.',
-          }));
-          void adapterRef.current?.closeAllPositions('DAILY_LOCK');
-        } else {
-          setRiskState((prev) => ({
-            ...prev,
-            dailyDrawdownAmount,
-            dailyDrawdownPct,
-          }));
-        }
-
-        // 2) Calcula Microestrutura & Regime Quantitativo
-        const prelimAtr =
-          nextCandles.length >= 2
-            ? Math.max(
-                currSpec.tickSize * 2,
-                (nextCandles[nextCandles.length - 1].keltnerUpper -
-                  nextCandles[nextCandles.length - 1].keltnerLower) /
-                  3.6
-              )
-            : currSpec.tickSize * 10;
-
-        const nextMicro = computeMicrostructure(
-          ticksWindowRef.current,
-          prelimAtr,
-          currSpec,
-          currCfg,
-          tick.timestamp
-        );
-        const cooldownRemSec = Math.max(
-          0,
-          Math.ceil((currRisk.cooldownUntilMs - tick.timestamp) / 1000)
-        );
-        const nextRegime = classifyRegimeAndSignal(
-          nextCandles,
-          nextMicro,
-          currCfg,
-          cooldownRemSec
-        );
-        // Recalcula razão Spread/ATR com ATR14 exato
-        const refinedMicro: MicrostructureSnapshot = {
-          ...nextMicro,
-          atrPrice: Math.max(nextRegime.atr14, currSpec.point * 2),
-          spreadToAtrRatio:
-            nextMicro.spreadPrice / Math.max(nextRegime.atr14, currSpec.point * 2),
-          spreadBlocked:
-            nextMicro.spreadPrice / Math.max(nextRegime.atr14, currSpec.point * 2) >
-            currCfg.maxSpreadToAtrRatio,
-        };
-
-        setMicro(refinedMicro);
-        setRegime(nextRegime);
-
-        if (
-          nextRegime.regime !== lastRegimeRef.current &&
-          nextRegime.regime !== 'INSUFFICIENT_DATA'
-        ) {
-          lastRegimeRef.current = nextRegime.regime;
-          pushLog(
-            'REGIME',
-            nextRegime.regime,
-            `REGIME: ${nextRegime.regime} (ER=${nextRegime.kaufmanEr.toFixed(2)}, Z=${nextRegime.priceZScore.toFixed(2)}) | ${nextRegime.activeStrategyName}`
-          );
-        }
-
-        // 3) Passo da Arena Shadow (3 modelos rodando em paralelo em paper memory)
-        const shadowStep = shadowArenaRef.current.step({
-          tick,
-          candles: nextCandles,
-          micro: refinedMicro,
-          baseConfig: currCfg,
-          spec: currSpec,
-        });
-        setShadowStates(shadowStep.states);
-        if (shadowStep.eventLog) {
-          pushLog('SHADOW', 'ARENA', shadowStep.eventLog);
-        }
-
-        // 4) Gestão ativa de Break-Even (1R) e Trailing Stop ATR nas posições abertas
-        for (const pos of nextPositions) {
-          const mgmt = evaluatePositionManagement({
-            position: pos,
+          // 3) Passo da Arena Shadow (3 modelos rodando em paralelo em paper memory)
+          const shadowStep = shadowArenaRef.current.step({
             tick,
-            atrPrice: nextRegime.atr14,
+            candles: nextCandles,
+            micro: refinedMicro,
+            baseConfig: currCfg,
             spec: currSpec,
-            config: currCfg,
           });
-          if (mgmt) {
-            void adapterRef.current?.modifyPosition({
-              ticket: pos.ticket,
-              symbol: pos.symbol,
-              stopLoss: mgmt.newStopLoss,
-              takeProfit: pos.takeProfit,
-              reason: mgmt.reason,
+          setShadowStates(shadowStep.states);
+          if (shadowStep.eventLog) {
+            pushLog('SHADOW', 'ARENA', shadowStep.eventLog);
+          }
+
+          // 4) Gestão ativa de Break-Even (1R) e Trailing Stop ATR nas posições abertas
+          for (const pos of nextPositions) {
+            const mgmt = evaluatePositionManagement({
+              position: pos,
+              tick,
+              atrPrice: nextRegime.atr14,
+              spec: currSpec,
+              config: currCfg,
             });
-            pushLog('EXEC', mgmt.reason, mgmt.logMessage);
-          }
-        }
-
-        // 5) Execução Autônoma quando Robô está ARMADO e sem travas
-        const canTradeAuto =
-          currRisk.armed &&
-          !currRisk.killSwitchTripped &&
-          !currRisk.dailyLossLocked &&
-          cooldownRemSec === 0 &&
-          refinedMicro.sessionOpen &&
-          !refinedMicro.spreadBlocked &&
-          nextPositions.length < currCfg.maxOpenPositions &&
-          nextRegime.signalSide !== null &&
-          tick.timestamp - lastAutoEntryMsRef.current >= 4500;
-
-        if (canTradeAuto && nextRegime.signalSide) {
-          lastAutoEntryMsRef.current = tick.timestamp;
-          const side = nextRegime.signalSide;
-          const entryPrice = side === 'BUY' ? tick.ask : tick.bid;
-          const levels = buildOrderLevels({
-            side,
-            entryPrice,
-            regime: nextRegime.regime,
-            atrPrice: nextRegime.atr14,
-            vwap: nextRegime.vwap,
-            keltnerMid: nextRegime.keltnerMid,
-            spec: currSpec,
-            config: currCfg,
-          });
-          const sizing = calculatePositionSize({
-            equity: nextAccount.equity,
-            freeMargin: nextAccount.freeMargin,
-            riskPerTradePct: currCfg.riskPerTradePct,
-            entryPrice,
-            stopLossPrice: levels.stopLoss,
-            spec: currSpec,
-          });
-
-          if (!sizing.feasible) {
-            pushLog('RISK', 'MARGIN', `Ordem ${side} bloqueada: ${sizing.reason}`);
-            return;
+            if (mgmt) {
+              void adapterRef.current?.modifyPosition({
+                ticket: pos.ticket,
+                symbol: pos.symbol,
+                stopLoss: mgmt.newStopLoss,
+                takeProfit: pos.takeProfit,
+                reason: mgmt.reason,
+              });
+              pushLog('EXEC', mgmt.reason, mgmt.logMessage);
+            }
           }
 
-          const clientOrderId = `omni-${currCfg.magicNumber}-${tick.timestamp}-${side}`;
-          const comment = `OMNI_${levels.strategyTag.slice(0, 14)}`;
+          // 5) Execução Autônoma quando Robô está ARMADO e sem travas
+          const canTradeAuto =
+            currRisk.armed &&
+            !currRisk.killSwitchTripped &&
+            !currRisk.dailyLossLocked &&
+            !currRisk.hwmProfitLocked &&
+            !currRisk.dailyTargetReached &&
+            cooldownRemSec === 0 &&
+            refinedMicro.sessionOpen &&
+            !refinedMicro.spreadBlocked &&
+            nextPositions.length < currCfg.maxOpenPositions &&
+            nextRegime.signalSide !== null &&
+            tick.timestamp - lastAutoEntryMsRef.current >= 4500;
 
-          void adapterRef.current
-            ?.placeOrder({
-              clientOrderId,
-              magicNumber: currCfg.magicNumber,
-              symbol: currSpec.symbol,
+          if (canTradeAuto && nextRegime.signalSide) {
+            lastAutoEntryMsRef.current = tick.timestamp;
+            const side = nextRegime.signalSide;
+            const entryPrice = side === 'BUY' ? tick.ask : tick.bid;
+            const levels = buildOrderLevels({
               side,
-              volume: sizing.volume,
-              stopLoss: levels.stopLoss,
-              takeProfit: levels.takeProfit,
-              comment,
-              regimeAtEntry: nextRegime.regime,
-              strategyTag: levels.strategyTag,
-            })
-            .then((res) => {
-              if (res.ok) {
-                pushLog(
-                  'EXEC',
-                  `${side} #${res.ticket}`,
-                  `REGIME: ${nextRegime.regime} (ER=${nextRegime.kaufmanEr.toFixed(2)}) | SPREAD OK (${refinedMicro.spreadPoints} pts) | ${side} ${formatMt5Volume(sizing.volume, currSpec)} ${currSpec.symbol} @ ${formatMt5Price(res.executedPrice ?? entryPrice, currSpec)} | SL: ${formatMt5Price(levels.stopLoss, currSpec)} | TP: ${formatMt5Price(levels.takeProfit, currSpec)} (${res.latencyMs}ms)`
-                );
-              } else {
-                pushLog('RISK', 'REJECTED', res.error || 'Ordem recusada pelo terminal MT5.');
-              }
+              entryPrice,
+              regime: nextRegime.regime,
+              atrPrice: nextRegime.atr14,
+              vwap: nextRegime.vwap,
+              keltnerMid: nextRegime.keltnerMid,
+              spec: currSpec,
+              config: currCfg,
             });
-        }
+            const sizing = calculatePositionSize({
+              equity: nextAccount.equity,
+              freeMargin: nextAccount.freeMargin,
+              riskPerTradePct: currCfg.riskPerTradePct,
+              entryPrice,
+              stopLossPrice: levels.stopLoss,
+              spec: currSpec,
+              allocatedCapitalCap: currCfg.allocatedCapital,
+              riskSizingMode: currCfg.riskSizingMode,
+              fixedRiskAmount: currCfg.fixedRiskAmount,
+              blockIfMinLotExceedsRisk: currCfg.blockIfMinLotExceedsRisk,
+              maxMinLotOvershootFactor: currCfg.maxMinLotOvershootFactor,
+            });
+
+            if (!sizing.feasible) {
+              pushLog('RISK', 'MICRO-GUARD', `Ordem ${side} bloqueada: ${sizing.reason}`);
+              return;
+            }
+
+            const clientOrderId = `omni-${currCfg.magicNumber}-${tick.timestamp}-${side}`;
+            const comment = `OMNI_${levels.strategyTag.slice(0, 14)}`;
+
+            void adapterRef.current
+              ?.placeOrder({
+                clientOrderId,
+                magicNumber: currCfg.magicNumber,
+                symbol: currSpec.symbol,
+                side,
+                volume: sizing.volume,
+                stopLoss: levels.stopLoss,
+                takeProfit: levels.takeProfit,
+                comment,
+                regimeAtEntry: nextRegime.regime,
+                strategyTag: levels.strategyTag,
+              })
+              .then((res) => {
+                if (res.ok) {
+                  pushLog(
+                    'EXEC',
+                    `${side} #${res.ticket}`,
+                    `REGIME: ${nextRegime.regime} (ER=${nextRegime.kaufmanEr.toFixed(2)}) | SPREAD OK (${refinedMicro.spreadPoints} pts) | ${side} ${formatMt5Volume(sizing.volume, currSpec)} ${currSpec.symbol} @ ${formatMt5Price(res.executedPrice ?? entryPrice, currSpec)} | Risco ${formatMt5Currency(sizing.riskAmount, currSpec.currency)} | SL: ${formatMt5Price(levels.stopLoss, currSpec)} | TP: ${formatMt5Price(levels.takeProfit, currSpec)} (${res.latencyMs}ms)`
+                  );
+                } else {
+                  pushLog('RISK', 'REJECTED', res.error || 'Ordem recusada pelo terminal MT5.');
+                }
+              });
+          }
+        },
       },
-    });
+      riskConfig.allocatedCapital
+    );
 
     adapterRef.current = adapter;
     const snap = adapter.getInitialSnapshot();
@@ -550,41 +640,154 @@ export function ApexMt5OmniDesk() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Aplica preset de banca (ex.: $10, $25, $50, $100 Deriv ou R$ 1.000–R$ 25.000 B3)
+  const handleApplyBankrollPreset = (preset: BankrollPreset) => {
+    setCapitalInput(String(preset.capital));
+    setRiskConfig((prev) => ({
+      ...prev,
+      allocatedCapital: preset.capital,
+      riskSizingMode: 'FIXED_AMOUNT',
+      fixedRiskAmount: preset.fixedRisk,
+      maxDailyLossAmount: preset.dailyLoss,
+      dailyProfitTargetAmount: preset.dailyTarget,
+    }));
+    const updatedAcc = adapterRef.current?.setPaperCapital(preset.capital);
+    if (updatedAcc) {
+      setAccount(updatedAcc);
+    }
+    setPositions([]);
+    setClosedTrades([]);
+    setShadowStates(shadowArenaRef.current.reset(preset.capital));
+    setRiskState((prev) => ({
+      ...prev,
+      armed: false,
+      dailyLossLocked: false,
+      hwmProfitLocked: false,
+      dailyTargetReached: false,
+      peakDailyProfit: 0,
+      hwmFloorAmount: 0,
+      consecutiveLosses: 0,
+      cooldownUntilMs: 0,
+      dailyDrawdownAmount: 0,
+      dailyDrawdownPct: 0,
+      lastBlockReason: null,
+    }));
+    pushLog(
+      'RISK',
+      'BANCA',
+      `Preset ${preset.label} aplicado: Banca ${formatMt5Currency(preset.capital, preset.currency)} · Risco fixo ${formatMt5Currency(preset.fixedRisk, preset.currency)}/trade · Stop Diário ${formatMt5Currency(preset.dailyLoss, preset.currency)} · Meta ${formatMt5Currency(preset.dailyTarget, preset.currency)}.`
+    );
+  };
+
+  // Aplica banca personalizada digitada pelo usuário
+  const handleApplyCustomCapital = () => {
+    const parsed = Number(capitalInput.replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed < 10) return;
+    const minRisk = spec.currency === 'BRL' ? 10 : 1;
+    const suggestedLoss = Number(Math.max(minRisk * 2, parsed * 0.1).toFixed(2));
+    const suggestedTarget = Number(Math.max(minRisk * 3, parsed * 0.2).toFixed(2));
+
+    setRiskConfig((prev) => ({
+      ...prev,
+      allocatedCapital: parsed,
+      maxDailyLossAmount: Math.min(prev.maxDailyLossAmount, suggestedLoss) || suggestedLoss,
+      dailyProfitTargetAmount: prev.dailyProfitTargetAmount > 0 ? suggestedTarget : 0,
+    }));
+    const updatedAcc = adapterRef.current?.setPaperCapital(parsed);
+    if (updatedAcc) {
+      setAccount(updatedAcc);
+    }
+    setPositions([]);
+    setClosedTrades([]);
+    setShadowStates(shadowArenaRef.current.reset(parsed));
+    setRiskState((prev) => ({
+      ...prev,
+      armed: false,
+      dailyLossLocked: false,
+      hwmProfitLocked: false,
+      dailyTargetReached: false,
+      peakDailyProfit: 0,
+      hwmFloorAmount: 0,
+      consecutiveLosses: 0,
+      cooldownUntilMs: 0,
+      lastBlockReason: null,
+    }));
+    pushLog(
+      'RISK',
+      'BANCA',
+      `Banca dedicada atualizada para ${formatMt5Currency(parsed, spec.currency)} (Teto de Capital + Paper Balance sincronizados).`
+    );
+  };
+
+  // Troca rápida de modo de feed (Deriv Ao Vivo Paper | Simulador | Ponte MT5 Real)
+  const handleSwitchFeedMode = (nextMode: Mt5BridgeMode) => {
+    if (nextMode === 'BRIDGE_LIVE') {
+      setBridgeModalOpen(true);
+      return;
+    }
+    const nextCfg: Mt5BridgeConfig = { ...bridgeConfig, mode: nextMode };
+    setBridgeConfig(nextCfg);
+    adapterRef.current?.updateConfig(nextCfg);
+  };
+
   // Troca de Ambiente (DERIV MT5 <-> B3 CVM)
   const handleSelectEnvironment = (nextEnv: Mt5Environment) => {
     if (nextEnv === environment) return;
     const envSymbols = getSymbolsForEnvironment(nextEnv);
-    const defaultSym = envSymbols[0]?.symbol || symbol;
+    const defaultSym =
+      nextEnv === 'DERIV_MT5'
+        ? DEFAULT_DERIV_MICRO_SYMBOL
+        : envSymbols[0]?.symbol || symbol;
     setEnvironment(nextEnv);
-    handleSelectSymbol(defaultSym, nextEnv);
+    const defaultPreset =
+      nextEnv === 'DERIV_MT5' ? DERIV_MICRO_PRESETS[2] : B3_CAPITAL_PRESETS[1];
+    handleSelectSymbol(defaultSym, nextEnv, defaultPreset);
   };
 
-  // Troca de Ativo com Auto-Spec
-  const handleSelectSymbol = (nextSymbol: string, envOverride?: Mt5Environment) => {
-    setSymbol(nextSymbol);
+  // Troca de Ativo com Auto-Spec (suporta também tickers personalizados)
+  const handleSelectSymbol = (
+    nextSymbol: string,
+    envOverride?: Mt5Environment,
+    presetOverride?: BankrollPreset
+  ) => {
+    const cleanSym = nextSymbol.trim();
+    if (!cleanSym) return;
+    setSymbol(cleanSym);
     ticksWindowRef.current = [];
     lastRegimeRef.current = 'INSUFFICIENT_DATA';
-    const nextSnap = adapterRef.current?.switchSymbol(nextSymbol);
+    const nextSnap = adapterRef.current?.switchSymbol(
+      cleanSym,
+      envOverride ?? environment,
+      presetOverride?.capital
+    );
     if (nextSnap) {
       specRef.current = nextSnap.spec;
       setSpec(nextSnap.spec);
+      setEnvironment(nextSnap.spec.environment);
       setCandles(nextSnap.candles);
       setAccount(nextSnap.account);
       setPositions([]);
       setClosedTrades([]);
       setShadowStates(shadowArenaRef.current.reset(nextSnap.account.balance));
-      // Ajusta teto diário coerente à moeda da conta
-      setRiskConfig((prev) => ({
-        ...prev,
-        maxDailyLossAmount:
-          nextSnap.spec.currency === 'BRL'
-            ? Math.max(prev.maxDailyLossAmount, 600)
-            : Math.min(prev.maxDailyLossAmount, 350),
-      }));
+      if (presetOverride) {
+        setCapitalInput(String(presetOverride.capital));
+        setRiskConfig((prev) => ({
+          ...prev,
+          allocatedCapital: presetOverride.capital,
+          riskSizingMode: 'FIXED_AMOUNT',
+          fixedRiskAmount: presetOverride.fixedRisk,
+          maxDailyLossAmount: presetOverride.dailyLoss,
+          dailyProfitTargetAmount: presetOverride.dailyTarget,
+        }));
+      }
       setRiskState((prev) => ({
         ...prev,
         armed: false,
         dailyLossLocked: false,
+        hwmProfitLocked: false,
+        dailyTargetReached: false,
+        peakDailyProfit: 0,
+        hwmFloorAmount: 0,
         killSwitchTripped: false,
         consecutiveLosses: 0,
         cooldownUntilMs: 0,
@@ -598,14 +801,26 @@ export function ApexMt5OmniDesk() {
     }
   };
 
+  const handleApplyCustomTicker = () => {
+    const trimmed = customTickerInput.trim();
+    if (!trimmed) return;
+    handleSelectSymbol(trimmed, environment);
+    setCustomTickerInput('');
+  };
+
   // Execução manual com Position Sizing Institucional automático
   const handleManualOrder = async (side: OrderSide) => {
     if (!adapterRef.current || !lastTick) return;
-    if (riskState.dailyLossLocked || riskState.killSwitchTripped) {
+    if (
+      riskState.dailyLossLocked ||
+      riskState.killSwitchTripped ||
+      riskState.hwmProfitLocked ||
+      riskState.dailyTargetReached
+    ) {
       pushLog(
         'RISK',
         'LOCKED',
-        'Desarme o Kill Switch ou Daily Lock antes de enviar novas ordens.'
+        'Desarme o Kill Switch, Daily Lock ou Trava de Lucro (Rearmar Motor) antes de enviar novas ordens.'
       );
       return;
     }
@@ -628,10 +843,15 @@ export function ApexMt5OmniDesk() {
       entryPrice,
       stopLossPrice: levels.stopLoss,
       spec,
+      allocatedCapitalCap: riskConfig.allocatedCapital,
+      riskSizingMode: riskConfig.riskSizingMode,
+      fixedRiskAmount: riskConfig.fixedRiskAmount,
+      blockIfMinLotExceedsRisk: riskConfig.blockIfMinLotExceedsRisk,
+      maxMinLotOvershootFactor: riskConfig.maxMinLotOvershootFactor,
     });
 
     if (!sizing.feasible) {
-      pushLog('RISK', 'MARGIN', `Ordem manual ${side} bloqueada: ${sizing.reason}`);
+      pushLog('RISK', 'MICRO-GUARD', `Ordem manual ${side} bloqueada: ${sizing.reason}`);
       return;
     }
 
@@ -652,7 +872,7 @@ export function ApexMt5OmniDesk() {
       pushLog(
         'EXEC',
         `MANUAL ${side}`,
-        `Ordem manual #${res.ticket} ${side} ${formatMt5Volume(sizing.volume, spec)} ${spec.symbol} @ ${formatMt5Price(res.executedPrice ?? entryPrice, spec)} | SL ${formatMt5Price(levels.stopLoss, spec)} | TP ${formatMt5Price(levels.takeProfit, spec)} (${res.latencyMs}ms)`
+        `Ordem manual #${res.ticket} ${side} ${formatMt5Volume(sizing.volume, spec)} ${spec.symbol} @ ${formatMt5Price(res.executedPrice ?? entryPrice, spec)} | Risco ${formatMt5Currency(sizing.riskAmount, spec.currency)} | SL ${formatMt5Price(levels.stopLoss, spec)} | TP ${formatMt5Price(levels.takeProfit, spec)} (${res.latencyMs}ms)`
       );
     } else {
       pushLog('RISK', 'REJECTED', res.error || 'Falha ao enviar ordem manual.');
@@ -661,11 +881,20 @@ export function ApexMt5OmniDesk() {
 
   // Toggle Armar / Desarmar Robô
   const handleToggleArm = () => {
-    if (riskState.killSwitchTripped || riskState.dailyLossLocked) {
+    if (
+      riskState.killSwitchTripped ||
+      riskState.dailyLossLocked ||
+      riskState.hwmProfitLocked ||
+      riskState.dailyTargetReached
+    ) {
       setRiskState((prev) => ({
         ...prev,
         killSwitchTripped: false,
         dailyLossLocked: false,
+        hwmProfitLocked: false,
+        dailyTargetReached: false,
+        peakDailyProfit: 0,
+        hwmFloorAmount: 0,
         consecutiveLosses: 0,
         cooldownUntilMs: 0,
         lastBlockReason: null,
@@ -677,11 +906,15 @@ export function ApexMt5OmniDesk() {
 
     const nextArmed = !riskState.armed;
     setRiskState((prev) => ({ ...prev, armed: nextArmed }));
+    const riskDesc =
+      riskConfig.riskSizingMode === 'FIXED_AMOUNT'
+        ? `${formatMt5Currency(riskConfig.fixedRiskAmount, spec.currency)} fixo/trade`
+        : `${riskConfig.riskPerTradePct}% da banca/trade`;
     pushLog(
       'RISK',
       nextArmed ? 'ARMED' : 'STANDBY',
       nextArmed
-        ? `Motor autônomo ARMADO em ${spec.symbol} (Magic ${riskConfig.magicNumber}, Risco ${riskConfig.riskPerTradePct}%/trade).`
+        ? `Motor autônomo ARMADO em ${spec.symbol} (Banca ${formatMt5Currency(riskConfig.allocatedCapital, spec.currency)} · Risco ${riskDesc} · Magic ${riskConfig.magicNumber}).`
         : 'Motor autônomo desarmado. Posições abertas seguem monitoradas para Break-Even e Trailing.'
     );
   };
@@ -723,7 +956,7 @@ export function ApexMt5OmniDesk() {
 
   const handleExportLogs = () => {
     const payload = {
-      suite: 'Apex MT5 Omni-Desk v9.0',
+      suite: 'Apex MT5 Omni-Desk v9.1',
       exportedAt: new Date().toISOString(),
       environment,
       symbol: spec.symbol,
@@ -740,14 +973,14 @@ export function ApexMt5OmniDesk() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `apex-mt5-omni-v9-${spec.symbol.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+    a.download = `apex-mt5-omni-v9.1-${spec.symbol.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
   };
 
-  // Cálculo ao vivo do próximo lote pelo Position Sizer
+  // Cálculo ao vivo do próximo lote pelo Position Sizer (incluindo Trava Micro)
   const liveSizingPreview = useMemo(() => {
     const refPrice = lastTick?.ask || spec.basePrice;
     const estAtr = Math.max(regime.atr14, spec.tickSize * 12);
@@ -759,8 +992,26 @@ export function ApexMt5OmniDesk() {
       entryPrice: refPrice,
       stopLossPrice: estSl,
       spec,
+      allocatedCapitalCap: riskConfig.allocatedCapital,
+      riskSizingMode: riskConfig.riskSizingMode,
+      fixedRiskAmount: riskConfig.fixedRiskAmount,
+      blockIfMinLotExceedsRisk: riskConfig.blockIfMinLotExceedsRisk,
+      maxMinLotOvershootFactor: riskConfig.maxMinLotOvershootFactor,
     });
-  }, [lastTick, spec, regime.atr14, riskConfig.atrSlMultiplier, riskConfig.riskPerTradePct, account.equity, account.freeMargin]);
+  }, [
+    lastTick,
+    spec,
+    regime.atr14,
+    riskConfig.atrSlMultiplier,
+    riskConfig.riskPerTradePct,
+    riskConfig.allocatedCapital,
+    riskConfig.riskSizingMode,
+    riskConfig.fixedRiskAmount,
+    riskConfig.blockIfMinLotExceedsRisk,
+    riskConfig.maxMinLotOvershootFactor,
+    account.equity,
+    account.freeMargin,
+  ]);
 
   // Estatísticas da sessão fechada
   const sessionStats = useMemo(() => {
@@ -799,40 +1050,51 @@ export function ApexMt5OmniDesk() {
   const spreadRatioPct = Math.min(100, Math.round(micro.spreadToAtrRatio * 100));
   const dailyNet = account.dailyRealizedPnl + account.floatingPnl;
 
+  const activeBankrollPresets =
+    environment === 'DERIV_MT5' ? DERIV_MICRO_PRESETS : B3_CAPITAL_PRESETS;
+  const anyHardLockActive =
+    riskState.killSwitchTripped ||
+    riskState.dailyLossLocked ||
+    riskState.hwmProfitLocked ||
+    riskState.dailyTargetReached;
+
   return (
     <div className="w-full max-w-[1600px] mx-auto px-3 sm:px-5 py-4 space-y-4">
       {/* ================= 1. HEADER DE TELEMETRIA E COMANDO MESTRE ================= */}
       <section
         data-tip="omni-mt5-header"
-        className="surface-panel p-4 space-y-4"
+        className="surface-panel p-4 space-y-3.5"
       >
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          {/* Esquerda: Título + Ambiente + Ativo + Ponte */}
-          <div className="space-y-1.5 min-w-0">
+          {/* Esquerda: Título + Status + Ambiente + Ativo + Feed */}
+          <div className="space-y-2 min-w-0">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <h1 className="font-headline text-lg sm:text-xl font-semibold tracking-tight text-foreground">
                 Apex MT5 Omni-Desk
               </h1>
               <span className="text-xs text-muted-foreground font-mono">
-                v9.0 · Magic {riskConfig.magicNumber}
+                v9.1 · Magic {riskConfig.magicNumber}
               </span>
               <span aria-hidden="true" className="text-muted-foreground/50">·</span>
               <span
-                className={`text-xs font-medium ${
-                  bridgeStatus === 'CONNECTED'
+                className={`text-xs font-medium inline-flex items-center gap-1 ${
+                  bridgeStatus === 'CONNECTED' || bridgeStatus === 'LIVE_PAPER'
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : bridgeStatus === 'SIMULATED'
                       ? 'text-primary'
                       : 'text-amber-600 dark:text-amber-400'
                 }`}
               >
+                <Radio className="h-3 w-3 shrink-0" />
                 {bridgeStatus === 'CONNECTED'
-                  ? 'Ponte MT5 Ao Vivo'
-                  : bridgeStatus === 'SIMULATED'
-                    ? 'Simulador Microestrutural'
-                    : bridgeStatus === 'CONNECTING'
-                      ? 'Conectando Ponte MT5'
-                      : 'Ponte Desconectada'}
+                  ? 'Ponte MT5 Real'
+                  : bridgeStatus === 'LIVE_PAPER'
+                    ? 'Deriv.com Ao Vivo (Paper)'
+                    : bridgeStatus === 'SIMULATED'
+                      ? 'Simulador Offline'
+                      : bridgeStatus === 'CONNECTING'
+                        ? 'Conectando Feed'
+                        : 'Feed Degradado'}
               </span>
               <span aria-hidden="true" className="text-muted-foreground/50">·</span>
               <span className="text-xs text-muted-foreground font-mono truncate">
@@ -840,41 +1102,77 @@ export function ApexMt5OmniDesk() {
               </span>
             </div>
 
-            {/* Controles de Seleção: Ambiente | Ativo | Ponte Python */}
+            {/* Controles de Seleção: Ambiente | Feed | Ativo | Ticker Custom | Ponte Python */}
             <div
               data-tip="omni-mt5-env-selector"
-              className="flex flex-wrap items-center gap-2 pt-1"
+              className="flex flex-wrap items-center gap-2"
             >
               <div className="inline-flex items-center p-0.5 rounded-lg bg-muted border border-border/70">
                 <button
                   type="button"
                   onClick={() => handleSelectEnvironment('DERIV_MT5')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                     environment === 'DERIV_MT5'
                       ? 'bg-background text-foreground shadow-sm'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  Deriv MT5 (24/7)
+                  Deriv MT5
                 </button>
                 <button
                   type="button"
                   onClick={() => handleSelectEnvironment('B3_CVM')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                     environment === 'B3_CVM'
                       ? 'bg-background text-foreground shadow-sm'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  B3 / CVM (Clear · XP · BTG)
+                  B3 / CVM
+                </button>
+              </div>
+
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-muted border border-border/70">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchFeedMode('DERIV_LIVE_PAPER')}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    bridgeConfig.mode === 'DERIV_LIVE_PAPER'
+                      ? 'bg-background text-emerald-600 dark:text-emerald-400 shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Deriv Ao Vivo (Paper)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchFeedMode('SIMULATION')}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    bridgeConfig.mode === 'SIMULATION'
+                      ? 'bg-background text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Simulador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchFeedMode('BRIDGE_LIVE')}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    bridgeConfig.mode === 'BRIDGE_LIVE'
+                      ? 'bg-background text-primary shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  MT5 Real (Python)
                 </button>
               </div>
 
               <select
                 aria-label="Selecionar ativo MT5"
-                value={symbol}
+                value={envSymbols.some((s) => s.symbol === symbol) ? symbol : envSymbols[0]?.symbol || symbol}
                 onChange={(e) => handleSelectSymbol(e.target.value)}
-                className="h-9 rounded-lg border border-input bg-background px-3 text-xs font-medium text-foreground min-w-[205px]"
+                className="h-9 rounded-lg border border-input bg-background px-3 text-xs font-medium text-foreground min-w-[200px]"
               >
                 {envSymbols.map((s) => (
                   <option key={s.symbol} value={s.symbol}>
@@ -882,6 +1180,29 @@ export function ApexMt5OmniDesk() {
                   </option>
                 ))}
               </select>
+
+              <div className="inline-flex items-center gap-1">
+                <input
+                  type="text"
+                  aria-label="Ticker MT5 personalizado"
+                  value={customTickerInput}
+                  onChange={(e) => setCustomTickerInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleApplyCustomTicker();
+                  }}
+                  placeholder={environment === 'DERIV_MT5' ? 'Ticker (ex: EURUSDm)' : 'Contrato (ex: WINM26)'}
+                  className="h-9 w-[150px] rounded-lg border border-input bg-background px-2.5 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleApplyCustomTicker}
+                  className="h-9 px-2.5 text-xs whitespace-nowrap"
+                >
+                  Usar
+                </Button>
+              </div>
 
               <Button
                 type="button"
@@ -892,7 +1213,7 @@ export function ApexMt5OmniDesk() {
                 className="h-9 px-3 text-xs whitespace-nowrap"
               >
                 <PlugZap className="h-3.5 w-3.5 mr-1.5 text-primary" />
-                Setup Ponte Windows (Python MT5)
+                Setup Ponte Windows
               </Button>
             </div>
           </div>
@@ -911,7 +1232,7 @@ export function ApexMt5OmniDesk() {
                   : 'bg-primary hover:bg-primary/90 text-primary-foreground'
               }`}
             >
-              {riskState.killSwitchTripped || riskState.dailyLossLocked ? (
+              {anyHardLockActive ? (
                 <>
                   <Unlock className="h-4 w-4 mr-1.5" />
                   Rearmar Motor
@@ -941,6 +1262,140 @@ export function ApexMt5OmniDesk() {
           </div>
         </div>
 
+        {/* Faixa de Calibração Rápida de Banca Micro ($10–$100) & Risco por Trade */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-border/70">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground mr-1">
+              <Wallet className="h-3.5 w-3.5 text-primary" />
+              Banca:
+            </span>
+            {activeBankrollPresets.map((preset) => {
+              const isSelected = Math.abs(riskConfig.allocatedCapital - preset.capital) < 0.01;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => handleApplyBankrollPreset(preset)}
+                  className={`h-7 px-2.5 rounded-md border text-xs font-mono tabular-nums whitespace-nowrap transition-colors ${
+                    isSelected
+                      ? 'border-primary bg-primary/10 text-primary font-semibold'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            <div className="inline-flex items-center gap-1 ml-1">
+              <input
+                type="number"
+                min="10"
+                step="5"
+                aria-label="Valor personalizado da banca"
+                value={capitalInput}
+                onChange={(e) => setCapitalInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleApplyCustomCapital();
+                }}
+                className="h-7 w-20 rounded-md border border-input bg-background px-2 text-xs font-mono tabular-nums text-foreground"
+              />
+              <button
+                type="button"
+                onClick={handleApplyCustomCapital}
+                className="h-7 px-2.5 rounded-md border border-border bg-muted/60 hover:bg-muted text-xs font-medium text-foreground whitespace-nowrap"
+              >
+                Aplicar
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="inline-flex items-center p-0.5 rounded-md bg-muted border border-border/70">
+              <button
+                type="button"
+                onClick={() =>
+                  setRiskConfig((p) => ({ ...p, riskSizingMode: 'FIXED_AMOUNT' }))
+                }
+                className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  riskConfig.riskSizingMode === 'FIXED_AMOUNT'
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Risco Fixo ({spec.currency === 'BRL' ? 'R$' : '$'})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setRiskConfig((p) => ({ ...p, riskSizingMode: 'PERCENT_EQUITY' }))
+                }
+                className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  riskConfig.riskSizingMode === 'PERCENT_EQUITY'
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                % Banca
+              </button>
+            </div>
+
+            {riskConfig.riskSizingMode === 'FIXED_AMOUNT' ? (
+              <label className="inline-flex items-center gap-1 font-mono tabular-nums">
+                <span className="text-muted-foreground font-sans">Risco/Trade:</span>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.5"
+                  value={riskConfig.fixedRiskAmount}
+                  onChange={(e) =>
+                    setRiskConfig((p) => ({
+                      ...p,
+                      fixedRiskAmount: Math.max(1, Number(e.target.value) || 1),
+                    }))
+                  }
+                  className="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground"
+                />
+              </label>
+            ) : (
+              <label className="inline-flex items-center gap-1 font-mono tabular-nums">
+                <span className="text-muted-foreground font-sans">Risco:</span>
+                <input
+                  type="number"
+                  min="0.5"
+                  max="10"
+                  step="0.5"
+                  value={riskConfig.riskPerTradePct}
+                  onChange={(e) =>
+                    setRiskConfig((p) => ({
+                      ...p,
+                      riskPerTradePct: Math.max(0.5, Math.min(10, Number(e.target.value) || 2)),
+                    }))
+                  }
+                  className="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground"
+                />
+                <span className="text-muted-foreground">%</span>
+              </label>
+            )}
+
+            <span aria-hidden="true" className="text-muted-foreground/40">·</span>
+            <span
+              className={`font-mono tabular-nums font-medium ${
+                liveSizingPreview.compatibility === 'OPTIMAL'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : liveSizingPreview.compatibility === 'CAUTION'
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {liveSizingPreview.compatibility === 'OPTIMAL'
+                ? `Compatível · Lote mín ${formatMt5Currency(liveSizingPreview.minLotRiskAmount, spec.currency)}`
+                : liveSizingPreview.compatibility === 'CAUTION'
+                  ? `Atenção · Lote mín ${formatMt5Currency(liveSizingPreview.minLotRiskAmount, spec.currency)}`
+                  : `Trava Micro · Lote mín ${formatMt5Currency(liveSizingPreview.minLotRiskAmount, spec.currency)}`}
+            </span>
+          </div>
+        </div>
+
         {/* Faixa de Telemetria da Conta (6 colunas planas com divisores hairline) */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-px bg-border/70 rounded-lg overflow-hidden border border-border/70">
           <div className="bg-background/90 px-3 py-2.5">
@@ -950,7 +1405,9 @@ export function ApexMt5OmniDesk() {
             </p>
           </div>
           <div className="bg-background/90 px-3 py-2.5">
-            <p className="text-[11px] text-muted-foreground">Equity</p>
+            <p className="text-[11px] text-muted-foreground">
+              Equity · Teto {formatMt5Currency(riskConfig.allocatedCapital, spec.currency)}
+            </p>
             <p className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-foreground">
               {formatMt5Currency(account.equity, spec.currency)}
             </p>
@@ -982,7 +1439,7 @@ export function ApexMt5OmniDesk() {
             </p>
           </div>
           <div className="bg-background/90 px-3 py-2.5">
-            <p className="text-[11px] text-muted-foreground">Spread · Ping Ponte</p>
+            <p className="text-[11px] text-muted-foreground">Spread · Ping Feed</p>
             <p className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-foreground">
               {micro.spreadPoints} pts{' '}
               <span className="text-xs font-normal text-muted-foreground">
@@ -991,8 +1448,11 @@ export function ApexMt5OmniDesk() {
             </p>
           </div>
           <div className="bg-background/90 px-3 py-2.5">
-            <p className="text-[11px] text-muted-foreground">
-              PnL Diário · Trava {formatMt5Currency(riskConfig.maxDailyLossAmount, spec.currency)}
+            <p className="text-[11px] text-muted-foreground truncate">
+              PnL Diário ·{' '}
+              {riskState.hwmFloorAmount > 0
+                ? `HWM +${formatMt5Currency(riskState.hwmFloorAmount, spec.currency)}`
+                : `Stop -${formatMt5Currency(riskConfig.maxDailyLossAmount, spec.currency)}`}
             </p>
             <p
               className={`mt-0.5 text-sm font-semibold font-mono tabular-nums ${
@@ -1005,26 +1465,47 @@ export function ApexMt5OmniDesk() {
             >
               {dailyNet >= 0 ? '+' : ''}
               {formatMt5Currency(dailyNet, spec.currency)}
+              {riskConfig.dailyProfitTargetAmount > 0 && (
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {' '}
+                  / +{formatMt5Currency(riskConfig.dailyProfitTargetAmount, spec.currency)}
+                </span>
+              )}
             </p>
           </div>
         </div>
 
-        {/* Alerta explícito se alguma trava de governança estiver ativa */}
-        {(riskState.killSwitchTripped ||
-          riskState.dailyLossLocked ||
+        {/* Alerta explícito se alguma trava de governança, Trava Micro ou aviso de feed estiver ativo */}
+        {(anyHardLockActive ||
           !micro.sessionOpen ||
-          regime.cooldownRemainingSec > 0) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          regime.cooldownRemainingSec > 0 ||
+          liveSizingPreview.minLotOvershootBlocked ||
+          bridgeStatus === 'DEGRADED') && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+              riskState.dailyTargetReached || riskState.hwmProfitLocked
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+            }`}
+          >
             <div className="flex items-center gap-2 min-w-0">
               <Lock className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                {riskState.killSwitchTripped
-                  ? 'Kill Switch acionado: novas ordens bloqueadas até você clicar em Rearmar Motor.'
-                  : riskState.dailyLossLocked
-                    ? `Daily Max Drawdown Lock atingido (${formatMt5Currency(riskState.dailyDrawdownAmount, spec.currency)}).`
-                    : !micro.sessionOpen
-                      ? micro.sessionBlockReason || 'Pregão B3 fechado.'
-                      : `Cooldown ativo após sequência de stops ou spike (${regime.cooldownRemainingSec}s restantes).`}
+                {riskState.dailyTargetReached
+                  ? `Meta de lucro diário atingida (+${formatMt5Currency(riskConfig.dailyProfitTargetAmount, spec.currency)}). Lucro protegido — clique em Rearmar Motor apenas se quiser nova sessão.`
+                  : riskState.hwmProfitLocked
+                    ? `Trava HWM (${riskConfig.hwmRetentionPct}%) protegeu seu lucro após pico de ${formatMt5Currency(riskState.peakDailyProfit, spec.currency)}.`
+                    : riskState.killSwitchTripped
+                      ? 'Kill Switch acionado: novas ordens bloqueadas até você clicar em Rearmar Motor.'
+                      : riskState.dailyLossLocked
+                        ? `Daily Max Drawdown Lock atingido (${formatMt5Currency(riskState.dailyDrawdownAmount, spec.currency)}).`
+                        : bridgeStatus === 'DEGRADED'
+                          ? bridgeNote
+                          : liveSizingPreview.minLotOvershootBlocked
+                            ? liveSizingPreview.reason
+                            : !micro.sessionOpen
+                              ? micro.sessionBlockReason || 'Pregão B3 fechado.'
+                              : `Cooldown ativo após sequência de stops ou spike (${regime.cooldownRemainingSec}s restantes).`}
               </span>
             </div>
             {!micro.sessionOpen && spec.environment === 'B3_CVM' && (
@@ -1038,6 +1519,17 @@ export function ApexMt5OmniDesk() {
                 Liberar Override Lab B3
               </button>
             )}
+            {liveSizingPreview.minLotOvershootBlocked &&
+              spec.environment === 'DERIV_MT5' &&
+              spec.symbol !== 'Volatility 10 (1s) Index' && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectSymbol('Volatility 10 (1s) Index', 'DERIV_MT5')}
+                  className="text-xs font-semibold underline whitespace-nowrap"
+                >
+                  Ir para Volatility 10 (1s) Micro
+                </button>
+              )}
           </div>
         )}
       </section>
@@ -1713,41 +2205,65 @@ export function ApexMt5OmniDesk() {
           </div>
         )}
 
-        {/* ---------- ABA 3: GOVERNANÇA DE RISCO & CALIBRAÇÃO ---------- */}
+        {/* ---------- ABA 3: GOVERNANÇA DE RISCO & CALIBRAÇÃO MICRO ---------- */}
         {activeTab === 'risk' && (
           <div data-tip="omni-mt5-risk-governor" className="p-4 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="h-4 w-4 text-primary" />
                 <h3 className="text-sm font-semibold text-foreground">
-                  Institutional Risk & Execution Governor
+                  Institutional Risk & Micro-Account Governor (v9.1)
                 </h3>
               </div>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setRiskConfig(DEFAULT_RISK_CONFIG)}
+                onClick={() => {
+                  setRiskConfig(DEFAULT_RISK_CONFIG);
+                  setCapitalInput(String(DEFAULT_RISK_CONFIG.allocatedCapital));
+                  const acc = adapterRef.current?.setPaperCapital(DEFAULT_RISK_CONFIG.allocatedCapital);
+                  if (acc) setAccount(acc);
+                }}
                 className="h-8 px-3 text-xs whitespace-nowrap"
               >
                 <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-                Restaurar Padrão Institucional
+                Restaurar Padrão Micro ($50 / $1)
               </Button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <label className="space-y-1 text-xs">
-                <span className="text-muted-foreground">Risco por Trade (% da Banca)</span>
+                <span className="text-muted-foreground">
+                  Banca Dedicada / Teto ({spec.currency})
+                </span>
                 <input
                   type="number"
-                  step="0.1"
-                  min="0.1"
-                  max="5"
-                  value={riskConfig.riskPerTradePct}
+                  step="5"
+                  min="10"
+                  value={riskConfig.allocatedCapital}
+                  onChange={(e) => {
+                    const val = Math.max(10, Number(e.target.value) || 50);
+                    setCapitalInput(String(val));
+                    setRiskConfig((p) => ({ ...p, allocatedCapital: val }));
+                  }}
+                  className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">
+                  Risco Fixo por Trade ({spec.currency}, mín 1)
+                </span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  value={riskConfig.fixedRiskAmount}
                   onChange={(e) =>
                     setRiskConfig((p) => ({
                       ...p,
-                      riskPerTradePct: Math.max(0.1, Math.min(5, Number(e.target.value) || 1)),
+                      fixedRiskAmount: Math.max(1, Number(e.target.value) || 1),
                     }))
                   }
                   className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
@@ -1760,13 +2276,68 @@ export function ApexMt5OmniDesk() {
                 </span>
                 <input
                   type="number"
-                  step="25"
-                  min="25"
+                  step="1"
+                  min="1"
                   value={riskConfig.maxDailyLossAmount}
                   onChange={(e) =>
                     setRiskConfig((p) => ({
                       ...p,
-                      maxDailyLossAmount: Math.max(25, Number(e.target.value) || 250),
+                      maxDailyLossAmount: Math.max(1, Number(e.target.value) || 5),
+                    }))
+                  }
+                  className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">
+                  Meta de Lucro Diário ({spec.currency} · 0 = off)
+                </span>
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={riskConfig.dailyProfitTargetAmount}
+                  onChange={(e) =>
+                    setRiskConfig((p) => ({
+                      ...p,
+                      dailyProfitTargetAmount: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">Risco % (Modo Percentual)</span>
+                <input
+                  type="number"
+                  step="0.25"
+                  min="0.25"
+                  max="10"
+                  value={riskConfig.riskPerTradePct}
+                  onChange={(e) =>
+                    setRiskConfig((p) => ({
+                      ...p,
+                      riskPerTradePct: Math.max(0.25, Math.min(10, Number(e.target.value) || 2)),
+                    }))
+                  }
+                  className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-muted-foreground">HWM Retenção Lucro (%)</span>
+                <input
+                  type="number"
+                  step="5"
+                  min="20"
+                  max="90"
+                  value={riskConfig.hwmRetentionPct}
+                  onChange={(e) =>
+                    setRiskConfig((p) => ({
+                      ...p,
+                      hwmRetentionPct: Math.max(20, Math.min(90, Number(e.target.value) || 50)),
                     }))
                   }
                   className="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono text-foreground"
@@ -1890,7 +2461,7 @@ export function ApexMt5OmniDesk() {
                         ...p,
                         trailingAtrMultiplier: Math.max(
                           0.5,
-                          Math.min(3, Number(e.target.value) || 1.15)
+                          Math.min(3, Number(e.target.value) || 1.1)
                         ),
                       }))
                     }
@@ -1901,23 +2472,60 @@ export function ApexMt5OmniDesk() {
               </label>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-border/70 text-xs">
-              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={riskConfig.enableB3SessionGuard}
-                  onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      enableB3SessionGuard: e.target.checked,
-                    }))
-                  }
-                  className="h-4 w-4 rounded border-input accent-primary"
-                />
-                <span className="text-foreground font-medium">
-                  Trava Automática de Pregão e Leilões B3/CVM (09:00–18:25 BRT)
-                </span>
-              </label>
+            <div className="flex flex-col gap-3 pt-3 border-t border-border/70 text-xs">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={riskConfig.blockIfMinLotExceedsRisk}
+                    onChange={(e) =>
+                      setRiskConfig((p) => ({
+                        ...p,
+                        blockIfMinLotExceedsRisk: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-input accent-primary"
+                  />
+                  <span className="text-foreground font-medium">
+                    Trava Conta Micro (bloquear se lote mínimo da corretora exceder {riskConfig.maxMinLotOvershootFactor}x o risco)
+                  </span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={riskConfig.enableHwmProfitLock}
+                    onChange={(e) =>
+                      setRiskConfig((p) => ({
+                        ...p,
+                        enableHwmProfitLock: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-input accent-primary"
+                  />
+                  <span className="text-foreground font-medium">
+                    Trava High-Water Mark ({riskConfig.hwmRetentionPct}% do pico diário protegido)
+                  </span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={riskConfig.enableB3SessionGuard}
+                    onChange={(e) =>
+                      setRiskConfig((p) => ({
+                        ...p,
+                        enableB3SessionGuard: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-input accent-primary"
+                  />
+                  <span className="text-foreground font-medium">
+                    Trava Pregão & Leilões B3/CVM
+                  </span>
+                </label>
+              </div>
+
               <div className="font-mono tabular-nums text-muted-foreground">
                 <ShieldAlert className="h-3.5 w-3.5 inline mr-1.5 text-primary" />
                 {liveSizingPreview.reason}

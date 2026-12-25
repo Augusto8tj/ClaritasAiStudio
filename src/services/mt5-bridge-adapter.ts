@@ -10,6 +10,7 @@ import {
   type Mt5BridgeStatus,
   type Mt5Candle,
   type Mt5ClosedTrade,
+  type Mt5Environment,
   type Mt5ModifyPositionRequest,
   type Mt5OrderRequest,
   type Mt5OrderResult,
@@ -41,6 +42,7 @@ interface SimPhase {
 
 const CANDLE_INTERVAL_MS = 60_000;
 const MAX_STORED_CANDLES = 120;
+const DERIV_PUBLIC_WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
 
 export class MT5BridgeAdapter {
   private config: Mt5BridgeConfig;
@@ -50,6 +52,8 @@ export class MT5BridgeAdapter {
   private status: Mt5BridgeStatus = 'DISCONNECTED';
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private derivPingTimer: ReturnType<typeof setInterval> | null = null;
+  private derivPingSentMs = 0;
   private simTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
   private disposed = false;
@@ -57,12 +61,13 @@ export class MT5BridgeAdapter {
   // Idempotência: evita ordens duplicadas em reconexões
   private executedOrderIds = new Set<string>();
 
-  // Estado em memória (espelho do MT5 real ou estado autoritativo no simulador)
+  // Estado em memória (espelho do MT5 real ou estado autoritativo no paper/simulador)
   private candles: Mt5Candle[] = [];
   private positions: Mt5Position[] = [];
   private account: Mt5AccountTelemetry;
   private nextTicketId = 900101;
   private lastPrice: number;
+  private customPaperBalance: number | undefined;
   private simPhase: SimPhase = {
     mode: 'RANGE',
     remainingTicks: 30,
@@ -74,23 +79,41 @@ export class MT5BridgeAdapter {
   constructor(
     initialSymbol: string,
     config: Mt5BridgeConfig,
-    callbacks: BridgeCallbacks
+    callbacks: BridgeCallbacks,
+    initialPaperBalance?: number
   ) {
     this.spec = findSymbolSpec(initialSymbol);
     this.config = { ...config };
     this.callbacks = callbacks;
+    this.customPaperBalance =
+      typeof initialPaperBalance === 'number' && initialPaperBalance > 0
+        ? initialPaperBalance
+        : undefined;
     this.lastPrice = this.spec.basePrice;
-    this.account = this.createInitialAccount(this.spec);
+    this.account = this.createInitialAccount(this.spec, this.customPaperBalance);
     this.seedInitialCandles();
   }
 
-  private createInitialAccount(spec: Mt5SymbolSpec): Mt5AccountTelemetry {
-    const startBalance = spec.currency === 'BRL' ? 25000 : 10000;
+  private createInitialAccount(
+    spec: Mt5SymbolSpec,
+    overrideBalance?: number
+  ): Mt5AccountTelemetry {
+    const startBalance =
+      typeof overrideBalance === 'number' && overrideBalance > 0
+        ? overrideBalance
+        : spec.currency === 'BRL'
+          ? 2500
+          : 50;
+    const isLivePaper = this.config.mode === 'DERIV_LIVE_PAPER' && Boolean(spec.derivWsSymbol);
     return {
       environment: spec.environment,
       serverName:
-        spec.environment === 'DERIV_MT5' ? 'Deriv-Server-02 (MT5)' : 'XP-B3-PRD-MT5',
-      accountLogin: spec.environment === 'DERIV_MT5' ? '40982150' : '1189402',
+        spec.environment === 'DERIV_MT5'
+          ? isLivePaper
+            ? 'Deriv.com Live Feed (Paper MT5)'
+            : 'Deriv-Server-02 (Simulador)'
+          : 'B3-PRD-MT5 (Simulador)',
+      accountLogin: spec.environment === 'DERIV_MT5' ? 'MICRO-USD' : 'B3-LAB',
       currency: spec.currency,
       balance: startBalance,
       equity: startBalance,
@@ -100,10 +123,20 @@ export class MT5BridgeAdapter {
       floatingPnl: 0,
       dailyRealizedPnl: 0,
       dailyStartBalance: startBalance,
-      pingMs: 14,
+      pingMs: isLivePaper ? 45 : 12,
       lastHeartbeatMs: Date.now(),
       isDemo: true,
     };
+  }
+
+  public setPaperCapital(amount: number): Mt5AccountTelemetry {
+    const safeAmount = Math.max(10, Number.isFinite(amount) ? amount : 50);
+    this.customPaperBalance = safeAmount;
+    if (this.config.mode !== 'BRIDGE_LIVE') {
+      this.positions = [];
+      this.account = this.createInitialAccount(this.spec, safeAmount);
+    }
+    return { ...this.account };
   }
 
   private seedInitialCandles(): void {
@@ -173,6 +206,8 @@ export class MT5BridgeAdapter {
     this.stopTimersAndSocket();
     if (this.config.mode === 'BRIDGE_LIVE') {
       void this.connectRealBridge();
+    } else if (this.config.mode === 'DERIV_LIVE_PAPER') {
+      this.connectDerivLivePaper();
     } else {
       this.startSimulationLoop();
     }
@@ -186,27 +221,63 @@ export class MT5BridgeAdapter {
       nextConfig.authToken !== this.config.authToken;
     this.config = { ...nextConfig };
     if (modeChanged || (this.config.mode === 'BRIDGE_LIVE' && urlChanged)) {
+      if (this.config.mode !== 'BRIDGE_LIVE') {
+        this.account = {
+          ...this.account,
+          serverName:
+            this.spec.environment === 'DERIV_MT5'
+              ? this.config.mode === 'DERIV_LIVE_PAPER' && this.spec.derivWsSymbol
+                ? 'Deriv.com Live Feed (Paper MT5)'
+                : 'Deriv-Server-02 (Simulador)'
+              : 'B3-PRD-MT5 (Simulador)',
+        };
+      }
       this.start();
     }
   }
 
-  public switchSymbol(nextSymbol: string): {
+  public switchSymbol(
+    nextSymbol: string,
+    envFallback?: Mt5Environment,
+    nextPaperCapital?: number
+  ): {
     spec: Mt5SymbolSpec;
     candles: Mt5Candle[];
     account: Mt5AccountTelemetry;
     positions: Mt5Position[];
   } {
-    const nextSpec = findSymbolSpec(nextSymbol);
+    const nextSpec = findSymbolSpec(nextSymbol, envFallback ?? this.spec.environment);
     const envChanged = nextSpec.environment !== this.spec.environment;
     this.spec = nextSpec;
     this.positions = [];
-    if (envChanged) {
-      this.account = this.createInitialAccount(nextSpec);
+
+    if (typeof nextPaperCapital === 'number' && nextPaperCapital > 0) {
+      this.customPaperBalance = nextPaperCapital;
     }
+
+    if (envChanged || typeof nextPaperCapital === 'number') {
+      this.account = this.createInitialAccount(nextSpec, this.customPaperBalance);
+    } else {
+      this.account = {
+        ...this.account,
+        floatingPnl: 0,
+        margin: 0,
+        freeMargin: this.account.balance,
+        equity: this.account.balance,
+        marginLevelPct: 0,
+        serverName:
+          nextSpec.environment === 'DERIV_MT5'
+            ? this.config.mode === 'DERIV_LIVE_PAPER' && nextSpec.derivWsSymbol
+              ? 'Deriv.com Live Feed (Paper MT5)'
+              : 'Deriv-Server-02 (Simulador)'
+            : 'B3-PRD-MT5 (Simulador)',
+      };
+    }
+
     this.seedInitialCandles();
     this.simPhase = this.pickNextSimPhase();
 
-    if (this.config.mode === 'BRIDGE_LIVE') {
+    if (this.config.mode === 'BRIDGE_LIVE' || this.config.mode === 'DERIV_LIVE_PAPER') {
       this.start();
     }
 
@@ -426,6 +497,234 @@ export class MT5BridgeAdapter {
     }, delay);
   }
 
+  // ===================== FEED OFICIAL DERIV.COM AO VIVO (PAPER MT5) =====================
+
+  private connectDerivLivePaper(): void {
+    if (this.disposed) return;
+
+    const derivSym = this.spec.derivWsSymbol;
+    if (!derivSym) {
+      this.startSimulationLoop(
+        `Ativo ${this.spec.symbol} sem feed público Deriv WS · executando no simulador local`
+      );
+      return;
+    }
+
+    this.setStatus(
+      'CONNECTING',
+      `Conectando ao feed real Deriv.com (${derivSym}) em modo Paper MT5...`
+    );
+
+    try {
+      const ws = new WebSocket(DERIV_PUBLIC_WS_URL);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.disposed || this.ws !== ws) return;
+        this.reconnectAttempts = 0;
+        this.account = {
+          ...this.account,
+          serverName: `Deriv.com Live Feed (${derivSym})`,
+          lastHeartbeatMs: Date.now(),
+        };
+        this.setStatus(
+          'LIVE_PAPER',
+          `Deriv.com Ao Vivo (Paper MT5) · Cotações reais de ${this.spec.displayName}`
+        );
+
+        // 1) Busca 90 velas M1 reais da Deriv.com
+        ws.send(
+          JSON.stringify({
+            ticks_history: derivSym,
+            adjust_start_time: 1,
+            count: 90,
+            end: 'latest',
+            granularity: 60,
+            style: 'candles',
+          })
+        );
+
+        // 2) Assina ticks reais em tempo real
+        ws.send(
+          JSON.stringify({
+            ticks: derivSym,
+            subscribe: 1,
+          })
+        );
+
+        // 3) Keepalive + medição real de ping com a Deriv
+        this.derivPingSentMs = performance.now();
+        ws.send(JSON.stringify({ ping: 1 }));
+        this.derivPingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            this.derivPingSentMs = performance.now();
+            ws.send(JSON.stringify({ ping: 1 }));
+          }
+        }, 25_000);
+      };
+
+      ws.onmessage = (event) => {
+        if (this.disposed || this.ws !== ws) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            msg_type?: string;
+            error?: { code?: string; message?: string };
+            pong?: number;
+            candles?: Array<{
+              epoch: number;
+              open: number;
+              high: number;
+              low: number;
+              close: number;
+            }>;
+            tick?: {
+              epoch: number;
+              quote: number;
+              ask?: number;
+              bid?: number;
+              symbol?: string;
+            };
+          };
+
+          if (msg.error) {
+            const errCode = msg.error.code || 'DERIV_ERR';
+            const errMsg = msg.error.message || 'Erro retornado pela API Deriv.';
+            const isClosed =
+              errCode === 'MarketIsClosed' || /closed|fechado/i.test(errMsg);
+            this.setStatus(
+              'DEGRADED',
+              isClosed
+                ? `Mercado ${this.spec.displayName} fechado agora na Deriv. Troque para Volatility 10 (1s), Volatility 25 (1s) ou Step Index (24/7).`
+                : `Deriv WS (${errCode}): ${errMsg}`
+            );
+            return;
+          }
+
+          if (msg.msg_type === 'ping' || msg.pong) {
+            if (this.derivPingSentMs > 0) {
+              const rtt = Math.max(5, Math.round(performance.now() - this.derivPingSentMs));
+              this.account = {
+                ...this.account,
+                pingMs: rtt,
+                lastHeartbeatMs: Date.now(),
+              };
+            }
+            return;
+          }
+
+          if (msg.msg_type === 'candles' && Array.isArray(msg.candles) && msg.candles.length >= 10) {
+            const mapped: Mt5Candle[] = msg.candles.slice(-MAX_STORED_CANDLES).map((c) => ({
+              time: Number(c.epoch) * 1000,
+              open: Number(c.open),
+              high: Number(c.high),
+              low: Number(c.low),
+              close: Number(c.close),
+              tickVolume: 30,
+              realVolume: 30,
+              spreadPoints: this.spec.defaultSpreadPoints,
+              vwap: Number(c.close),
+              keltnerMid: Number(c.close),
+              keltnerUpper: Number(c.close),
+              keltnerLower: Number(c.close),
+            }));
+            this.candles = enrichCandlesWithBands(mapped);
+            const latest = this.candles[this.candles.length - 1];
+            if (latest) {
+              this.lastPrice = latest.close;
+            }
+            return;
+          }
+
+          if (msg.msg_type === 'tick' && msg.tick && Number.isFinite(Number(msg.tick.quote))) {
+            const quote = Number(msg.tick.quote);
+            const prevPrice = this.lastPrice;
+            this.lastPrice = quote;
+
+            const halfSpread = (this.spec.defaultSpreadPoints * this.spec.point) / 2;
+            const bid =
+              typeof msg.tick.bid === 'number' && Number.isFinite(msg.tick.bid)
+                ? roundToTick(msg.tick.bid, this.spec)
+                : roundToTick(quote - halfSpread, this.spec);
+            const ask =
+              typeof msg.tick.ask === 'number' && Number.isFinite(msg.tick.ask)
+                ? roundToTick(msg.tick.ask, this.spec)
+                : roundToTick(Math.max(bid + this.spec.point, quote + halfSpread), this.spec);
+
+            const spreadPoints = Math.max(
+              1,
+              Math.round((ask - bid) / Math.max(this.spec.point, 1e-9))
+            );
+            const flag =
+              quote > prevPrice
+                ? 'BUY_AGGRESSION'
+                : quote < prevPrice
+                  ? 'SELL_AGGRESSION'
+                  : 'NEUTRAL';
+
+            const tick: Mt5Tick = {
+              symbol: this.spec.symbol,
+              timestamp: Number(msg.tick.epoch) * 1000 || Date.now(),
+              bid,
+              ask,
+              last: quote,
+              volumeReal: 1,
+              spreadPoints,
+              flag,
+            };
+
+            this.ingestTickIntoCandles(tick);
+            this.updateSimulatedPositionsAndAccount(tick, true);
+            this.callbacks.onTick(
+              tick,
+              [...this.candles],
+              { ...this.account },
+              this.positions.map((p) => ({ ...p }))
+            );
+          }
+        } catch {
+          // ignora frames malformados
+        }
+      };
+
+      ws.onerror = () => {
+        if (!this.disposed && this.ws === ws) {
+          this.setStatus(
+            'DEGRADED',
+            'Oscilação no WebSocket público da Deriv.com. Tentando reconectar...'
+          );
+        }
+      };
+
+      ws.onclose = () => {
+        if (!this.disposed && this.config.mode === 'DERIV_LIVE_PAPER' && this.ws === ws) {
+          this.scheduleDerivReconnect();
+        }
+      };
+    } catch {
+      this.startSimulationLoop(
+        'Não foi possível abrir WebSocket da Deriv.com · alternado para simulador local'
+      );
+    }
+  }
+
+  private scheduleDerivReconnect(): void {
+    if (this.disposed || this.config.mode !== 'DERIV_LIVE_PAPER') return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectAttempts += 1;
+    if (this.reconnectAttempts > 4) {
+      this.startSimulationLoop(
+        'WebSocket Deriv indisponível após 4 tentativas · operando em simulador local'
+      );
+      return;
+    }
+    const delay = Math.min(10_000, 1500 * this.reconnectAttempts);
+    this.reconnectTimer = setTimeout(() => {
+      if (!this.disposed && this.config.mode === 'DERIV_LIVE_PAPER') {
+        this.connectDerivLivePaper();
+      }
+    }, delay);
+  }
+
   // ===================== MOTOR DE SIMULAÇÃO REALISTA INTEGRADA =====================
 
   private pickNextSimPhase(): SimPhase {
@@ -475,10 +774,11 @@ export class MT5BridgeAdapter {
     };
   }
 
-  private startSimulationLoop(): void {
+  private startSimulationLoop(customNote?: string): void {
     this.setStatus(
       'SIMULATED',
-      `Simulador Microestrutural Ativo · ${this.spec.environment === 'DERIV_MT5' ? 'Deriv MT5' : 'B3/CVM'}`
+      customNote ||
+        `Simulador Microestrutural Ativo · ${this.spec.environment === 'DERIV_MT5' ? 'Deriv MT5' : 'B3/CVM'}`
     );
     this.simPhase = this.pickNextSimPhase();
 
@@ -597,7 +897,10 @@ export class MT5BridgeAdapter {
     }
   }
 
-  private updateSimulatedPositionsAndAccount(tick: Mt5Tick): void {
+  private updateSimulatedPositionsAndAccount(
+    tick: Mt5Tick,
+    preserveMeasuredPing = false
+  ): void {
     const surviving: Mt5Position[] = [];
     let totalFloating = 0;
     let totalMargin = 0;
@@ -653,7 +956,9 @@ export class MT5BridgeAdapter {
       freeMargin,
       marginLevelPct,
       floatingPnl: totalFloating,
-      pingMs: Math.round(9 + Math.random() * 14),
+      pingMs: preserveMeasuredPing
+        ? this.account.pingMs
+        : Math.round(9 + Math.random() * 14),
       lastHeartbeatMs: tick.timestamp,
     };
   }
@@ -925,6 +1230,10 @@ export class MT5BridgeAdapter {
       clearInterval(this.simTimer);
       this.simTimer = null;
     }
+    if (this.derivPingTimer) {
+      clearInterval(this.derivPingTimer);
+      this.derivPingTimer = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -947,11 +1256,11 @@ export class MT5BridgeAdapter {
 
 /**
  * Script Python completo pronto para produção no Windows (MetaTrader5 + FastAPI + WebSockets)
- * para conectar o Claritas Apex MT5 Omni-Desk v9.0 ao terminal MT5 (Deriv ou B3 Clear/XP/BTG).
+ * para conectar o Claritas Apex MT5 Omni-Desk v9.1 ao terminal MT5 (Deriv Micro/Real ou B3 Clear/XP/BTG).
  */
 export const MT5_PYTHON_BRIDGE_SCRIPT = `# mt5_bridge_server.py
-# Ponte Institucional de Ultrabaixa Latência: Claritas Apex MT5 Omni-Desk v9.0 <-> MetaTrader 5
-# Compatível com Deriv MT5 (Sintéticos/Forex/Cripto) e Corretoras B3/CVM (Clear, XP, BTG, Genial).
+# Ponte Institucional de Ultrabaixa Latência: Claritas Apex MT5 Omni-Desk v9.1 <-> MetaTrader 5
+# Compatível com Deriv MT5 (Contas Micro $10-$100, Sintéticos/Forex/Cripto) e Corretoras B3/CVM (Clear, XP, BTG).
 #
 # Instalação no Windows (Python 3.10+):
 #   pip install MetaTrader5 fastapi uvicorn websockets pydantic

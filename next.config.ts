@@ -4,7 +4,7 @@ import type {NextConfig} from 'next';
 const nextConfig: NextConfig = {
   /* config options here */
   output: "standalone",
-  serverExternalPackages: ['genkit', '@genkit-ai/google-genai', '@genkit-ai/next', 'ws', 'msedge-tts'],
+  serverExternalPackages: ['ws', 'msedge-tts'],
   experimental: {
     cpus: 1,
   },

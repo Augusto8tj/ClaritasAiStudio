@@ -105,7 +105,7 @@ export function Mt5PythonBridgeModal({
             Setup Ponte Windows (Python MetaTrader 5)
           </DialogTitle>
           <DialogDescription className="text-xs sm:text-sm text-muted-foreground">
-            Conecte o Claritas diretamente ao seu terminal MetaTrader 5 no Windows (Deriv MT5 ou Clear/XP/BTG B3) com latência sub-15ms e idempotência por Magic Number 900820.
+            Conecte o Claritas diretamente ao seu terminal MetaTrader 5 no Windows (Deriv MT5 Conta Micro $10–$100 ou B3 Clear/XP/BTG) com latência sub-15ms e idempotência por Magic Number 900820.
           </DialogDescription>
         </DialogHeader>
 
@@ -188,6 +188,23 @@ export function Mt5PythonBridgeModal({
               </Button>
               <Button
                 type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onSaveAndConnect({
+                    mode: 'DERIV_LIVE_PAPER',
+                    httpUrl: httpUrl.trim() || 'http://127.0.0.1:8765',
+                    wsUrl: wsUrl.trim() || 'ws://127.0.0.1:8765/ws',
+                    authToken,
+                  });
+                  onOpenChange(false);
+                }}
+                className="h-9 px-3 text-xs whitespace-nowrap"
+              >
+                Deriv.com Ao Vivo (Paper)
+              </Button>
+              <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 onClick={() => {
@@ -201,7 +218,7 @@ export function Mt5PythonBridgeModal({
                 }}
                 className="h-9 px-3 text-xs text-muted-foreground whitespace-nowrap"
               >
-                Usar Simulador Integrado
+                Simulador Offline
               </Button>
             </div>
 
