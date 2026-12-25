@@ -1,5 +1,6 @@
 // /src/lib/claritasLiveContext.ts
 // Coletor leve e seguro do contexto ao vivo da tela/laboratório atual no navegador.
+// Detecta símbolo ativo da corretora, botões visíveis, parâmetros, alertas e alvos [data-tip].
 // Nunca lê senhas, tokens ou campos privados, e aplica redação automática de privacidade.
 'use client';
 
@@ -12,14 +13,19 @@ export interface LiveScreenContext {
   screenTitle: string;
   stage: string;
   screenSummary: string;
+  focusedSymbol?: string;
   activeTabs: string[];
   visibleHeadings: string[];
+  visibleButtons: string[];
   visibleMetricsAndControls: string[];
   visibleAlerts: string[];
   visibleTipIds: string[];
   viewport: { width: number; height: number; isMobile: boolean };
   capturedAtIso: string;
 }
+
+const KNOWN_SYMBOL_PATTERN =
+  /\b(frx[A-Z]{6}|cry[A-Z]{6}|R_(?:10|25|50|75|100)|1HZ(?:10|25|50|75|100)V|JD(?:10|25|50|75|100)|BOOM(?:300|500|1000)N|CRASH(?:300|500|1000)N|stpRNG|BMV_[A-Z0-9]+)\b/;
 
 function isInsideHelpWidget(el: Element | null): boolean {
   if (!el) return false;
@@ -43,6 +49,43 @@ function isSensitiveInput(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelec
   return /(key|token|secret|senha|password|cpf|cnpj|email|auth|bearer|credential)/.test(combined);
 }
 
+/**
+ * Tenta detectar o símbolo Deriv/BMV em foco na tela atual (ex.: frxEURUSD, frxXAUUSD, cryBTCUSD, R_100).
+ */
+export function detectFocusedSymbolInDom(): string | undefined {
+  if (typeof document === 'undefined') return undefined;
+  const mainRoot = document.querySelector('main') || document.body;
+
+  // 1. Checa selects de ativo primeiro (fonte mais confiável)
+  const selects = mainRoot.querySelectorAll('select');
+  for (const sel of Array.from(selects)) {
+    if (isInsideHelpWidget(sel)) continue;
+    const m = KNOWN_SYMBOL_PATTERN.exec(sel.value || '');
+    if (m) return m[1];
+  }
+
+  // 2. Checa cabeçalhos e elementos data-tip principais
+  const prioritySelectors = [
+    '[data-tip="apex-hft-header"]',
+    '[data-tip="crypto-v4-header"]',
+    '[data-tip="multipliers-header"]',
+    '[data-tip="accumulators-header"]',
+    '[data-tip="reset-header"]',
+    '[data-tip="digits-header"]',
+    '[data-tip="trader-v2-header"]',
+    '[data-tip="forex-config-generate"]',
+    'h1, h2',
+  ];
+  for (const selector of prioritySelectors) {
+    const el = mainRoot.querySelector(selector);
+    if (!el || isInsideHelpWidget(el)) continue;
+    const m = KNOWN_SYMBOL_PATTERN.exec(el.textContent || '');
+    if (m) return m[1];
+  }
+
+  return undefined;
+}
+
 export function collectLiveScreenContext(pathname: string): LiveScreenContext {
   const catalog = findScreenCatalogItem(pathname);
   const nowIso = new Date().toISOString();
@@ -56,6 +99,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
       screenSummary: catalog.purpose,
       activeTabs: [],
       visibleHeadings: [],
+      visibleButtons: [],
       visibleMetricsAndControls: [],
       visibleAlerts: [],
       visibleTipIds: [],
@@ -65,6 +109,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
   }
 
   const mainRoot = document.querySelector('main') || document.body;
+  const focusedSymbol = detectFocusedSymbolInDom();
 
   // 1. Abas ativas visíveis
   const activeTabs: string[] = [];
@@ -77,12 +122,37 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
   // 2. Títulos visíveis (h1..h3)
   const visibleHeadings: string[] = [];
   mainRoot.querySelectorAll('h1, h2, h3').forEach((h) => {
-    if (isInsideHelpWidget(h) || visibleHeadings.length >= 10) return;
+    if (isInsideHelpWidget(h) || visibleHeadings.length >= 12) return;
     const txt = cleanText(h.textContent, 90);
     if (txt && !visibleHeadings.includes(txt)) visibleHeadings.push(txt);
   });
 
-  // 3. Alertas ou erros visíveis na tela
+  // 3. Botões principais visíveis na página (para a IA conhecer exatamente os controles na tela)
+  const visibleButtons: string[] = [];
+  mainRoot.querySelectorAll('button, [role="switch"]').forEach((btn) => {
+    if (isInsideHelpWidget(btn) || visibleButtons.length >= 22) return;
+    const rect = btn.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const label = cleanText(
+      btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title'),
+      55
+    );
+    if (!label || label.length < 2) return;
+    const state =
+      btn.getAttribute('aria-checked') === 'true'
+        ? ' [ON]'
+        : btn.getAttribute('aria-checked') === 'false'
+          ? ' [OFF]'
+          : btn.getAttribute('aria-pressed') === 'true'
+            ? ' [ATIVO]'
+            : (btn as HTMLButtonElement).disabled
+              ? ' [DESABILITADO]'
+              : '';
+    const entry = `${label}${state}`;
+    if (!visibleButtons.includes(entry)) visibleButtons.push(entry);
+  });
+
+  // 4. Alertas ou erros visíveis na tela
   const visibleAlerts: string[] = [];
   mainRoot.querySelectorAll('[role="alert"], .text-destructive').forEach((el) => {
     if (isInsideHelpWidget(el) || visibleAlerts.length >= 6) return;
@@ -92,10 +162,10 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     }
   });
 
-  // 4. Parâmetros selecionados e métricas leves visíveis (sem dados sensíveis)
+  // 5. Parâmetros selecionados e métricas leves visíveis (sem dados sensíveis)
   const visibleMetricsAndControls: string[] = [];
   mainRoot.querySelectorAll('select, input, [role="radiogroup"] [data-state="on"]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 14) return;
+    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 16) return;
     if (el instanceof HTMLSelectElement) {
       if (isSensitiveInput(el)) return;
       const selectedLabel = el.options[el.selectedIndex]?.text || el.value;
@@ -141,7 +211,10 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     'apex-hft-kpis',
     'apex-hft-radar',
     'apex-hft-telemetry',
+    'apex-hft-controls',
     'apex-hft-backtest',
+    'apex-hft-autopsy',
+    'apex-meta-auditor-panel',
     'backtest-results-panel',
     'crypto-v4-radar',
     'crypto-v4-header',
@@ -159,7 +232,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     'status-services',
   ]);
   mainRoot.querySelectorAll('[data-tip]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 22) return;
+    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 26) return;
     const tipId = el.getAttribute('data-tip');
     if (tipId && richDataTipIds.has(tipId)) {
       const snippet = cleanText(el.textContent, 240);
@@ -169,20 +242,21 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     }
   });
 
-  // Captura métricas numéricas em tempo real (tabular-nums) e badges de estado/conexão/estratégia
+  // Captura métricas numéricas em tempo real (tabular-nums)
   mainRoot.querySelectorAll('.tabular-nums, [data-status], [role="status"]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 28) return;
+    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 32) return;
     const parentCard = el.closest('[class*="card"], [class*="surface-panel"], section, tr');
-    const rawSnippet = parentCard && parentCard.textContent && parentCard.textContent.length <= 160
-      ? parentCard.textContent
-      : el.textContent;
+    const rawSnippet =
+      parentCard && parentCard.textContent && parentCard.textContent.length <= 160
+        ? parentCard.textContent
+        : el.textContent;
     const snippet = cleanText(rawSnippet, 120);
     if (snippet && snippet.length >= 3 && !visibleMetricsAndControls.includes(snippet)) {
       visibleMetricsAndControls.push(snippet);
     }
   });
 
-  // 5. IDs de tour [data-tip] atualmente montados no DOM
+  // 6. IDs de tour [data-tip] atualmente montados no DOM
   const visibleTipIds: string[] = [];
   document.querySelectorAll('[data-tip]').forEach((el) => {
     if (isInsideHelpWidget(el)) return;
@@ -196,8 +270,10 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     screenTitle: catalog.title,
     stage: catalog.stage,
     screenSummary: catalog.purpose,
+    ...(focusedSymbol ? { focusedSymbol } : {}),
     activeTabs,
     visibleHeadings,
+    visibleButtons,
     visibleMetricsAndControls,
     visibleAlerts,
     visibleTipIds,

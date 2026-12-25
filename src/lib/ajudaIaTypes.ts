@@ -1,5 +1,6 @@
 // /src/lib/ajudaIaTypes.ts
-// Tipos compartilhados e parser resiliente para a Ajuda IA Flutuante do Claritas.
+// Tipos compartilhados e parser resiliente para a Ajuda IA Flutuante do Claritas
+// (incluindo voz/áudio, mercado ao vivo Deriv, Balões Explicativos e Passo a Passo Roteirizado).
 
 import { stripThinkingTags } from './nvidia-nim';
 
@@ -8,22 +9,42 @@ export interface GuidedTourStep {
   rotaOuAba: string;
   titulo: string;
   descricao: string;
+  /** Dica prática opcional de como calibrar este controle/painel. */
+  dicaCalibracao?: string;
+  /** Ação concreta esperada do usuário neste passo. */
+  acaoEsperada?: string;
+}
+
+export interface ScriptedTourDefinition {
+  id: string;
+  title: string;
+  subtitle: string;
+  route: string;
+  estimatedMinutes: number;
+  level: 'Iniciante' | 'Calibração' | 'Avançado';
+  steps: GuidedTourStep[];
 }
 
 export interface AjudaIaResponsePayload {
   resposta: string;
   passosGuiados: GuidedTourStep[];
   model: string;
+  provider?: 'gemini' | 'nvidia-nim';
   supportsVision: boolean;
   visionNotice?: string;
   redactedCount?: number;
   latencyMs?: number;
+  marketSnapshotUsed?: boolean;
 }
 
 export interface AjudaIaStatusPayload {
   configured: boolean;
   model: string;
+  provider?: 'gemini' | 'nvidia-nim' | 'none';
   supportsVision: boolean;
+  supportsGeminiAudio?: boolean;
+  supportsFreeNeuralVoice?: boolean;
+  supportsLiveMarket?: boolean;
 }
 
 export interface AjudaIaHistoryItem {
@@ -33,7 +54,7 @@ export interface AjudaIaHistoryItem {
 
 export function isNvidiaVisionModel(model: string): boolean {
   const m = (model || '').toLowerCase();
-  return /(vision|vlm|-vl\b|_vl\b|neva|kosmos|pixtral|internvl|llava|gemma-3)/.test(m);
+  return /(vision|vlm|-vl\b|_vl\b|neva|kosmos|pixtral|internvl|llava|gemma-3|gemini-)/.test(m);
 }
 
 export function resolveAjudaIaModel(): string {
@@ -54,15 +75,30 @@ function sanitizeGuidedSteps(rawSteps: unknown): GuidedTourStep[] {
     const alvoId = typeof s.alvoId === 'string' ? s.alvoId.trim().slice(0, 80) : '';
     const rotaRaw = typeof s.rotaOuAba === 'string' ? s.rotaOuAba.trim().slice(0, 120) : '/';
     const titulo = typeof s.titulo === 'string' ? s.titulo.trim().slice(0, 120) : '';
-    const descricao = typeof s.descricao === 'string' ? s.descricao.trim().slice(0, 380) : '';
+    const descricao = typeof s.descricao === 'string' ? s.descricao.trim().slice(0, 420) : '';
+    const dicaCalibracao =
+      typeof s.dicaCalibracao === 'string' && s.dicaCalibracao.trim()
+        ? s.dicaCalibracao.trim().slice(0, 260)
+        : undefined;
+    const acaoEsperada =
+      typeof s.acaoEsperada === 'string' && s.acaoEsperada.trim()
+        ? s.acaoEsperada.trim().slice(0, 160)
+        : undefined;
 
     // Aceita apenas rotas internas iniciando com '/' (bloqueia esquemas externos/javascript:)
     const rotaOuAba = rotaRaw.startsWith('/') && !rotaRaw.startsWith('//') ? rotaRaw : '/';
 
     if (alvoId && titulo && descricao) {
-      clean.push({ alvoId, rotaOuAba, titulo, descricao });
+      clean.push({
+        alvoId,
+        rotaOuAba,
+        titulo,
+        descricao,
+        ...(dicaCalibracao ? { dicaCalibracao } : {}),
+        ...(acaoEsperada ? { acaoEsperada } : {}),
+      });
     }
-    if (clean.length >= 6) break;
+    if (clean.length >= 8) break;
   }
 
   return clean;
@@ -105,7 +141,6 @@ function extractFieldsLoosely(text: string): {
   resposta: string;
   passosGuiados: GuidedTourStep[];
 } | null {
-  // Extrai "resposta": "..." respeitando escapes
   const respMatch = text.match(/"resposta"\s*:\s*"((?:\\.|[^"\\])*)"/);
   if (!respMatch) return null;
 
@@ -122,7 +157,6 @@ function extractFieldsLoosely(text: string): {
   const stepsKeyMatch = text.match(/"passosGuiados"\s*:\s*(\[[\s\S]*\])/);
   if (stepsKeyMatch) {
     const rawArr = stepsKeyMatch[1];
-    // Encontra o colchete de fechamento balanceado do array passosGuiados
     let depth = 0;
     let inStr = false;
     let esc = false;
@@ -159,9 +193,8 @@ function extractFieldsLoosely(text: string): {
 }
 
 /**
- * Faz parse estruturado de `{ resposta, passosGuiados }` a partir da saída da NVIDIA NIM,
- * com reparo automático de quirks comuns de LLMs (ex.: `},"passosGuiados":`, objetos separados
- * ou texto antes do JSON) e fallback seguro para texto puro.
+ * Faz parse estruturado de `{ resposta, passosGuiados }` a partir da saída da IA (Gemini ou NVIDIA NIM),
+ * com reparo automático de quirks comuns de LLMs e fallback seguro para texto puro.
  */
 export function parseAjudaIaLlmOutput(rawText: string): {
   resposta: string;
@@ -221,31 +254,24 @@ export function parseAjudaIaLlmOutput(rawText: string): {
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     const slice = unfenced.slice(firstBrace, lastBrace + 1);
 
-    // 1. JSON único direto recortado de eventual prefixo/sufixo de texto
     const sliced = tryParse(slice);
     if (sliced && sliced.resposta) return sliced;
 
-    // 2. Quirk específico do Nemotron: fecha chave antes de passosGuiados:
-    //    {"resposta":"..."},"passosGuiados":[...]}
     const repairedStrayBrace = slice.replace(/\}\s*,\s*"passosGuiados"\s*:/g, ',"passosGuiados":');
     const fixedStray = tryParse(repairedStrayBrace);
     if (fixedStray && fixedStray.resposta) return fixedStray;
 
-    // 3. Dois objetos separados por vírgula: {"resposta":"..."},{"passosGuiados":[...]}
     const asArrayComma = tryParse(`[${slice}]`);
     if (asArrayComma && asArrayComma.resposta) return asArrayComma;
 
-    // 4. Dois objetos separados por quebra de linha sem vírgula: {...}\n{...}
     const normalizedAdjacent = slice.replace(/\}\s*\{/g, '},{');
     const asArrayMerged = tryParse(`[${normalizedAdjacent}]`);
     if (asArrayMerged && asArrayMerged.resposta) return asArrayMerged;
 
-    // 5. Extração resiliente de campos para nunca vazar JSON cru na interface
     const loose = extractFieldsLoosely(slice);
     if (loose && loose.resposta) return loose;
   }
 
-  // Fallback seguro para texto limpo
   return {
     resposta: cleaned,
     passosGuiados: [],

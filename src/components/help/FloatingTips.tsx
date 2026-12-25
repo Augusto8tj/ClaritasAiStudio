@@ -1,6 +1,7 @@
 // /src/components/help/FloatingTips.tsx
-// Overlay de Tour Guiado Interativo (spotlight pulsante + balão flutuante posicionado),
-// com navegação automática entre rotas/laboratórios e rolagem suave até [data-tip="alvoId"].
+// Overlay de Tour Guiado Interativo e Roteirizado (spotlight + balão explicativo posicionado),
+// com navegação automática entre rotas, dicas de calibração, narração em áudio por passo
+// e rolagem suave até [data-tip="alvoId"].
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -12,6 +13,10 @@ import {
   Compass,
   Loader2,
   MapPin,
+  MessageSquare,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
   X,
   AlertCircle,
 } from 'lucide-react';
@@ -23,6 +28,12 @@ interface FloatingTipsProps {
   activeIndex: number;
   onStepChange: (index: number) => void;
   onClose: () => void;
+  tourTitle?: string;
+  autoSpeak?: boolean;
+  onToggleAutoSpeak?: () => void;
+  onSpeakStep?: (text: string, stepKey: string) => void;
+  speakingId?: string | null;
+  onAskAboutStep?: (step: GuidedTourStep) => void;
 }
 
 interface SpotlightRect {
@@ -32,17 +43,18 @@ interface SpotlightRect {
   height: number;
 }
 
-const CARD_WIDTH = 340;
-const CARD_ESTIMATED_HEIGHT = 225;
+const CARD_WIDTH = 368;
+const CARD_ESTIMATED_HEIGHT = 275;
 const VIEWPORT_MARGIN = 12;
 const SPOTLIGHT_PADDING = 6;
 
 function findTipElement(alvoId: string): HTMLElement | null {
   if (typeof document === 'undefined' || !alvoId) return null;
   try {
-    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(alvoId)
-      : alvoId.replace(/["\\]/g, '\\$&');
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(alvoId)
+        : alvoId.replace(/["\\]/g, '\\$&');
     const el = document.querySelector<HTMLElement>(`[data-tip="${escaped}"]`);
     if (!el) return null;
     const rect = el.getBoundingClientRect();
@@ -53,11 +65,24 @@ function findTipElement(alvoId: string): HTMLElement | null {
   }
 }
 
+function buildStepNarration(step: GuidedTourStep, index: number, total: number): string {
+  const parts = [`Passo ${index + 1} de ${total}: ${step.titulo}.`, step.descricao];
+  if (step.dicaCalibracao) parts.push(`Dica de calibração: ${step.dicaCalibracao}`);
+  if (step.acaoEsperada) parts.push(`Ação sugerida: ${step.acaoEsperada}`);
+  return parts.join(' ');
+}
+
 export function FloatingTips({
   steps,
   activeIndex,
   onStepChange,
   onClose,
+  tourTitle,
+  autoSpeak = false,
+  onToggleAutoSpeak,
+  onSpeakStep,
+  speakingId,
+  onAskAboutStep,
 }: FloatingTipsProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -69,6 +94,7 @@ export function FloatingTips({
 
   const isActive = steps.length > 0 && activeIndex >= 0 && activeIndex < steps.length;
   const currentStep = isActive ? steps[activeIndex] : null;
+  const stepVoiceKey = currentStep ? `tour-step-${activeIndex}-${currentStep.alvoId}` : '';
 
   const measureElement = useCallback((el: HTMLElement | null) => {
     if (!el || typeof window === 'undefined') {
@@ -98,6 +124,17 @@ export function FloatingTips({
     window.addEventListener('resize', syncViewport);
     return () => window.removeEventListener('resize', syncViewport);
   }, []);
+
+  // Narração automática opcional ao avançar passo
+  useEffect(() => {
+    if (!isActive || !currentStep || !autoSpeak || !onSpeakStep) return;
+    const narration = buildStepNarration(currentStep, activeIndex, steps.length);
+    const t = window.setTimeout(() => {
+      onSpeakStep(narration, stepVoiceKey);
+    }, 280);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIndex, isActive, autoSpeak, stepVoiceKey]);
 
   // Atalhos de teclado durante o tour (Esc, Setas)
   useEffect(() => {
@@ -151,7 +188,7 @@ export function FloatingTips({
     };
 
     let attempts = 0;
-    const maxAttempts = 28; // ~3.3s para transição de rota / hidratação
+    const maxAttempts = 28;
 
     const locate = () => {
       if (cancelled) return;
@@ -162,7 +199,6 @@ export function FloatingTips({
         setTargetMissing(false);
         try {
           found.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-          // Se o alvo for uma aba inativa, garante destaque claro e permite acesso rápido via teclado
           if (found.getAttribute('role') === 'tab' && found.getAttribute('aria-selected') !== 'true') {
             found.focus({ preventScroll: true });
           }
@@ -206,10 +242,10 @@ export function FloatingTips({
 
   const isFirst = activeIndex === 0;
   const isLast = activeIndex === steps.length - 1;
-  const cardWidth = Math.min(CARD_WIDTH, Math.max(260, viewport.width - VIEWPORT_MARGIN * 2));
+  const isSpeakingThisStep = speakingId === stepVoiceKey;
+  const cardWidth = Math.min(CARD_WIDTH, Math.max(264, viewport.width - VIEWPORT_MARGIN * 2));
   const bottomReserve = viewport.width < 768 ? 82 : VIEWPORT_MARGIN;
 
-  // Calcula posição do balão flutuante evitando sair da viewport e respeitando a bottom bar no mobile
   let cardLeft = Math.round((viewport.width - cardWidth) / 2);
   let cardTop = Math.max(
     VIEWPORT_MARGIN,
@@ -241,7 +277,7 @@ export function FloatingTips({
 
   return (
     <div data-claritas-help-root="true" aria-live="polite">
-      {/* Camada de destaque (Spotlight pulsante ao redor do alvo ou véu suave) */}
+      {/* Camada de destaque (Spotlight ao redor do alvo ou véu suave) */}
       {targetRect ? (
         <div
           aria-hidden="true"
@@ -254,7 +290,7 @@ export function FloatingTips({
             boxShadow: '0 0 0 9999px rgba(15, 23, 42, 0.54)',
           }}
         >
-          <div className="absolute inset-0 rounded-xl ring-4 ring-primary/40 animate-pulse" />
+          <div className="absolute inset-0 rounded-xl ring-4 ring-primary/30" />
         </div>
       ) : (
         <div
@@ -263,7 +299,7 @@ export function FloatingTips({
         />
       )}
 
-      {/* Balão flutuante com instruções e navegação do passo */}
+      {/* Balão flutuante com instruções, dica de calibração, narração e navegação do passo */}
       <div
         role="dialog"
         aria-label={`Tour guiado Claritas - Passo ${activeIndex + 1} de ${steps.length}`}
@@ -280,8 +316,9 @@ export function FloatingTips({
               <Compass className="h-3.5 w-3.5" />
             </span>
             <div className="min-w-0">
-              <p className="text-[11px] font-medium text-primary tabular-nums">
+              <p className="text-[11px] font-medium text-primary tabular-nums truncate">
                 Passo {activeIndex + 1} de {steps.length}
+                {tourTitle ? ` · ${tourTitle}` : ''}
               </p>
               <p className="text-[11px] text-muted-foreground truncate flex items-center gap-1">
                 <MapPin className="h-3 w-3 shrink-0" />
@@ -289,16 +326,41 @@ export function FloatingTips({
               </p>
             </div>
           </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={onClose}
-            className="h-7 w-7 text-muted-foreground hover:text-foreground shrink-0"
-            aria-label="Fechar tour guiado"
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            {onSpeakStep && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={() =>
+                  onSpeakStep(
+                    buildStepNarration(currentStep, activeIndex, steps.length),
+                    stepVoiceKey
+                  )
+                }
+                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                title={isSpeakingThisStep ? 'Parar narração do passo' : 'Ouvir este passo'}
+                aria-label={isSpeakingThisStep ? 'Parar narração do passo' : 'Ouvir este passo'}
+              >
+                {isSpeakingThisStep ? (
+                  <VolumeX className="h-3.5 w-3.5 text-primary" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={onClose}
+              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              aria-label="Fechar tour guiado"
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         </div>
 
         <h4 className="font-headline text-sm font-semibold text-foreground leading-snug">
@@ -308,15 +370,34 @@ export function FloatingTips({
           {currentStep.descricao}
         </p>
 
+        {currentStep.dicaCalibracao && (
+          <div className="mt-2.5 rounded-lg border border-border/80 bg-muted/40 px-2.5 py-2 space-y-0.5">
+            <p className="text-[11px] font-medium text-foreground flex items-center gap-1.5">
+              <SlidersHorizontal className="h-3 w-3 text-primary shrink-0" />
+              Calibração recomendada
+            </p>
+            <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+              {currentStep.dicaCalibracao}
+            </p>
+          </div>
+        )}
+
+        {currentStep.acaoEsperada && (
+          <p className="mt-2 text-[11px] text-foreground/85">
+            <span className="font-medium text-primary">Ação sugerida:</span>{' '}
+            {currentStep.acaoEsperada}
+          </p>
+        )}
+
         {isLocating && (
-          <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-primary">
+          <div className="mt-2 flex items-center gap-1.5 text-[11px] text-primary">
             <Loader2 className="h-3 w-3 animate-spin" />
             <span>Navegando e localizando o elemento na tela…</span>
           </div>
         )}
 
         {targetMissing && !isLocating && (
-          <div className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+          <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
             <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
             <span>
               Este controle pode estar em outra aba interna ou recolhido no menu. Siga a descrição acima ou avance.
@@ -345,14 +426,47 @@ export function FloatingTips({
           </div>
         )}
 
-        <div className="mt-3.5 flex items-center justify-between gap-2 pt-2.5 border-t border-border/70">
+        {/* Rodapé secundário: Auto-narrar e Tirar dúvida */}
+        {(onToggleAutoSpeak || onAskAboutStep) && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+            {onToggleAutoSpeak ? (
+              <button
+                type="button"
+                onClick={onToggleAutoSpeak}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                  autoSpeak
+                    ? 'bg-primary/12 text-primary font-medium'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                }`}
+              >
+                <Volume2 className="h-3 w-3" />
+                <span>{autoSpeak ? 'Auto-voz ligada' : 'Ligar auto-voz'}</span>
+              </button>
+            ) : (
+              <span />
+            )}
+
+            {onAskAboutStep && (
+              <button
+                type="button"
+                onClick={() => onAskAboutStep(currentStep)}
+                className="inline-flex items-center gap-1 text-muted-foreground hover:text-primary px-2 py-1 rounded-md hover:bg-muted/60 transition-colors whitespace-nowrap"
+              >
+                <MessageSquare className="h-3 w-3" />
+                <span>Tirar dúvida deste passo</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="mt-2.5 flex items-center justify-between gap-2 pt-2.5 border-t border-border/70">
           <Button
             type="button"
             variant="ghost"
             size="sm"
             onClick={() => onStepChange(activeIndex - 1)}
             disabled={isFirst}
-            className="h-8 px-2.5 text-xs"
+            className="h-8 px-2.5 text-xs whitespace-nowrap"
           >
             <ChevronLeft className="h-3.5 w-3.5 mr-1" />
             Anterior
@@ -365,9 +479,9 @@ export function FloatingTips({
                 variant="outline"
                 size="sm"
                 onClick={onClose}
-                className="h-8 px-2.5 text-xs"
+                className="h-8 px-2.5 text-xs whitespace-nowrap"
               >
-                Concluir
+                Encerrar
               </Button>
             )}
             <Button
@@ -380,7 +494,7 @@ export function FloatingTips({
                   onStepChange(activeIndex + 1);
                 }
               }}
-              className="h-8 px-3 text-xs"
+              className="h-8 px-3 text-xs whitespace-nowrap"
             >
               {isLast ? (
                 <>

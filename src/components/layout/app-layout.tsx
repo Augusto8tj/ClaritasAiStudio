@@ -38,6 +38,7 @@ import {
   Moon,
   Sun,
   Gauge,
+  Cpu,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -93,6 +94,7 @@ const primaryNavItems: NavItem[] = [
 ];
 
 const quantSuiteNavItems: NavItem[] = [
+  { href: "/apex-mt5-omni-desk", icon: Cpu, label: "Apex MT5 Omni-Desk", section: "Suíte Quant" },
   { href: "/apex-hft-lab", icon: Gauge, label: "Apex HFT Desk", section: "Suíte Quant" },
   { href: "/forex-lab", icon: Globe, label: "Forex Lab", section: "Suíte Quant" },
   { href: "/ai-quant-terminal-v4", icon: Zap, label: "Crypto Lab V4", section: "Suíte Quant" },

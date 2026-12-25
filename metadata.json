@@ -1,7 +1,9 @@
 {
   "name": "studio-9355815285",
   "description": "App imported from Firebase Studio",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "microphone"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
