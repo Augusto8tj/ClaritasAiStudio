@@ -84,6 +84,97 @@ export const GLOBAL_LAYOUT_TIPS: HelpTipAnchor[] = [
 
 export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
   {
+    route: '/apex-omni-desk-v10',
+    section: 'Suíte Quant',
+    title: 'Apex Omni-Desk v10',
+    stage: 'Execução Deriv & Quant',
+    purpose:
+      'Suíte quantitativa nativa para Deriv.com Multipliers (MULTUP/MULTDOWN a partir de $1.00, sem MT5 ou Python) que une o motor de gestão por preço (ATR SL/TP + Break-Even 1R + Trailing ATR) ao Caçador Multi-Ativos Walk-Forward Out-of-Sample, Filtro de Kalman 1D, Expoente de Hurst (R/S), Entropia Bandt-Pompe/Shannon e Kelly Bayesiano Fracionário.',
+    inputs: [
+      'Modo de execução (Deriv Ao Vivo Paper Realista, Deriv API Demo ou Deriv API Real)',
+      'Caçador Multi-Ativos OOS (Sintéticos 24/7, Forex, Ouro e Cripto)',
+      'Presets de Banca ($10 a $500) e Stake Fixo ($1+) ou Kelly Bayesiano (0.25x f*)',
+      'Parâmetros de Filtro (Kalman, Hurst, Entropia, Kaufman ER, Slippage Paper, HWM Lock)',
+    ],
+    outputs: [
+      'Ranking OOS em tempo real com Score (0–100), Expectância E(R), Profit Factor, Hurst, Entropia e Veredicto (ELITE / APROVADO / OBSERVAR / BLOQUEADO)',
+      'Gráfico M1 Deriv ao vivo com curva Kalman 1D, VWAP, Keltner, Breakout e linhas de SL/TP/Break-Even/Trailing',
+      'Raio-X Quantitativo v10 com Velocidade Kalman, Hurst, Entropia, Tick Imbalance e Kelly Bayesiano',
+      'Arena Shadow com 3 modelos competindo ao vivo e relatório Post-Mortem JSON',
+    ],
+    strategies: [
+      'Tendência Persistente (ER > 0.56 e Hurst > 0.49): Rompimento alinhado à inclinação Kalman + Break-Even 1R + Trailing ATR',
+      'Reversão à Média OU (ER < 0.34 e Hurst < 0.53): Toque nas bandas de Keltner/Inovação Z com alvo na VWAP',
+      'Bloqueio Estatístico: Vetos automáticos por Entropia >= 96.5%, Exaustão/Spike (ATR-Z > 3.0) ou Spread/ATR elevado',
+    ],
+    nextRecommendedRoutes: ['/apex-mt5-omni-desk', '/apex-hft-lab', '/settings'],
+    calibrationPlaybook:
+      'Clique em "Caçar Melhor Ativo" para escanear os Sintéticos 24/7 no Walk-Forward OOS, opere apenas ativos ELITE ou APROVADO, escolha um preset compatível com sua banca ($10–$100), valide primeiro em "Deriv Ao Vivo (Paper Realista)" com slippage ligado e depois avance para "Deriv API Demo" antes da conta Real.',
+    controls: [
+      {
+        name: 'Caçador Multi-Ativos OOS',
+        alvoId: 'omni-v10-hunter-btn',
+        whatItDoes: 'Baixa 180 velas M1 reais da Deriv por ativo e executa um Walk-Forward Out-of-Sample com fricção realista para ranquear os melhores ativos.',
+        howToCalibrate: 'Ative "Auto-Rotação para Ativo #1" para trocar automaticamente para o ativo ELITE líder entre sessões.',
+      },
+      {
+        name: 'Seletor de Modo (Paper Realista / Demo / Real)',
+        alvoId: 'omni-v10-mode-selector',
+        whatItDoes: 'Alterna entre simulação em preços reais da Deriv (com slippage e comissão) e execução real via API Multipliers usando seu token configurado em Configurações.',
+        howToCalibrate: 'Valide em Paper Realista e Deriv API Demo até acumular amostra consistente antes de habilitar Deriv API Real.',
+      },
+      {
+        name: 'Presets de Banca ($10 a $500)',
+        alvoId: 'omni-v10-bankroll-presets',
+        whatItDoes: 'Ajusta instantaneamente banca, stake mínimo ($1+), Stop Diário, Meta Diária e gatilho de High-Water Mark Lock.',
+        howToCalibrate: 'Para bancas entre $10 e $50, use stakes de $1.00 a $2.00 com multiplicador Automático Seguro.',
+      },
+    ],
+    tips: [
+      {
+        alvoId: 'omni-v10-hunter-btn',
+        label: 'Caçador Multi-Ativos OOS',
+        description: 'Escaneia múltiplos ativos da Deriv simultaneamente usando Hurst, Entropia, Kalman e Walk-Forward OOS.',
+        howToCalibrate: 'Prefira ativos classificados como ELITE ou APROVADO com Expectância OOS positiva.',
+      },
+      {
+        alvoId: 'omni-v10-xray-panel',
+        label: 'Raio-X Quantitativo v10',
+        description: 'Exibe em tempo real Expoente de Hurst, Entropia, Kaufman ER, Velocidade Kalman e Stake Kelly Bayesiano.',
+        howToCalibrate: 'Evite entradas manuais quando a Entropia estiver próxima do teto ou o regime estiver em Zona Neutra.',
+      },
+      {
+        alvoId: 'omni-v10-arm-btn',
+        label: 'Armar Robô v10',
+        description: 'Ativa a execução automática de contratos MULTUP/MULTDOWN com Break-Even 1R e Trailing Stop ATR.',
+        howToCalibrate: 'Verifique Stop Diário e HWM Lock antes de armar.',
+      },
+      {
+        alvoId: 'omni-v10-kill-btn',
+        label: 'Kill Switch de Emergência',
+        description: 'Desarma imediatamente o motor e encerra todos os contratos abertos na Deriv.',
+        howToCalibrate: 'Use sempre que quiser zerar exposição instantaneamente.',
+      },
+    ],
+    quickSuggestions: [
+      {
+        theme: 'uso',
+        label: 'Como usar o Caçador OOS?',
+        prompt: 'Explique passo a passo como escolher o melhor ativo no Caçador OOS do Apex Omni-Desk v10.',
+      },
+      {
+        theme: 'metricas',
+        label: 'Entender Kalman, Hurst e Entropia',
+        prompt: 'Como o Filtro de Kalman 1D, o Expoente de Hurst e a Entropia funcionam juntos no Omni-Desk v10?',
+      },
+      {
+        theme: 'risco',
+        label: 'Configurar banca de $10 a $100',
+        prompt: 'Qual a configuração ideal no Omni-Desk v10 para operar na Deriv com banca entre $10 e $100?',
+      },
+    ],
+  },
+  {
     route: '/apex-mt5-omni-desk',
     section: 'Suíte Quant',
     title: 'Apex MT5 Omni-Desk v9.0',

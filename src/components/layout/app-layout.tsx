@@ -94,6 +94,7 @@ const primaryNavItems: NavItem[] = [
 ];
 
 const quantSuiteNavItems: NavItem[] = [
+  { href: "/apex-omni-desk-v10", icon: Radar, label: "Apex Omni-Desk v10", section: "Suíte Quant" },
   { href: "/apex-mt5-omni-desk", icon: Cpu, label: "Apex MT5 Omni-Desk", section: "Suíte Quant" },
   { href: "/apex-hft-lab", icon: Gauge, label: "Apex HFT Desk", section: "Suíte Quant" },
   { href: "/forex-lab", icon: Globe, label: "Forex Lab", section: "Suíte Quant" },

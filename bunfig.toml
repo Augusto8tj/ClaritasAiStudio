@@ -1,3 +1,4 @@
 [install]
 prefer = "offline"
-networkConcurrency = 8
+dev = false
+peer = false
