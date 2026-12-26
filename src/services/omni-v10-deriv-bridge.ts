@@ -139,7 +139,7 @@ export async function scanDerivUniverseOos(params: {
             // ignore
           }
           resolve(false);
-        }, 6500);
+        }, 9000);
 
         socket.onopen = () => {
           clearTimeout(timer);
@@ -379,7 +379,7 @@ export class OmniV10DerivBridge {
             this.callbacks.onConnectionChange('ERROR', 'Timeout ao conectar na API WebSocket da Deriv.');
           }
         }
-      }, 7500);
+      }, 10000);
 
       socket.onopen = async () => {
         clearTimeout(connectTimeout);
@@ -869,7 +869,9 @@ export class OmniV10DerivBridge {
     const spec: OmniV10AssetSpec = getOmniV10AssetSpec(symbol);
     const seed = generateFallbackSeedCandles(spec, 160);
     let price = seed[seed.length - 1].close;
-    let drift = spec.fallbackBarVolPct * 0.08;
+    let anchorMean = price;
+    let phase: 'RANGE' | 'TREND_UP' | 'TREND_DOWN' = 'RANGE';
+    let phaseRemaining = 36;
     let step = 0;
 
     this.callbacks.onConnectionChange(
@@ -882,18 +884,39 @@ export class OmniV10DerivBridge {
     this.fallbackTimer = setInterval(() => {
       if (this.disposed) return;
       step += 1;
-      if (step % 45 === 0) {
+      phaseRemaining -= 1;
+
+      // Alterna realisticamente entre consolidação Ornstein-Uhlenbeck e tendências estruturadas (sem explosão linear artificial)
+      if (phaseRemaining <= 0) {
         const pick = Math.random();
-        drift =
-          pick < 0.36
-            ? spec.fallbackBarVolPct * 0.14
-            : pick < 0.72
-            ? -spec.fallbackBarVolPct * 0.14
-            : 0;
+        if (phase === 'RANGE') {
+          phase = pick < 0.4 ? 'TREND_UP' : pick < 0.8 ? 'TREND_DOWN' : 'RANGE';
+          phaseRemaining = phase === 'RANGE' ? 35 : 42 + Math.floor(Math.random() * 28);
+        } else {
+          phase = pick < 0.65 ? 'RANGE' : phase === 'TREND_UP' ? 'TREND_DOWN' : 'TREND_UP';
+          phaseRemaining = phase === 'RANGE' ? 45 + Math.floor(Math.random() * 30) : 35;
+          anchorMean = price;
+        }
       }
+
       const prev = price;
-      const noise = (Math.random() + Math.random() + Math.random() - 1.5) * spec.fallbackBarVolPct * 0.35;
-      price = Math.max(spec.pipSize * 10, price * (1 + drift + noise));
+      const noise =
+        (Math.random() + Math.random() + Math.random() - 1.5) * spec.fallbackBarVolPct * 0.28;
+      let driftPct = 0;
+
+      if (phase === 'RANGE') {
+        // Força de retorno elástico Ornstein-Uhlenbeck em direção à média local
+        const distPct = (price - anchorMean) / Math.max(anchorMean, 1e-6);
+        driftPct = -distPct * 0.045;
+      } else {
+        const dir = phase === 'TREND_UP' ? 1 : -1;
+        // Tendência com micro-pullbacks senoidais realistas
+        const pullbackWave = Math.sin(step * 0.22) * 0.35;
+        driftPct = dir * spec.fallbackBarVolPct * (0.065 + pullbackWave * 0.05);
+        anchorMean = anchorMean * 0.985 + price * 0.015;
+      }
+
+      price = Math.max(spec.pipSize * 10, price * (1 + driftPct + noise));
       const halfSpread = price * (spec.estimatedSpreadBps / 20000);
       const bid = Number((price - halfSpread).toFixed(spec.decimals));
       const ask = Number((price + halfSpread).toFixed(spec.decimals));

@@ -291,14 +291,14 @@ export const DEFAULT_OMNI_V10_RISK_CONFIG: OmniV10RiskConfig = {
   hwmLockMinProfitUsd: 6.0,
   consecutiveLossLimit: 3,
   cooldownMinutes: 5,
-  erTrendThreshold: 0.56,
-  erRangeThreshold: 0.34,
-  entropyMaxThreshold: 0.965,
+  erTrendThreshold: 0.48,
+  erRangeThreshold: 0.3,
+  entropyMaxThreshold: 0.97,
   maxSpreadToAtrRatio: 0.24,
   atrStopMult: 1.35,
-  atrTakeProfitMult: 2.15,
-  trailingAtrMult: 1.05,
-  breakEvenTriggerR: 1.0,
+  atrTakeProfitMult: 2.05,
+  trailingAtrMult: 0.85,
+  breakEvenTriggerR: 0.9,
   paperSlippageBps: 1.5,
   autoRotateToBestAsset: false,
   autoScanIntervalMin: 0,
@@ -465,18 +465,40 @@ export function computeHurstExponent(closes: number[]): number {
 
   if (logX.length < 2) return 0.5;
 
-  // Regressão linear OLS: slope = Cov(logX, logY) / Var(logX)
-  const meanX = logX.reduce((s, v) => s + v, 0) / logX.length;
-  const meanY = logY.reduce((s, v) => s + v, 0) / logY.length;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < logX.length; i += 1) {
-    const dx = logX[i] - meanX;
-    num += dx * (logY[i] - meanY);
-    den += dx * dx;
-  }
-  if (den <= 1e-12) return 0.5;
-  return clamp(num / den, 0.15, 0.85);
+  // Correção de viés de amostra finita de Anis-Lloyd (1976):
+  // Em amostras curtas (N<=120), o R/S clássico de ruído branco tem inclinação esperada ~0.58-0.64 (> 0.50).
+  // Subtraímos o E[R/S] teórico do ruído branco em cada escala e recentramos em 0.50!
+  const expectedWhiteNoiseLogY = logX.map((lx) => {
+    const n = Math.round(Math.exp(lx));
+    let sum = 0;
+    for (let r = 1; r < n; r += 1) {
+      sum += Math.sqrt((n - r) / r);
+    }
+    const factor =
+      n <= 340
+        ? (n - 0.5) / n / Math.sqrt((n * Math.PI) / 2)
+        : 1 / Math.sqrt((n * Math.PI) / 2);
+    const eRs = Math.max(1e-6, factor * sum);
+    return Math.log(eRs);
+  });
+
+  const olsSlope = (xs: number[], ys: number[]): number => {
+    const mX = xs.reduce((s, v) => s + v, 0) / xs.length;
+    const mY = ys.reduce((s, v) => s + v, 0) / ys.length;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < xs.length; i += 1) {
+      const dx = xs[i] - mX;
+      num += dx * (ys[i] - mY);
+      den += dx * dx;
+    }
+    return den <= 1e-12 ? 0.5 : num / den;
+  };
+
+  const rawSlope = olsSlope(logX, logY);
+  const expectedSlope = olsSlope(logX, expectedWhiteNoiseLogY);
+  const correctedHurst = 0.5 + (rawSlope - expectedSlope);
+  return clamp(correctedHurst, 0.15, 0.85);
 }
 
 /**
@@ -566,7 +588,7 @@ export function enrichOmniV10Candles(
   }>,
   atrPeriod = 14,
   emaPeriod = 20,
-  keltnerMult = 1.65
+  keltnerMult = 1.8
 ): OmniV10Candle[] {
   if (rawCandles.length === 0) return [];
 
@@ -660,9 +682,9 @@ export function selectOptimalMultiplier(
   if (entryPrice <= 0 || stopDistancePts <= 0) {
     return spec.defaultMultiplier;
   }
-  // Distância percentual do Stop ATR. Queremos stop-out da Deriv (1 / M) com margem de 1.55x acima do SL ATR!
+  // Distância percentual do Stop ATR. Margem conservadora (~1.9x abaixo do stop-out Deriv) reduz comissão e protege contra spikes.
   const stopPct = stopDistancePts / entryPrice;
-  const maxSafeMultiplier = 0.65 / Math.max(stopPct, 1e-6);
+  const maxSafeMultiplier = 0.52 / Math.max(stopPct, 1e-6);
 
   const sorted = [...spec.supportedMultipliers].sort((a, b) => a - b);
   let chosen = sorted[0];
@@ -774,9 +796,16 @@ export function computeOmniV10Telemetry(
   );
   const atrZScore = atrStd > 1e-10 ? clamp((latest.atr - atrMean) / atrStd, -5, 6) : 0;
 
-  // Price Z-Score em torno da VWAP / média Keltner
-  const devAnchor = (latest.vwap + latest.keltnerMid) / 2;
-  const priceZScore = clamp((latest.close - devAnchor) / Math.max(latest.atr, 1e-8), -5, 5);
+  // Price Z-Score verdadeiro em janela móvel de 20 velas (igual ao v9.1 — nunca distorce por tendência longa!)
+  const zWin = closes.slice(-20);
+  const zMean = zWin.reduce((s, v) => s + v, 0) / zWin.length;
+  const zStd = Math.sqrt(
+    zWin.reduce((s, v) => s + (v - zMean) * (v - zMean), 0) / zWin.length
+  );
+  const priceZScore = zStd > 1e-10 ? clamp((latest.close - zMean) / zStd, -5, 5) : 0;
+
+  // Choque instantâneo da última vela (em múltiplos de ATR)
+  const lastBarShockAtr = Math.abs(latest.close - latest.open) / Math.max(latest.atr, 1e-8);
 
   const kalmanSlopeNormalized = clamp(
     latest.kalmanVelocity / Math.max(latest.atr, 1e-8),
@@ -808,14 +837,14 @@ export function computeOmniV10Telemetry(
   const spreadToAtrRatio = spreadPrice / Math.max(latest.atr, 1e-8);
   const spreadBlocked = spreadToAtrRatio > config.maxSpreadToAtrRatio;
 
-  // Classificação Multi-Regime v10 (Hurst + Entropia + Kaufman ER + ATR Z-Score)
+  // Classificação Multi-Regime v10 (Hurst Anis-Lloyd + Entropia + Kaufman ER + Choque real)
   let regime: OmniV10Regime = 'RANDOM_WALK_NOISE';
-  let regimeLabel = 'Transição / Aleatório';
+  let regimeLabel = 'Transição / Monitorando';
   let recommendedStrategy: OmniV10StrategyTag | 'WAIT' = 'WAIT';
   let vetoReason: string | null = null;
-  let regimeConfidence = 0.4;
+  let regimeConfidence = 0.45;
 
-  if (Math.abs(atrZScore) > 3.0 || Math.abs(priceZScore) > 3.2) {
+  if (Math.abs(atrZScore) > 3.5 || Math.abs(priceZScore) > 3.15 || lastBarShockAtr > 3.2) {
     regime = 'EXHAUSTION_SPIKE';
     regimeLabel = 'Exaustão / Spike';
     recommendedStrategy = 'WAIT';
@@ -827,30 +856,42 @@ export function computeOmniV10Telemetry(
     recommendedStrategy = 'WAIT';
     vetoReason = `Entropia ${(returnEntropy * 100).toFixed(1)}% >= teto ${(config.entropyMaxThreshold * 100).toFixed(1)}% (ruído puro)`;
     regimeConfidence = 0.85;
-  } else if (kaufmanEr >= config.erTrendThreshold && hurstExponent >= 0.49) {
+  } else if (
+    kaufmanEr >= config.erTrendThreshold &&
+    (hurstExponent >= 0.43 || (kaufmanEr >= 0.6 && Math.abs(kalmanSlopeNormalized) >= 0.14))
+  ) {
     regime = 'TREND_PERSISTENT';
     regimeLabel = 'Tendência Persistente';
     recommendedStrategy = 'TREND_KALMAN_BREAKOUT';
     regimeConfidence = clamp(
-      0.5 + (kaufmanEr - config.erTrendThreshold) * 1.1 + (hurstExponent - 0.5) * 0.9,
-      0.52,
+      0.55 + (kaufmanEr - config.erTrendThreshold) * 1.1 + Math.max(0, hurstExponent - 0.5) * 0.85,
+      0.54,
       0.98
     );
-  } else if (kaufmanEr <= config.erRangeThreshold && hurstExponent <= 0.53) {
+  } else if (kaufmanEr <= config.erRangeThreshold && hurstExponent <= 0.62) {
     regime = 'MEAN_REVERSION';
     regimeLabel = 'Reversão à Média (OU)';
     recommendedStrategy = 'MEAN_REV_KELTNER_OU';
     regimeConfidence = clamp(
-      0.5 + (config.erRangeThreshold - kaufmanEr) * 1.1 + (0.5 - hurstExponent) * 0.9,
+      0.54 + (config.erRangeThreshold - kaufmanEr) * 1.1 + (0.52 - hurstExponent) * 0.85,
       0.52,
       0.96
     );
+  } else if (Math.abs(kalmanSlopeNormalized) >= 0.16 && Math.abs(tickImbalance) >= 0.18) {
+    regime = 'TREND_PERSISTENT';
+    regimeLabel = 'Fluxo Kalman Direcional';
+    recommendedStrategy = 'TREND_KALMAN_BREAKOUT';
+    regimeConfidence = clamp(
+      0.52 + Math.abs(kalmanSlopeNormalized) * 0.35 + Math.abs(tickImbalance) * 0.25,
+      0.52,
+      0.88
+    );
   } else {
     regime = 'RANDOM_WALK_NOISE';
-    regimeLabel = 'Zona Neutra (Passeio Aleatório)';
+    regimeLabel = 'Zona Neutra (Aguardando Fluxo)';
     recommendedStrategy = 'WAIT';
-    vetoReason = `Sem vantagem estrutural clara (ER=${kaufmanEr.toFixed(2)}, H=${hurstExponent.toFixed(2)})`;
-    regimeConfidence = 0.35;
+    vetoReason = `Aguardando confluência direcional (ER=${kaufmanEr.toFixed(2)}, H=${hurstExponent.toFixed(2)}, Kalman=${kalmanSlopeNormalized.toFixed(2)})`;
+    regimeConfidence = 0.4;
   }
 
   if (spreadBlocked && !vetoReason) {
@@ -990,68 +1031,119 @@ export function evaluateOmniV10Signal(params: {
   const prev = candles[candles.length - 2];
   const atr = Math.max(telemetry.atr, mid * 0.0002);
 
+  // Tendência macro da EMA20 nas últimas 8 barras (impede vender reversão contra rali forte ou comprar contra queda livre!)
+  const ema8Ago = candles[Math.max(0, candles.length - 9)].keltnerMid;
+  const macroEmaSlopeAtr = (latest.keltnerMid - ema8Ago) / atr;
+  const hasLiveTicks = telemetry.aggressionDelta !== 0 || telemetry.tickImbalance !== 0;
+
   let side: OmniV10Side | null = null;
   let strategy: OmniV10StrategyTag = 'TREND_KALMAN_BREAKOUT';
   let reason = '';
 
   if (telemetry.regime === 'TREND_PERSISTENT') {
     strategy = 'TREND_KALMAN_BREAKOUT';
-    const bullishSlope = telemetry.kalmanSlopeNormalized > 0.06;
-    const bearishSlope = telemetry.kalmanSlopeNormalized < -0.06;
-    const breakoutUp =
-      latest.close > telemetry.breakoutHigh - atr * 0.12 &&
-      latest.close > latest.kalmanPrice &&
-      latest.close >= latest.vwap;
-    const breakoutDown =
-      latest.close < telemetry.breakoutLow + atr * 0.12 &&
-      latest.close < latest.kalmanPrice &&
-      latest.close <= latest.vwap;
+    const bullishSlope =
+      telemetry.kalmanSlopeNormalized >= 0.08 &&
+      macroEmaSlopeAtr >= 0.04 &&
+      latest.close > latest.keltnerMid &&
+      telemetry.priceZScore <= 2.35;
+    const bearishSlope =
+      telemetry.kalmanSlopeNormalized <= -0.08 &&
+      macroEmaSlopeAtr <= -0.04 &&
+      latest.close < latest.keltnerMid &&
+      telemetry.priceZScore >= -2.35;
 
-    if (bullishSlope && breakoutUp && telemetry.tickImbalance >= -0.05) {
+    // Caminho 1: Rompimento de micro-estrutura (8 barras) alinhado com EMA20 e Kalman
+    const breakoutUp =
+      latest.close >= telemetry.breakoutHigh - atr * 0.14 &&
+      latest.close > latest.kalmanPrice;
+    const breakoutDown =
+      latest.close <= telemetry.breakoutLow + atr * 0.14 &&
+      latest.close < latest.kalmanPrice;
+
+    // Caminho 2: Continuação / Pullback na curva de Kalman (alta assertividade em tendências limpas)
+    const pullbackUp =
+      telemetry.kalmanSlopeNormalized >= 0.12 &&
+      latest.close > latest.kalmanPrice &&
+      latest.close > prev.close &&
+      latest.low <= latest.kalmanPrice + atr * 0.65;
+    const pullbackDown =
+      telemetry.kalmanSlopeNormalized <= -0.12 &&
+      latest.close < latest.kalmanPrice &&
+      latest.close < prev.close &&
+      latest.high >= latest.kalmanPrice - atr * 0.65;
+
+    // Confirmação real de fluxo direcional (igual ao v9.1 quando há ticks ao vivo; corpo da vela em OOS histórico)
+    const flowUpOk = hasLiveTicks
+      ? telemetry.tickImbalance >= 0.12
+      : latest.close >= latest.open;
+    const flowDownOk = hasLiveTicks
+      ? telemetry.tickImbalance <= -0.12
+      : latest.close <= latest.open;
+
+    if (bullishSlope && (breakoutUp || pullbackUp) && flowUpOk) {
       side = 'MULTUP';
-      reason = `Tendência Persistente (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR · Breakout acima de ${formatV10Price(telemetry.breakoutHigh, spec.decimals)}`;
-    } else if (bearishSlope && breakoutDown && telemetry.tickImbalance <= 0.05) {
+      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Fluxo +${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+    } else if (bearishSlope && (breakoutDown || pullbackDown) && flowDownOk) {
       side = 'MULTDOWN';
-      reason = `Tendência Persistente (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR · Breakout abaixo de ${formatV10Price(telemetry.breakoutLow, spec.decimals)}`;
+      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Fluxo ${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else {
-      return hold('Tendência ativa, aguardando rompimento alinhado com inclinação Kalman');
+      return hold('Tendência ativa, aguardando rompimento/pullback com fluxo direcional confirmado');
     }
   } else if (telemetry.regime === 'MEAN_REVERSION') {
     strategy = 'MEAN_REV_KELTNER_OU';
-    const oversoldTouch =
-      (latest.low <= latest.keltnerLower || telemetry.priceZScore <= -1.35) &&
-      latest.close > prev.low &&
-      telemetry.kalmanInnovationZ < -0.65;
-    const overboughtTouch =
-      (latest.high >= latest.keltnerUpper || telemetry.priceZScore >= 1.35) &&
-      latest.close < prev.high &&
-      telemetry.kalmanInnovationZ > 0.65;
+    const barRange = Math.max(latest.high - latest.low, atr * 0.1);
+    const lowerRejection = (latest.close - latest.low) / barRange >= 0.18 || latest.close > prev.low;
+    const upperRejection = (latest.high - latest.close) / barRange >= 0.18 || latest.close < prev.high;
 
-    if (oversoldTouch && telemetry.tickImbalance >= -0.35) {
+    // Trava Anti-Contra-Tendência: NUNCA vende reversão contra EMA20/Kalman disparando para cima (e vice-versa!)
+    const macroNotCrashing = macroEmaSlopeAtr >= -0.35 && telemetry.kalmanSlopeNormalized >= -0.08;
+    const macroNotRallied = macroEmaSlopeAtr <= 0.35 && telemetry.kalmanSlopeNormalized <= 0.08;
+
+    const oversoldTouch =
+      (latest.close <= latest.keltnerLower || telemetry.priceZScore <= -1.45) &&
+      lowerRejection &&
+      macroNotCrashing;
+    const overboughtTouch =
+      (latest.close >= latest.keltnerUpper || telemetry.priceZScore >= 1.45) &&
+      upperRejection &&
+      macroNotRallied;
+
+    // Exige desaceleração real do fluxo contra a ponta esticada (igual ao v9.1!)
+    const revUpFlowOk = hasLiveTicks ? telemetry.tickImbalance >= -0.06 : true;
+    const revDownFlowOk = hasLiveTicks ? telemetry.tickImbalance <= 0.06 : true;
+
+    if (oversoldTouch && revUpFlowOk) {
       side = 'MULTUP';
-      reason = `Reversão OU (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Inferior / Z=${telemetry.priceZScore.toFixed(2)} · Retorno à VWAP`;
-    } else if (overboughtTouch && telemetry.tickImbalance <= 0.35) {
+      reason = `Reversão OU Compradora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Inferior / Z=${telemetry.priceZScore.toFixed(2)} · Fluxo estabilizado`;
+    } else if (overboughtTouch && revDownFlowOk) {
       side = 'MULTDOWN';
-      reason = `Reversão OU (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Superior / Z=${telemetry.priceZScore.toFixed(2)} · Retorno à VWAP`;
+      reason = `Reversão OU Vendedora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Superior / Z=+${telemetry.priceZScore.toFixed(2)} · Fluxo estabilizado`;
     } else {
-      return hold('Consolidação OU ativa, aguardando toque nas bandas de Keltner/Z-Score');
+      return hold('Consolidação OU ativa, aguardando esticamento Keltner/Z±1.45 sem contra-fluxo');
     }
   }
 
   if (!side) return hold('Sem gatilho confirmado');
 
   const entryPrice = side === 'MULTUP' ? currentAsk : currentBid;
-  const slMult = strategy === 'MEAN_REV_KELTNER_OU' ? config.atrStopMult * 0.92 : config.atrStopMult;
-  const tpMult =
-    strategy === 'MEAN_REV_KELTNER_OU'
-      ? Math.max(1.3, config.atrTakeProfitMult * 0.72)
-      : config.atrTakeProfitMult;
-
+  const slMult = strategy === 'MEAN_REV_KELTNER_OU' ? Math.max(1.0, config.atrStopMult * 0.85) : config.atrStopMult;
   const stopDistancePts = atr * slMult;
-  const takeProfitDistancePts =
-    strategy === 'MEAN_REV_KELTNER_OU'
-      ? Math.max(Math.abs(latest.vwap - entryPrice), atr * tpMult)
-      : atr * tpMult;
+
+  let takeProfitDistancePts: number;
+  if (strategy === 'MEAN_REV_KELTNER_OU') {
+    // Geometria vencedora do v9.1: alvo ancorado na média local (72% EMA20 + 28% VWAP), CAPADO em 1.15R–1.48R!
+    const meanTarget = latest.keltnerMid * 0.72 + latest.vwap * 0.28;
+    const rawMeanDist = Math.abs(meanTarget - entryPrice);
+    const candidateDist = rawMeanDist > atr * 0.5 ? rawMeanDist : stopDistancePts * 1.32;
+    takeProfitDistancePts = clamp(
+      candidateDist,
+      stopDistancePts * 1.15,
+      Math.min(atr * 1.95, stopDistancePts * 1.48)
+    );
+  } else {
+    takeProfitDistancePts = Math.max(stopDistancePts * 1.35, atr * config.atrTakeProfitMult);
+  }
 
   const stopLossPrice =
     side === 'MULTUP' ? entryPrice - stopDistancePts : entryPrice + stopDistancePts;
@@ -1139,14 +1231,15 @@ export function evaluatePositionProtection(params: {
   let stopLossMoved = false;
   let protectionEvent: string | null = null;
 
-  // Passo A: Break-Even 1R automático (trava preço na entrada + pequeno buffer de comissão)
+  // Passo A: Break-Even automático (trava preço na entrada + folga de comissão + 0.08R positivo)
   if (!breakEvenArmed && rMultiple >= config.breakEvenTriggerR) {
-    const commissionBuffer =
-      position.entryPrice * ((position.commissionUsd / Math.max(position.stakeUsd * position.multiplier, 1)) + 0.00005);
+    const commissionPts =
+      position.entryPrice * (position.commissionUsd / Math.max(position.stakeUsd * position.multiplier, 1));
+    const beBuffer = Math.max(commissionPts * 1.4, initialRiskPts * 0.08);
     const bePrice =
       position.side === 'MULTUP'
-        ? position.entryPrice + commissionBuffer
-        : position.entryPrice - commissionBuffer;
+        ? position.entryPrice + beBuffer
+        : position.entryPrice - beBuffer;
 
     const improves =
       position.side === 'MULTUP' ? bePrice > stopLossPrice : bePrice < stopLossPrice;
@@ -1154,16 +1247,20 @@ export function evaluatePositionProtection(params: {
       stopLossPrice = bePrice;
       breakEvenArmed = true;
       stopLossMoved = true;
-      protectionEvent = `Break-Even ${config.breakEvenTriggerR.toFixed(1)}R armado em ${bePrice.toFixed(4)}`;
+      protectionEvent = `Break-Even ${config.breakEvenTriggerR.toFixed(2)}R armado em ${bePrice.toFixed(4)}`;
     }
   }
 
-  // Passo B: Trailing Stop Dinâmico por ATR após Break-Even armado (ou 1.25R)
+  // Passo B: Trailing Stop Dinâmico por ATR após Break-Even armado (trava mais justa em Reversão à Média)
   if (breakEvenArmed && rMultiple >= config.breakEvenTriggerR + 0.25 && atr > 0) {
-    const trailDist = atr * config.trailingAtrMult;
+    const effectiveTrailMult =
+      position.strategyAtEntry === 'MEAN_REV_KELTNER_OU'
+        ? Math.min(config.trailingAtrMult, 0.7)
+        : config.trailingAtrMult;
+    const trailDist = atr * effectiveTrailMult;
     const candidateSl =
       position.side === 'MULTUP' ? currentPrice - trailDist : currentPrice + trailDist;
-    const minStep = atr * 0.15;
+    const minStep = atr * 0.12;
     const improves =
       position.side === 'MULTUP'
         ? candidateSl > stopLossPrice + minStep
@@ -1542,12 +1639,12 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
       description: 'Multi-Regime equilibrado: Hurst + Kalman Breakout + Keltner OU com Break-Even 1R.',
       symbol,
       overrides: {
-        erTrendThreshold: 0.56,
-        erRangeThreshold: 0.34,
+        erTrendThreshold: 0.48,
+        erRangeThreshold: 0.3,
         atrStopMult: 1.35,
-        atrTakeProfitMult: 2.15,
-        trailingAtrMult: 1.05,
-        entropyMaxThreshold: 0.965,
+        atrTakeProfitMult: 2.05,
+        trailingAtrMult: 0.85,
+        entropyMaxThreshold: 0.97,
       },
       openPosition: null,
       closedTrades: [],
@@ -1564,15 +1661,15 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
     {
       id: 'TREND_SURFER',
       name: 'Hurst Trend Surfer',
-      description: 'Especialista em tendências persistentes (H > 0.55) com alvo longo 2.8x ATR e trailing solto.',
+      description: 'Especialista em tendências persistentes (H > 0.55) com alvo longo 2.6x ATR e trailing solto.',
       symbol,
       overrides: {
-        erTrendThreshold: 0.5,
-        erRangeThreshold: 0.24,
-        atrStopMult: 1.5,
-        atrTakeProfitMult: 2.8,
-        trailingAtrMult: 1.25,
-        entropyMaxThreshold: 0.97,
+        erTrendThreshold: 0.44,
+        erRangeThreshold: 0.25,
+        atrStopMult: 1.45,
+        atrTakeProfitMult: 2.6,
+        trailingAtrMult: 1.1,
+        entropyMaxThreshold: 0.975,
       },
       openPosition: null,
       closedTrades: [],
@@ -1589,15 +1686,15 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
     {
       id: 'MEAN_SNIPER',
       name: 'Keltner OU Sniper',
-      description: 'Focado em reversão à média anti-persistente com stops curtos e realização ágil na VWAP.',
+      description: 'Focado em reversão à média anti-persistente com stops curtos e realização ágil na EMA/VWAP.',
       symbol,
       overrides: {
-        erTrendThreshold: 0.68,
-        erRangeThreshold: 0.42,
+        erTrendThreshold: 0.56,
+        erRangeThreshold: 0.34,
         atrStopMult: 1.15,
         atrTakeProfitMult: 1.75,
-        trailingAtrMult: 0.85,
-        entropyMaxThreshold: 0.955,
+        trailingAtrMult: 0.7,
+        entropyMaxThreshold: 0.965,
       },
       openPosition: null,
       closedTrades: [],

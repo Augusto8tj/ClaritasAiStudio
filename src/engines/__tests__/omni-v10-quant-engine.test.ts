@@ -8,10 +8,12 @@ import {
   computeKalmanSeries,
   computeKaufmanER,
   computeMultiplierPnlUsd,
+  computeOmniV10Telemetry,
   computeReturnEntropy,
   createInitialV10ShadowVariants,
   DEFAULT_OMNI_V10_RISK_CONFIG,
   enrichOmniV10Candles,
+  evaluateOmniV10Signal,
   evaluatePositionProtection,
   generateFallbackSeedCandles,
   getOmniV10AssetSpec,
@@ -233,5 +235,177 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
     });
     expect(updated.netPnlUsd).toBe(5.5);
     expect(updated.maxDrawdownUsd).toBe(3.5);
+  });
+
+  it('does NOT falsely block sustained trends as EXHAUSTION_SPIKE and emits automatic signals', () => {
+    const spec = getOmniV10AssetSpec('1HZ25V');
+    const now = Date.now();
+    // 90 bars of smooth directional downtrend with realistic micro-noise (matching real Deriv 1HZ25V)
+    const raw = Array.from({ length: 90 }, (_, i) => {
+      const base = 1500 - i * 0.42 + Math.sin(i * 0.9) * 0.14;
+      const open = base + 0.12;
+      const close = base - 0.18;
+      return {
+        timestamp: now - (90 - i) * 60_000,
+        open,
+        high: Math.max(open, close) + 0.16,
+        low: Math.min(open, close) - 0.18,
+        close,
+      };
+    });
+    const enriched = enrichOmniV10Candles(raw);
+    const lastClose = enriched[enriched.length - 1].close;
+    const ticks = Array.from({ length: 24 }, (_, idx) => {
+      const p = lastClose - idx * 0.015;
+      return {
+        symbol: spec.symbol,
+        timestamp: now + idx * 1000,
+        bid: p - 0.02,
+        ask: p + 0.02,
+        mid: p,
+        spreadBps: (0.04 / p) * 10000,
+        aggressor: 'SELL' as const,
+      };
+    });
+
+    const telemetry = computeOmniV10Telemetry(
+      enriched,
+      ticks,
+      spec,
+      DEFAULT_OMNI_V10_RISK_CONFIG
+    );
+    expect(telemetry.regime).not.toBe('EXHAUSTION_SPIKE');
+    expect(Math.abs(telemetry.priceZScore)).toBeLessThan(3.2);
+    expect(telemetry.vetoReason).toBeNull();
+
+    const kelly = computeBayesianKellySnapshot([], 100, DEFAULT_OMNI_V10_RISK_CONFIG);
+    const decision = evaluateOmniV10Signal({
+      candles: enriched,
+      telemetry,
+      spec,
+      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      kelly,
+      currentBid: ticks[ticks.length - 1].bid,
+      currentAsk: ticks[ticks.length - 1].ask,
+    });
+    expect(decision.action).toBe('BUY_MULTDOWN');
+  });
+
+  it('produces healthy OOS trade cadence across synthetic assets without signal starvation', () => {
+    const symbols = ['1HZ25V', '1HZ50V', '1HZ100V', 'R_25', 'R_75'];
+    let totalOosTrades = 0;
+    for (const sym of symbols) {
+      const spec = getOmniV10AssetSpec(sym);
+      const raw = generateFallbackSeedCandles(spec, 180);
+      const report = runWalkForwardOosValidation({
+        rawCandles: raw,
+        spec,
+        config: DEFAULT_OMNI_V10_RISK_CONFIG,
+        dataSource: 'FALLBACK_SIM',
+      });
+      totalOosTrades += report.oosTrades;
+    }
+    // Previously starved to 1-3 trades per asset due to false EXHAUSTION_SPIKE
+    expect(totalOosTrades).toBeGreaterThanOrEqual(15);
+  });
+
+  it('REFUSES counter-trend MEAN_REVERSION shorts during an active macro rally', () => {
+    const spec = getOmniV10AssetSpec('1HZ25V');
+    const now = Date.now();
+    // Strong macro uptrend (+12%) that pauses slightly at the top
+    const raw = Array.from({ length: 60 }, (_, i) => {
+      const base = 1000 + i * 2.2 + (i > 54 ? Math.sin(i * 1.4) * 0.6 : 0);
+      return {
+        timestamp: now - (60 - i) * 60_000,
+        open: base - 0.5,
+        high: base + 1.8,
+        low: base - 1.1,
+        close: base + 0.6,
+      };
+    });
+    const enriched = enrichOmniV10Candles(raw);
+    const last = enriched[enriched.length - 1];
+    // Simulate MEAN_REVERSION regime while macro EMA/Kalman and buying flow are still bullish
+    const baseTel = computeOmniV10Telemetry(enriched, [], spec, DEFAULT_OMNI_V10_RISK_CONFIG);
+    const forcedRangeTel = {
+      ...baseTel,
+      regime: 'MEAN_REVERSION' as const,
+      recommendedStrategy: 'MEAN_REV_KELTNER_OU' as const,
+      priceZScore: 1.85,
+      kalmanSlopeNormalized: 0.25,
+      tickImbalance: 0.3,
+      aggressionDelta: 8,
+      vetoReason: null,
+    };
+
+    const kelly = computeBayesianKellySnapshot([], 100, DEFAULT_OMNI_V10_RISK_CONFIG);
+    const decision = evaluateOmniV10Signal({
+      candles: enriched,
+      telemetry: forcedRangeTel,
+      spec,
+      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      kelly,
+      currentBid: last.close - 0.1,
+      currentAsk: last.close + 0.1,
+    });
+    expect(decision.action).toBe('HOLD');
+  });
+
+  it('caps MEAN_REV_KELTNER_OU Take Profit cleanly between 1.15R and 1.50R even if VWAP is far', () => {
+    const spec = getOmniV10AssetSpec('1HZ25V');
+    const now = Date.now();
+    // Flat ranging market with sharp stretch to upper Keltner and upper rejection wick
+    const raw = Array.from({ length: 60 }, (_, i) => {
+      const osc = Math.sin(i * 0.55) * 1.4;
+      const base = 1000 + osc;
+      if (i === 59) {
+        return {
+          timestamp: now,
+          open: 1002.2,
+          high: 1006.5,
+          low: 1001.8,
+          close: 1004.8,
+        };
+      }
+      return {
+        timestamp: now - (60 - i) * 60_000,
+        open: base - 0.3,
+        high: base + 1.1,
+        low: base - 1.1,
+        close: base + 0.3,
+      };
+    });
+    const enriched = enrichOmniV10Candles(raw);
+    // Artificially push VWAP far away (100 pts below!) to confirm cap prevents runaway TP
+    enriched[enriched.length - 1] = {
+      ...enriched[enriched.length - 1],
+      vwap: 900,
+    };
+    const last = enriched[enriched.length - 1];
+    const baseTel = computeOmniV10Telemetry(enriched, [], spec, DEFAULT_OMNI_V10_RISK_CONFIG);
+    const forcedRangeTel = {
+      ...baseTel,
+      regime: 'MEAN_REVERSION' as const,
+      recommendedStrategy: 'MEAN_REV_KELTNER_OU' as const,
+      priceZScore: 1.75,
+      kalmanSlopeNormalized: 0.01,
+      tickImbalance: -0.1,
+      aggressionDelta: -4,
+      vetoReason: null,
+    };
+
+    const kelly = computeBayesianKellySnapshot([], 100, DEFAULT_OMNI_V10_RISK_CONFIG);
+    const decision = evaluateOmniV10Signal({
+      candles: enriched,
+      telemetry: forcedRangeTel,
+      spec,
+      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      kelly,
+      currentBid: last.close - 0.05,
+      currentAsk: last.close + 0.05,
+    });
+    expect(decision.action).toBe('BUY_MULTDOWN');
+    expect(decision.rewardRiskRatio).toBeGreaterThanOrEqual(1.15);
+    expect(decision.rewardRiskRatio).toBeLessThanOrEqual(1.5);
   });
 });

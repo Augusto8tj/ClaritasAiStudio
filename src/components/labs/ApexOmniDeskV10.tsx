@@ -80,7 +80,42 @@ type HunterFilterClass = 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
 
 const MAX_LOGS = 200;
 const MAX_TICKS = 90;
-const STORAGE_CONFIG_KEY = 'claritas_apex_omni_v10_config_v1';
+const STORAGE_CONFIG_KEY = 'claritas_apex_omni_v10_config_v3';
+const LEGACY_STORAGE_KEYS = [
+  'claritas_apex_omni_v10_config_v2',
+  'claritas_apex_omni_v10_config_v1',
+];
+
+function loadInitialRiskConfig(): OmniV10RiskConfig {
+  if (typeof window === 'undefined') return DEFAULT_OMNI_V10_RISK_CONFIG;
+  try {
+    const savedV3 = window.localStorage.getItem(STORAGE_CONFIG_KEY);
+    if (savedV3) {
+      return { ...DEFAULT_OMNI_V10_RISK_CONFIG, ...(JSON.parse(savedV3) as Partial<OmniV10RiskConfig>) };
+    }
+    // Migra banca e metas do usuário de versões anteriores, adotando os novos limiares matemáticos calibrados (v10.2)
+    for (const key of LEGACY_STORAGE_KEYS) {
+      const savedLegacy = window.localStorage.getItem(key);
+      if (savedLegacy) {
+        const legacy = JSON.parse(savedLegacy) as Partial<OmniV10RiskConfig>;
+        return {
+          ...DEFAULT_OMNI_V10_RISK_CONFIG,
+          bankrollUsd: legacy.bankrollUsd ?? DEFAULT_OMNI_V10_RISK_CONFIG.bankrollUsd,
+          fixedStakeUsd: legacy.fixedStakeUsd ?? DEFAULT_OMNI_V10_RISK_CONFIG.fixedStakeUsd,
+          stakeMode: legacy.stakeMode ?? DEFAULT_OMNI_V10_RISK_CONFIG.stakeMode,
+          dailyMaxLossUsd: legacy.dailyMaxLossUsd ?? DEFAULT_OMNI_V10_RISK_CONFIG.dailyMaxLossUsd,
+          dailyProfitTargetUsd:
+            legacy.dailyProfitTargetUsd ?? DEFAULT_OMNI_V10_RISK_CONFIG.dailyProfitTargetUsd,
+          hwmLockMinProfitUsd:
+            legacy.hwmLockMinProfitUsd ?? DEFAULT_OMNI_V10_RISK_CONFIG.hwmLockMinProfitUsd,
+        };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_OMNI_V10_RISK_CONFIG;
+}
 
 function formatClock(ts: number): string {
   const d = new Date(ts);
@@ -122,19 +157,7 @@ export function ApexOmniDeskV10() {
   const [showBreakouts, setShowBreakouts] = useState(true);
 
   // ---- Configuração de Risco & Governança ----
-  const [riskConfig, setRiskConfig] = useState<OmniV10RiskConfig>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = window.localStorage.getItem(STORAGE_CONFIG_KEY);
-        if (saved) {
-          return { ...DEFAULT_OMNI_V10_RISK_CONFIG, ...(JSON.parse(saved) as Partial<OmniV10RiskConfig>) };
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return DEFAULT_OMNI_V10_RISK_CONFIG;
-  });
+  const [riskConfig, setRiskConfig] = useState<OmniV10RiskConfig>(() => loadInitialRiskConfig());
 
   useEffect(() => {
     try {
@@ -150,19 +173,22 @@ export function ApexOmniDeskV10() {
   const [lastTick, setLastTick] = useState<OmniV10Tick | null>(null);
 
   // ---- Conta, Posições, Histórico, Arena & Logs ----
-  const [account, setAccount] = useState<OmniV10AccountState>({
-    mode: 'DERIV_LIVE_PAPER',
-    connectionState: 'CONNECTING',
-    loginId: null,
-    currency: 'USD',
-    balanceUsd: DEFAULT_OMNI_V10_RISK_CONFIG.bankrollUsd,
-    equityUsd: DEFAULT_OMNI_V10_RISK_CONFIG.bankrollUsd,
-    floatingPnlUsd: 0,
-    realizedDailyPnlUsd: 0,
-    sessionPeakPnlUsd: 0,
-    hwmFloorUsd: null,
-    pingMs: 0,
-    lastError: null,
+  const [account, setAccount] = useState<OmniV10AccountState>(() => {
+    const initialBankroll = riskConfig.bankrollUsd;
+    return {
+      mode: 'DERIV_LIVE_PAPER',
+      connectionState: 'CONNECTING',
+      loginId: null,
+      currency: 'USD',
+      balanceUsd: initialBankroll,
+      equityUsd: initialBankroll,
+      floatingPnlUsd: 0,
+      realizedDailyPnlUsd: 0,
+      sessionPeakPnlUsd: 0,
+      hwmFloorUsd: null,
+      pingMs: 0,
+      lastError: null,
+    };
   });
 
   const [positions, setPositions] = useState<OmniV10Position[]>([]);
@@ -171,7 +197,7 @@ export function ApexOmniDeskV10() {
     {
       step: 0,
       timestamp: Date.now(),
-      equityUsd: DEFAULT_OMNI_V10_RISK_CONFIG.bankrollUsd,
+      equityUsd: riskConfig.bankrollUsd,
       hwmFloorUsd: null,
     },
   ]);
@@ -229,6 +255,8 @@ export function ApexOmniDeskV10() {
   const recentTicksRef = useRef(recentTicks);
   const liveMultipliersRef = useRef(liveMultipliersBySymbol);
   const lastEntryBarRef = useRef<number>(0);
+  const lastCloseAtRef = useRef<number>(0);
+  const lastCloseBarTsRef = useRef<number>(0);
   const closingPositionIdsRef = useRef<Set<string>>(new Set());
   const hunterAbortRef = useRef<AbortController | null>(null);
   const orderInFlightRef = useRef(false);
@@ -333,6 +361,9 @@ export function ApexOmniDeskV10() {
       if (closingPositionIdsRef.current.has(pos.id)) return;
       closingPositionIdsRef.current.add(pos.id);
       positionsRef.current = positionsRef.current.filter((p) => p.id !== pos.id);
+      const closedNow = Date.now();
+      lastCloseAtRef.current = closedNow;
+      lastCloseBarTsRef.current = Math.floor(closedNow / 60_000) * 60_000;
 
       const cfg = riskConfigRef.current;
       const dir = pos.side === 'MULTUP' ? 1 : -1;
@@ -420,10 +451,15 @@ export function ApexOmniDeskV10() {
           pushLog('RISK', pos.symbol, `HWM LOCK ACIONADO: lucro protegido em ${formatUsd(nextRealized, true)} (50% do pico ${formatUsd(nextPeak, true)}).`);
         }
 
+        const nextFloating = Number(
+          positionsRef.current.reduce((s, p) => s + p.floatingPnlUsd, 0).toFixed(2)
+        );
+
         return {
           ...prev,
           balanceUsd: nextBalance,
-          equityUsd: Number((nextBalance + prev.floatingPnlUsd).toFixed(2)),
+          floatingPnlUsd: nextFloating,
+          equityUsd: Number((nextBalance + nextFloating).toFixed(2)),
           realizedDailyPnlUsd: nextRealized,
           sessionPeakPnlUsd: nextPeak,
           hwmFloorUsd: nextHwmFloor,
@@ -879,6 +915,10 @@ export function ApexOmniDeskV10() {
       if (cooldownUntilRef.current && Date.now() < cooldownUntilRef.current) return;
       if (positionsRef.current.length >= cfg.maxConcurrentPositions) return;
       if (lastEntryBarRef.current === bucketTs) return; // Máx 1 entrada por barra M1
+      // Período refratário pós-fechamento: impede reentrada imediata no mesmo topo/fundo do TP ou SL!
+      if (lastCloseBarTsRef.current === bucketTs || Date.now() - lastCloseAtRef.current < 25_000) {
+        return;
+      }
 
       const liveKelly = computeBayesianKellySnapshot(
         closedTradesRef.current,
@@ -1304,6 +1344,21 @@ export function ApexOmniDeskV10() {
               <span className="font-mono tabular-nums">
                 Feed {dataSource === 'DERIV_WS' ? 'Deriv.com' : 'Local'} · Ping {account.pingMs}ms
               </span>
+              {(account.connectionState === 'FALLBACK_SIM' ||
+                account.connectionState === 'DISCONNECTED' ||
+                account.connectionState === 'ERROR') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pushLog('INFO', selectedSymbolRef.current, 'Tentando reconexão direta ao WebSocket Deriv.com...');
+                    void bridgeRef.current?.connect(executionModeRef.current, selectedSymbolRef.current);
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Reconectar Deriv
+                </button>
+              )}
             </div>
           </div>
 
@@ -1863,13 +1918,43 @@ export function ApexOmniDeskV10() {
 
           {/* Diagnóstico do Gatilho Atual */}
           <div className="border-t border-border pt-2.5 text-xs">
-            <div className="text-[11px] text-muted-foreground">Diagnóstico em Tempo Real</div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">Diagnóstico em Tempo Real</span>
+              <span
+                className={cn(
+                  'font-mono text-[11px] font-medium',
+                  hardLockReason
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : armed
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                )}
+              >
+                {hardLockReason
+                  ? 'TRAVA ATIVA'
+                  : armed
+                  ? 'AUTOMÁTICO ARMADO'
+                  : 'DESARMADO'}
+              </span>
+            </div>
             <div className="mt-0.5 text-foreground">
-              {telemetry.vetoReason
-                ? `Aguardando: ${telemetry.vetoReason}`
-                : `Estratégia ativa: ${
+              {hardLockReason
+                ? `Bloqueado: ${hardLockReason}`
+                : activeCooldownSec > 0
+                ? `Em cooldown de proteção (${activeCooldownSec}s restantes).`
+                : positions.length >= riskConfig.maxConcurrentPositions
+                ? `Posição ativa (${positions.length}/${riskConfig.maxConcurrentPositions}) — gerenciando BE/Trailing ATR.`
+                : telemetry.vetoReason
+                ? `Aguardando gatilho: ${telemetry.vetoReason}`
+                : !armed
+                ? `Sinal liberado (${
                     telemetry.recommendedStrategy === 'TREND_KALMAN_BREAKOUT'
-                      ? 'Kalman Breakout + Trailing ATR'
+                      ? 'Kalman Trend'
+                      : 'Keltner OU'
+                  }) — clique em "Armar Robô" para disparar no automático.`
+                : `Pronto para disparo automático: ${
+                    telemetry.recommendedStrategy === 'TREND_KALMAN_BREAKOUT'
+                      ? 'Kalman Breakout / Pullback + Trailing ATR'
                       : 'Reversão Keltner OU + Alvo VWAP'
                   }`}
             </div>
