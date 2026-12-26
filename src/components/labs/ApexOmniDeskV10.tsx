@@ -30,9 +30,11 @@ import { Button } from '@/components/ui/button';
 import { OmniV10Chart } from '@/components/labs/OmniV10Chart';
 import {
   computeBayesianKellySnapshot,
+  computeHurstExponent,
   computeMultiplierOrderUsdLimits,
   computeMultiplierPnlUsd,
   computeOmniV10Telemetry,
+  computeReturnEntropy,
   createInitialV10ShadowVariants,
   DEFAULT_OMNI_V10_RISK_CONFIG,
   enrichOmniV10Candles,
@@ -45,6 +47,7 @@ import {
   OMNI_V10_BANKROLL_PRESETS,
   recomputeShadowVariantMetrics,
   selectOptimalMultiplier,
+  warmStartShadowVariants,
 } from '@/engines/omni-v10-quant-engine';
 import {
   checkClaritasDerivCredentials,
@@ -62,6 +65,7 @@ import type {
   OmniV10ClosedTrade,
   OmniV10ConnectionState,
   OmniV10DecisionLog,
+  OmniV10EquityPoint,
   OmniV10ExecutionMode,
   OmniV10Position,
   OmniV10RiskConfig,
@@ -163,16 +167,41 @@ export function ApexOmniDeskV10() {
 
   const [positions, setPositions] = useState<OmniV10Position[]>([]);
   const [closedTrades, setClosedTrades] = useState<OmniV10ClosedTrade[]>([]);
+  const [equityCurve, setEquityCurve] = useState<OmniV10EquityPoint[]>(() => [
+    {
+      step: 0,
+      timestamp: Date.now(),
+      equityUsd: DEFAULT_OMNI_V10_RISK_CONFIG.bankrollUsd,
+      hwmFloorUsd: null,
+    },
+  ]);
   const [shadowVariants, setShadowVariants] = useState<OmniV10ShadowVariant[]>(() =>
-    createInitialV10ShadowVariants()
+    createInitialV10ShadowVariants('1HZ25V')
   );
+  const [liveMultipliersBySymbol, setLiveMultipliersBySymbol] = useState<Record<string, number[]>>({});
   const [logs, setLogs] = useState<OmniV10DecisionLog[]>([]);
   const [logFilter, setLogFilter] = useState<'ALL' | OmniV10DecisionLog['level']>('ALL');
 
   // ---- Governador de Cooldown & Travas ----
   const [consecutiveLosses, setConsecutiveLosses] = useState(0);
   const [cooldownUntil, setCooldownUntil] = useState<number | null>(null);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [hardLockReason, setHardLockReason] = useState<string | null>(null);
+
+  // Ticker de 1 segundo ativo SOMENTE durante cooldown (evita contador congelado sem ticks)
+  useEffect(() => {
+    if (!cooldownUntil) return;
+    setCooldownNowMs(Date.now());
+    const id = setInterval(() => {
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (now >= cooldownUntil) {
+        setCooldownUntil(null);
+        setConsecutiveLosses(0);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [cooldownUntil]);
 
   // ---- Estado do Caçador Multi-Ativos OOS ----
   const [hunterFilter, setHunterFilter] = useState<HunterFilterClass>('SYNTH_24X7');
@@ -198,7 +227,9 @@ export function ApexOmniDeskV10() {
   const consecutiveLossesRef = useRef(consecutiveLosses);
   const rawCandlesRef = useRef(rawCandles);
   const recentTicksRef = useRef(recentTicks);
+  const liveMultipliersRef = useRef(liveMultipliersBySymbol);
   const lastEntryBarRef = useRef<number>(0);
+  const closingPositionIdsRef = useRef<Set<string>>(new Set());
   const hunterAbortRef = useRef<AbortController | null>(null);
   const orderInFlightRef = useRef(false);
 
@@ -214,11 +245,19 @@ export function ApexOmniDeskV10() {
   consecutiveLossesRef.current = consecutiveLosses;
   rawCandlesRef.current = rawCandles;
   recentTicksRef.current = recentTicks;
+  liveMultipliersRef.current = liveMultipliersBySymbol;
 
-  const spec = useMemo(() => getOmniV10AssetSpec(selectedSymbol), [selectedSymbol]);
+  const spec = useMemo(() => {
+    const base = getOmniV10AssetSpec(selectedSymbol);
+    const liveMults = liveMultipliersBySymbol[selectedSymbol];
+    if (liveMults && liveMults.length > 0) {
+      return { ...base, supportedMultipliers: liveMults };
+    }
+    return base;
+  }, [selectedSymbol, liveMultipliersBySymbol]);
 
   const enrichedCandles: OmniV10Candle[] = useMemo(
-    () => enrichOmniV10Candles(rawCandles),
+    () => enrichOmniV10Candles(rawCandles.slice(-160)),
     [rawCandles]
   );
 
@@ -290,6 +329,11 @@ export function ApexOmniDeskV10() {
       reason: OmniV10ClosedTrade['closeReason'],
       brokerPnlOverride?: number
     ) => {
+      // Proteção anti-duplicação contra rajadas de ticks WebSocket em milissegundos
+      if (closingPositionIdsRef.current.has(pos.id)) return;
+      closingPositionIdsRef.current.add(pos.id);
+      positionsRef.current = positionsRef.current.filter((p) => p.id !== pos.id);
+
       const cfg = riskConfigRef.current;
       const dir = pos.side === 'MULTUP' ? 1 : -1;
       const initialRiskPts = Math.max(
@@ -336,7 +380,7 @@ export function ApexOmniDeskV10() {
       setPositions((prev) => prev.filter((p) => p.id !== pos.id));
       setClosedTrades((prev) => [closed, ...prev].slice(0, 150));
 
-      // Atualiza saldo paper e governança diária / HWM
+      // Atualiza saldo paper, curva de capital e governança diária / HWM
       setAccount((prev) => {
         const nextRealized = Number((prev.realizedDailyPnlUsd + finalPnl).toFixed(2));
         const nextBalance =
@@ -348,6 +392,18 @@ export function ApexOmniDeskV10() {
           cfg.hwmProfitLockEnabled && nextPeak >= cfg.hwmLockMinProfitUsd
             ? Number((nextPeak * 0.5).toFixed(2))
             : prev.hwmFloorUsd;
+        const baseBankroll = Number((nextBalance - nextRealized).toFixed(2));
+
+        setEquityCurve((curvePrev) => [
+          ...curvePrev.slice(-79),
+          {
+            step: curvePrev.length,
+            timestamp: Date.now(),
+            equityUsd: nextBalance,
+            hwmFloorUsd:
+              nextHwmFloor !== null ? Number((baseBankroll + nextHwmFloor).toFixed(2)) : null,
+          },
+        ]);
 
         // Dispara travas institucionais se violadas
         if (nextRealized <= -cfg.dailyMaxLossUsd) {
@@ -626,9 +682,19 @@ export function ApexOmniDeskV10() {
       if (nextRaw.length < 20) return;
 
       const cfg = riskConfigRef.current;
-      const activeSpec = getOmniV10AssetSpec(tick.symbol);
-      const candles = enrichOmniV10Candles(nextRaw);
-      const liveTel = computeOmniV10Telemetry(candles, nextTicks, activeSpec, cfg);
+      const baseSpec = getOmniV10AssetSpec(tick.symbol);
+      const liveMults = liveMultipliersRef.current[tick.symbol];
+      const activeSpec =
+        liveMults && liveMults.length > 0 ? { ...baseSpec, supportedMultipliers: liveMults } : baseSpec;
+
+      // Calcula enriquecimento + Hurst + Entropia 1 ÚNICA VEZ por tick (reduz ~75% de CPU!)
+      const candles = enrichOmniV10Candles(nextRaw.slice(-160));
+      const closes = candles.map((c) => c.close);
+      const sharedStructural = {
+        hurstExponent: computeHurstExponent(closes.slice(-120)),
+        returnEntropy: computeReturnEntropy(closes, 64),
+      };
+      const liveTel = computeOmniV10Telemetry(candles, nextTicks, activeSpec, cfg, sharedStructural);
       const currentAtr = liveTel.atr;
 
       // 1. Atualiza posições abertas (Break-Even 1R + Trailing Stop ATR + P&L Flutuante)
@@ -638,6 +704,7 @@ export function ApexOmniDeskV10() {
         const toClose: Array<{ pos: OmniV10Position; exitPrice: number; reason: OmniV10ClosedTrade['closeReason'] }> = [];
 
         for (const pos of positionsRef.current) {
+          if (closingPositionIdsRef.current.has(pos.id)) continue;
           if (pos.symbol !== tick.symbol) {
             stillOpen.push(pos);
             totalFloating += pos.floatingPnlUsd;
@@ -653,22 +720,19 @@ export function ApexOmniDeskV10() {
 
           if (evalRes.stopLossMoved && evalRes.protectionEvent) {
             pushLog('GUARD', pos.symbol, evalRes.protectionEvent);
-            // Em Deriv API Demo/Real, envia contract_update real para travar SL na corretora
             if (
               (pos.mode === 'DERIV_API_DEMO' || pos.mode === 'DERIV_API_REAL') &&
               pos.contractId &&
               bridgeRef.current
             ) {
-              // No Deriv Multiplier, stop_loss é o valor máximo de perda em USD; ao armar BE, reduzimos para mínimo ($0.10)
               void bridgeRef.current.updateMultiplierLimits({
                 contractId: pos.contractId,
-                stopLossUsd: 0.1,
+                stopLossUsd: Math.max(0.2, Number((pos.stakeUsd * 0.1).toFixed(2))),
               });
             }
           }
 
           if (evalRes.shouldClose && evalRes.closeReason) {
-            // Em Deriv API real, se Break-Even ou Trailing disparou pelo preço, fecha via sell
             if (
               (pos.mode === 'DERIV_API_DEMO' || pos.mode === 'DERIV_API_REAL') &&
               pos.contractId &&
@@ -699,7 +763,7 @@ export function ApexOmniDeskV10() {
         }));
       }
 
-      // 2. Atualiza Arena Shadow (3 modelos competindo em paralelo no mesmo stream Deriv)
+      // 2. Atualiza Arena Shadow (3 modelos em paralelo — trava 1 entrada/barra + SL/TP pós-slippage)
       setShadowVariants((prevVariants) =>
         prevVariants.map((variant) => {
           const vCfg: OmniV10RiskConfig = { ...cfg, ...variant.overrides };
@@ -741,14 +805,16 @@ export function ApexOmniDeskV10() {
               return recomputeShadowVariantMetrics({
                 ...variant,
                 openPosition: null,
+                liveTradesCount: variant.liveTradesCount + 1,
                 closedTrades: [closed, ...variant.closedTrades].slice(0, 80),
               });
             }
             return { ...variant, openPosition: evalRes.updatedPosition };
           }
 
-          if (!variant.openPosition) {
-            const vTel = computeOmniV10Telemetry(candles, nextTicks, activeSpec, vCfg);
+          // Trava de 1 entrada por barra M1 idêntica ao Motor Principal!
+          if (!variant.openPosition && variant.lastEntryBarTs !== bucketTs) {
+            const vTel = computeOmniV10Telemetry(candles, nextTicks, activeSpec, vCfg, sharedStructural);
             const vKelly = computeBayesianKellySnapshot(variant.closedTrades, cfg.bankrollUsd, vCfg);
             const vDec = evaluateOmniV10Signal({
               candles,
@@ -763,6 +829,10 @@ export function ApexOmniDeskV10() {
               const side: OmniV10Side = vDec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN';
               const slip = (side === 'MULTUP' ? 1 : -1) * (cfg.paperSlippageBps / 10000);
               const fill = vDec.entryPrice * (1 + slip);
+              const slDist = Math.abs(vDec.entryPrice - vDec.stopLossPrice);
+              const tpDist = Math.abs(vDec.takeProfitPrice - vDec.entryPrice);
+              const adjSl = side === 'MULTUP' ? fill - slDist : fill + slDist;
+              const adjTp = side === 'MULTUP' ? fill + tpDist : fill - tpDist;
               const comm = Number(
                 (vDec.stakeUsd * vDec.multiplier * (activeSpec.estimatedCommissionBps / 10000)).toFixed(3)
               );
@@ -776,9 +846,9 @@ export function ApexOmniDeskV10() {
                 multiplier: vDec.multiplier,
                 entryPrice: fill,
                 currentPrice: fill,
-                stopLossPrice: vDec.stopLossPrice,
-                initialStopLossPrice: vDec.stopLossPrice,
-                takeProfitPrice: vDec.takeProfitPrice,
+                stopLossPrice: adjSl,
+                initialStopLossPrice: adjSl,
+                takeProfitPrice: adjTp,
                 stopLossUsd: vDec.stopLossUsd,
                 takeProfitUsd: vDec.takeProfitUsd,
                 commissionUsd: comm,
@@ -796,7 +866,7 @@ export function ApexOmniDeskV10() {
                 entropyAtEntry: vTel.returnEntropy,
                 kalmanSlopeAtEntry: vTel.kalmanSlopeNormalized,
               };
-              return { ...variant, openPosition: shadowPos };
+              return { ...variant, openPosition: shadowPos, lastEntryBarTs: bucketTs };
             }
           }
           return variant;
@@ -909,10 +979,22 @@ export function ApexOmniDeskV10() {
         setRawCandles(candles);
         recentTicksRef.current = [];
         setRecentTicks([]);
+
+        // Pré-aquecimento instantâneo da Arena Shadow nas 160 velas M1 reais carregadas
+        const activeSpec = getOmniV10AssetSpec(sym);
+        const enriched = enrichOmniV10Candles(candles.slice(-160));
+        const warmed = warmStartShadowVariants({
+          candles: enriched,
+          spec: activeSpec,
+          config: riskConfigRef.current,
+        });
+        setShadowVariants(warmed);
+
+        const totalWarmTrades = warmed.reduce((acc, v) => acc + v.warmupTradesCount, 0);
         pushLog(
           'INFO',
           sym,
-          `Histórico carregado: ${candles.length} velas M1 (${source === 'DERIV_WS' ? 'Deriv.com Ao Vivo' : 'Fallback Local'}).`
+          `Histórico carregado: ${candles.length} velas M1 (${source === 'DERIV_WS' ? 'Deriv.com Ao Vivo' : 'Fallback Local'}) · Arena Shadow pré-aquecida (${totalWarmTrades} trades OOS nos 3 modelos).`
         );
       },
       onTick: processIncomingTick,
@@ -920,6 +1002,9 @@ export function ApexOmniDeskV10() {
         setAccount((prev) => ({ ...prev, pingMs }));
       },
       onContractUpdate: handleBrokerContractUpdate,
+      onLiveMultipliers: (sym, multipliers) => {
+        setLiveMultipliersBySymbol((prev) => ({ ...prev, [sym]: multipliers }));
+      },
     });
 
     bridgeRef.current = bridge;
@@ -939,7 +1024,7 @@ export function ApexOmniDeskV10() {
       selectedSymbolRef.current = nextSymbol;
       lastEntryBarRef.current = 0;
       setLastTick(null);
-      setShadowVariants(createInitialV10ShadowVariants());
+      setShadowVariants(createInitialV10ShadowVariants(nextSymbol));
       void bridgeRef.current?.switchSymbol(nextSymbol);
       pushLog('HUNTER', nextSymbol, `Mesa sintonizada em ${getOmniV10AssetSpec(nextSymbol).label} (${nextSymbol}).`);
     },
@@ -1128,7 +1213,25 @@ export function ApexOmniDeskV10() {
   }, [logs, logFilter]);
 
   const activeCooldownSec =
-    cooldownUntil && cooldownUntil > Date.now() ? Math.ceil((cooldownUntil - Date.now()) / 1000) : 0;
+    cooldownUntil && cooldownUntil > cooldownNowMs
+      ? Math.ceil((cooldownUntil - cooldownNowMs) / 1000)
+      : 0;
+
+  // Líder atual da Arena Shadow (melhor Expectância E(R), desempate por PnL Líquido)
+  const shadowLeaderId = useMemo(() => {
+    const withTrades = shadowVariants.filter((v) => v.closedTrades.length > 0);
+    if (withTrades.length === 0) return null;
+    const sorted = [...withTrades].sort((a, b) => {
+      if (b.expectancyR !== a.expectancyR) return b.expectancyR - a.expectancyR;
+      return b.netPnlUsd - a.netPnlUsd;
+    });
+    return sorted[0].id;
+  }, [shadowVariants]);
+
+  const topHunterPodium = useMemo(
+    () => hunterResults.filter((r) => r.verdict !== 'BLOQUEADO').slice(0, 3),
+    [hunterResults]
+  );
 
   const connectionLabel =
     account.connectionState === 'LIVE_DERIV'
@@ -1331,7 +1434,17 @@ export function ApexOmniDeskV10() {
               <button
                 key={preset.label}
                 type="button"
-                onClick={() => applyBankrollPreset(preset)}
+                onClick={() => {
+                  applyBankrollPreset(preset);
+                  setEquityCurve([
+                    {
+                      step: 0,
+                      timestamp: Date.now(),
+                      equityUsd: preset.bankrollUsd,
+                      hwmFloorUsd: null,
+                    },
+                  ]);
+                }}
                 className={cn(
                   'rounded border px-2 py-1 font-mono tabular-nums whitespace-nowrap transition-colors',
                   riskConfig.bankrollUsd === preset.bankrollUsd
@@ -1344,6 +1457,43 @@ export function ApexOmniDeskV10() {
             ))}
           </div>
         </div>
+
+        {/* Pódio Rápido do Caçador OOS (Top 3 Ativos Validados — Troca em 1 clique) */}
+        {topHunterPodium.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2.5 text-xs">
+            <span className="text-muted-foreground font-medium">Pódio Caçador OOS:</span>
+            {topHunterPodium.map((item, idx) => {
+              const isCurrent = item.symbol === selectedSymbol;
+              return (
+                <button
+                  key={item.symbol}
+                  type="button"
+                  onClick={() => handleSelectSymbol(item.symbol)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] tabular-nums whitespace-nowrap transition-colors',
+                    isCurrent
+                      ? 'border-primary bg-primary/10 text-primary font-semibold'
+                      : 'border-border bg-background text-foreground hover:bg-muted/50'
+                  )}
+                >
+                  <span className="text-muted-foreground">#{idx + 1}</span>
+                  <span>{item.shortLabel}</span>
+                  <span className={verdictStyle(item.verdict)}>· {item.compositeScore}</span>
+                  <span
+                    className={
+                      item.oosExpectancyR >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }
+                  >
+                    {item.oosExpectancyR >= 0 ? '+' : ''}
+                    {item.oosExpectancyR.toFixed(2)}R
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Avisos Contextuais (Credenciais Deriv, Confirmação Real, Travas) */}
         {(executionMode === 'DERIV_API_DEMO' && !credsStatus.hasDemoCreds) ||
@@ -1978,9 +2128,60 @@ export function ApexOmniDeskV10() {
           </div>
         )}
 
-        {/* ---------- ABA 2: POSIÇÕES ABERTAS & HISTÓRICO ---------- */}
+        {/* ---------- ABA 2: POSIÇÕES ABERTAS, CURVA DE CAPITAL & HISTÓRICO ---------- */}
         {activeTab === 'POSITIONS' && (
           <div className="flex flex-col gap-5 p-4">
+            {/* Curva de Capital da Sessão + Piso High-Water Mark */}
+            {equityCurve.length >= 2 && (() => {
+              const vals = equityCurve.flatMap((pt) =>
+                pt.hwmFloorUsd !== null ? [pt.equityUsd, pt.hwmFloorUsd] : [pt.equityUsd]
+              );
+              const lo = Math.min(...vals);
+              const hi = Math.max(...vals);
+              const span = Math.max(hi - lo, 0.5);
+              const W = 720;
+              const H = 84;
+              const toX = (idx: number) =>
+                10 + ((W - 20) * idx) / Math.max(1, equityCurve.length - 1);
+              const toY = (val: number) => 10 + (H - 20) * (1 - (val - lo) / span);
+              const linePath = equityCurve
+                .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(pt.equityUsd).toFixed(1)}`)
+                .join(' ');
+              const latestHwm = equityCurve[equityCurve.length - 1]?.hwmFloorUsd;
+              return (
+                <div className="rounded-md border border-border bg-background p-3">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums">
+                    <span className="font-sans font-semibold text-foreground">
+                      Curva de Capital da Sessão ({equityCurve.length - 1} trades)
+                    </span>
+                    <span className="text-muted-foreground">
+                      Min {formatUsd(lo)} · Atual {formatUsd(account.balanceUsd)} · Pico {formatUsd(hi)}
+                      {latestHwm !== null ? ` · Piso HWM ${formatUsd(latestHwm)}` : ''}
+                    </span>
+                  </div>
+                  <svg viewBox={`0 0 ${W} ${H}`} className="h-[84px] w-full">
+                    {latestHwm !== null && (
+                      <line
+                        x1={10}
+                        y1={toY(latestHwm)}
+                        x2={W - 10}
+                        y2={toY(latestHwm)}
+                        stroke="#f59e0b"
+                        strokeWidth="1.1"
+                        strokeDasharray="4 3"
+                      />
+                    )}
+                    <path
+                      d={linePath}
+                      fill="none"
+                      stroke={account.realizedDailyPnlUsd >= 0 ? '#10b981' : '#f43f5e'}
+                      strokeWidth="2"
+                    />
+                  </svg>
+                </div>
+              );
+            })()}
+
             <div>
               <h3 className="mb-2 text-xs font-semibold text-foreground">
                 Contratos Multiplier Abertos ({positions.length})
@@ -2160,71 +2361,112 @@ export function ApexOmniDeskV10() {
           </div>
         )}
 
-        {/* ---------- ABA 3: ARENA SHADOW (3 MODELOS EM PARALELO) ---------- */}
+        {/* ---------- ABA 3: ARENA SHADOW (3 MODELOS EM PARALELO COM PRÉ-AQUECIMENTO OOS) ---------- */}
         {activeTab === 'ARENA' && (
-          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-3">
-            {shadowVariants.map((variant) => (
-              <div
-                key={variant.id}
-                className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-background p-4"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-foreground">{variant.name}</span>
-                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                      {variant.closedTrades.length} trades
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">{variant.description}</p>
-
-                  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border pt-3 font-mono text-xs tabular-nums">
-                    <div>
-                      <div className="font-sans text-[10px] text-muted-foreground">PnL Líquido</div>
-                      <div
-                        className={cn(
-                          'font-semibold',
-                          variant.netPnlUsd >= 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                        )}
-                      >
-                        {formatUsd(variant.netPnlUsd, true)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[10px] text-muted-foreground">Expectância E(R)</div>
-                      <div className="font-semibold text-foreground">
-                        {variant.expectancyR >= 0 ? '+' : ''}
-                        {variant.expectancyR.toFixed(2)}R
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[10px] text-muted-foreground">Win Rate / PF</div>
-                      <div>
-                        {variant.winRate.toFixed(0)}% · PF {variant.profitFactor.toFixed(2)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="font-sans text-[10px] text-muted-foreground">Status Ao Vivo</div>
-                      <div className="truncate">
-                        {variant.openPosition
-                          ? `${variant.openPosition.side} (${formatUsd(variant.openPosition.floatingPnlUsd, true)})`
-                          : 'Monitorando'}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => promoteShadowVariant(variant)}
-                  className="w-full text-xs"
-                >
-                  Promover Parâmetros para Motor Principal
-                </Button>
+          <div className="flex flex-col gap-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-muted-foreground">
+                Competição paralela em <span className="font-mono font-semibold text-foreground">{spec.symbol}</span>{' '}
+                (pré-aquecida nas 160 velas M1 reais da Deriv + atualizada a cada tick ao vivo com slippage, Break-Even 1R e trava de 1 entrada/barra).
               </div>
-            ))}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const warmed = warmStartShadowVariants({
+                    candles: enrichedCandles,
+                    spec,
+                    config: riskConfig,
+                  });
+                  setShadowVariants(warmed);
+                  pushLog('INFO', spec.symbol, `Arena Shadow recalibrada manualmente nas ${enrichedCandles.length} velas M1 atuais.`);
+                }}
+                className="h-7 text-xs whitespace-nowrap"
+              >
+                <RefreshCw className="mr-1.5 h-3 w-3" />
+                Recalibrar Arena
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {shadowVariants.map((variant) => {
+                const isLeader = shadowLeaderId === variant.id;
+                return (
+                  <div
+                    key={variant.id}
+                    className={cn(
+                      'flex flex-col justify-between gap-3 rounded-lg border bg-background p-4',
+                      isLeader ? 'border-emerald-500/60' : 'border-border'
+                    )}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-foreground">{variant.name}</span>
+                        <span
+                          className={cn(
+                            'font-mono text-xs tabular-nums',
+                            isLeader
+                              ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                              : 'text-muted-foreground'
+                          )}
+                        >
+                          {isLeader ? 'Líder · ' : ''}
+                          {variant.closedTrades.length}t ({variant.warmupTradesCount} OOS / {variant.liveTradesCount} vivo)
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground">{variant.description}</p>
+
+                      <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border pt-3 font-mono text-xs tabular-nums">
+                        <div>
+                          <div className="font-sans text-[10px] text-muted-foreground">PnL Líquido</div>
+                          <div
+                            className={cn(
+                              'font-semibold',
+                              variant.netPnlUsd >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            )}
+                          >
+                            {formatUsd(variant.netPnlUsd, true)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-[10px] text-muted-foreground">Expectância E(R)</div>
+                          <div className="font-semibold text-foreground">
+                            {variant.expectancyR >= 0 ? '+' : ''}
+                            {variant.expectancyR.toFixed(2)}R
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-[10px] text-muted-foreground">Win Rate / PF</div>
+                          <div>
+                            {variant.winRate.toFixed(0)}% · PF {variant.profitFactor.toFixed(2)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-[10px] text-muted-foreground">Max DD / Ao Vivo</div>
+                          <div className="truncate">
+                            -{formatUsd(variant.maxDrawdownUsd)} ·{' '}
+                            {variant.openPosition
+                              ? `${variant.openPosition.side} (${formatUsd(variant.openPosition.floatingPnlUsd, true)})`
+                              : 'Monitorando'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <Button
+                      size="sm"
+                      variant={isLeader ? 'default' : 'outline'}
+                      onClick={() => promoteShadowVariant(variant)}
+                      className="w-full text-xs"
+                    >
+                      {isLeader ? 'Promover Líder para Motor Principal' : 'Promover Parâmetros para Motor Principal'}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 

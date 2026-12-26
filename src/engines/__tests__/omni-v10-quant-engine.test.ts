@@ -9,13 +9,16 @@ import {
   computeKaufmanER,
   computeMultiplierPnlUsd,
   computeReturnEntropy,
+  createInitialV10ShadowVariants,
   DEFAULT_OMNI_V10_RISK_CONFIG,
   enrichOmniV10Candles,
   evaluatePositionProtection,
   generateFallbackSeedCandles,
   getOmniV10AssetSpec,
+  recomputeShadowVariantMetrics,
   runWalkForwardOosValidation,
   selectOptimalMultiplier,
+  warmStartShadowVariants,
 } from '../omni-v10-quant-engine';
 import type { OmniV10ClosedTrade, OmniV10Position } from '@/types/omni-desk-v10';
 
@@ -174,5 +177,61 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
     expect(report.compositeScore).toBeGreaterThanOrEqual(0);
     expect(report.compositeScore).toBeLessThanOrEqual(100);
     expect(['ELITE', 'APROVADO', 'OBSERVAR', 'BLOQUEADO']).toContain(report.verdict);
+  });
+
+  it('warm-starts all 3 Shadow Arena variants cleanly with finite metrics', () => {
+    const spec = getOmniV10AssetSpec('1HZ25V');
+    const raw = generateFallbackSeedCandles(spec, 160);
+    const enriched = enrichOmniV10Candles(raw);
+    const warmed = warmStartShadowVariants({
+      candles: enriched,
+      spec,
+      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+    });
+
+    expect(warmed.length).toBe(3);
+    for (const v of warmed) {
+      expect(v.symbol).toBe('1HZ25V');
+      expect(v.liveTradesCount).toBe(0);
+      expect(Number.isFinite(v.netPnlUsd)).toBe(true);
+      expect(Number.isFinite(v.maxDrawdownUsd)).toBe(true);
+      expect(v.maxDrawdownUsd).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('computes chronological max drawdown accurately on newest-first trade list', () => {
+    const base = createInitialV10ShadowVariants('1HZ25V')[0];
+    // Chronological sequence: +5.0 -> -2.0 -> -1.5 -> +4.0
+    // Peak=5.0, trough=1.5 => exact chronological Max DD = 3.50
+    const mk = (id: string, pnl: number): OmniV10ClosedTrade => ({
+      id,
+      contractId: null,
+      symbol: '1HZ25V',
+      side: 'MULTUP',
+      mode: 'DERIV_LIVE_PAPER',
+      stakeUsd: 2,
+      multiplier: 40,
+      entryPrice: 1000,
+      exitPrice: pnl >= 0 ? 1010 : 990,
+      openedAt: 0,
+      closedAt: 1,
+      pnlUsd: pnl,
+      commissionUsd: 0.04,
+      slippageBps: 1.5,
+      rMultiple: pnl >= 0 ? 1.5 : -1.0,
+      maxFavorableR: 1.5,
+      maxAdverseR: -1.0,
+      closeReason: pnl >= 0 ? 'TAKE_PROFIT' : 'STOP_LOSS',
+      regimeAtEntry: 'TREND_PERSISTENT',
+      strategyAtEntry: 'TREND_KALMAN_BREAKOUT',
+    });
+
+    // Stored newest-first: [+4.0, -1.5, -2.0, +5.0]
+    const updated = recomputeShadowVariantMetrics({
+      ...base,
+      closedTrades: [mk('4', 4.0), mk('3', -1.5), mk('2', -2.0), mk('1', 5.0)],
+    });
+    expect(updated.netPnlUsd).toBe(5.5);
+    expect(updated.maxDrawdownUsd).toBe(3.5);
   });
 });

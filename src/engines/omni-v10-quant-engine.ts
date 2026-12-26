@@ -719,7 +719,8 @@ export function computeOmniV10Telemetry(
   candles: OmniV10Candle[],
   recentTicks: OmniV10Tick[],
   spec: OmniV10AssetSpec,
-  config: OmniV10RiskConfig
+  config: OmniV10RiskConfig,
+  precomputed?: { hurstExponent?: number; returnEntropy?: number }
 ): OmniV10QuantTelemetry {
   if (candles.length < 18) {
     const lastPrice = candles[candles.length - 1]?.close ?? spec.fallbackBasePrice;
@@ -755,8 +756,14 @@ export function computeOmniV10Telemetry(
 
   const closes = candles.map((c) => c.close);
   const latest = candles[candles.length - 1];
-  const hurstExponent = computeHurstExponent(closes.slice(-120));
-  const returnEntropy = computeReturnEntropy(closes, 64);
+  const hurstExponent =
+    typeof precomputed?.hurstExponent === 'number'
+      ? precomputed.hurstExponent
+      : computeHurstExponent(closes.slice(-120));
+  const returnEntropy =
+    typeof precomputed?.returnEntropy === 'number'
+      ? precomputed.returnEntropy
+      : computeReturnEntropy(closes, 64);
   const kaufmanEr = latest.kaufmanEr;
 
   // ATR Z-Score (volatilidade relativa sobre janela de 30 velas)
@@ -1526,13 +1533,14 @@ export function runWalkForwardOosValidation(params: {
   };
 }
 
-/** 13. MODELOS COMPETITIVOS DA ARENA SHADOW (3 PERFIS PARALELOS AO VIVO) */
-export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
+/** 13. MODELOS COMPETITIVOS DA ARENA SHADOW (3 PERFIS PARALELOS AO VIVO + PRÉ-AQUECIMENTO OOS) */
+export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10ShadowVariant[] {
   return [
     {
       id: 'KALMAN_ALPHA',
       name: 'Kalman Alpha v10 (Balanceado)',
       description: 'Multi-Regime equilibrado: Hurst + Kalman Breakout + Keltner OU com Break-Even 1R.',
+      symbol,
       overrides: {
         erTrendThreshold: 0.56,
         erRangeThreshold: 0.34,
@@ -1543,6 +1551,9 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
       },
       openPosition: null,
       closedTrades: [],
+      lastEntryBarTs: 0,
+      warmupTradesCount: 0,
+      liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
       profitFactor: 0,
@@ -1554,6 +1565,7 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
       id: 'TREND_SURFER',
       name: 'Hurst Trend Surfer',
       description: 'Especialista em tendências persistentes (H > 0.55) com alvo longo 2.8x ATR e trailing solto.',
+      symbol,
       overrides: {
         erTrendThreshold: 0.5,
         erRangeThreshold: 0.24,
@@ -1564,6 +1576,9 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
       },
       openPosition: null,
       closedTrades: [],
+      lastEntryBarTs: 0,
+      warmupTradesCount: 0,
+      liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
       profitFactor: 0,
@@ -1575,6 +1590,7 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
       id: 'MEAN_SNIPER',
       name: 'Keltner OU Sniper',
       description: 'Focado em reversão à média anti-persistente com stops curtos e realização ágil na VWAP.',
+      symbol,
       overrides: {
         erTrendThreshold: 0.68,
         erRangeThreshold: 0.42,
@@ -1585,6 +1601,9 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
       },
       openPosition: null,
       closedTrades: [],
+      lastEntryBarTs: 0,
+      warmupTradesCount: 0,
+      liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
       profitFactor: 0,
@@ -1597,8 +1616,20 @@ export function createInitialV10ShadowVariants(): OmniV10ShadowVariant[] {
 
 export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): OmniV10ShadowVariant {
   const trades = variant.closedTrades;
-  if (trades.length === 0) return variant;
+  if (trades.length === 0) {
+    return {
+      ...variant,
+      netPnlUsd: 0,
+      winRate: 0,
+      profitFactor: 0,
+      expectancyR: 0,
+      maxDrawdownUsd: 0,
+      peakPnlUsd: 0,
+    };
+  }
 
+  // `closedTrades` é armazenado do mais recente para o mais antigo; percorre em ordem cronológica para drawdown exato!
+  const chronological = [...trades].reverse();
   let wins = 0;
   let grossWin = 0;
   let grossLoss = 0;
@@ -1607,7 +1638,7 @@ export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): Om
   let peakPnl = 0;
   let maxDd = 0;
 
-  for (const t of trades) {
+  for (const t of chronological) {
     if (t.pnlUsd >= 0) {
       wins += 1;
       grossWin += t.pnlUsd;
@@ -1630,6 +1661,197 @@ export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): Om
     maxDrawdownUsd: Number(maxDd.toFixed(2)),
     peakPnlUsd: Number(peakPnl.toFixed(2)),
   };
+}
+
+/**
+ * Pré-aquecimento instantâneo da Arena Shadow nas velas M1 reais carregadas da Deriv.
+ * Roda os 3 perfis em paralelo na cauda Out-of-Sample (últimos 65%) com slippage,
+ * comissão, Break-Even 1R, Trailing ATR e trava estrita de 1 entrada por vela M1.
+ */
+export function warmStartShadowVariants(params: {
+  candles: OmniV10Candle[];
+  spec: OmniV10AssetSpec;
+  config: OmniV10RiskConfig;
+}): OmniV10ShadowVariant[] {
+  const { candles, spec, config } = params;
+  const baseVariants = createInitialV10ShadowVariants(spec.symbol);
+  if (candles.length < 45) return baseVariants;
+
+  const startIdx = Math.max(24, Math.floor(candles.length * 0.35));
+
+  // Pré-calcula Hurst e Entropia por barra 1 única vez para os 3 modelos (3x mais rápido!)
+  const closes = candles.map((c) => c.close);
+  const barHurst = new Map<number, number>();
+  const barEntropy = new Map<number, number>();
+  for (let i = startIdx; i < candles.length; i += 1) {
+    const winStart = Math.max(0, i - 119);
+    const slice = closes.slice(winStart, i + 1);
+    barHurst.set(i, computeHurstExponent(slice));
+    barEntropy.set(i, computeReturnEntropy(slice, 64));
+  }
+
+  return baseVariants.map((variant) => {
+    const vCfg: OmniV10RiskConfig = { ...config, ...variant.overrides };
+    const closed: OmniV10ClosedTrade[] = [];
+    let openPos: OmniV10Position | null = null;
+    let lastEntryBarTs = 0;
+
+    for (let i = startIdx; i < candles.length; i += 1) {
+      const bar = candles[i];
+
+      if (openPos) {
+        // Verifica stop antes de alvo dentro da barra (conservador)
+        const slHit =
+          openPos.side === 'MULTUP'
+            ? bar.low <= openPos.stopLossPrice
+            : bar.high >= openPos.stopLossPrice;
+        const tpHit =
+          openPos.side === 'MULTUP'
+            ? bar.high >= openPos.takeProfitPrice
+            : bar.low <= openPos.takeProfitPrice;
+
+        if (slHit || tpHit) {
+          const exitPrice = slHit ? openPos.stopLossPrice : openPos.takeProfitPrice;
+          const dir = openPos.side === 'MULTUP' ? 1 : -1;
+          const riskPts = Math.max(
+            Math.abs(openPos.entryPrice - openPos.initialStopLossPrice),
+            openPos.entryPrice * 0.0001
+          );
+          const rMult = Number((((exitPrice - openPos.entryPrice) * dir) / riskPts).toFixed(2));
+          const pnlRes = computeMultiplierPnlUsd({
+            side: openPos.side,
+            stakeUsd: openPos.stakeUsd,
+            multiplier: openPos.multiplier,
+            entryPrice: openPos.entryPrice,
+            currentPrice: exitPrice,
+            commissionUsd: openPos.commissionUsd,
+          });
+          const closeReason: OmniV10ClosedTrade['closeReason'] = pnlRes.stoppedOut
+            ? 'STOP_OUT'
+            : tpHit && !slHit
+            ? 'TAKE_PROFIT'
+            : openPos.trailingUpdates > 0
+            ? 'TRAILING_STOP'
+            : openPos.breakEvenArmed
+            ? 'BREAK_EVEN'
+            : 'STOP_LOSS';
+
+          closed.unshift({
+            id: openPos.id,
+            contractId: null,
+            symbol: spec.symbol,
+            side: openPos.side,
+            mode: 'DERIV_LIVE_PAPER',
+            stakeUsd: openPos.stakeUsd,
+            multiplier: openPos.multiplier,
+            entryPrice: openPos.entryPrice,
+            exitPrice,
+            openedAt: openPos.openedAt,
+            closedAt: bar.timestamp,
+            pnlUsd: pnlRes.pnlUsd,
+            commissionUsd: openPos.commissionUsd,
+            slippageBps: openPos.slippageBps,
+            rMultiple: rMult,
+            maxFavorableR: openPos.maxFavorableR,
+            maxAdverseR: openPos.maxAdverseR,
+            closeReason,
+            regimeAtEntry: openPos.regimeAtEntry,
+            strategyAtEntry: openPos.strategyAtEntry,
+          });
+          openPos = null;
+          continue;
+        }
+
+        // Atualiza Break-Even 1R / Trailing Stop ATR usando o ponto favorável da barra
+        const favorable = openPos.side === 'MULTUP' ? bar.high : bar.low;
+        const evalFav = evaluatePositionProtection({
+          position: openPos,
+          currentPrice: favorable,
+          atr: bar.atr,
+          config: vCfg,
+        });
+        openPos = {
+          ...evalFav.updatedPosition,
+          currentPrice: bar.close,
+        };
+        continue;
+      }
+
+      if (lastEntryBarTs === bar.timestamp) continue;
+
+      const historySlice = candles.slice(Math.max(0, i - 80), i + 1);
+      const tel = computeOmniV10Telemetry(historySlice, [], spec, vCfg, {
+        hurstExponent: barHurst.get(i),
+        returnEntropy: barEntropy.get(i),
+      });
+      if (tel.recommendedStrategy === 'WAIT' || tel.spreadBlocked) continue;
+
+      const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
+      const kelly = computeBayesianKellySnapshot(closed, vCfg.bankrollUsd, vCfg);
+      const dec = evaluateOmniV10Signal({
+        candles: historySlice,
+        telemetry: tel,
+        spec,
+        config: vCfg,
+        kelly,
+        currentBid: bar.close - halfSpread,
+        currentAsk: bar.close + halfSpread,
+      });
+
+      if (dec.action !== 'HOLD') {
+        const side: OmniV10Side = dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN';
+        const slip = (side === 'MULTUP' ? 1 : -1) * (vCfg.paperSlippageBps / 10000);
+        const fill = dec.entryPrice * (1 + slip);
+        const slDist = Math.abs(dec.entryPrice - dec.stopLossPrice);
+        const tpDist = Math.abs(dec.takeProfitPrice - dec.entryPrice);
+        const adjSl = side === 'MULTUP' ? fill - slDist : fill + slDist;
+        const adjTp = side === 'MULTUP' ? fill + tpDist : fill - tpDist;
+        const comm = Number(
+          (dec.stakeUsd * dec.multiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3)
+        );
+        lastEntryBarTs = bar.timestamp;
+        openPos = {
+          id: `sh-warm-${variant.id}-${bar.timestamp}`,
+          contractId: null,
+          symbol: spec.symbol,
+          side,
+          mode: 'DERIV_LIVE_PAPER',
+          stakeUsd: dec.stakeUsd,
+          multiplier: dec.multiplier,
+          entryPrice: fill,
+          currentPrice: fill,
+          stopLossPrice: adjSl,
+          initialStopLossPrice: adjSl,
+          takeProfitPrice: adjTp,
+          stopLossUsd: dec.stopLossUsd,
+          takeProfitUsd: dec.takeProfitUsd,
+          commissionUsd: comm,
+          slippageBps: vCfg.paperSlippageBps,
+          openedAt: bar.timestamp,
+          floatingPnlUsd: -comm,
+          rMultiple: 0,
+          maxFavorableR: 0,
+          maxAdverseR: 0,
+          breakEvenArmed: false,
+          trailingUpdates: 0,
+          regimeAtEntry: dec.regime,
+          strategyAtEntry: dec.strategy,
+          hurstAtEntry: tel.hurstExponent,
+          entropyAtEntry: tel.returnEntropy,
+          kalmanSlopeAtEntry: tel.kalmanSlopeNormalized,
+        };
+      }
+    }
+
+    return recomputeShadowVariantMetrics({
+      ...variant,
+      openPosition: openPos,
+      closedTrades: closed.slice(0, 80),
+      lastEntryBarTs,
+      warmupTradesCount: closed.length,
+      liveTradesCount: 0,
+    });
+  });
 }
 
 /** Gerador de velas sintéticas de fallback (usado SOMENTE se Deriv WS estiver offline). */

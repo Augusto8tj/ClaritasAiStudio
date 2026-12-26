@@ -306,6 +306,7 @@ export interface OmniV10ShadowVariant {
   id: 'KALMAN_ALPHA' | 'TREND_SURFER' | 'MEAN_SNIPER';
   name: string;
   description: string;
+  symbol: string;
   overrides: {
     erTrendThreshold: number;
     erRangeThreshold: number;
@@ -316,12 +317,22 @@ export interface OmniV10ShadowVariant {
   };
   openPosition: OmniV10Position | null;
   closedTrades: OmniV10ClosedTrade[];
+  lastEntryBarTs: number;
+  warmupTradesCount: number;
+  liveTradesCount: number;
   netPnlUsd: number;
   winRate: number;
   profitFactor: number;
   expectancyR: number;
   maxDrawdownUsd: number;
   peakPnlUsd: number;
+}
+
+export interface OmniV10EquityPoint {
+  step: number;
+  timestamp: number;
+  equityUsd: number;
+  hwmFloorUsd: number | null;
 }
 
 export interface OmniV10DecisionLog {

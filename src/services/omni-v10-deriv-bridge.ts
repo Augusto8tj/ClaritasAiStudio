@@ -295,6 +295,7 @@ export interface OmniV10BridgeCallbacks {
   onTick: (tick: OmniV10Tick) => void;
   onPing: (pingMs: number) => void;
   onContractUpdate: (update: DerivOpenContractUpdate) => void;
+  onLiveMultipliers?: (symbol: string, multipliers: number[]) => void;
 }
 
 /**
@@ -302,7 +303,7 @@ export interface OmniV10BridgeCallbacks {
  * Suporta:
  * - DERIV_LIVE_PAPER: WebSocket público da Deriv (velas M1 + ticks 100% reais) sem token
  * - DERIV_API_DEMO / DERIV_API_REAL: WebSocket autenticado via deriv-connection-helper (OTP/Token)
- *   com execução real de MULTUP / MULTDOWN, limit_order, contract_update e sell.
+ *   com execução real de MULTUP / MULTDOWN, limit_order, contract_update, sell e reconexão automática.
  */
 export class OmniV10DerivBridge {
   private ws: WebSocket | null = null;
@@ -317,6 +318,8 @@ export class OmniV10DerivBridge {
   private tickSubscriptionId: string | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private lastMidBySymbol = new Map<string, number>();
   private currency = 'USD';
   private disposed = false;
@@ -381,6 +384,7 @@ export class OmniV10DerivBridge {
       socket.onopen = async () => {
         clearTimeout(connectTimeout);
         if (this.disposed || this.ws !== socket) return;
+        this.reconnectAttempts = 0;
 
         if (this.mode === 'DERIV_API_DEMO' || this.mode === 'DERIV_API_REAL') {
           const auth = await authorizeDerivSocketIfNeeded(
@@ -443,7 +447,21 @@ export class OmniV10DerivBridge {
         }
         this.pending.clear();
         if (!this.disposed && !this.fallbackTimer) {
-          this.callbacks.onConnectionChange('DISCONNECTED');
+          if (this.reconnectAttempts < 5) {
+            this.reconnectAttempts += 1;
+            const delayMs = Math.min(15000, 1800 * Math.pow(2, this.reconnectAttempts - 1));
+            this.callbacks.onConnectionChange(
+              'CONNECTING',
+              `Conexão Deriv interrompida — reconectando em ${Math.round(delayMs / 1000)}s (tentativa ${this.reconnectAttempts}/5)...`
+            );
+            this.reconnectTimer = setTimeout(() => {
+              if (!this.disposed) {
+                void this.connect(this.mode, this.symbol);
+              }
+            }, delayMs);
+          } else {
+            this.callbacks.onConnectionChange('DISCONNECTED', 'WebSocket Deriv encerrado após 5 tentativas de reconexão.');
+          }
         }
       };
     } catch {
@@ -470,6 +488,10 @@ export class OmniV10DerivBridge {
 
   public disconnect(): void {
     this.disposed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -556,6 +578,39 @@ export class OmniV10DerivBridge {
       }
     } catch {
       // Se mercado fechado (ex.: Forex fim de semana), avisa mantendo o histórico carregado
+    }
+
+    // 3. Descobre multiplicadores reais ativos na Deriv via contracts_for (em paralelo, não bloqueante)
+    void this.fetchLiveMultipliers(symbol);
+  }
+
+  private async fetchLiveMultipliers(symbol: string): Promise<void> {
+    if (!this.callbacks.onLiveMultipliers || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const res = await this.sendRequest({
+        contracts_for: symbol,
+        currency: this.currency || 'USD',
+      });
+      const cf = res.contracts_for as Record<string, unknown> | undefined;
+      const available = Array.isArray(cf?.available)
+        ? (cf?.available as Array<Record<string, unknown>>)
+        : [];
+      const multSet = new Set<number>();
+      for (const item of available) {
+        if (item.contract_type === 'MULTUP' || item.contract_type === 'MULTDOWN') {
+          const range = Array.isArray(item.multiplier_range) ? item.multiplier_range : [];
+          for (const m of range) {
+            const num = Number(m);
+            if (Number.isFinite(num) && num > 0) multSet.add(num);
+          }
+        }
+      }
+      if (multSet.size > 0 && this.symbol === symbol) {
+        const sorted = Array.from(multSet).sort((a, b) => a - b);
+        this.callbacks.onLiveMultipliers(symbol, sorted);
+      }
+    } catch {
+      // Mantém tabela padrão de multiplicadores do ativo
     }
   }
 
