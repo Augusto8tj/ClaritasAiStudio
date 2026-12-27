@@ -8,6 +8,8 @@
 
 import type {
   AdaptiveGovernanceState,
+  OmniV10DemoTrioBucket,
+  OmniV10ExecutableStrategy,
   OmniV10ExecutionMode,
   OmniV10ParamVersion,
   OmniV10RiskConfig,
@@ -22,6 +24,99 @@ const GOVERNANCE_STORAGE_KEY = 'claritas_omni_v10_governance_v1';
 const IDB_NAME = 'apex_omni_v10_ledger_db';
 const IDB_STORE = 'signal_ledger';
 const IDB_VERSION = 1;
+
+export function makeDemoTrioKey(
+  symbol: string,
+  strategy: OmniV10ExecutableStrategy
+): string {
+  return `${symbol.trim()}::${strategy}`;
+}
+
+export function isExecutableStrategy(
+  strategy: OmniV10StrategyTag | 'WAIT' | null | undefined
+): strategy is OmniV10ExecutableStrategy {
+  return strategy === 'TREND_KALMAN_BREAKOUT' || strategy === 'MEAN_REV_KELTNER_OU';
+}
+
+export function getDemoTrioStats(
+  version: OmniV10ParamVersion | undefined,
+  symbol: string | null | undefined,
+  strategy: OmniV10StrategyTag | 'WAIT' | null | undefined
+): { tradesCount: number; netRSeries: number[]; lowerCiR: number } {
+  if (!version || !symbol || !isExecutableStrategy(strategy)) {
+    return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
+  }
+  const buckets = version.demoBuckets;
+  const hasBuckets = Boolean(buckets && Object.keys(buckets).length > 0);
+  if (hasBuckets) {
+    const bucket = buckets![makeDemoTrioKey(symbol, strategy)];
+    if (!bucket) {
+      return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
+    }
+    return {
+      tradesCount: bucket.tradesCount,
+      netRSeries: bucket.netRSeries,
+      lowerCiR: bucket.lowerCiR,
+    };
+  }
+  // Compatibilidade apenas quando a versão não possui `demoBuckets` populado (ex.: fixture legada)
+  // e somente quando o trio solicitado bate exatamente com (oosSymbol, oosStrategy).
+  if (version.oosSymbol === symbol && version.oosStrategy === strategy) {
+    return {
+      tradesCount: version.demoTradesCount,
+      netRSeries: version.demoNetRSeries,
+      lowerCiR: version.demoLowerCiR,
+    };
+  }
+  return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
+}
+
+export function isProtectedParamVersion(
+  version: OmniV10ParamVersion,
+  championVersionId?: string
+): boolean {
+  if (version.versionId === championVersionId) return true;
+  if (version.oosValidated) return true;
+  if (version.demoTradesCount > 0) return true;
+  if (version.demoBuckets && Object.values(version.demoBuckets).some((b) => b.tradesCount > 0)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Nunca descarta versões validadas (OOS validado, com trades Demo ou campeã atual).
+ * Apenas versões rascunho não validadas excedendo `maxUnvalidated` são podadas.
+ */
+export function pruneParamVersions(
+  versions: OmniV10ParamVersion[],
+  championVersionId: string,
+  maxUnvalidated = 25
+): OmniV10ParamVersion[] {
+  let unvalidatedKept = 0;
+  const result: OmniV10ParamVersion[] = [];
+  for (const v of versions) {
+    if (isProtectedParamVersion(v, championVersionId)) {
+      result.push(v);
+    } else if (unvalidatedKept < maxUnvalidated) {
+      result.push(v);
+      unvalidatedKept += 1;
+    }
+  }
+  return result;
+}
+
+function nextRevisionNumber(versions: OmniV10ParamVersion[]): number {
+  let maxNum = versions.length;
+  for (const v of versions) {
+    const match = /-r(\d+)$/.exec(v.versionId);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum + 1;
+}
 
 export function extractStrategyParamsSnapshot(
   config: OmniV10RiskConfig
@@ -88,11 +183,11 @@ export function evaluateRealModeGate(
     version.oosLowerCiR <= 0 ||
     version.holdoutLowerCiR <= 0 ||
     !version.oosSymbol ||
-    !version.oosStrategy
+    !isExecutableStrategy(version.oosStrategy)
   ) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0, ativo e estratégia definidos) e depois completar ${demoTradesRequired} trades em Demo.`,
+      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0, ativo e estratégia definidos) e depois completar ${demoTradesRequired} trades em Demo no mesmo trio.`,
     };
   }
   if (target?.symbol && target.symbol !== version.oosSymbol) {
@@ -115,31 +210,34 @@ export function evaluateRealModeGate(
       };
     }
   }
-  if (version.demoTradesCount < demoTradesRequired) {
+
+  // Item 1 (v2): Gate conta ESTRITAMENTE os trades Demo do mesmo trio (versão, ativo, estratégia)
+  const trioStats = getDemoTrioStats(version, version.oosSymbol, version.oosStrategy);
+  if (trioStats.tradesCount < demoTradesRequired) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: ${version.demoTradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para a versão ${version.versionId} (${version.oosSymbol} / ${version.oosStrategy}).`,
+      reason: `Modo Real bloqueado: ${trioStats.tradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para o trio (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy}).`,
     };
   }
   const lowerCi =
-    version.demoNetRSeries.length >= 20
-      ? computeCircularBlockBootstrapLowerCi(version.demoNetRSeries, 5, 300, 0.05, 1919)
-      : version.demoLowerCiR;
+    trioStats.netRSeries.length >= 20
+      ? computeCircularBlockBootstrapLowerCi(trioStats.netRSeries, 5, 300, 0.05, 1919)
+      : trioStats.lowerCiR;
   if (lowerCi <= 0) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: limite inferior do bootstrap por blocos em Demo está em ${lowerCi.toFixed(3)}R (precisa ser > 0).`,
+      reason: `Modo Real bloqueado: limite inferior do bootstrap por blocos em Demo para (${version.oosSymbol} · ${version.oosStrategy}) está em ${lowerCi.toFixed(3)}R (precisa ser > 0).`,
     };
   }
   return {
     eligible: true,
-    reason: `Versão ${version.versionId} validada para ${version.oosSymbol} (${version.oosStrategy}) em OOS+Holdout e ${version.demoTradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
+    reason: `Trio (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy}) validado em OOS+Holdout e ${trioStats.tradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
   };
 }
 
 /**
  * Item 1 + Item 3: Gate único obrigatório antes de enviar qualquer ordem em `openOrder`.
- * Em DERIV_API_REAL exige SEMPRE `realModeGate.eligible` (com ativo e estratégia validados)
+ * Em DERIV_API_REAL exige SEMPRE `realModeGate.eligible` (com trio versão+ativo+estratégia validado)
  * E `realModeConfirmed === true`, INCLUSIVE para ordens `MANUAL`.
  */
 export function validateOrderExecutionGate(params: {
@@ -178,8 +276,9 @@ export function validateOrderExecutionGate(params: {
 }
 
 /**
- * Item 2: Qualquer mudança em parâmetro de estratégia OU risco cria automaticamente
- * uma nova versão não validada (zerando OOS e Demo), desarma o motor e revoga `realModeConfirmed`.
+ * Qualquer mudança em parâmetro de estratégia OU risco:
+ * - Se existir versão com parâmetros idênticos, REUTILIZA essa versão (preservando validações/Demo) e desarma o motor.
+ * - Caso contrário, cria nova versão não validada (zerando OOS e Demo), desarma o motor e revoga `realModeConfirmed`.
  */
 export function applyGovernedConfigChange(params: {
   prevConfig: OmniV10RiskConfig;
@@ -194,6 +293,7 @@ export function applyGovernedConfigChange(params: {
   armed: boolean;
   realModeConfirmed: boolean;
   versionCreated: boolean;
+  versionReused: boolean;
 } {
   const { prevConfig, nextConfig, governance, armed, realModeConfirmed, reasonLabel } = params;
   const prevSnap = extractStrategyParamsSnapshot(prevConfig);
@@ -206,9 +306,11 @@ export function applyGovernedConfigChange(params: {
       armed,
       realModeConfirmed,
       versionCreated: false,
+      versionReused: false,
     };
   }
 
+  const existingMatch = governance.versions.find((v) => areGovernedSnapshotsEqual(v.params, nextSnap));
   const nextGov = registerParamVersion(governance, {
     label: reasonLabel ?? 'Alteração de Parâmetro/Risco',
     source: 'MANUAL_EDIT',
@@ -221,7 +323,8 @@ export function applyGovernedConfigChange(params: {
     governance: nextGov,
     armed: false,
     realModeConfirmed: false,
-    versionCreated: true,
+    versionCreated: !existingMatch,
+    versionReused: Boolean(existingMatch),
   };
 }
 
@@ -246,6 +349,7 @@ export function createInitialAdaptiveGovernanceState(
     demoTradesCount: 0,
     demoNetRSeries: [],
     demoLowerCiR: 0,
+    demoBuckets: {},
   };
 
   const gate = evaluateRealModeGate(initialVersion, demoTradesRequired);
@@ -276,13 +380,50 @@ export function loadAdaptiveGovernanceState(
     if (!parsed || !Array.isArray(parsed.versions) || parsed.versions.length === 0) {
       return createInitialAdaptiveGovernanceState(config);
     }
-    const champ = parsed.versions.find((v) => v.versionId === parsed.championVersionId) ?? parsed.versions[0];
-    const gate = evaluateRealModeGate(champ, parsed.demoTradesRequired || DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL);
+
+    // Migração segura: versões legadas sem `demoBuckets` só preservam contagem se tiverem trio (ativo, estratégia) explícito
+    const normalizedVersions: OmniV10ParamVersion[] = parsed.versions.map((v) => {
+      if (v.demoBuckets && typeof v.demoBuckets === 'object') {
+        return v;
+      }
+      if (v.demoTradesCount > 0 && v.oosSymbol && isExecutableStrategy(v.oosStrategy)) {
+        const key = makeDemoTrioKey(v.oosSymbol, v.oosStrategy);
+        return {
+          ...v,
+          demoBuckets: {
+            [key]: {
+              symbol: v.oosSymbol,
+              strategy: v.oosStrategy,
+              tradesCount: v.demoTradesCount,
+              netRSeries: Array.isArray(v.demoNetRSeries) ? v.demoNetRSeries : [],
+              lowerCiR: v.demoLowerCiR ?? 0,
+              lastTradeAt: v.createdAt,
+            },
+          },
+        };
+      }
+      return {
+        ...v,
+        demoTradesCount: 0,
+        demoNetRSeries: [],
+        demoLowerCiR: 0,
+        demoBuckets: {},
+      };
+    });
+
+    const champ =
+      normalizedVersions.find((v) => v.versionId === parsed.championVersionId) ??
+      normalizedVersions[0];
+    const reqTrades = parsed.demoTradesRequired || DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL;
+    const gate = evaluateRealModeGate(champ, reqTrades);
+    const trioStats = getDemoTrioStats(champ, champ.oosSymbol, champ.oosStrategy);
+
     return {
       ...parsed,
+      versions: normalizedVersions,
       realModeEligible: gate.eligible,
       realModeGateReason: gate.reason,
-      demoTradesCompleted: champ.demoTradesCount,
+      demoTradesCompleted: trioStats.tradesCount,
     };
   } catch {
     return createInitialAdaptiveGovernanceState(config);
@@ -405,7 +546,41 @@ export function registerParamVersion(
     note?: string;
   }
 ): AdaptiveGovernanceState {
-  const nextIndex = state.versions.length + 1;
+  // Item 3B: Reutiliza versão existente se os parâmetros forem idênticos (sem duplicar e preservando validações/Demo)
+  const existing = state.versions.find((v) => areGovernedSnapshotsEqual(v.params, input.params));
+  if (existing) {
+    if (existing.versionId === state.championVersionId) {
+      return state;
+    }
+    const updatedVersions: OmniV10ParamVersion[] = state.versions.map((v) => {
+      if (v.versionId === existing.versionId) {
+        return v.status === 'DEMOTED' ? v : { ...v, status: 'CHAMPION' as const };
+      }
+      if (v.versionId === state.championVersionId && v.status === 'CHAMPION') {
+        return { ...v, status: 'CANDIDATE' as const };
+      }
+      return v;
+    });
+    const activeReused = updatedVersions.find((v) => v.versionId === existing.versionId)!;
+    const isDemoted = activeReused.status === 'DEMOTED';
+    const gate = evaluateRealModeGate(activeReused, state.demoTradesRequired);
+    const trioStats = getDemoTrioStats(activeReused, activeReused.oosSymbol, activeReused.oosStrategy);
+
+    return {
+      ...state,
+      championVersionId: activeReused.versionId,
+      championStatus: isDemoted ? 'DEMOTED_NO_TRADE' : 'ACTIVE',
+      cusumScore: 0,
+      cusumTriggered: isDemoted,
+      demotionReason: isDemoted ? state.demotionReason ?? 'Versão previamente rebaixada pelo CUSUM.' : null,
+      realModeEligible: gate.eligible,
+      realModeGateReason: gate.reason,
+      demoTradesCompleted: trioStats.tradesCount,
+      versions: updatedVersions,
+    };
+  }
+
+  const nextIndex = nextRevisionNumber(state.versions);
   const newVersion: OmniV10ParamVersion = {
     versionId: `v10.3-r${nextIndex}`,
     label: input.label,
@@ -423,17 +598,23 @@ export function registerParamVersion(
     demoTradesCount: 0,
     demoNetRSeries: [],
     demoLowerCiR: 0,
+    demoBuckets: {},
     note: input.note,
   };
 
-  const updatedVersions: OmniV10ParamVersion[] = [
-    newVersion,
-    ...state.versions.map((v) =>
-      v.versionId === state.championVersionId && v.status === 'CHAMPION'
-        ? { ...v, status: 'CANDIDATE' as const }
-        : v
-    ),
-  ].slice(0, 25);
+  // Item 3C: Nunca descarta versões validadas ou com histórico Demo ao podar rascunhos
+  const updatedVersions = pruneParamVersions(
+    [
+      newVersion,
+      ...state.versions.map((v) =>
+        v.versionId === state.championVersionId && v.status === 'CHAMPION'
+          ? { ...v, status: 'CANDIDATE' as const }
+          : v
+      ),
+    ],
+    newVersion.versionId,
+    25
+  );
 
   const gate = evaluateRealModeGate(newVersion, state.demoTradesRequired);
 
@@ -470,6 +651,7 @@ export function rollbackToParamVersion(
 
   const restored = updatedVersions.find((v) => v.versionId === targetVersionId)!;
   const gate = evaluateRealModeGate(restored, state.demoTradesRequired);
+  const trioStats = getDemoTrioStats(restored, restored.oosSymbol, restored.oosStrategy);
 
   return {
     ...state,
@@ -480,7 +662,7 @@ export function rollbackToParamVersion(
     demotionReason: null,
     realModeEligible: gate.eligible,
     realModeGateReason: gate.reason,
-    demoTradesCompleted: restored.demoTradesCount,
+    demoTradesCompleted: trioStats.tradesCount,
     versions: updatedVersions,
   };
 }
@@ -496,33 +678,39 @@ export function recordOosValidationOnChampion(
     holdoutLowerCiR: number;
   }
 ): AdaptiveGovernanceState {
-  const validStrategy =
-    summary.strategy && summary.strategy !== 'WAIT' && summary.strategy !== 'MANUAL'
-      ? summary.strategy
-      : null;
-  const updatedVersions = state.versions.map((v) =>
-    v.versionId === state.championVersionId
-      ? {
-          ...v,
-          oosValidated: summary.passedDeepValidation && validStrategy !== null,
-          oosSymbol: summary.symbol,
-          oosStrategy: validStrategy,
-          oosTrades: summary.oosTrades,
-          oosLowerCiR: summary.oosLowerCiR,
-          holdoutLowerCiR: summary.holdoutLowerCiR,
-        }
-      : v
-  );
+  const validStrategy = isExecutableStrategy(summary.strategy) ? summary.strategy : null;
+  const updatedVersions = state.versions.map((v) => {
+    if (v.versionId !== state.championVersionId) return v;
+    const buckets = v.demoBuckets ?? {};
+    // Sincroniza campos planos com o bucket EXATO do trio (versão, ativo, estratégia) recém-validado
+    const matchingBucket =
+      validStrategy ? buckets[makeDemoTrioKey(summary.symbol, validStrategy)] : undefined;
+    return {
+      ...v,
+      oosValidated: summary.passedDeepValidation && validStrategy !== null,
+      oosSymbol: summary.symbol,
+      oosStrategy: validStrategy,
+      oosTrades: summary.oosTrades,
+      oosLowerCiR: summary.oosLowerCiR,
+      holdoutLowerCiR: summary.holdoutLowerCiR,
+      demoTradesCount: matchingBucket?.tradesCount ?? 0,
+      demoNetRSeries: matchingBucket?.netRSeries ?? [],
+      demoLowerCiR: matchingBucket?.lowerCiR ?? 0,
+      demoBuckets: buckets,
+    };
+  });
   const champ = updatedVersions.find((v) => v.versionId === state.championVersionId);
   const gate = evaluateRealModeGate(champ, state.demoTradesRequired, {
     symbol: summary.symbol,
     strategy: validStrategy ?? undefined,
   });
+  const trioStats = getDemoTrioStats(champ, summary.symbol, validStrategy);
   return {
     ...state,
     versions: updatedVersions,
     realModeEligible: gate.eligible,
     realModeGateReason: gate.reason,
+    demoTradesCompleted: trioStats.tradesCount,
   };
 }
 
@@ -542,32 +730,67 @@ export function recordClosedTradeInGovernance(
   if (trade.strategy === 'MANUAL') return state;
 
   let updatedVersions = state.versions;
-  if (trade.mode === 'DERIV_API_DEMO') {
+  let activeTrioSeriesForCusum: number[] | null = null;
+
+  if (trade.mode === 'DERIV_API_DEMO' && trade.symbol && isExecutableStrategy(trade.strategy)) {
+    const trioKey = makeDemoTrioKey(trade.symbol, trade.strategy);
+    const nowTs = Date.now();
     updatedVersions = state.versions.map((v) => {
       if (v.versionId !== state.championVersionId) return v;
-      // Item 3: só contabiliza no gate Demo se ativo e estratégia corresponderem aos validados (quando já definidos)
-      if (v.oosSymbol && trade.symbol && trade.symbol !== v.oosSymbol) return v;
-      if (v.oosStrategy && trade.strategy && trade.strategy !== v.oosStrategy) return v;
-      const nextSeries = [...v.demoNetRSeries, trade.netR].slice(-2000);
-      const nextCount = v.demoTradesCount + 1;
-      const lowerCi =
-        nextSeries.length >= 20
-          ? computeCircularBlockBootstrapLowerCi(nextSeries, 5, 250, 0.05, 5151)
-          : 0;
+      const existingBuckets = v.demoBuckets ?? {};
+      const prevBucket: OmniV10DemoTrioBucket = existingBuckets[trioKey] ?? {
+        symbol: trade.symbol!,
+        strategy: trade.strategy as OmniV10ExecutableStrategy,
+        tradesCount: 0,
+        netRSeries: [],
+        lowerCiR: 0,
+        lastTradeAt: nowTs,
+      };
+      const nextSeries = [...prevBucket.netRSeries, trade.netR].slice(-2000);
+      const nextCount = prevBucket.tradesCount + 1;
+      const shouldComputeCi =
+        nextSeries.length >= 20 &&
+        (nextCount <= 40 || nextCount % 25 === 0 || nextCount >= state.demoTradesRequired);
+      const lowerCi = shouldComputeCi
+        ? Number(computeCircularBlockBootstrapLowerCi(nextSeries, 5, 250, 0.05, 5151).toFixed(3))
+        : prevBucket.lowerCiR;
+
+      const updatedBucket: OmniV10DemoTrioBucket = {
+        symbol: trade.symbol!,
+        strategy: trade.strategy as OmniV10ExecutableStrategy,
+        tradesCount: nextCount,
+        netRSeries: nextSeries,
+        lowerCiR: lowerCi,
+        lastTradeAt: nowTs,
+      };
+      activeTrioSeriesForCusum = nextSeries;
+
+      const nextBuckets: Record<string, OmniV10DemoTrioBucket> = {
+        ...existingBuckets,
+        [trioKey]: updatedBucket,
+      };
+
+      // Campos planos refletem o trio validado (se já houver OOS validado), nunca misturando outros ativos/estratégias
+      const validatedKey =
+        v.oosSymbol && isExecutableStrategy(v.oosStrategy)
+          ? makeDemoTrioKey(v.oosSymbol, v.oosStrategy)
+          : null;
+      const activeFlatBucket = validatedKey ? nextBuckets[validatedKey] : undefined;
+
       return {
         ...v,
-        demoTradesCount: nextCount,
-        demoNetRSeries: nextSeries,
-        demoLowerCiR: Number(lowerCi.toFixed(3)),
+        demoBuckets: nextBuckets,
+        demoTradesCount: activeFlatBucket?.tradesCount ?? 0,
+        demoNetRSeries: activeFlatBucket?.netRSeries ?? [],
+        demoLowerCiR: activeFlatBucket?.lowerCiR ?? 0,
       };
     });
   }
 
-  // Atualiza CUSUM do campeão (usa janela dos últimos 40 trades Demo ou acumula no score)
-  const champ = updatedVersions.find((v) => v.versionId === state.championVersionId);
+  // Atualiza CUSUM do campeão (usa janela dos últimos 40 trades do trio em Demo ou acumula no score)
   const cusumEval =
-    champ && champ.demoNetRSeries.length > 0
-      ? evaluateChampionCusumDrift(champ.demoNetRSeries.slice(-40), {
+    activeTrioSeriesForCusum && (activeTrioSeriesForCusum as number[]).length > 0
+      ? evaluateChampionCusumDrift((activeTrioSeriesForCusum as number[]).slice(-40), {
           thresholdH: state.cusumThreshold,
         })
       : {
@@ -588,6 +811,7 @@ export function recordClosedTradeInGovernance(
 
   const nextChamp = updatedVersions.find((v) => v.versionId === state.championVersionId);
   const gate = evaluateRealModeGate(nextChamp, state.demoTradesRequired);
+  const trioStats = getDemoTrioStats(nextChamp, nextChamp?.oosSymbol, nextChamp?.oosStrategy);
 
   return {
     ...state,
@@ -598,7 +822,7 @@ export function recordClosedTradeInGovernance(
     demotionReason: cusumEval.reason ?? state.demotionReason,
     realModeEligible: gate.eligible,
     realModeGateReason: gate.reason,
-    demoTradesCompleted: nextChamp?.demoTradesCount ?? state.demoTradesCompleted,
+    demoTradesCompleted: trioStats.tradesCount,
   };
 }
 

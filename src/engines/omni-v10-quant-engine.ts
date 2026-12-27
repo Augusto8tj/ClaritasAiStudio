@@ -21,6 +21,7 @@ import type {
   OmniV10Candle,
   OmniV10ClosedTrade,
   OmniV10DataSource,
+  OmniV10ExecutableStrategy,
   OmniV10HunterVerdict,
   OmniV10Position,
   OmniV10QuantTelemetry,
@@ -31,6 +32,7 @@ import type {
   OmniV10SignalDecision,
   OmniV10StrategyTag,
   OmniV10Tick,
+  StrategyOosValidationReport,
 } from '@/types/omni-desk-v10';
 
 export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
@@ -2134,6 +2136,7 @@ export function runUnifiedStrategyReplay(params: {
   startIndex: number;
   endIndex?: number;
   idPrefix?: string;
+  allowedStrategy?: OmniV10ExecutableStrategy;
   precomputedHurst?: Map<number, number>;
   precomputedEntropy?: Map<number, number>;
 }): {
@@ -2149,6 +2152,7 @@ export function runUnifiedStrategyReplay(params: {
     startIndex,
     endIndex = candles.length,
     idPrefix = 'replay',
+    allowedStrategy,
     precomputedHurst,
     precomputedEntropy,
   } = params;
@@ -2183,6 +2187,7 @@ export function runUnifiedStrategyReplay(params: {
       returnEntropy: precomputedEntropy?.get(i),
     });
     if (tel.recommendedStrategy === 'WAIT' || tel.spreadBlocked) continue;
+    if (allowedStrategy && tel.recommendedStrategy !== allowedStrategy) continue;
 
     const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
     const kelly = computeBayesianKellySnapshot(closedTrades, config.bankrollUsd, config);
@@ -2213,13 +2218,197 @@ export function runUnifiedStrategyReplay(params: {
   return { closedTrades, openPosition, lastEntryBarTs };
 }
 
+const EXECUTABLE_STRATEGIES: OmniV10ExecutableStrategy[] = [
+  'TREND_KALMAN_BREAKOUT',
+  'MEAN_REV_KELTNER_OU',
+];
+
+function evaluateSingleStrategyOos(params: {
+  strategy: OmniV10ExecutableStrategy;
+  oosTradesList: OmniV10ClosedTrade[];
+  holdoutTradesList: OmniV10ClosedTrade[];
+  symbol: string;
+  effectiveTrials: number;
+}): StrategyOosValidationReport {
+  const { strategy, oosTradesList, holdoutTradesList, symbol, effectiveTrials } = params;
+  const rResults = oosTradesList.map((t) => t.rMultiple);
+  const holdoutR = holdoutTradesList.map((t) => t.rMultiple);
+  const oosTrades = rResults.length;
+  const holdoutTrades = holdoutR.length;
+
+  let wins = 0;
+  let grossWinR = 0;
+  let grossLossR = 0;
+  let cumR = 0;
+  let peakR = 0;
+  let maxDdR = 0;
+
+  for (const t of oosTradesList) {
+    if (t.pnlUsd > 0) {
+      wins += 1;
+      grossWinR += Math.max(0, t.rMultiple);
+    } else if (t.pnlUsd < 0) {
+      grossLossR += Math.abs(t.rMultiple);
+    }
+    cumR += t.rMultiple;
+    if (cumR > peakR) peakR = cumR;
+    const dd = peakR - cumR;
+    if (dd > maxDdR) maxDdR = dd;
+  }
+
+  const oosWinRate = oosTrades > 0 ? (wins / oosTrades) * 100 : 0;
+  const oosExpectancyR = oosTrades > 0 ? cumR / oosTrades : 0;
+  const oosProfitFactor = grossLossR > 1e-6 ? Number((grossWinR / grossLossR).toFixed(2)) : null;
+  const oosProfitFactorLabel = formatProfitFactorLabel(oosProfitFactor, oosTrades, grossWinR);
+
+  const rStd =
+    oosTrades > 1
+      ? Math.sqrt(
+          rResults.reduce((s, r) => s + (r - oosExpectancyR) * (r - oosExpectancyR), 0) /
+            (oosTrades - 1)
+        )
+      : 1;
+  const oosTStat =
+    oosTrades >= 3 && rStd > 1e-6 ? (oosExpectancyR / rStd) * Math.sqrt(oosTrades) : 0;
+
+  const alphaHolm = clamp(0.05 / Math.max(1, effectiveTrials), 0.001, 0.05);
+  const blockSize = Math.max(3, Math.round(Math.pow(Math.max(1, oosTrades), 1 / 3)));
+  const stratSeed =
+    symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17) +
+    (strategy === 'TREND_KALMAN_BREAKOUT' ? 13 : 97);
+
+  const rawBlockBootstrapLowerCiR =
+    oosTrades >= 8
+      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 300, 0.05, stratSeed)
+      : -1;
+  const bootstrapLowerCiR =
+    oosTrades >= 8
+      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 400, alphaHolm, stratSeed + 101)
+      : -1;
+  const deflatedSharpeProb = computeDeflatedSharpeProbability(rResults, effectiveTrials);
+
+  const holdoutExpectancyR =
+    holdoutTrades > 0 ? holdoutR.reduce((s, r) => s + r, 0) / holdoutTrades : 0;
+  const holdoutLowerCiR =
+    holdoutTrades >= 12
+      ? computeCircularBlockBootstrapLowerCi(
+          holdoutR,
+          Math.max(2, Math.round(Math.pow(holdoutTrades, 1 / 3))),
+          300,
+          0.05,
+          stratSeed + 505
+        )
+      : -1;
+
+  // Critério rigoroso de Validação Profunda (Fase 1.6) avaliado individualmente nos trades desta estratégia
+  const passedDeepValidation =
+    oosTrades >= 200 &&
+    bootstrapLowerCiR > 0 &&
+    holdoutTrades >= 40 &&
+    holdoutLowerCiR > 0 &&
+    deflatedSharpeProb >= 0.95;
+
+  let blockReason: string | null = null;
+  if (!passedDeepValidation) {
+    if (oosTrades < 200) {
+      blockReason = `${strategy}: amostra OOS insuficiente (${oosTrades}/200 trades)`;
+    } else if (bootstrapLowerCiR <= 0) {
+      blockReason = `${strategy}: CI inferior OOS ${bootstrapLowerCiR.toFixed(3)}R <= 0`;
+    } else if (holdoutTrades < 40 || holdoutLowerCiR <= 0) {
+      blockReason = `${strategy}: Holdout não confirmou vantagem (${holdoutTrades}t, CI ${holdoutLowerCiR.toFixed(3)}R)`;
+    } else {
+      blockReason = `${strategy}: Deflated Sharpe ${(deflatedSharpeProb * 100).toFixed(0)}% < 95%`;
+    }
+  }
+
+  return {
+    strategy,
+    oosTrades,
+    oosWinRate: Number(oosWinRate.toFixed(1)),
+    oosProfitFactor,
+    oosProfitFactorLabel,
+    oosExpectancyR: Number(oosExpectancyR.toFixed(3)),
+    oosTStat: Number(oosTStat.toFixed(2)),
+    oosMaxDrawdownR: Number(maxDdR.toFixed(2)),
+    oosNetR: Number(cumR.toFixed(2)),
+    bootstrapLowerCiR: Number(bootstrapLowerCiR.toFixed(3)),
+    rawBlockBootstrapLowerCiR: Number(rawBlockBootstrapLowerCiR.toFixed(3)),
+    deflatedSharpeProb: Number(deflatedSharpeProb.toFixed(3)),
+    holdoutTrades,
+    holdoutExpectancyR: Number(holdoutExpectancyR.toFixed(3)),
+    holdoutLowerCiR: Number(holdoutLowerCiR.toFixed(3)),
+    passedDeepValidation,
+    blockReason,
+  };
+}
+
+/**
+ * Avalia cada estratégia separadamente pelos próprios trades OOS + Holdout,
+ * aprovando apenas a(s) que passaram nos próprios trades (sem usar o regime da última vela).
+ */
+export function evaluatePerStrategyOosValidation(params: {
+  oosTradesByStrategy: Record<OmniV10ExecutableStrategy, OmniV10ClosedTrade[]>;
+  holdoutTradesByStrategy: Record<OmniV10ExecutableStrategy, OmniV10ClosedTrade[]>;
+  symbol: string;
+  numTestedTrials: number;
+  candidateProfileCount: number;
+}): {
+  strategyReports: Record<OmniV10ExecutableStrategy, StrategyOosValidationReport>;
+  approvedStrategies: OmniV10ExecutableStrategy[];
+  recommendedStrategy: OmniV10ExecutableStrategy | 'WAIT';
+  passedDeepValidation: boolean;
+  winningReport: StrategyOosValidationReport | null;
+} {
+  const { oosTradesByStrategy, holdoutTradesByStrategy, symbol, numTestedTrials, candidateProfileCount } = params;
+  const effectiveTrials = Math.max(1, numTestedTrials * candidateProfileCount);
+
+  const trendReport = evaluateSingleStrategyOos({
+    strategy: 'TREND_KALMAN_BREAKOUT',
+    oosTradesList: oosTradesByStrategy.TREND_KALMAN_BREAKOUT,
+    holdoutTradesList: holdoutTradesByStrategy.TREND_KALMAN_BREAKOUT,
+    symbol,
+    effectiveTrials,
+  });
+  const meanRevReport = evaluateSingleStrategyOos({
+    strategy: 'MEAN_REV_KELTNER_OU',
+    oosTradesList: oosTradesByStrategy.MEAN_REV_KELTNER_OU,
+    holdoutTradesList: holdoutTradesByStrategy.MEAN_REV_KELTNER_OU,
+    symbol,
+    effectiveTrials,
+  });
+
+  const strategyReports: Record<OmniV10ExecutableStrategy, StrategyOosValidationReport> = {
+    TREND_KALMAN_BREAKOUT: trendReport,
+    MEAN_REV_KELTNER_OU: meanRevReport,
+  };
+
+  const approvedReports = [trendReport, meanRevReport]
+    .filter((r) => r.passedDeepValidation)
+    .sort((a, b) => {
+      if (b.bootstrapLowerCiR !== a.bootstrapLowerCiR) return b.bootstrapLowerCiR - a.bootstrapLowerCiR;
+      if (b.oosExpectancyR !== a.oosExpectancyR) return b.oosExpectancyR - a.oosExpectancyR;
+      return b.oosTrades - a.oosTrades;
+    });
+
+  const approvedStrategies = approvedReports.map((r) => r.strategy);
+  const winningReport = approvedReports[0] ?? null;
+
+  return {
+    strategyReports,
+    approvedStrategies,
+    recommendedStrategy: winningReport ? winningReport.strategy : 'WAIT',
+    passedDeepValidation: winningReport !== null,
+    winningReport,
+  };
+}
+
 /**
  * 12. VALIDADOR WALK-FORWARD OUT-OF-SAMPLE VERDADEIRO + HOLDOUT + BOOTSTRAP POR BLOCOS (FASE 1.6)
  * - Separa holdout final intocado (20% finais)
- * - Nos 80% iniciais, executa folds treino/teste rolantes selecionando o melhor perfil no treino
- *   e avaliando estritamente fora da amostra no teste usando o simulador unificado
- * - Aplica Bootstrap Circular por Blocos + correção de múltiplos testes (Holm-Bonferroni) + Deflated Sharpe
- * - Exige >= 200 trades OOS, holdout > 0 e CI ajustado > 0 para aprovar (ELITE/APROVADO).
+ * - Avalia CADA estratégia (TREND_KALMAN_BREAKOUT e MEAN_REV_KELTNER_OU) separadamente
+ *   em folds treino/teste rolantes + holdout 20% intocado, usando o simulador unificado
+ * - Aprova APENAS a estratégia que passou nos próprios trades (>= 200 OOS, holdout >= 40, CI > 0, DSR >= 0.95)
+ *   sem jamais usar o regime da última vela para decidir aprovação ou estratégia recomendada.
  */
 export function runWalkForwardOosValidation(params: {
   rawCandles: Array<{
@@ -2272,6 +2461,7 @@ export function runWalkForwardOosValidation(params: {
     compositeScore: 0,
     verdict: 'BLOQUEADO',
     recommendedStrategy: 'WAIT',
+    approvedStrategies: [],
     recommendedMultiplier: spec.defaultMultiplier,
     blockReason: reason,
     dataSource,
@@ -2291,204 +2481,197 @@ export function runWalkForwardOosValidation(params: {
   const holdoutSplit = Math.floor(enriched.length * 0.8);
   const candidateProfiles = createInitialV10ShadowVariants(spec.symbol);
 
-  const oosTradesList: OmniV10ClosedTrade[] = [];
-  let walkForwardFolds = 0;
-  let selectedBestConfig: OmniV10RiskConfig = config;
-
-  // Folds Walk-Forward reais quando há histórico suficiente (>= 400 velas); senão 1 janela OOS simples marcada como curta
-  if (holdoutSplit >= 320) {
-    const numFolds = Math.min(4, Math.max(2, Math.floor(holdoutSplit / 600)));
-    const foldSpan = Math.floor((holdoutSplit - 60) / (numFolds + 1));
-    walkForwardFolds = numFolds;
-
-    for (let f = 0; f < numFolds; f += 1) {
-      const trainStart = 60 + f * foldSpan;
-      const trainEnd = trainStart + foldSpan;
-      const testEnd = f === numFolds - 1 ? holdoutSplit : Math.min(holdoutSplit, trainEnd + foldSpan);
-
-      // Treino: escolhe o perfil com maior expectância líquida no bloco de treino
-      let bestCfg: OmniV10RiskConfig = config;
-      let bestTrainExp = -Infinity;
-      for (const prof of candidateProfiles) {
-        const profCfg: OmniV10RiskConfig = { ...config, ...prof.overrides };
-        const trainRun = runUnifiedStrategyReplay({
-          candles: enriched,
-          spec,
-          config: profCfg,
-          dataSource,
-          startIndex: trainStart,
-          endIndex: trainEnd,
-          idPrefix: `wf-tr-${f}-${prof.id}`,
-        });
-        const trainExp =
-          trainRun.closedTrades.length > 0
-            ? trainRun.closedTrades.reduce((s, t) => s + t.rMultiple, 0) / trainRun.closedTrades.length
-            : -0.01;
-        if (trainExp > bestTrainExp) {
-          bestTrainExp = trainExp;
-          bestCfg = profCfg;
-        }
-      }
-      selectedBestConfig = bestCfg;
-
-      // Teste fora da amostra (OOS estrito)
-      const testRun = runUnifiedStrategyReplay({
-        candles: enriched,
-        spec,
-        config: bestCfg,
-        dataSource,
-        startIndex: trainEnd,
-        endIndex: testEnd,
-        idPrefix: `wf-te-${f}`,
-      });
-      oosTradesList.push(...testRun.closedTrades);
-    }
-  } else {
-    walkForwardFolds = 1;
-    const oosStart = Math.max(30, Math.floor(enriched.length * 0.35));
-    const singleRun = runUnifiedStrategyReplay({
-      candles: enriched,
-      spec,
-      config,
-      dataSource,
-      startIndex: oosStart,
-      endIndex: enriched.length,
-      idPrefix: 'oos-quick',
-    });
-    oosTradesList.push(...singleRun.closedTrades);
+  // Pré-computa Hurst e Entropia uma única vez na mesma janela de 121 velas usada pelo replay (acelera sem alterar resultados)
+  const closesAll = enriched.map((c) => c.close);
+  const preStart = holdoutSplit >= 320 ? 60 : Math.max(30, Math.floor(enriched.length * 0.35));
+  const preHurst = new Map<number, number>();
+  const preEntropy = new Map<number, number>();
+  for (let i = preStart; i < enriched.length; i += 1) {
+    const sliceCloses = closesAll.slice(Math.max(0, i - 120), i + 1);
+    preHurst.set(i, computeHurstExponent(sliceCloses));
+    preEntropy.set(i, computeReturnEntropy(sliceCloses, 64));
   }
 
-  // Holdout final 20% intocado (avaliado uma única vez com a configuração vencedora do último fold)
-  const holdoutRun =
-    holdoutSplit >= 320 && enriched.length - holdoutSplit >= 40
-      ? runUnifiedStrategyReplay({
+  const oosTradesByStrategy: Record<OmniV10ExecutableStrategy, OmniV10ClosedTrade[]> = {
+    TREND_KALMAN_BREAKOUT: [],
+    MEAN_REV_KELTNER_OU: [],
+  };
+  const holdoutTradesByStrategy: Record<OmniV10ExecutableStrategy, OmniV10ClosedTrade[]> = {
+    TREND_KALMAN_BREAKOUT: [],
+    MEAN_REV_KELTNER_OU: [],
+  };
+
+  let walkForwardFolds = 0;
+
+  for (const strategy of EXECUTABLE_STRATEGIES) {
+    let selectedBestConfig: OmniV10RiskConfig = config;
+
+    if (holdoutSplit >= 320) {
+      const numFolds = Math.min(4, Math.max(2, Math.floor(holdoutSplit / 600)));
+      const foldSpan = Math.floor((holdoutSplit - 60) / (numFolds + 1));
+      walkForwardFolds = numFolds;
+
+      for (let f = 0; f < numFolds; f += 1) {
+        const trainStart = 60 + f * foldSpan;
+        const trainEnd = trainStart + foldSpan;
+        const testEnd = f === numFolds - 1 ? holdoutSplit : Math.min(holdoutSplit, trainEnd + foldSpan);
+
+        let bestCfg: OmniV10RiskConfig = config;
+        let bestTrainExp = -Infinity;
+        for (const prof of candidateProfiles) {
+          const profCfg: OmniV10RiskConfig = { ...config, ...prof.overrides };
+          const trainRun = runUnifiedStrategyReplay({
+            candles: enriched,
+            spec,
+            config: profCfg,
+            dataSource,
+            startIndex: trainStart,
+            endIndex: trainEnd,
+            idPrefix: `wf-tr-${strategy}-${f}-${prof.id}`,
+            allowedStrategy: strategy,
+            precomputedHurst: preHurst,
+            precomputedEntropy: preEntropy,
+          });
+          const trainExp =
+            trainRun.closedTrades.length > 0
+              ? trainRun.closedTrades.reduce((s, t) => s + t.rMultiple, 0) / trainRun.closedTrades.length
+              : -0.01;
+          if (trainExp > bestTrainExp) {
+            bestTrainExp = trainExp;
+            bestCfg = profCfg;
+          }
+        }
+        selectedBestConfig = bestCfg;
+
+        const testRun = runUnifiedStrategyReplay({
+          candles: enriched,
+          spec,
+          config: bestCfg,
+          dataSource,
+          startIndex: trainEnd,
+          endIndex: testEnd,
+          idPrefix: `wf-te-${strategy}-${f}`,
+          allowedStrategy: strategy,
+          precomputedHurst: preHurst,
+          precomputedEntropy: preEntropy,
+        });
+        oosTradesByStrategy[strategy].push(...testRun.closedTrades);
+      }
+
+      if (enriched.length - holdoutSplit >= 40) {
+        const holdoutRun = runUnifiedStrategyReplay({
           candles: enriched,
           spec,
           config: selectedBestConfig,
           dataSource,
           startIndex: holdoutSplit,
           endIndex: enriched.length,
-          idPrefix: 'holdout',
-        })
-      : { closedTrades: [] as OmniV10ClosedTrade[], openPosition: null, lastEntryBarTs: 0 };
-
-  const rResults = oosTradesList.map((t) => t.rMultiple);
-  const holdoutR = holdoutRun.closedTrades.map((t) => t.rMultiple);
-  const oosTrades = rResults.length;
-  const holdoutTrades = holdoutR.length;
-
-  let wins = 0;
-  let grossWinR = 0;
-  let grossLossR = 0;
-  let cumR = 0;
-  let peakR = 0;
-  let maxDdR = 0;
-
-  for (const t of oosTradesList) {
-    // Fase 1.2: vitória estritamente pnl > 0
-    if (t.pnlUsd > 0) {
-      wins += 1;
-      grossWinR += Math.max(0, t.rMultiple);
-    } else if (t.pnlUsd < 0) {
-      grossLossR += Math.abs(t.rMultiple);
+          idPrefix: `holdout-${strategy}`,
+          allowedStrategy: strategy,
+          precomputedHurst: preHurst,
+          precomputedEntropy: preEntropy,
+        });
+        holdoutTradesByStrategy[strategy].push(...holdoutRun.closedTrades);
+      }
+    } else {
+      walkForwardFolds = 1;
+      const oosStart = Math.max(30, Math.floor(enriched.length * 0.35));
+      const singleRun = runUnifiedStrategyReplay({
+        candles: enriched,
+        spec,
+        config,
+        dataSource,
+        startIndex: oosStart,
+        endIndex: enriched.length,
+        idPrefix: `oos-quick-${strategy}`,
+        allowedStrategy: strategy,
+        precomputedHurst: preHurst,
+        precomputedEntropy: preEntropy,
+      });
+      oosTradesByStrategy[strategy].push(...singleRun.closedTrades);
     }
-    cumR += t.rMultiple;
-    if (cumR > peakR) peakR = cumR;
-    const dd = peakR - cumR;
-    if (dd > maxDdR) maxDdR = dd;
   }
 
-  const oosWinRate = oosTrades > 0 ? (wins / oosTrades) * 100 : 0;
-  const oosExpectancyR = oosTrades > 0 ? cumR / oosTrades : 0;
-  // Fase 1.6: nunca inventa PF = 3.5 quando grossLoss == 0
-  const oosProfitFactor = grossLossR > 1e-6 ? Number((grossWinR / grossLossR).toFixed(2)) : null;
-  const oosProfitFactorLabel = formatProfitFactorLabel(oosProfitFactor, oosTrades, grossWinR);
+  // Avaliação estritamente separada por estratégia (sem jamais usar o regime da última vela)
+  const perStrategyEval = evaluatePerStrategyOosValidation({
+    oosTradesByStrategy,
+    holdoutTradesByStrategy,
+    symbol: spec.symbol,
+    numTestedTrials,
+    candidateProfileCount: candidateProfiles.length,
+  });
 
-  const rStd =
-    oosTrades > 1
-      ? Math.sqrt(
-          rResults.reduce((s, r) => s + (r - oosExpectancyR) * (r - oosExpectancyR), 0) /
-            (oosTrades - 1)
-        )
-      : 1;
-  // Renomeado para estatística t (Fase 1.6)
-  const oosTStat = oosTrades >= 3 && rStd > 1e-6 ? (oosExpectancyR / rStd) * Math.sqrt(oosTrades) : 0;
+  const {
+    strategyReports,
+    approvedStrategies,
+    recommendedStrategy,
+    passedDeepValidation,
+    winningReport,
+  } = perStrategyEval;
 
-  // Bootstrap Circular por Blocos + correção Holm-Bonferroni para múltiplos ativos/variantes
-  const effectiveTrials = Math.max(1, numTestedTrials * candidateProfiles.length);
-  const alphaHolm = clamp(0.05 / effectiveTrials, 0.001, 0.05);
-  const blockSize = Math.max(3, Math.round(Math.pow(Math.max(1, oosTrades), 1 / 3)));
-  const symbolSeed = spec.symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17);
-
-  const rawBlockBootstrapLowerCiR =
-    oosTrades >= 8
-      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 300, 0.05, symbolSeed)
-      : -1;
-  const bootstrapLowerCiR =
-    oosTrades >= 8
-      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 400, alphaHolm, symbolSeed + 101)
-      : -1;
-  const deflatedSharpeProb = computeDeflatedSharpeProbability(rResults, effectiveTrials);
-
-  const holdoutExpectancyR =
-    holdoutTrades > 0 ? holdoutR.reduce((s, r) => s + r, 0) / holdoutTrades : 0;
-  const holdoutLowerCiR =
-    holdoutTrades >= 12
-      ? computeCircularBlockBootstrapLowerCi(
-          holdoutR,
-          Math.max(2, Math.round(Math.pow(holdoutTrades, 1 / 3))),
-          300,
-          0.05,
-          symbolSeed + 505
-        )
-      : -1;
-
-  // Critério rigoroso de Validação Profunda (Fase 1.6):
-  // >= 200 trades OOS, limite inferior bootstrap por blocos corrigido por Holm > 0, holdout > 0 e DSR >= 0.95
-  const passedDeepValidation =
-    oosTrades >= 200 &&
-    bootstrapLowerCiR > 0 &&
-    holdoutTrades >= 40 &&
-    holdoutLowerCiR > 0 &&
-    deflatedSharpeProb >= 0.95;
+  // Quando alguma estratégia passa, reporta os números exatos da estratégia vencedora;
+  // caso contrário, exibe o consolidado informativo marcando passedDeepValidation = false e recommendedStrategy = 'WAIT'.
+  const summaryReport: StrategyOosValidationReport = (() => {
+    if (winningReport) return winningReport;
+    const allOos = [
+      ...oosTradesByStrategy.TREND_KALMAN_BREAKOUT,
+      ...oosTradesByStrategy.MEAN_REV_KELTNER_OU,
+    ];
+    const allHoldout = [
+      ...holdoutTradesByStrategy.TREND_KALMAN_BREAKOUT,
+      ...holdoutTradesByStrategy.MEAN_REV_KELTNER_OU,
+    ];
+    const combined = evaluateSingleStrategyOos({
+      strategy: 'TREND_KALMAN_BREAKOUT',
+      oosTradesList: allOos,
+      holdoutTradesList: allHoldout,
+      symbol: spec.symbol,
+      effectiveTrials: Math.max(1, numTestedTrials * candidateProfiles.length),
+    });
+    const bestNonPassing =
+      strategyReports.TREND_KALMAN_BREAKOUT.oosTrades >= strategyReports.MEAN_REV_KELTNER_OU.oosTrades
+        ? strategyReports.TREND_KALMAN_BREAKOUT
+        : strategyReports.MEAN_REV_KELTNER_OU;
+    return {
+      ...combined,
+      passedDeepValidation: false,
+      blockReason: bestNonPassing.blockReason,
+    };
+  })();
 
   const latestTelemetry = computeOmniV10Telemetry(enriched.slice(-256), [], spec, config);
 
-  // Score honesto (0..100) ancorado em evidência estatística real (sem inflar amostra curta)
-  const sampleConfidence = clamp(oosTrades / 200, 0, 1);
+  const sampleConfidence = clamp(summaryReport.oosTrades / 200, 0, 1);
   const statScore =
-    oosTrades >= 20
-      ? clamp(bootstrapLowerCiR * 120, -30, 45) + deflatedSharpeProb * 35
+    summaryReport.oosTrades >= 20
+      ? clamp(summaryReport.bootstrapLowerCiR * 120, -30, 45) + summaryReport.deflatedSharpeProb * 35
       : 0;
-  const compositeScore = Math.round(clamp(statScore * sampleConfidence + (passedDeepValidation ? 20 : 0), 0, 100));
+  const compositeScore = Math.round(
+    clamp(statScore * sampleConfidence + (passedDeepValidation ? 20 : 0), 0, 100)
+  );
 
   let verdict: OmniV10HunterVerdict = 'OBSERVAR';
   let blockReason: string | null = null;
 
-  if (latestTelemetry.returnEntropy >= config.entropyMaxThreshold) {
+  // Aprovação profunda depende EXCLUSIVAMENTE dos trades OOS+Holdout da estratégia aprovada (nunca da última vela)
+  if (passedDeepValidation && compositeScore >= 72) {
+    verdict = 'ELITE';
+  } else if (passedDeepValidation) {
+    verdict = 'APROVADO';
+  } else if (latestTelemetry.returnEntropy >= config.entropyMaxThreshold) {
     verdict = 'BLOQUEADO';
     blockReason = `Entropia ${(latestTelemetry.returnEntropy * 100).toFixed(1)}% (ruído elevado)`;
   } else if (latestTelemetry.spreadBlocked) {
     verdict = 'BLOQUEADO';
     blockReason = 'Spread alto em relação ao ATR atual';
-  } else if (oosTrades >= 20 && oosExpectancyR < 0) {
+  } else if (summaryReport.oosTrades >= 20 && summaryReport.oosExpectancyR < 0) {
     verdict = 'BLOQUEADO';
-    blockReason = `Expectância líquida OOS negativa (${oosExpectancyR.toFixed(2)}R em ${oosTrades} trades)`;
-  } else if (passedDeepValidation && compositeScore >= 72) {
-    verdict = 'ELITE';
-  } else if (passedDeepValidation) {
-    verdict = 'APROVADO';
+    blockReason = `Expectância líquida OOS negativa (${summaryReport.oosExpectancyR.toFixed(2)}R em ${summaryReport.oosTrades} trades)`;
   } else {
     verdict = 'OBSERVAR';
-    if (oosTrades < 200) {
-      blockReason = `Amostra OOS insuficiente (${oosTrades}/200 trades) — execute Validação Profunda 20k M1`;
-    } else if (bootstrapLowerCiR <= 0) {
-      blockReason = `CI inferior (blocos + Holm) ${bootstrapLowerCiR.toFixed(3)}R <= 0 — indistinguível de acaso`;
-    } else if (holdoutLowerCiR <= 0) {
-      blockReason = `Holdout intocado não confirmou vantagem (CI ${holdoutLowerCiR.toFixed(3)}R <= 0)`;
-    } else {
-      blockReason = `Deflated Sharpe ${(deflatedSharpeProb * 100).toFixed(0)}% < 95% (risco de falso positivo)`;
-    }
+    blockReason =
+      summaryReport.blockReason ??
+      'Nenhuma estratégia atingiu aprovação individual (>= 200 trades OOS, Holdout >= 40, CI > 0, DSR >= 95%)';
   }
 
   const recommendedMultiplier = selectOptimalMultiplier(
@@ -2510,29 +2693,27 @@ export function runWalkForwardOosValidation(params: {
     kaufmanEr: Number(latestTelemetry.kaufmanEr.toFixed(3)),
     kalmanSlopeNormalized: Number(latestTelemetry.kalmanSlopeNormalized.toFixed(2)),
     atrPct: latestTelemetry.atrPct,
-    oosTrades,
-    oosWinRate: Number(oosWinRate.toFixed(1)),
-    oosProfitFactor,
-    oosProfitFactorLabel,
-    oosExpectancyR: Number(oosExpectancyR.toFixed(3)),
-    oosTStat: Number(oosTStat.toFixed(2)),
-    oosMaxDrawdownR: Number(maxDdR.toFixed(2)),
-    oosNetR: Number(cumR.toFixed(2)),
-    bootstrapLowerCiR: Number(bootstrapLowerCiR.toFixed(3)),
-    rawBlockBootstrapLowerCiR: Number(rawBlockBootstrapLowerCiR.toFixed(3)),
-    deflatedSharpeProb: Number(deflatedSharpeProb.toFixed(3)),
+    oosTrades: summaryReport.oosTrades,
+    oosWinRate: summaryReport.oosWinRate,
+    oosProfitFactor: summaryReport.oosProfitFactor,
+    oosProfitFactorLabel: summaryReport.oosProfitFactorLabel,
+    oosExpectancyR: summaryReport.oosExpectancyR,
+    oosTStat: summaryReport.oosTStat,
+    oosMaxDrawdownR: summaryReport.oosMaxDrawdownR,
+    oosNetR: summaryReport.oosNetR,
+    bootstrapLowerCiR: summaryReport.bootstrapLowerCiR,
+    rawBlockBootstrapLowerCiR: summaryReport.rawBlockBootstrapLowerCiR,
+    deflatedSharpeProb: summaryReport.deflatedSharpeProb,
     walkForwardFolds,
-    holdoutTrades,
-    holdoutExpectancyR: Number(holdoutExpectancyR.toFixed(3)),
-    holdoutLowerCiR: Number(holdoutLowerCiR.toFixed(3)),
+    holdoutTrades: summaryReport.holdoutTrades,
+    holdoutExpectancyR: summaryReport.holdoutExpectancyR,
+    holdoutLowerCiR: summaryReport.holdoutLowerCiR,
     passedDeepValidation,
     compositeScore,
     verdict,
-    recommendedStrategy:
-      latestTelemetry.recommendedStrategy === 'TREND_KALMAN_BREAKOUT' ||
-      latestTelemetry.recommendedStrategy === 'MEAN_REV_KELTNER_OU'
-        ? latestTelemetry.recommendedStrategy
-        : 'WAIT',
+    recommendedStrategy,
+    strategyReports,
+    approvedStrategies,
     recommendedMultiplier,
     blockReason,
     dataSource,

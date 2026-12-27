@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { OmniV10Chart } from '@/components/labs/OmniV10Chart';
+import { GovernedNumberInput } from '@/components/labs/GovernedNumberInput';
 import {
   closeUnifiedSimulatedPosition,
   computeBayesianKellySnapshot,
@@ -67,6 +68,8 @@ import {
   evaluateChampionPromotion,
   evaluateRealModeGate,
   extractStrategyParamsSnapshot,
+  getDemoTrioStats,
+  isProtectedParamVersion,
   loadAdaptiveGovernanceState,
   omniV10SignalLedger,
   recordClosedTradeInGovernance,
@@ -76,6 +79,7 @@ import {
   saveAdaptiveGovernanceState,
   validateOrderExecutionGate,
 } from '@/engines/omni-v10-governance';
+import { buildOmniV10PostMortemReport } from '@/engines/omni-v10-postmortem';
 import {
   checkClaritasDerivCredentials,
   fetchPaginatedDerivCandles,
@@ -522,15 +526,20 @@ export function ApexOmniDeskV10() {
       symbol: selectedSymbol,
       strategy: targetStrategy,
     });
+    const trioStats = getDemoTrioStats(
+      activeChampionVersion,
+      selectedSymbol,
+      targetStrategy ?? activeChampionVersion?.oosStrategy ?? undefined
+    );
     return {
       eligible: check.eligible,
       reason: check.reason,
-      demoTradesCompleted: activeChampionVersion?.demoTradesCount ?? 0,
+      demoTradesCompleted: trioStats.demoTradesCount,
       demoTradesRequired: governanceState.demoTradesRequired,
       oosValidated: Boolean(activeChampionVersion?.oosValidated),
       oosSymbol: activeChampionVersion?.oosSymbol ?? null,
       oosStrategy: activeChampionVersion?.oosStrategy ?? null,
-      demoLowerCiR: activeChampionVersion?.demoLowerCiR ?? 0,
+      demoLowerCiR: trioStats.demoLowerCiR,
     };
   }, [
     activeChampionVersion,
@@ -623,6 +632,8 @@ export function ApexOmniDeskV10() {
       let finalPnl: number;
       let effectiveExitPrice = exitPrice;
       let rMultiple: number;
+      let grossRMultiple: number | undefined;
+      let costR: number | undefined;
 
       if (pos.mode === 'DERIV_LIVE_PAPER') {
         // Fase 1.5: Fechamento unificado com slippage de saída e R líquido idêntico ao Walk-Forward OOS
@@ -636,6 +647,8 @@ export function ApexOmniDeskV10() {
         finalPnl = simClosed.pnlUsd;
         effectiveExitPrice = simClosed.exitPrice;
         rMultiple = simClosed.rMultiple;
+        grossRMultiple = simClosed.grossRMultiple;
+        costR = simClosed.costR;
       } else {
         const computed = computeMultiplierPnlUsd({
           side: pos.side,
@@ -651,6 +664,9 @@ export function ApexOmniDeskV10() {
             : computed.pnlUsd;
         // Fase 1.2: R líquido real = pnlUsd / plannedRiskUsd (incluindo comissão)
         rMultiple = computeNetRMultiple({ pnlUsd: finalPnl, plannedRiskUsd: pos.plannedRiskUsd });
+        const denom = Math.max(pos.plannedRiskUsd, 1e-6);
+        costR = Number((pos.commissionUsd / denom).toFixed(4));
+        grossRMultiple = Number(((finalPnl + pos.commissionUsd) / denom).toFixed(4));
       }
 
       if (pos.contractId) {
@@ -675,11 +691,14 @@ export function ApexOmniDeskV10() {
         commissionUsd: pos.commissionUsd,
         slippageBps: pos.slippageBps,
         rMultiple,
+        grossRMultiple,
+        costR,
         maxFavorableR: pos.maxFavorableR,
         maxAdverseR: pos.maxAdverseR,
         closeReason: reason,
         regimeAtEntry: pos.regimeAtEntry,
         strategyAtEntry: pos.strategyAtEntry,
+        paramVersionId: pos.paramVersionId ?? governanceRef.current.championVersionId,
         ledgerRecordId: pos.ledgerRecordId,
       };
 
@@ -970,6 +989,7 @@ export function ApexOmniDeskV10() {
               kalmanSlopeNormalized: params.kalmanSlope,
             },
           });
+          simPos.paramVersionId = governanceRef.current.championVersionId;
           simPos.ledgerRecordId = params.ledgerRecordId;
           setPositions((prev) => [simPos, ...prev]);
           pushLog(
@@ -1093,6 +1113,7 @@ export function ApexOmniDeskV10() {
           hurstAtEntry: params.hurst,
           entropyAtEntry: params.entropy,
           kalmanSlopeAtEntry: params.kalmanSlope,
+          paramVersionId: governanceRef.current.championVersionId,
           ledgerRecordId: params.ledgerRecordId,
         };
 
@@ -2033,14 +2054,16 @@ export function ApexOmniDeskV10() {
         reasonLabel,
       });
       setRiskConfig(res.config);
-      if (res.versionCreated) {
+      if (res.versionCreated || res.versionReused) {
         setGovernanceState(res.governance);
         setArmed(false);
         setRealModeConfirmed(false);
         pushLog(
           'GUARD',
           selectedSymbolRef.current,
-          `Parâmetro alterado (${reasonLabel ?? 'estratégia/risco'}): nova versão não validada ${res.governance.championVersionId} criada e motor desarmado.`
+          res.versionReused
+            ? `Parâmetro confirmado (${reasonLabel ?? 'estratégia/risco'}): versão existente ${res.governance.championVersionId} reutilizada com seu histórico preservado e motor desarmado.`
+            : `Parâmetro confirmado (${reasonLabel ?? 'estratégia/risco'}): nova versão não validada ${res.governance.championVersionId} criada e motor desarmado.`
         );
       }
     },
@@ -2160,35 +2183,45 @@ export function ApexOmniDeskV10() {
     URL.revokeObjectURL(url);
   }, []);
 
-  // ---- Exportar Relatório Post-Mortem JSON ----
-  const exportPostMortem = useCallback(() => {
-    const payload = {
-      suite: 'Apex Omni-Desk v10',
-      exportedAt: new Date().toISOString(),
+  // ---- Exportar Relatório Post-Mortem JSON Completo (schema omni-v10-postmortem-2.0) ----
+  const exportPostMortem = useCallback(async () => {
+    const signalLedger = await omniV10SignalLedger.exportRecent(500).catch(() => []);
+    const payload = buildOmniV10PostMortemReport({
+      exportedAtIso: new Date().toISOString(),
       executionMode,
       dataSource,
       symbol: selectedSymbol,
+      assetSpec: spec,
       account,
       riskConfig,
+      riskLocks: {
+        armed,
+        realModeConfirmed,
+        hardLockReason,
+        consecutiveLosses,
+        cooldownUntil,
+        activeUtcDay,
+        accountKey: currentAccountKey,
+        liveCostToStopRatio: Number(liveCostToStopRatio.toFixed(4)),
+        fixedStakeRealRiskUsd: Number(fixedStakeRealRiskUsd.toFixed(2)),
+        currentRecommendedMultiplier,
+      },
       telemetry,
       kellySnapshot,
       sessionMetrics,
       governanceState,
       realModeGate,
       deepValidationResult: deepValidation.result,
-      hunterTop5: hunterResults.slice(0, 5),
+      hunterResults,
+      openPositions: positions,
+      unclosedBrokerAlerts,
       closedTrades,
-      shadowArena: shadowVariants.map((v) => ({
-        id: v.id,
-        name: v.name,
-        trades: v.closedTrades.length,
-        winRate: v.winRate,
-        profitFactor: v.profitFactor,
-        profitFactorLabel: v.profitFactorLabel,
-        expectancyR: v.expectancyR,
-        netPnlUsd: v.netPnlUsd,
-      })),
-    };
+      equityCurve,
+      shadowVariants,
+      recentCandles: enrichedCandles,
+      logs,
+      signalLedger,
+    });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2200,8 +2233,19 @@ export function ApexOmniDeskV10() {
     executionMode,
     dataSource,
     selectedSymbol,
+    spec,
     account,
     riskConfig,
+    armed,
+    realModeConfirmed,
+    hardLockReason,
+    consecutiveLosses,
+    cooldownUntil,
+    activeUtcDay,
+    currentAccountKey,
+    liveCostToStopRatio,
+    fixedStakeRealRiskUsd,
+    currentRecommendedMultiplier,
     telemetry,
     kellySnapshot,
     sessionMetrics,
@@ -2209,8 +2253,13 @@ export function ApexOmniDeskV10() {
     realModeGate,
     deepValidation.result,
     hunterResults,
+    positions,
+    unclosedBrokerAlerts,
     closedTrades,
+    equityCurve,
     shadowVariants,
+    enrichedCandles,
+    logs,
   ]);
 
   const filteredHunterResults = useMemo(() => {
@@ -3124,7 +3173,7 @@ export function ApexOmniDeskV10() {
           <Button
             size="sm"
             variant="ghost"
-            onClick={exportPostMortem}
+            onClick={() => void exportPostMortem()}
             className="h-7 text-xs text-muted-foreground hover:text-foreground whitespace-nowrap"
           >
             <Download className="mr-1.5 h-3.5 w-3.5" />
@@ -3249,18 +3298,50 @@ export function ApexOmniDeskV10() {
                   <div className="mt-1 text-rose-600 dark:text-rose-400">{deepValidation.error}</div>
                 )}
                 {deepValidation.result && !deepValidation.running && (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
-                    <span>Folds WF: {deepValidation.result.walkForwardFolds}</span>
-                    <span>OOS: {deepValidation.result.oosTrades}t</span>
-                    <span>E(R) OOS: {deepValidation.result.oosExpectancyR >= 0 ? '+' : ''}{deepValidation.result.oosExpectancyR.toFixed(3)}R</span>
-                    <span>IC inf. OOS: {deepValidation.result.bootstrapLowerCiR >= 0 ? '+' : ''}{deepValidation.result.bootstrapLowerCiR.toFixed(3)}R</span>
-                    <span>Holdout: {deepValidation.result.holdoutTrades}t (IC inf. {deepValidation.result.holdoutLowerCiR >= 0 ? '+' : ''}{deepValidation.result.holdoutLowerCiR.toFixed(3)}R)</span>
-                    <span>DSR: {(deepValidation.result.deflatedSharpeProb * 100).toFixed(1)}%</span>
-                    <span>PF: {deepValidation.result.oosProfitFactorLabel}</span>
-                    {deepValidation.result.blockReason && (
-                      <span className="font-sans text-rose-600 dark:text-rose-400">
-                        Motivo: {deepValidation.result.blockReason}
-                      </span>
+                  <div className="mt-1.5 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      <span>Estratégia aprovada: {deepValidation.result.recommendedStrategy}</span>
+                      <span>Folds WF: {deepValidation.result.walkForwardFolds}</span>
+                      <span>OOS: {deepValidation.result.oosTrades}t</span>
+                      <span>E(R) OOS: {deepValidation.result.oosExpectancyR >= 0 ? '+' : ''}{deepValidation.result.oosExpectancyR.toFixed(3)}R</span>
+                      <span>IC inf. OOS: {deepValidation.result.bootstrapLowerCiR >= 0 ? '+' : ''}{deepValidation.result.bootstrapLowerCiR.toFixed(3)}R</span>
+                      <span>Holdout: {deepValidation.result.holdoutTrades}t (IC inf. {deepValidation.result.holdoutLowerCiR >= 0 ? '+' : ''}{deepValidation.result.holdoutLowerCiR.toFixed(3)}R)</span>
+                      <span>DSR: {(deepValidation.result.deflatedSharpeProb * 100).toFixed(1)}%</span>
+                      <span>PF: {deepValidation.result.oosProfitFactorLabel}</span>
+                      {deepValidation.result.blockReason && (
+                        <span className="font-sans text-rose-600 dark:text-rose-400">
+                          Motivo: {deepValidation.result.blockReason}
+                        </span>
+                      )}
+                    </div>
+                    {deepValidation.result.strategyReports && (
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {(['TREND_KALMAN_BREAKOUT', 'MEAN_REV_KELTNER_OU'] as const).map((stratKey) => {
+                          const sr = deepValidation.result?.strategyReports?.[stratKey];
+                          if (!sr) return null;
+                          return (
+                            <div
+                              key={stratKey}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2 py-1 font-mono text-[10px] tabular-nums"
+                            >
+                              <span className="font-semibold text-foreground">{stratKey}</span>
+                              <span className="text-muted-foreground">
+                                OOS {sr.oosTrades}t (IC {sr.bootstrapLowerCiR >= 0 ? '+' : ''}{sr.bootstrapLowerCiR.toFixed(3)}R) · HO {sr.holdoutTrades}t (IC {sr.holdoutLowerCiR >= 0 ? '+' : ''}{sr.holdoutLowerCiR.toFixed(3)}R) · DSR {(sr.deflatedSharpeProb * 100).toFixed(0)}%
+                              </span>
+                              <span
+                                className={cn(
+                                  'font-semibold',
+                                  sr.passedDeepValidation
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                )}
+                              >
+                                {sr.passedDeepValidation ? 'APROVADA' : 'REPROVADA'}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 )}
@@ -3801,19 +3882,13 @@ export function ApexOmniDeskV10() {
 
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">Stake Fixo (USD, mín $1.00)</span>
-                <input
-                  type="number"
+                <GovernedNumberInput
                   min={1}
                   step={0.5}
                   value={riskConfig.fixedStakeUsd}
-                  onChange={(e) =>
-                    updateGovernedRiskConfig(
-                      (p) => ({
-                        ...p,
-                        fixedStakeUsd: Math.max(1, Number(e.target.value) || 1),
-                      }),
-                      'Stake Fixo'
-                    )
+                  parse={(raw) => Math.max(1, Number(raw) || 1)}
+                  onCommit={(nextVal) =>
+                    updateGovernedRiskConfig((p) => ({ ...p, fixedStakeUsd: nextVal }), 'Stake Fixo')
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3842,20 +3917,14 @@ export function ApexOmniDeskV10() {
 
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">Slippage Simulado no Paper (bps)</span>
-                <input
-                  type="number"
+                <GovernedNumberInput
                   min={0}
                   max={25}
                   step={0.5}
                   value={riskConfig.paperSlippageBps}
-                  onChange={(e) =>
-                    updateGovernedRiskConfig(
-                      (p) => ({
-                        ...p,
-                        paperSlippageBps: Math.max(0, Number(e.target.value) || 0),
-                      }),
-                      'Slippage Paper'
-                    )
+                  parse={(raw) => Math.max(0, Number(raw) || 0)}
+                  onCommit={(nextVal) =>
+                    updateGovernedRiskConfig((p) => ({ ...p, paperSlippageBps: nextVal }), 'Slippage Paper')
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3868,19 +3937,13 @@ export function ApexOmniDeskV10() {
 
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">Stop Diário Máximo (USD)</span>
-                <input
-                  type="number"
+                <GovernedNumberInput
                   min={1}
                   step={1}
                   value={riskConfig.dailyMaxLossUsd}
-                  onChange={(e) =>
-                    updateGovernedRiskConfig(
-                      (p) => ({
-                        ...p,
-                        dailyMaxLossUsd: Math.max(1, Number(e.target.value) || 1),
-                      }),
-                      'Stop Diário'
-                    )
+                  parse={(raw) => Math.max(1, Number(raw) || 1)}
+                  onCommit={(nextVal) =>
+                    updateGovernedRiskConfig((p) => ({ ...p, dailyMaxLossUsd: nextVal }), 'Stop Diário')
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3888,19 +3951,13 @@ export function ApexOmniDeskV10() {
 
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">Meta de Lucro Diária (USD, 0 desliga)</span>
-                <input
-                  type="number"
+                <GovernedNumberInput
                   min={0}
                   step={1}
                   value={riskConfig.dailyProfitTargetUsd}
-                  onChange={(e) =>
-                    updateGovernedRiskConfig(
-                      (p) => ({
-                        ...p,
-                        dailyProfitTargetUsd: Math.max(0, Number(e.target.value) || 0),
-                      }),
-                      'Meta Diária'
-                    )
+                  parse={(raw) => Math.max(0, Number(raw) || 0)}
+                  onCommit={(nextVal) =>
+                    updateGovernedRiskConfig((p) => ({ ...p, dailyProfitTargetUsd: nextVal }), 'Meta Diária')
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3923,35 +3980,26 @@ export function ApexOmniDeskV10() {
               <label className="flex flex-col gap-1">
                 <span className="text-muted-foreground">Cooldown após N stops seguidos</span>
                 <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={1}
                     max={10}
                     value={riskConfig.consecutiveLossLimit}
-                    onChange={(e) =>
+                    parse={(raw) => Math.max(1, Number(raw) || 3)}
+                    onCommit={(nextVal) =>
                       updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          consecutiveLossLimit: Math.max(1, Number(e.target.value) || 3),
-                        }),
+                        (p) => ({ ...p, consecutiveLossLimit: nextVal }),
                         'Limite Perdas Seguidas'
                       )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={1}
                     max={60}
                     value={riskConfig.cooldownMinutes}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          cooldownMinutes: Math.max(1, Number(e.target.value) || 5),
-                        }),
-                        'Cooldown (min)'
-                      )
+                    parse={(raw) => Math.max(1, Number(raw) || 5)}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, cooldownMinutes: nextVal }), 'Cooldown (min)')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3966,40 +4014,28 @@ export function ApexOmniDeskV10() {
               <div className="grid grid-cols-2 gap-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">ER Tendência (&gt;)</span>
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={0.35}
                     max={0.85}
                     step={0.02}
                     value={riskConfig.erTrendThreshold}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          erTrendThreshold: Number(e.target.value) || 0.56,
-                        }),
-                        'ER Tendência'
-                      )
+                    parse={(raw) => Number(raw) || 0.56}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, erTrendThreshold: nextVal }), 'ER Tendência')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
                 </label>
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">ER Reversão (&lt;)</span>
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={0.15}
                     max={0.5}
                     step={0.02}
                     value={riskConfig.erRangeThreshold}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          erRangeThreshold: Number(e.target.value) || 0.34,
-                        }),
-                        'ER Reversão'
-                      )
+                    parse={(raw) => Number(raw) || 0.34}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, erRangeThreshold: nextVal }), 'ER Reversão')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -4009,40 +4045,28 @@ export function ApexOmniDeskV10() {
               <div className="grid grid-cols-2 gap-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">Stop Loss (x ATR)</span>
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={0.6}
                     max={3.5}
                     step={0.05}
                     value={riskConfig.atrStopMult}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          atrStopMult: Number(e.target.value) || 1.35,
-                        }),
-                        'Stop Loss ATR'
-                      )
+                    parse={(raw) => Number(raw) || 1.35}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, atrStopMult: nextVal }), 'Stop Loss ATR')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
                 </label>
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">Take Profit (x ATR)</span>
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={1.0}
                     max={5.0}
                     step={0.05}
                     value={riskConfig.atrTakeProfitMult}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          atrTakeProfitMult: Number(e.target.value) || 2.15,
-                        }),
-                        'Take Profit ATR'
-                      )
+                    parse={(raw) => Number(raw) || 2.15}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, atrTakeProfitMult: nextVal }), 'Take Profit ATR')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -4052,20 +4076,14 @@ export function ApexOmniDeskV10() {
               <div className="grid grid-cols-2 gap-2">
                 <label className="flex flex-col gap-1">
                   <span className="text-muted-foreground">Teto Entropia</span>
-                  <input
-                    type="number"
+                  <GovernedNumberInput
                     min={0.85}
                     max={0.995}
                     step={0.005}
                     value={riskConfig.entropyMaxThreshold}
-                    onChange={(e) =>
-                      updateGovernedRiskConfig(
-                        (p) => ({
-                          ...p,
-                          entropyMaxThreshold: Number(e.target.value) || 0.965,
-                        }),
-                        'Teto Entropia'
-                      )
+                    parse={(raw) => Number(raw) || 0.965}
+                    onCommit={(nextVal) =>
+                      updateGovernedRiskConfig((p) => ({ ...p, entropyMaxThreshold: nextVal }), 'Teto Entropia')
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -4113,7 +4131,7 @@ export function ApexOmniDeskV10() {
                   <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
                     <div>Versão: {governanceState.championVersionId}</div>
                     <div>Drift CUSUM: {governanceState.cusumScore.toFixed(2)}</div>
-                    <div>Trades Demo: {activeChampionVersion?.demoTradesCount ?? 0}</div>
+                    <div>Trades Demo (trio): {realModeGate.demoTradesCompleted}</div>
                     <div>Limite Rebaix.: {governanceState.cusumThreshold.toFixed(2)}</div>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
@@ -4194,36 +4212,51 @@ export function ApexOmniDeskV10() {
                       {ledgerCount} sinais gravados
                     </span>
                   </div>
-                  <div className="max-h-32 space-y-1.5 overflow-y-auto pr-1">
-                    {governanceState.versions.slice(0, 6).map((v) => {
-                      const isActiveVer = v.versionId === governanceState.championVersionId;
-                      return (
-                        <div
-                          key={v.versionId}
-                          className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1 text-[11px]"
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate font-medium text-foreground">
-                              {v.label} {isActiveVer ? '(Atual)' : ''}
+                  <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                    {governanceState.versions
+                      .filter(
+                        (v, idx) =>
+                          idx < 6 ||
+                          v.versionId === governanceState.championVersionId ||
+                          isProtectedParamVersion(v)
+                      )
+                      .map((v) => {
+                        const isActiveVer = v.versionId === governanceState.championVersionId;
+                        const totalBucketTrades = Object.values(v.demoBuckets ?? {}).reduce(
+                          (acc, b) => acc + b.demoTradesCount,
+                          0
+                        );
+                        const displayedDemoCount = Math.max(v.demoTradesCount, totalBucketTrades);
+                        return (
+                          <div
+                            key={v.versionId}
+                            className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-foreground">
+                                {v.label} {isActiveVer ? '(Atual)' : ''}
+                              </div>
+                              <div className="font-mono text-[10px] text-muted-foreground">
+                                {v.versionId} · Demo {displayedDemoCount}t · OOS{' '}
+                                {v.oosValidated && v.oosSymbol
+                                  ? `OK (${v.oosSymbol})`
+                                  : '—'}
+                              </div>
                             </div>
-                            <div className="font-mono text-[10px] text-muted-foreground">
-                              {v.versionId} · Demo {v.demoTradesCount}t · OOS {v.oosValidated ? 'OK' : '—'}
-                            </div>
+                            {!isActiveVer && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => handleRollbackVersion(v.versionId)}
+                                className="h-6 px-2 text-[11px] whitespace-nowrap"
+                              >
+                                <RotateCcw className="mr-1 h-3 w-3" />
+                                Rollback
+                              </Button>
+                            )}
                           </div>
-                          {!isActiveVer && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => handleRollbackVersion(v.versionId)}
-                              className="h-6 px-2 text-[11px] whitespace-nowrap"
-                            >
-                              <RotateCcw className="mr-1 h-3 w-3" />
-                              Rollback
-                            </Button>
-                          )}
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
                   </div>
                 </div>
                 <Button

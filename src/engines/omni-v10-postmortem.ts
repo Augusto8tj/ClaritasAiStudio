@@ -1,0 +1,349 @@
+// /src/engines/omni-v10-postmortem.ts
+// Construtor determinístico e completo do relatório Post-Mortem JSON do Apex Omni-Desk v10
+// para auditoria de execução, estudo estatístico de custo/slippage, diagnóstico de bloqueios
+// e calibração futura.
+
+import type {
+  AdaptiveGovernanceState,
+  BayesianKellySnapshot,
+  HunterAssetScanResult,
+  OmniV10AccountState,
+  OmniV10AssetSpec,
+  OmniV10Candle,
+  OmniV10ClosedTrade,
+  OmniV10DataSource,
+  OmniV10DecisionLog,
+  OmniV10EquityPoint,
+  OmniV10ExecutionMode,
+  OmniV10Position,
+  OmniV10QuantTelemetry,
+  OmniV10RiskConfig,
+  OmniV10ShadowVariant,
+  OmniV10SignalLedgerRecord,
+} from '@/types/omni-desk-v10';
+import { formatProfitFactorLabel } from './omni-v10-quant-engine';
+
+export interface PostMortemGroupMetrics {
+  trades: number;
+  wins: number;
+  winRate: number;
+  netPnlUsd: number;
+  expectancyR: number;
+  profitFactor: number | null;
+  profitFactorLabel: string;
+  avgCommissionUsd: number;
+  avgHoldDurationSec: number;
+}
+
+export interface OmniV10PostMortemReport {
+  schemaVersion: 'omni-v10-postmortem-2.0';
+  suite: 'Apex Omni-Desk v10';
+  exportedAt: string;
+  executionMode: OmniV10ExecutionMode;
+  dataSource: OmniV10DataSource;
+  symbol: string;
+  assetSpec: OmniV10AssetSpec;
+  account: OmniV10AccountState;
+  riskConfig: OmniV10RiskConfig;
+  riskLocks: {
+    armed: boolean;
+    realModeConfirmed: boolean;
+    hardLockReason: string | null;
+    consecutiveLosses: number;
+    cooldownUntil: number | null;
+    activeUtcDay: string;
+    accountKey: string;
+    liveCostToStopRatio: number;
+    fixedStakeRealRiskUsd: number;
+    currentRecommendedMultiplier: number;
+  };
+  telemetry: OmniV10QuantTelemetry;
+  kellySnapshot: BayesianKellySnapshot;
+  sessionMetrics: {
+    total: number;
+    wins: number;
+    winRate: number;
+    profitFactor: number | null;
+    profitFactorLabel: string;
+    expectancyR: number;
+    totalPnl: number;
+  };
+  governanceState: AdaptiveGovernanceState;
+  realModeGate: {
+    eligible: boolean;
+    reason: string;
+    demoTradesCompleted: number;
+    demoTradesRequired: number;
+    oosValidated: boolean;
+    oosSymbol: string | null;
+    oosStrategy: string | null;
+    demoLowerCiR: number;
+  };
+  deepValidationResult: HunterAssetScanResult | null;
+  hunterTop5: HunterAssetScanResult[];
+  hunterResults: HunterAssetScanResult[];
+  openPositions: OmniV10Position[];
+  unclosedBrokerAlerts: Array<{ contractId: number; symbol: string; error: string }>;
+  closedTrades: OmniV10ClosedTrade[];
+  performanceBreakdown: {
+    byStrategy: Record<string, PostMortemGroupMetrics>;
+    byRegime: Record<string, PostMortemGroupMetrics>;
+    byCloseReason: Record<string, PostMortemGroupMetrics>;
+    bySide: Record<string, PostMortemGroupMetrics>;
+    byMode: Record<string, PostMortemGroupMetrics>;
+    byDataSource: Record<string, PostMortemGroupMetrics>;
+    byParamVersion: Record<string, PostMortemGroupMetrics>;
+    costDrag: {
+      totalCommissionUsd: number;
+      avgCommissionUsd: number;
+      avgSlippageBps: number;
+      avgCostR: number | null;
+      chronologicalMaxDrawdownUsd: number;
+      maxConsecutiveLosses: number;
+      avgHoldDurationSec: number;
+    };
+  };
+  blockedSignalsSummary: {
+    totalSignals: number;
+    executedSignals: number;
+    blockedSignals: number;
+    byAction: Record<string, number>;
+    byReason: Record<string, number>;
+  };
+  signalLedger: OmniV10SignalLedgerRecord[];
+  equityCurve: OmniV10EquityPoint[];
+  shadowArena: Array<{
+    id: OmniV10ShadowVariant['id'];
+    name: string;
+    symbol: string;
+    overrides: OmniV10ShadowVariant['overrides'];
+    trades: number;
+    warmupTradesCount: number;
+    liveTradesCount: number;
+    winRate: number;
+    profitFactor: number | null;
+    profitFactorLabel: string;
+    expectancyR: number;
+    netPnlUsd: number;
+    maxDrawdownUsd: number;
+    openPosition: OmniV10Position | null;
+    closedTrades: OmniV10ClosedTrade[];
+  }>;
+  recentCandles: OmniV10Candle[];
+  logs: OmniV10DecisionLog[];
+}
+
+function summarizeTradeGroup(trades: OmniV10ClosedTrade[]): PostMortemGroupMetrics {
+  const n = trades.length;
+  if (n === 0) {
+    return {
+      trades: 0,
+      wins: 0,
+      winRate: 0,
+      netPnlUsd: 0,
+      expectancyR: 0,
+      profitFactor: null,
+      profitFactorLabel: '—',
+      avgCommissionUsd: 0,
+      avgHoldDurationSec: 0,
+    };
+  }
+  let wins = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let sumR = 0;
+  let sumPnl = 0;
+  let sumComm = 0;
+  let sumHoldSec = 0;
+
+  for (const t of trades) {
+    if (t.pnlUsd > 0) {
+      wins += 1;
+      grossWin += t.pnlUsd;
+    } else if (t.pnlUsd < 0) {
+      grossLoss += Math.abs(t.pnlUsd);
+    }
+    sumR += t.rMultiple;
+    sumPnl += t.pnlUsd;
+    sumComm += t.commissionUsd;
+    sumHoldSec += Math.max(0, (t.closedAt - t.openedAt) / 1000);
+  }
+
+  const pf = grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : null;
+  return {
+    trades: n,
+    wins,
+    winRate: Number(((wins / n) * 100).toFixed(1)),
+    netPnlUsd: Number(sumPnl.toFixed(2)),
+    expectancyR: Number((sumR / n).toFixed(3)),
+    profitFactor: pf,
+    profitFactorLabel: formatProfitFactorLabel(pf, n, grossWin),
+    avgCommissionUsd: Number((sumComm / n).toFixed(4)),
+    avgHoldDurationSec: Number((sumHoldSec / n).toFixed(1)),
+  };
+}
+
+function groupTrades(
+  trades: OmniV10ClosedTrade[],
+  keyFn: (t: OmniV10ClosedTrade) => string
+): Record<string, PostMortemGroupMetrics> {
+  const buckets = new Map<string, OmniV10ClosedTrade[]>();
+  for (const t of trades) {
+    const key = keyFn(t);
+    const list = buckets.get(key);
+    if (list) list.push(t);
+    else buckets.set(key, [t]);
+  }
+  const out: Record<string, PostMortemGroupMetrics> = {};
+  for (const [k, list] of buckets.entries()) {
+    out[k] = summarizeTradeGroup(list);
+  }
+  return out;
+}
+
+export function buildOmniV10PostMortemReport(input: {
+  exportedAtIso: string;
+  executionMode: OmniV10ExecutionMode;
+  dataSource: OmniV10DataSource;
+  symbol: string;
+  assetSpec: OmniV10AssetSpec;
+  account: OmniV10AccountState;
+  riskConfig: OmniV10RiskConfig;
+  riskLocks: OmniV10PostMortemReport['riskLocks'];
+  telemetry: OmniV10QuantTelemetry;
+  kellySnapshot: BayesianKellySnapshot;
+  sessionMetrics: OmniV10PostMortemReport['sessionMetrics'];
+  governanceState: AdaptiveGovernanceState;
+  realModeGate: OmniV10PostMortemReport['realModeGate'];
+  deepValidationResult: HunterAssetScanResult | null;
+  hunterResults: HunterAssetScanResult[];
+  openPositions: OmniV10Position[];
+  unclosedBrokerAlerts: Array<{ contractId: number; symbol: string; error: string }>;
+  closedTrades: OmniV10ClosedTrade[];
+  equityCurve: OmniV10EquityPoint[];
+  shadowVariants: OmniV10ShadowVariant[];
+  recentCandles: OmniV10Candle[];
+  logs: OmniV10DecisionLog[];
+  signalLedger: OmniV10SignalLedgerRecord[];
+}): OmniV10PostMortemReport {
+  // Calcula Max DD cronológico, perdas seguidas e arrasto de custo (comissão/slippage)
+  const chronological = [...input.closedTrades].sort((a, b) => a.closedAt - b.closedAt);
+  let cumPnl = 0;
+  let peakPnl = 0;
+  let maxDdUsd = 0;
+  let curLossStreak = 0;
+  let maxLossStreak = 0;
+  let totalCommissionUsd = 0;
+  let sumSlippageBps = 0;
+  let sumCostR = 0;
+  let costRCount = 0;
+  let sumHoldSec = 0;
+
+  for (const t of chronological) {
+    cumPnl += t.pnlUsd;
+    if (cumPnl > peakPnl) peakPnl = cumPnl;
+    const dd = peakPnl - cumPnl;
+    if (dd > maxDdUsd) maxDdUsd = dd;
+
+    if (t.pnlUsd < 0) {
+      curLossStreak += 1;
+      if (curLossStreak > maxLossStreak) maxLossStreak = curLossStreak;
+    } else if (t.pnlUsd > 0) {
+      curLossStreak = 0;
+    }
+
+    totalCommissionUsd += t.commissionUsd;
+    sumSlippageBps += t.slippageBps;
+    if (typeof t.costR === 'number' && Number.isFinite(t.costR)) {
+      sumCostR += t.costR;
+      costRCount += 1;
+    }
+    sumHoldSec += Math.max(0, (t.closedAt - t.openedAt) / 1000);
+  }
+
+  const byAction: Record<string, number> = {};
+  const byReason: Record<string, number> = {};
+  let executedSignals = 0;
+  let blockedSignals = 0;
+  for (const rec of input.signalLedger) {
+    byAction[rec.action] = (byAction[rec.action] ?? 0) + 1;
+    if (rec.blockedBy) {
+      blockedSignals += 1;
+      byReason[rec.blockedBy] = (byReason[rec.blockedBy] ?? 0) + 1;
+    } else if (rec.action !== 'HOLD') {
+      executedSignals += 1;
+    }
+  }
+
+  const nTrades = chronological.length;
+
+  return {
+    schemaVersion: 'omni-v10-postmortem-2.0',
+    suite: 'Apex Omni-Desk v10',
+    exportedAt: input.exportedAtIso,
+    executionMode: input.executionMode,
+    dataSource: input.dataSource,
+    symbol: input.symbol,
+    assetSpec: input.assetSpec,
+    account: input.account,
+    riskConfig: input.riskConfig,
+    riskLocks: input.riskLocks,
+    telemetry: input.telemetry,
+    kellySnapshot: input.kellySnapshot,
+    sessionMetrics: input.sessionMetrics,
+    governanceState: input.governanceState,
+    realModeGate: input.realModeGate,
+    deepValidationResult: input.deepValidationResult,
+    hunterTop5: input.hunterResults.slice(0, 5),
+    hunterResults: input.hunterResults,
+    openPositions: input.openPositions,
+    unclosedBrokerAlerts: input.unclosedBrokerAlerts,
+    closedTrades: input.closedTrades,
+    performanceBreakdown: {
+      byStrategy: groupTrades(input.closedTrades, (t) => t.strategyAtEntry),
+      byRegime: groupTrades(input.closedTrades, (t) => t.regimeAtEntry),
+      byCloseReason: groupTrades(input.closedTrades, (t) => t.closeReason),
+      bySide: groupTrades(input.closedTrades, (t) => t.side),
+      byMode: groupTrades(input.closedTrades, (t) => t.mode),
+      byDataSource: groupTrades(input.closedTrades, (t) => t.dataSource),
+      byParamVersion: groupTrades(input.closedTrades, (t) => t.paramVersionId ?? 'unknown'),
+      costDrag: {
+        totalCommissionUsd: Number(totalCommissionUsd.toFixed(4)),
+        avgCommissionUsd: nTrades > 0 ? Number((totalCommissionUsd / nTrades).toFixed(4)) : 0,
+        avgSlippageBps: nTrades > 0 ? Number((sumSlippageBps / nTrades).toFixed(2)) : 0,
+        avgCostR: costRCount > 0 ? Number((sumCostR / costRCount).toFixed(4)) : null,
+        chronologicalMaxDrawdownUsd: Number(maxDdUsd.toFixed(2)),
+        maxConsecutiveLosses: maxLossStreak,
+        avgHoldDurationSec: nTrades > 0 ? Number((sumHoldSec / nTrades).toFixed(1)) : 0,
+      },
+    },
+    blockedSignalsSummary: {
+      totalSignals: input.signalLedger.length,
+      executedSignals,
+      blockedSignals,
+      byAction,
+      byReason,
+    },
+    signalLedger: input.signalLedger.slice(0, 500),
+    equityCurve: input.equityCurve,
+    shadowArena: input.shadowVariants.map((v) => ({
+      id: v.id,
+      name: v.name,
+      symbol: v.symbol,
+      overrides: v.overrides,
+      trades: v.closedTrades.length,
+      warmupTradesCount: v.warmupTradesCount,
+      liveTradesCount: v.liveTradesCount,
+      winRate: v.winRate,
+      profitFactor: v.profitFactor,
+      profitFactorLabel: v.profitFactorLabel,
+      expectancyR: v.expectancyR,
+      netPnlUsd: v.netPnlUsd,
+      maxDrawdownUsd: v.maxDrawdownUsd,
+      openPosition: v.openPosition,
+      closedTrades: v.closedTrades.slice(0, 80),
+    })),
+    recentCandles: input.recentCandles.slice(-120),
+    logs: input.logs.slice(0, 200),
+  };
+}

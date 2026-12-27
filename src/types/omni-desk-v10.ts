@@ -36,9 +36,12 @@ export type OmniV10Regime =
   | 'EXHAUSTION_SPIKE'
   | 'ENTROPY_BLOCK';
 
-export type OmniV10StrategyTag =
+export type OmniV10ExecutableStrategy =
   | 'TREND_KALMAN_BREAKOUT'
-  | 'MEAN_REV_KELTNER_OU'
+  | 'MEAN_REV_KELTNER_OU';
+
+export type OmniV10StrategyTag =
+  | OmniV10ExecutableStrategy
   | 'MANUAL';
 
 export type OmniV10StakeMode = 'FIXED_STAKE' | 'BAYESIAN_KELLY';
@@ -161,6 +164,26 @@ export interface BayesianKellySnapshot {
   skipReason: string | null;
 }
 
+export interface StrategyOosValidationReport {
+  strategy: OmniV10ExecutableStrategy;
+  oosTrades: number;
+  oosWinRate: number;
+  oosProfitFactor: number | null;
+  oosProfitFactorLabel: string;
+  oosExpectancyR: number;
+  oosTStat: number;
+  oosMaxDrawdownR: number;
+  oosNetR: number;
+  bootstrapLowerCiR: number;
+  rawBlockBootstrapLowerCiR: number;
+  deflatedSharpeProb: number;
+  holdoutTrades: number;
+  holdoutExpectancyR: number;
+  holdoutLowerCiR: number;
+  passedDeepValidation: boolean;
+  blockReason: string | null;
+}
+
 export interface HunterAssetScanResult {
   symbol: string;
   label: string;
@@ -195,7 +218,11 @@ export interface HunterAssetScanResult {
   passedDeepValidation: boolean;
   compositeScore: number; // 0..100
   verdict: OmniV10HunterVerdict;
-  recommendedStrategy: 'TREND_KALMAN_BREAKOUT' | 'MEAN_REV_KELTNER_OU' | 'WAIT';
+  recommendedStrategy: OmniV10ExecutableStrategy | 'WAIT';
+  /** Avaliação OOS + Holdout isolada por estratégia (sem usar o regime da última vela). */
+  strategyReports?: Record<OmniV10ExecutableStrategy, StrategyOosValidationReport>;
+  /** Estratégias aprovadas individualmente nos próprios trades OOS + Holdout. */
+  approvedStrategies?: OmniV10ExecutableStrategy[];
   recommendedMultiplier: number;
   blockReason: string | null;
   dataSource: OmniV10DataSource;
@@ -264,6 +291,7 @@ export interface OmniV10Position {
   hurstAtEntry: number;
   entropyAtEntry: number;
   kalmanSlopeAtEntry: number;
+  paramVersionId?: string;
   ledgerRecordId?: string;
 }
 
@@ -473,6 +501,15 @@ export interface OmniV10StrategyParamsSnapshot {
   breakEvenTriggerR: number;
 }
 
+export interface OmniV10DemoTrioBucket {
+  symbol: string;
+  strategy: OmniV10ExecutableStrategy;
+  tradesCount: number;
+  netRSeries: number[];
+  lowerCiR: number;
+  lastTradeAt: number;
+}
+
 export interface OmniV10ParamVersion {
   versionId: string;
   label: string;
@@ -488,10 +525,12 @@ export interface OmniV10ParamVersion {
   oosTrades: number;
   oosLowerCiR: number;
   holdoutLowerCiR: number;
-  /** Contagem e desempenho real em DERIV_API_DEMO para esta versão exata. */
+  /** Contagem e desempenho real em DERIV_API_DEMO para o trio validado ativo (compatibilidade). */
   demoTradesCount: number;
   demoNetRSeries: number[];
   demoLowerCiR: number;
+  /** Contagem e série R líquido em DERIV_API_DEMO segregadas estritamente por (ativo, estratégia) nesta versão. */
+  demoBuckets?: Record<string, OmniV10DemoTrioBucket>;
   note?: string;
 }
 
