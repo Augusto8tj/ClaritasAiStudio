@@ -9,7 +9,7 @@
     "start": "next start",
     "lint": "NODE_OPTIONS='--max-old-space-size=1024' tsc --noEmit",
     "check:lint": "NODE_OPTIONS='--max-old-space-size=1024' tsc --noEmit",
-    "typecheck": "NODE_OPTIONS='--max-old-space-size=1024' tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "validate": "npm run typecheck",
     "test": "vitest",
     "test:ui": "vitest --ui",

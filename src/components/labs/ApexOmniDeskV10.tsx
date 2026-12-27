@@ -110,8 +110,14 @@ import type {
 } from '@/types/omni-desk-v10';
 import { cn } from '@/lib/utils';
 
-type WorkspaceTab = 'HUNTER' | 'POSITIONS' | 'ARENA' | 'GOVERNANCE' | 'LOGS';
+export type WorkspaceTab = 'HUNTER' | 'POSITIONS' | 'ARENA' | 'GOVERNANCE' | 'LOGS';
 type HunterFilterClass = 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
+
+export interface ApexOmniDeskV10Props {
+  initialTab?: WorkspaceTab;
+  initialSymbol?: string;
+  initialGovernanceState?: AdaptiveGovernanceState;
+}
 
 const MAX_LOGS = 200;
 const MAX_TICKS = 90;
@@ -171,14 +177,18 @@ function verdictStyle(verdict: HunterAssetScanResult['verdict']): string {
   }
 }
 
-export function ApexOmniDeskV10() {
+export function ApexOmniDeskV10({
+  initialTab = 'HUNTER',
+  initialSymbol = '1HZ25V',
+  initialGovernanceState,
+}: ApexOmniDeskV10Props = {}) {
   // ---- Estado Principal ----
   const [executionMode, setExecutionMode] = useState<OmniV10ExecutionMode>('DERIV_LIVE_PAPER');
   const [realModeConfirmed, setRealModeConfirmed] = useState(false);
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('1HZ25V');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [customSymbolInput, setCustomSymbolInput] = useState<string>('');
   const [liveActiveSymbols, setLiveActiveSymbols] = useState<DerivActiveSymbolItem[]>([]);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('HUNTER');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
   const [armed, setArmed] = useState(false);
   const [dataSource, setDataSource] = useState<OmniV10DataSource>('DERIV_WS');
   const [credsStatus, setCredsStatus] = useState<DerivAuthCheckStatus>({
@@ -204,8 +214,8 @@ export function ApexOmniDeskV10() {
   }, [riskConfig]);
 
   // ---- Fase 2: Estado de Governança Adaptativa (Campeão/CUSUM/Versionamento/Gate Real) ----
-  const [governanceState, setGovernanceState] = useState<AdaptiveGovernanceState>(() =>
-    loadAdaptiveGovernanceState(loadInitialRiskConfig())
+  const [governanceState, setGovernanceState] = useState<AdaptiveGovernanceState>(
+    () => initialGovernanceState ?? loadAdaptiveGovernanceState(loadInitialRiskConfig())
   );
   const [ledgerCount, setLedgerCount] = useState<number>(0);
 
@@ -534,12 +544,12 @@ export function ApexOmniDeskV10() {
     return {
       eligible: check.eligible,
       reason: check.reason,
-      demoTradesCompleted: trioStats.demoTradesCount,
+      demoTradesCompleted: trioStats.tradesCount,
       demoTradesRequired: governanceState.demoTradesRequired,
       oosValidated: Boolean(activeChampionVersion?.oosValidated),
       oosSymbol: activeChampionVersion?.oosSymbol ?? null,
       oosStrategy: activeChampionVersion?.oosStrategy ?? null,
-      demoLowerCiR: trioStats.demoLowerCiR,
+      demoLowerCiR: trioStats.lowerCiR,
     };
   }, [
     activeChampionVersion,
@@ -4223,7 +4233,7 @@ export function ApexOmniDeskV10() {
                       .map((v) => {
                         const isActiveVer = v.versionId === governanceState.championVersionId;
                         const totalBucketTrades = Object.values(v.demoBuckets ?? {}).reduce(
-                          (acc, b) => acc + b.demoTradesCount,
+                          (acc, b) => acc + b.tradesCount,
                           0
                         );
                         const displayedDemoCount = Math.max(v.demoTradesCount, totalBucketTrades);
