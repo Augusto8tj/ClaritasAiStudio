@@ -22,7 +22,9 @@ import type {
   OmniV10ClosedTrade,
   OmniV10DataSource,
   OmniV10ExecutableStrategy,
+  OmniV10HunterStatus,
   OmniV10HunterVerdict,
+  OmniV10ExecutionMode,
   OmniV10Position,
   OmniV10QuantTelemetry,
   OmniV10Regime,
@@ -30,10 +32,97 @@ import type {
   OmniV10ShadowVariant,
   OmniV10Side,
   OmniV10SignalDecision,
+  OmniV10SizingMode,
+  OmniV10StakeMode,
   OmniV10StrategyTag,
   OmniV10Tick,
+  OmniV10Timeframe,
+  RealCostStore,
   StrategyOosValidationReport,
+  TimeframeCostRow,
 } from '@/types/omni-desk-v10';
+import { resolveEffectiveAssetSpecWithRealCosts } from './omni-v10-real-costs';
+
+export const OMNI_V10_TIMEFRAMES: readonly OmniV10Timeframe[] = ['M1', 'M5', 'M15', 'H1', 'H4'] as const;
+
+export const OMNI_V10_TIMEFRAME_SECONDS: Record<OmniV10Timeframe, number> = {
+  M1: 60,
+  M5: 300,
+  M15: 900,
+  H1: 3600,
+  H4: 14400,
+};
+
+export function getTimeframeBarDurationMs(timeframe: OmniV10Timeframe): number {
+  return OMNI_V10_TIMEFRAME_SECONDS[timeframe] * 1000;
+}
+
+/**
+ * Fase B: Cooldown mínimo após fechamento ajustado ao timeframe (sempre combinado com trava de 1 entrada por vela fechada).
+ * Em M1: 25s; em M5..H4: fração proporcional limitada a 120s (além da trava de mesma barra fechada).
+ */
+export function getMinPostCloseCooldownMs(timeframe: OmniV10Timeframe): number {
+  switch (timeframe) {
+    case 'M1':
+      return 25_000;
+    case 'M5':
+      return 45_000;
+    case 'M15':
+      return 60_000;
+    case 'H1':
+      return 90_000;
+    case 'H4':
+      return 120_000;
+  }
+}
+
+/**
+ * Fase B: Valida que uma série de velas pertence uniformemente ao timeframe declarado
+ * (rejeita velas de timeframe menor enxertadas, timestamps fora de ordem ou duplicados).
+ */
+export function assertUniformTimeframeCandles(
+  candles: Array<{ timestamp: number; timeframe?: OmniV10Timeframe }>,
+  expectedTimeframe: OmniV10Timeframe
+): { valid: boolean; reason: string | null } {
+  if (candles.length < 2) {
+    if (candles.length === 1 && candles[0].timeframe && candles[0].timeframe !== expectedTimeframe) {
+      return {
+        valid: false,
+        reason: `Vela marcada como ${candles[0].timeframe} recebida em série ${expectedTimeframe}.`,
+      };
+    }
+    return { valid: true, reason: null };
+  }
+
+  const stepMs = getTimeframeBarDurationMs(expectedTimeframe);
+  const minAllowedDeltaMs = stepMs * 0.5;
+
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    if (c.timeframe && c.timeframe !== expectedTimeframe) {
+      return {
+        valid: false,
+        reason: `Mistura de timeframes detectada: vela ${c.timeframe} dentro de série ${expectedTimeframe}.`,
+      };
+    }
+    if (i > 0) {
+      const delta = c.timestamp - candles[i - 1].timestamp;
+      if (delta <= 0) {
+        return {
+          valid: false,
+          reason: `Timestamp fora de ordem ou duplicado na série ${expectedTimeframe} (delta=${delta}ms).`,
+        };
+      }
+      if (delta < minAllowedDeltaMs) {
+        return {
+          valid: false,
+          reason: `Mistura de timeframes detectada em ${expectedTimeframe}: intervalo de ${Math.round(delta / 1000)}s < mínimo esperado ${Math.round(minAllowedDeltaMs / 1000)}s.`,
+        };
+      }
+    }
+  }
+  return { valid: true, reason: null };
+}
 
 export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
   {
@@ -286,11 +375,15 @@ export const OMNI_V10_BANKROLL_PRESETS = [
   { label: '$500 Desk', bankrollUsd: 500, fixedStakeUsd: 10.0, dailyMaxLossUsd: 60.0, dailyProfitTargetUsd: 120.0, hwmLockMinProfitUsd: 30.0 },
 ] as const;
 
+export const DERIV_MIN_MULTIPLIER_STAKE_USD = 1.0;
+export const DEFAULT_COLLECTION_MIN_TRADES = 30;
+
 export const DEFAULT_OMNI_V10_RISK_CONFIG: OmniV10RiskConfig = {
   bankrollUsd: 50,
   stakeMode: 'FIXED_STAKE',
   fixedStakeUsd: 2.0,
   maxKellyRiskPct: 5.0,
+  collectionMinTrades: DEFAULT_COLLECTION_MIN_TRADES,
   multiplierOverride: 0,
   maxConcurrentPositions: 1,
   dailyMaxLossUsd: 10.0,
@@ -874,7 +967,8 @@ export function enrichOmniV10Candles(
   }>,
   atrPeriod = 14,
   emaPeriod = 20,
-  keltnerMult = 1.8
+  keltnerMult = 1.8,
+  timeframe?: OmniV10Timeframe
 ): OmniV10Candle[] {
   if (rawCandles.length === 0) return [];
 
@@ -948,6 +1042,7 @@ export function enrichOmniV10Candles(
       kalmanVelocity: kalman[i].velocity,
       kalmanInnovationZ: kalman[i].innovationZ,
       kaufmanEr,
+      ...(timeframe ? { timeframe } : {}),
     });
   }
 
@@ -978,6 +1073,141 @@ export function selectOptimalMultiplier(
     }
   }
   return chosen;
+}
+
+/**
+ * Fase B: Seleciona o maior multiplicador suportado que mantém o stop coerente (desvio de clamp <= 5%
+ * e perda planejada <= 95% do stake). Retorna `null` se nenhum multiplicador suportado servir.
+ */
+export function findCoherentMultiplier(params: {
+  spec: OmniV10AssetSpec;
+  entryPrice: number;
+  stopDistancePts: number;
+  takeProfitDistancePts: number;
+  stakeUsd: number;
+  overrideMultiplier: number;
+  minBrokerStopLossUsd?: number;
+}): { multiplier: number | null; reason: string | null } {
+  const {
+    spec,
+    entryPrice,
+    stopDistancePts,
+    takeProfitDistancePts,
+    stakeUsd,
+    overrideMultiplier,
+    minBrokerStopLossUsd = 0.1,
+  } = params;
+  if (entryPrice <= 0 || stopDistancePts <= 0 || stakeUsd <= 0) {
+    return { multiplier: null, reason: 'Parâmetros inválidos para seleção de multiplicador.' };
+  }
+
+  const candidates =
+    overrideMultiplier > 0 && spec.supportedMultipliers.includes(overrideMultiplier)
+      ? [overrideMultiplier]
+      : [...spec.supportedMultipliers].sort((a, b) => a - b);
+
+  // Primeiro tenta o alvo ideal (<= 52% do stake); depois qualquer multiplicador coerente (<= 95% do stake, clamp <= 5%)
+  const preferred = selectOptimalMultiplier(spec, entryPrice, stopDistancePts, overrideMultiplier);
+  const ordered = [preferred, ...candidates.filter((m) => m !== preferred)];
+
+  for (const mult of ordered) {
+    const estComm = Number((stakeUsd * mult * (spec.estimatedCommissionBps / 10000)).toFixed(3));
+    const check = computeCoherentMultiplierLimits({
+      stakeUsd,
+      multiplier: mult,
+      entryPrice,
+      stopDistancePts,
+      takeProfitDistancePts,
+      commissionUsd: estComm,
+      minStopLossUsd: minBrokerStopLossUsd,
+    });
+    if (check.accepted) {
+      return { multiplier: mult, reason: null };
+    }
+  }
+
+  return {
+    multiplier: null,
+    reason: `Nenhum multiplicador suportado em ${spec.symbol} ([${candidates.join(', ')}]) mantém risco coerente para stop de ${((stopDistancePts / entryPrice) * 100).toFixed(2)}% com stake $${stakeUsd.toFixed(2)} — não operar.`,
+  };
+}
+
+/**
+ * Fase B + C: Calcula a matriz de custo/stop para todos os 5 timeframes (M1, M5, M15, H1, H4)
+ * sem trocar automaticamente de timeframe (informativo e transparente para decisão humana).
+ */
+export function computeTimeframeCostMatrix(params: {
+  candlesByTimeframe: Partial<Record<OmniV10Timeframe, Array<{ timestamp: number; open: number; high: number; low: number; close: number }>>>;
+  spec: OmniV10AssetSpec;
+  config: OmniV10RiskConfig;
+  realCostStore?: RealCostStore;
+}): TimeframeCostRow[] {
+  const { candlesByTimeframe, spec, config, realCostStore } = params;
+  const resolved = realCostStore
+    ? resolveEffectiveAssetSpecWithRealCosts(spec, realCostStore)
+    : {
+        specWithRealCosts: spec,
+        costProfile: {
+          spreadSource: 'ESTIMATED' as const,
+          effectiveSpreadBps: spec.estimatedSpreadBps,
+        },
+      };
+  const effSpec = resolved.specWithRealCosts;
+  const commPct = effSpec.estimatedCommissionBps / 10000;
+  const spreadPct = effSpec.estimatedSpreadBps / 10000;
+  const roundTripSlipPct = (2 * Math.max(0, config.paperSlippageBps)) / 10000;
+  const refStake = config.stakeMode === 'FIXED_STAKE' ? Math.max(1, config.fixedStakeUsd) : DERIV_MIN_MULTIPLIER_STAKE_USD;
+
+  return OMNI_V10_TIMEFRAMES.map((tf) => {
+    const raw = candlesByTimeframe[tf] ?? [];
+    const granularitySec = OMNI_V10_TIMEFRAME_SECONDS[tf];
+    if (raw.length < 15) {
+      return {
+        timeframe: tf,
+        granularitySec,
+        candlesCount: raw.length,
+        atrPct: 0,
+        stopPct: 0,
+        costToStopRatio: 0,
+        exceedsCostLimit: false,
+        recommendedMultiplier: null,
+        multiplierCoherent: false,
+        spreadSource: resolved.costProfile.spreadSource,
+        effectiveSpreadBps: resolved.costProfile.effectiveSpreadBps,
+      };
+    }
+
+    const enriched = enrichOmniV10Candles(raw, 14, 20, 1.8, tf);
+    const last = enriched[enriched.length - 1];
+    const refPrice = Math.max(last.close, 1e-8);
+    const atrPct = last.atr / refPrice;
+    const stopPts = last.atr * config.atrStopMult;
+    const tpPts = Math.max(stopPts * 1.35, last.atr * config.atrTakeProfitMult);
+    const stopPct = stopPts / refPrice;
+    const costToStopRatio = Number(((commPct + spreadPct + roundTripSlipPct) / Math.max(stopPct, 1e-8)).toFixed(4));
+    const coherentMult = findCoherentMultiplier({
+      spec: effSpec,
+      entryPrice: refPrice,
+      stopDistancePts: stopPts,
+      takeProfitDistancePts: tpPts,
+      stakeUsd: refStake,
+      overrideMultiplier: config.multiplierOverride,
+    });
+
+    return {
+      timeframe: tf,
+      granularitySec,
+      candlesCount: enriched.length,
+      atrPct: Number(atrPct.toFixed(6)),
+      stopPct: Number(stopPct.toFixed(6)),
+      costToStopRatio,
+      exceedsCostLimit: costToStopRatio > MAX_ALLOWED_COST_TO_STOP_RATIO,
+      recommendedMultiplier: coherentMult.multiplier,
+      multiplierCoherent: coherentMult.multiplier !== null,
+      spreadSource: resolved.costProfile.spreadSource,
+      effectiveSpreadBps: resolved.costProfile.effectiveSpreadBps,
+    };
+  });
 }
 
 /** 7. CÁLCULO EXATO DE P&L, R LÍQUIDO, STOP COERENTE (0.5) E BREAK-EVEN/TRAILING USD (0.4) */
@@ -1185,12 +1415,23 @@ export function computeOmniV10Telemetry(
   config: OmniV10RiskConfig,
   precomputed?: { hurstExponent?: number; returnEntropy?: number; hurstSampleLength?: number }
 ): OmniV10QuantTelemetry {
-  if (candles.length < 18) {
+  // Fase B: Garante que nenhum indicador misture velas de timeframes diferentes
+  const taggedTimeframes = new Set<OmniV10Timeframe>();
+  for (const c of candles) {
+    if (c.timeframe) taggedTimeframes.add(c.timeframe);
+  }
+  const timeframeMixed = taggedTimeframes.size > 1;
+  const uniformCheck =
+    !timeframeMixed && taggedTimeframes.size === 1
+      ? assertUniformTimeframeCandles(candles, Array.from(taggedTimeframes)[0])
+      : { valid: !timeframeMixed, reason: timeframeMixed ? 'Velas de timeframes misturados detectadas — indicadores bloqueados.' : null };
+
+  if (candles.length < 18 || !uniformCheck.valid) {
     const lastPrice = candles[candles.length - 1]?.close ?? spec.fallbackBasePrice;
     const band = getHurstNoiseBand(candles.length);
     return {
       regime: 'RANDOM_WALK_NOISE',
-      regimeLabel: 'Aguardando Histórico',
+      regimeLabel: !uniformCheck.valid ? 'Erro de Timeframe (Bloqueado)' : 'Aguardando Histórico',
       regimeConfidence: 0,
       hurstExponent: 0.5,
       hurstSampleLength: candles.length,
@@ -1219,7 +1460,9 @@ export function computeOmniV10Telemetry(
       breakoutHigh: lastPrice,
       breakoutLow: lastPrice,
       recommendedStrategy: 'WAIT',
-      vetoReason: 'Aguardando velas mínimas para calibração estatística',
+      vetoReason: !uniformCheck.valid
+        ? uniformCheck.reason ?? 'Velas de timeframes misturados detectadas — indicadores bloqueados.'
+        : 'Aguardando velas mínimas para calibração estatística',
     };
   }
 
@@ -1439,17 +1682,133 @@ export function computeKellyStakeFromRiskFraction(params: {
   };
 }
 
+export interface TrioSizingResolution {
+  sizingMode: OmniV10SizingMode;
+  isCollectionMode: boolean;
+  trioSampleCount: number;
+  collectionMinTrades: number;
+  stakeUsd: number;
+  shouldSkip: boolean;
+  skipReason: string | null;
+}
+
+/**
+ * Fase A: Resolve dimensionamento por trio (versão, ativo, estratégia).
+ * - Em Paper/Demo com `BAYESIAN_KELLY` e `trioSampleCount < collectionMinTrades` (padrão 30),
+ *   ativa modo COLETA usando o stake mínimo aceito pela Deriv ($1.00), sem bloqueio por Kelly.
+ * - NUNCA ativa COLETA em `DERIV_API_REAL` (nem quando `executionMode` é omitido).
+ * - Após atingir `collectionMinTrades`, o Kelly assume; se f* <= 0 ou stake < $1.00, para de operar esse trio.
+ */
+export function resolveTrioSizingMode(params: {
+  executionMode?: OmniV10ExecutionMode;
+  stakeMode: OmniV10StakeMode;
+  trioSampleCount?: number;
+  collectionMinTrades?: number;
+  kellyQuarterFraction: number;
+  bankrollUsd: number;
+  fixedStakeUsd: number;
+  multiplier: number;
+  stopPct: number;
+  commissionPct: number;
+  minDerivStakeUsd?: number;
+}): TrioSizingResolution {
+  const minStake = Number(
+    Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, params.minDerivStakeUsd ?? DERIV_MIN_MULTIPLIER_STAKE_USD).toFixed(2)
+  );
+  const minTrades = Math.max(
+    1,
+    Math.round(
+      typeof params.collectionMinTrades === 'number' && Number.isFinite(params.collectionMinTrades)
+        ? params.collectionMinTrades
+        : DEFAULT_COLLECTION_MIN_TRADES
+    )
+  );
+  const sampleCount =
+    typeof params.trioSampleCount === 'number' && Number.isFinite(params.trioSampleCount)
+      ? Math.max(0, Math.floor(params.trioSampleCount))
+      : 0;
+
+  if (params.stakeMode === 'FIXED_STAKE') {
+    return {
+      sizingMode: 'FIXED_STAKE',
+      isCollectionMode: false,
+      trioSampleCount: sampleCount,
+      collectionMinTrades: minTrades,
+      stakeUsd: Number(Math.max(minStake, params.fixedStakeUsd).toFixed(2)),
+      shouldSkip: false,
+      skipReason: null,
+    };
+  }
+
+  // Modo COLETA é estritamente restrito a Paper e Demo quando a amostra do trio ainda é menor que collectionMinTrades
+  const isPaperOrDemo =
+    params.executionMode === 'DERIV_LIVE_PAPER' || params.executionMode === 'DERIV_API_DEMO';
+  const hasExplicitSample = typeof params.trioSampleCount === 'number' && Number.isFinite(params.trioSampleCount);
+
+  if (isPaperOrDemo && hasExplicitSample && sampleCount < minTrades) {
+    return {
+      sizingMode: 'COLETA',
+      isCollectionMode: true,
+      trioSampleCount: sampleCount,
+      collectionMinTrades: minTrades,
+      stakeUsd: minStake,
+      shouldSkip: false,
+      skipReason: null,
+    };
+  }
+
+  // Conta Real ou amostra >= collectionMinTrades: Kelly assume estritamente
+  const kellySizing = computeKellyStakeFromRiskFraction({
+    riskFraction: params.kellyQuarterFraction,
+    bankrollUsd: params.bankrollUsd,
+    multiplier: params.multiplier,
+    stopPct: params.stopPct,
+    commissionPct: params.commissionPct,
+  });
+
+  if (kellySizing.shouldSkip) {
+    const reason =
+      params.executionMode === 'DERIV_API_REAL'
+        ? `${kellySizing.skipReason ?? 'Kelly <= 0 — não operar'} (modo coleta indisponível em Conta Real).`
+        : hasExplicitSample && sampleCount >= minTrades
+        ? `Kelly assumiu após ${sampleCount}/${minTrades} trades no trio e retornou stake zero — parar de operar esse trio (${kellySizing.skipReason ?? 'f* <= 0'}).`
+        : kellySizing.skipReason ?? 'Kelly <= 0 — não operar';
+    return {
+      sizingMode: 'KELLY',
+      isCollectionMode: false,
+      trioSampleCount: sampleCount,
+      collectionMinTrades: minTrades,
+      stakeUsd: 0,
+      shouldSkip: true,
+      skipReason: reason,
+    };
+  }
+
+  return {
+    sizingMode: 'KELLY',
+    isCollectionMode: false,
+    trioSampleCount: sampleCount,
+    collectionMinTrades: minTrades,
+    stakeUsd: kellySizing.stakeUsd,
+    shouldSkip: false,
+    skipReason: null,
+  };
+}
+
 export function computeBayesianKellySnapshot(
   closedTrades: OmniV10ClosedTrade[],
   bankrollUsd: number,
   config: OmniV10RiskConfig,
-  sizingContext?: { multiplier?: number; stopPct?: number; commissionPct?: number }
+  sizingContext?: {
+    multiplier?: number;
+    stopPct?: number;
+    commissionPct?: number;
+    /** Série R líquido isolada do trio (versão, ativo, estratégia), ex.: persistida em demoBuckets. */
+    netRSeriesOverride?: number[];
+  }
 ): BayesianKellySnapshot {
   const priorAlpha = 6;
   const priorBeta = 6;
-
-  // Fase 0.1: somente dados reais DERIV_WS
-  const realTrades = closedTrades.filter((t) => t.dataSource === 'DERIV_WS');
 
   let wins = 0;
   let losses = 0;
@@ -1457,16 +1816,33 @@ export function computeBayesianKellySnapshot(
   let sumLossR = 0;
   const netRSeries: number[] = [];
 
-  for (const t of realTrades) {
-    // Fase 1.2: vitória é estritamente pnlUsd > 0
-    if (t.pnlUsd > 0) {
-      wins += 1;
-      sumWinR += Math.max(0, t.rMultiple);
-      netRSeries.push(t.rMultiple);
-    } else if (t.pnlUsd < 0) {
-      losses += 1;
-      sumLossR += Math.abs(t.rMultiple);
-      netRSeries.push(t.rMultiple);
+  if (sizingContext?.netRSeriesOverride) {
+    for (const r of sizingContext.netRSeriesOverride) {
+      if (!Number.isFinite(r)) continue;
+      if (r > 0) {
+        wins += 1;
+        sumWinR += r;
+        netRSeries.push(r);
+      } else if (r < 0) {
+        losses += 1;
+        sumLossR += Math.abs(r);
+        netRSeries.push(r);
+      }
+    }
+  } else {
+    // Fase 0.1: somente dados reais DERIV_WS
+    const realTrades = closedTrades.filter((t) => t.dataSource === 'DERIV_WS');
+    for (const t of realTrades) {
+      // Fase 1.2: vitória é estritamente pnlUsd > 0
+      if (t.pnlUsd > 0) {
+        wins += 1;
+        sumWinR += Math.max(0, t.rMultiple);
+        netRSeries.push(t.rMultiple);
+      } else if (t.pnlUsd < 0) {
+        losses += 1;
+        sumLossR += Math.abs(t.rMultiple);
+        netRSeries.push(t.rMultiple);
+      }
     }
   }
 
@@ -1553,6 +1929,14 @@ export function evaluateOmniV10Signal(params: {
   minBrokerStopLossUsd?: number;
   /** Enforce Fase 0.5 stop clamp drift <= 5% (default true). */
   enforceCoherentStop?: boolean;
+  /** Fase A: modo de execução atual (COLETA é permitido apenas em Paper e Demo, NUNCA em Real). */
+  executionMode?: OmniV10ExecutionMode;
+  /** Fase A: número de trades já registrados para o trio (versão, ativo, estratégia). */
+  trioSampleCount?: number;
+  /** Fase A: stake mínimo aceito pela Deriv para este ativo (padrão $1.00). */
+  minDerivStakeUsd?: number;
+  /** Fase B: timeframe da série avaliada (evita mistura entre timeframes). */
+  timeframe?: OmniV10Timeframe;
 }): OmniV10SignalDecision {
   const {
     candles,
@@ -1565,7 +1949,12 @@ export function evaluateOmniV10Signal(params: {
     realCommissionUsd,
     minBrokerStopLossUsd = 0.1,
     enforceCoherentStop = true,
+    executionMode,
+    trioSampleCount,
+    minDerivStakeUsd,
+    timeframe,
   } = params;
+  const effectiveTimeframe = timeframe ?? candles[candles.length - 1]?.timeframe;
   const mid = (currentBid + currentAsk) / 2;
   const latestEstAtr = Math.max(telemetry.atr, mid * 0.0002);
   const estStopPct = (latestEstAtr * config.atrStopMult) / Math.max(mid, 1e-8);
@@ -1594,6 +1983,7 @@ export function evaluateOmniV10Signal(params: {
     commissionUsd: 0,
     costToStopRatio: baselineCostToStopRatio,
     clampDriftPct: 0,
+    ...(effectiveTimeframe ? { timeframe: effectiveTimeframe } : {}),
     reason: blockedBy,
     blockedBy,
     ...extra,
@@ -1725,24 +2115,30 @@ export function evaluateOmniV10Signal(params: {
   const spreadPct = Math.max(0, currentAsk - currentBid) / Math.max(mid, 1e-8);
   const roundTripSlippagePct = (2 * Math.max(0, config.paperSlippageBps)) / 10000;
 
-  // Fase 1.4: Dimensionamento Kelly real de risco -> stake (ou não operar se f <= 0 / < $1)
-  let stakeUsd: number;
-  if (config.stakeMode === 'BAYESIAN_KELLY') {
-    const estCommPct = spec.estimatedCommissionBps / 10000;
-    const kellySizing = computeKellyStakeFromRiskFraction({
-      riskFraction: kelly.quarterKellyFraction,
-      bankrollUsd: config.bankrollUsd,
+  // Fase 1.4 + Fase A: Dimensionamento por trio (Modo Coleta em Paper/Demo < collectionMinTrades; Kelly assume depois e sempre em Real)
+  const sizing = resolveTrioSizingMode({
+    executionMode,
+    stakeMode: config.stakeMode,
+    trioSampleCount,
+    collectionMinTrades: config.collectionMinTrades,
+    kellyQuarterFraction: kelly.quarterKellyFraction,
+    bankrollUsd: config.bankrollUsd,
+    fixedStakeUsd: config.fixedStakeUsd,
+    multiplier,
+    stopPct,
+    commissionPct: estCommPct,
+    minDerivStakeUsd,
+  });
+
+  if (sizing.shouldSkip) {
+    return hold(sizing.skipReason ?? 'Kelly <= 0 — não operar', {
+      sizingMode: sizing.sizingMode,
       multiplier,
-      stopPct,
-      commissionPct: estCommPct,
+      stakeUsd: 0,
     });
-    if (kellySizing.shouldSkip) {
-      return hold(kellySizing.skipReason ?? 'Kelly <= 0 — não operar');
-    }
-    stakeUsd = kellySizing.stakeUsd;
-  } else {
-    stakeUsd = Number(Math.max(1.0, config.fixedStakeUsd).toFixed(2));
   }
+  const stakeUsd = sizing.stakeUsd;
+  const sizingMode = sizing.sizingMode;
 
   const commissionUsd =
     typeof realCommissionUsd === 'number' && Number.isFinite(realCommissionUsd) && realCommissionUsd >= 0
@@ -1750,37 +2146,72 @@ export function evaluateOmniV10Signal(params: {
       : Number((stakeUsd * multiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3));
   const commissionPct = commissionUsd / Math.max(stakeUsd * multiplier, 1e-6);
 
-  // Fase 1.3: Filtro de custo cost_R = (comissão + spread + slippage ida/volta) / stop <= 0.10
+  // Fase 1.3: Filtro de custo cost_R = (comissão + spread + slippage ida/volta) / stop <= 0.10 (inalterado em COLETA!)
   const costToStopRatio = Number(
     ((commissionPct + spreadPct + roundTripSlippagePct) / Math.max(stopPct, 1e-8)).toFixed(4)
   );
   if (costToStopRatio > MAX_ALLOWED_COST_TO_STOP_RATIO) {
     return hold(
       `Bloqueado por filtro de custo (Fase 1.3): cost_R=${(costToStopRatio * 100).toFixed(1)}% > 10.0% do stop.`,
-      { costToStopRatio, commissionUsd, multiplier, stakeUsd }
+      { costToStopRatio, commissionUsd, multiplier, stakeUsd, sizingMode }
     );
   }
 
-  // Fase 0.5: Coerência do stop (com comissão) — recusa se clamp alterar risco em > 5%
-  const coherent = computeCoherentMultiplierLimits({
+  // Fase 0.5 + Fase B: Coerência do stop (com comissão) — se o multiplicador escolhido estourar o limite,
+  // tenta outro multiplicador suportado (quando override === 0) que mantenha o risco coerente; se nenhum servir, bloqueia.
+  let finalMultiplier = multiplier;
+  let finalCommissionUsd = commissionUsd;
+  let coherent = computeCoherentMultiplierLimits({
     stakeUsd,
-    multiplier,
+    multiplier: finalMultiplier,
     entryPrice,
     stopDistancePts,
     takeProfitDistancePts,
-    commissionUsd,
+    commissionUsd: finalCommissionUsd,
     minStopLossUsd: minBrokerStopLossUsd,
   });
 
-  if (enforceCoherentStop && !coherent.accepted) {
-    return hold(coherent.rejectReason ?? 'Stop fora da faixa coerente da corretora (> 5% desvio)', {
-      costToStopRatio,
-      commissionUsd,
-      clampDriftPct: coherent.clampDriftPct,
-      plannedRiskUsd: coherent.plannedRiskUsd,
-      multiplier,
+  if (enforceCoherentStop && !coherent.accepted && config.multiplierOverride === 0) {
+    const alt = findCoherentMultiplier({
+      spec,
+      entryPrice,
+      stopDistancePts,
+      takeProfitDistancePts,
       stakeUsd,
+      overrideMultiplier: 0,
+      minBrokerStopLossUsd,
     });
+    if (alt.multiplier !== null && alt.multiplier !== finalMultiplier) {
+      finalMultiplier = alt.multiplier;
+      finalCommissionUsd =
+        typeof realCommissionUsd === 'number' && Number.isFinite(realCommissionUsd) && realCommissionUsd >= 0
+          ? Number(realCommissionUsd.toFixed(3))
+          : Number((stakeUsd * finalMultiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3));
+      coherent = computeCoherentMultiplierLimits({
+        stakeUsd,
+        multiplier: finalMultiplier,
+        entryPrice,
+        stopDistancePts,
+        takeProfitDistancePts,
+        commissionUsd: finalCommissionUsd,
+        minStopLossUsd: minBrokerStopLossUsd,
+      });
+    }
+  }
+
+  if (enforceCoherentStop && !coherent.accepted) {
+    return hold(
+      coherent.rejectReason ?? 'Nenhum multiplicador mantém o stop coerente (desvio > 5%) — não operar.',
+      {
+        costToStopRatio,
+        commissionUsd: finalCommissionUsd,
+        clampDriftPct: coherent.clampDriftPct,
+        plannedRiskUsd: coherent.plannedRiskUsd,
+        multiplier: finalMultiplier,
+        stakeUsd,
+        sizingMode,
+      }
+    );
   }
 
   return {
@@ -1793,14 +2224,16 @@ export function evaluateOmniV10Signal(params: {
     takeProfitPrice,
     stopDistancePts,
     rewardRiskRatio: Number((takeProfitDistancePts / Math.max(stopDistancePts, 1e-8)).toFixed(2)),
-    multiplier,
+    multiplier: finalMultiplier,
     stakeUsd,
     stopLossUsd: coherent.stopLossUsd,
     takeProfitUsd: coherent.takeProfitUsd,
     plannedRiskUsd: coherent.plannedRiskUsd,
-    commissionUsd,
+    commissionUsd: finalCommissionUsd,
     costToStopRatio,
     clampDriftPct: coherent.clampDriftPct,
+    sizingMode,
+    ...(effectiveTimeframe ? { timeframe: effectiveTimeframe } : {}),
     reason,
     blockedBy: null,
   };
@@ -2004,6 +2437,8 @@ export function openUnifiedSimulatedPosition(params: {
     hurstAtEntry: telemetry.hurstExponent,
     entropyAtEntry: telemetry.returnEntropy,
     kalmanSlopeAtEntry: telemetry.kalmanSlopeNormalized,
+    sizingMode: decision.sizingMode,
+    timeframe: decision.timeframe,
   };
 }
 
@@ -2064,6 +2499,10 @@ export function closeUnifiedSimulatedPosition(params: {
     closeReason: pnlRes.stoppedOut ? 'STOP_OUT' : closeReason,
     regimeAtEntry: position.regimeAtEntry,
     strategyAtEntry: position.strategyAtEntry,
+    paramVersionId: position.paramVersionId,
+    ledgerRecordId: position.ledgerRecordId,
+    sizingMode: position.sizingMode,
+    timeframe: position.timeframe,
   };
 }
 
@@ -2403,12 +2842,37 @@ export function evaluatePerStrategyOosValidation(params: {
 }
 
 /**
- * 12. VALIDADOR WALK-FORWARD OUT-OF-SAMPLE VERDADEIRO + HOLDOUT + BOOTSTRAP POR BLOCOS (FASE 1.6)
+ * Fase D: Classificação honesta em 3 estados obrigatórios do Caçador:
+ * - APROVADO: passou na validação profunda OOS + Holdout + DSR >= 95%
+ * - AMOSTRA_INSUFICIENTE: menos de 200 trades OOS ou menos de 40 trades Holdout em todas as estratégias (ou dados não DERIV_WS)
+ * - SEM_VANTAGEM: atingiu amostra mínima (>= 200 OOS e >= 40 Holdout), mas não provou edge estatístico líquido
+ */
+export function classifyHunterStatus(params: {
+  passedDeepValidation: boolean;
+  dataSource: OmniV10DataSource;
+  candlesAnalyzed: number;
+  strategyReports?: Record<string, { oosTrades: number; holdoutTrades: number }>;
+}): OmniV10HunterStatus {
+  if (params.passedDeepValidation) return 'APROVADO';
+  if (params.dataSource !== 'DERIV_WS' || params.candlesAnalyzed < 200 || !params.strategyReports) {
+    return 'AMOSTRA_INSUFICIENTE';
+  }
+  const hasSufficientSample = Object.values(params.strategyReports).some(
+    (r) => r.oosTrades >= 200 && r.holdoutTrades >= 40
+  );
+  return hasSufficientSample ? 'SEM_VANTAGEM' : 'AMOSTRA_INSUFICIENTE';
+}
+
+/**
+ * 12. VALIDADOR WALK-FORWARD OUT-OF-SAMPLE VERDADEIRO + HOLDOUT + BOOTSTRAP POR BLOCOS (FASE 1.6 + FASES B/C/D)
  * - Separa holdout final intocado (20% finais)
  * - Avalia CADA estratégia (TREND_KALMAN_BREAKOUT e MEAN_REV_KELTNER_OU) separadamente
  *   em folds treino/teste rolantes + holdout 20% intocado, usando o simulador unificado
  * - Aprova APENAS a estratégia que passou nos próprios trades (>= 200 OOS, holdout >= 40, CI > 0, DSR >= 0.95)
  *   sem jamais usar o regime da última vela para decidir aprovação ou estratégia recomendada.
+ * - Fase B/C/D: usa spread p75 real (quando medido), valida uniformidade do timeframe,
+ *   classifica em AMOSTRA_INSUFICIENTE / SEM_VANTAGEM / APROVADO e corrige múltiplas comparações
+ *   por ativos × timeframes × estratégias × perfis.
  */
 export function runWalkForwardOosValidation(params: {
   rawCandles: Array<{
@@ -2422,11 +2886,56 @@ export function runWalkForwardOosValidation(params: {
   spec: OmniV10AssetSpec;
   config: OmniV10RiskConfig;
   dataSource: OmniV10DataSource;
-  /** Número total de ativos/variantes testados para correção de múltiplos testes (Holm / DSR). */
+  /** Número total de ativos testados para correção de múltiplos testes (Holm / DSR). */
   numTestedTrials?: number;
+  /** Fase B: timeframe exato das velas fornecidas (padrão M1). */
+  timeframe?: OmniV10Timeframe;
+  /** Fase D: quantos timeframes entraram na bateria de testes (multiplica hipóteses Holm/DSR). */
+  timeframesTestedCount?: number;
+  /** Fase C: banco de custos reais medidos (aplica spread p75 e comissão real no backtest/Caçador). */
+  realCostStore?: RealCostStore;
 }): HunterAssetScanResult {
-  const { rawCandles, spec, config, dataSource, numTestedTrials = 16 } = params;
-  const enriched = enrichOmniV10Candles(rawCandles);
+  const {
+    rawCandles,
+    spec: rawSpec,
+    config,
+    dataSource,
+    numTestedTrials = 16,
+    timeframe = 'M1',
+    timeframesTestedCount = 1,
+    realCostStore,
+  } = params;
+
+  const resolvedCosts = realCostStore
+    ? resolveEffectiveAssetSpecWithRealCosts(rawSpec, realCostStore)
+    : {
+        specWithRealCosts: rawSpec,
+        costProfile: {
+          spreadSource: 'ESTIMATED' as const,
+          effectiveSpreadBps: rawSpec.estimatedSpreadBps,
+        },
+      };
+  const spec = resolvedCosts.specWithRealCosts;
+
+  const deliveredCandles = rawCandles.length;
+  const deliveredFromTs = rawCandles.length > 0 ? rawCandles[0].timestamp : null;
+  const deliveredToTs = rawCandles.length > 0 ? rawCandles[rawCandles.length - 1].timestamp : null;
+  const deliveredSpanDays =
+    deliveredFromTs !== null && deliveredToTs !== null && deliveredToTs > deliveredFromTs
+      ? Number(((deliveredToTs - deliveredFromTs) / 86_400_000).toFixed(2))
+      : 0;
+
+  const candidateProfiles = createInitialV10ShadowVariants(spec.symbol);
+  // Fase D: contabiliza ativos × timeframes × estratégias × perfis na correção de múltiplas comparações
+  const totalHypothesesTested =
+    Math.max(1, numTestedTrials) *
+    Math.max(1, timeframesTestedCount) *
+    EXECUTABLE_STRATEGIES.length *
+    candidateProfiles.length;
+  const effectiveNumTrialsForPerStrategy =
+    Math.max(1, numTestedTrials) * Math.max(1, timeframesTestedCount) * EXECUTABLE_STRATEGIES.length;
+
+  const enriched = enrichOmniV10Candles(rawCandles, 14, 20, 1.8, timeframe);
   const latest = enriched[enriched.length - 1];
   const currentPrice = latest?.close ?? spec.fallbackBasePrice;
 
@@ -2460,6 +2969,15 @@ export function runWalkForwardOosValidation(params: {
     passedDeepValidation: false,
     compositeScore: 0,
     verdict: 'BLOQUEADO',
+    hunterStatus: 'AMOSTRA_INSUFICIENTE',
+    timeframe,
+    deliveredCandles,
+    deliveredFromTs,
+    deliveredToTs,
+    deliveredSpanDays,
+    totalHypothesesTested,
+    spreadSource: resolvedCosts.costProfile.spreadSource,
+    effectiveSpreadBps: resolvedCosts.costProfile.effectiveSpreadBps,
     recommendedStrategy: 'WAIT',
     approvedStrategies: [],
     recommendedMultiplier: spec.defaultMultiplier,
@@ -2474,12 +2992,17 @@ export function runWalkForwardOosValidation(params: {
   }
 
   if (enriched.length < 60) {
-    return makeBlocked('Histórico insuficiente (< 60 velas M1)');
+    return makeBlocked(`Histórico insuficiente (< 60 velas ${timeframe})`);
+  }
+
+  // Fase B: impede validação em velas com timeframes misturados
+  const uniformCheck = assertUniformTimeframeCandles(enriched, timeframe);
+  if (!uniformCheck.valid) {
+    return makeBlocked(uniformCheck.reason ?? `Mistura de timeframes detectada em ${timeframe}`);
   }
 
   // Separação estrutural: 80% Walk-Forward (folds treino/teste rolantes) + 20% Holdout final intocado
   const holdoutSplit = Math.floor(enriched.length * 0.8);
-  const candidateProfiles = createInitialV10ShadowVariants(spec.symbol);
 
   // Pré-computa Hurst e Entropia uma única vez na mesma janela de 121 velas usada pelo replay (acelera sem alterar resultados)
   const closesAll = enriched.map((c) => c.close);
@@ -2597,7 +3120,7 @@ export function runWalkForwardOosValidation(params: {
     oosTradesByStrategy,
     holdoutTradesByStrategy,
     symbol: spec.symbol,
-    numTestedTrials,
+    numTestedTrials: effectiveNumTrialsForPerStrategy,
     candidateProfileCount: candidateProfiles.length,
   });
 
@@ -2626,7 +3149,7 @@ export function runWalkForwardOosValidation(params: {
       oosTradesList: allOos,
       holdoutTradesList: allHoldout,
       symbol: spec.symbol,
-      effectiveTrials: Math.max(1, numTestedTrials * candidateProfiles.length),
+      effectiveTrials: totalHypothesesTested,
     });
     const bestNonPassing =
       strategyReports.TREND_KALMAN_BREAKOUT.oosTrades >= strategyReports.MEAN_REV_KELTNER_OU.oosTrades
@@ -2681,6 +3204,13 @@ export function runWalkForwardOosValidation(params: {
     0
   );
 
+  const hunterStatus = classifyHunterStatus({
+    passedDeepValidation,
+    dataSource,
+    candlesAnalyzed: enriched.length,
+    strategyReports,
+  });
+
   return {
     symbol: spec.symbol,
     label: spec.label,
@@ -2711,6 +3241,15 @@ export function runWalkForwardOosValidation(params: {
     passedDeepValidation,
     compositeScore,
     verdict,
+    hunterStatus,
+    timeframe,
+    deliveredCandles,
+    deliveredFromTs,
+    deliveredToTs,
+    deliveredSpanDays,
+    totalHypothesesTested,
+    spreadSource: resolvedCosts.costProfile.spreadSource,
+    effectiveSpreadBps: resolvedCosts.costProfile.effectiveSpreadBps,
     recommendedStrategy,
     strategyReports,
     approvedStrategies,
@@ -2867,10 +3406,14 @@ export function warmStartShadowVariants(params: {
   spec: OmniV10AssetSpec;
   config: OmniV10RiskConfig;
   dataSource?: OmniV10DataSource;
+  timeframe?: OmniV10Timeframe;
 }): OmniV10ShadowVariant[] {
-  const { candles, spec, config, dataSource = 'DERIV_WS' } = params;
+  const { candles, spec, config, dataSource = 'DERIV_WS', timeframe } = params;
   const baseVariants = createInitialV10ShadowVariants(spec.symbol);
   if (dataSource !== 'DERIV_WS' || candles.length < 45) return baseVariants;
+  if (timeframe && !assertUniformTimeframeCandles(candles, timeframe).valid) {
+    return baseVariants;
+  }
 
   const startIdx = Math.max(24, Math.floor(candles.length * 0.35));
   const closes = candles.map((c) => c.close);
@@ -2913,16 +3456,22 @@ export function warmStartShadowVariants(params: {
 export function generateFallbackSeedCandles(
   spec: OmniV10AssetSpec,
   count = 160,
-  options?: { seedOffset?: number; baseTimestampMs?: number }
+  options?: { seedOffset?: number; baseTimestampMs?: number; timeframe?: OmniV10Timeframe }
 ): Array<{ timestamp: number; open: number; high: number; low: number; close: number; tickVolume: number }> {
   const seedOffset = options?.seedOffset ?? 0;
+  const timeframe: OmniV10Timeframe = options?.timeframe ?? 'M1';
+  const stepMs = getTimeframeBarDurationMs(timeframe);
+  const volScale = Math.sqrt(OMNI_V10_TIMEFRAME_SECONDS[timeframe] / 60);
+  const barVolPct = spec.fallbackBarVolPct * volScale;
   const rng = createSeededRng(
-    spec.symbol.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 101) + seedOffset
+    spec.symbol.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 101) +
+      seedOffset +
+      OMNI_V10_TIMEFRAME_SECONDS[timeframe]
   );
-  const anchorMin =
+  const anchorSlot =
     options?.baseTimestampMs !== undefined
-      ? Math.floor(options.baseTimestampMs / 60000) * 60000
-      : Date.UTC(2026, 0, 1, 0, 0, 0) + count * 60000;
+      ? Math.floor(options.baseTimestampMs / stepMs) * stepMs
+      : Date.UTC(2026, 0, 1, 0, 0, 0) + count * stepMs;
   const out: Array<{ timestamp: number; open: number; high: number; low: number; close: number; tickVolume: number }> = [];
 
   let price = spec.fallbackBasePrice;
@@ -2931,11 +3480,11 @@ export function generateFallbackSeedCandles(
     const u2 = rng();
     const gauss = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
     const open = price;
-    const close = Math.max(spec.pipSize * 10, open * (1 + gauss * spec.fallbackBarVolPct));
-    const wickSpread = Math.abs(open * spec.fallbackBarVolPct * (0.4 + rng() * 0.6));
+    const close = Math.max(spec.pipSize * 10, open * (1 + gauss * barVolPct));
+    const wickSpread = Math.abs(open * barVolPct * (0.4 + rng() * 0.6));
     const high = Math.max(open, close) + wickSpread * rng();
     const low = Math.max(spec.pipSize * 5, Math.min(open, close) - wickSpread * rng());
-    const ts = anchorMin - (count - 1 - i) * 60000;
+    const ts = anchorSlot - (count - 1 - i) * stepMs;
     out.push({
       timestamp: ts,
       open: Number(open.toFixed(spec.decimals)),

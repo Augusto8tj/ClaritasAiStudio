@@ -5,6 +5,7 @@
 
 import type {
   AdaptiveGovernanceState,
+  AssetRealCostProfile,
   BayesianKellySnapshot,
   HunterAssetScanResult,
   OmniV10AccountState,
@@ -20,8 +21,12 @@ import type {
   OmniV10RiskConfig,
   OmniV10ShadowVariant,
   OmniV10SignalLedgerRecord,
+  OmniV10Timeframe,
+  TimeframeCostRow,
+  WhyNotTradedSummary,
 } from '@/types/omni-desk-v10';
 import { formatProfitFactorLabel } from './omni-v10-quant-engine';
+import { buildWhyNotTradedSummary } from './omni-v10-diagnostics';
 
 export interface PostMortemGroupMetrics {
   trades: number;
@@ -42,6 +47,7 @@ export interface OmniV10PostMortemReport {
   executionMode: OmniV10ExecutionMode;
   dataSource: OmniV10DataSource;
   symbol: string;
+  timeframe: OmniV10Timeframe;
   assetSpec: OmniV10AssetSpec;
   account: OmniV10AccountState;
   riskConfig: OmniV10RiskConfig;
@@ -93,6 +99,8 @@ export interface OmniV10PostMortemReport {
     byMode: Record<string, PostMortemGroupMetrics>;
     byDataSource: Record<string, PostMortemGroupMetrics>;
     byParamVersion: Record<string, PostMortemGroupMetrics>;
+    bySizingMode: Record<string, PostMortemGroupMetrics>;
+    byTimeframe: Record<string, PostMortemGroupMetrics>;
     costDrag: {
       totalCommissionUsd: number;
       avgCommissionUsd: number;
@@ -109,6 +117,13 @@ export interface OmniV10PostMortemReport {
     blockedSignals: number;
     byAction: Record<string, number>;
     byReason: Record<string, number>;
+  };
+  /** Fase E: contagem estruturada "por que não operei" por filtro, ativo e timeframe com valor medido vs limite. */
+  whyNotTradedSummary: WhyNotTradedSummary;
+  /** Fase C: custos reais medidos (spread mediano/p75 e comissão real Deriv vs estimada). */
+  realCostsSummary: {
+    activeAssetProfile: AssetRealCostProfile | null;
+    timeframeCostMatrix: TimeframeCostRow[];
   };
   signalLedger: OmniV10SignalLedgerRecord[];
   equityCurve: OmniV10EquityPoint[];
@@ -206,6 +221,7 @@ export function buildOmniV10PostMortemReport(input: {
   executionMode: OmniV10ExecutionMode;
   dataSource: OmniV10DataSource;
   symbol: string;
+  timeframe?: OmniV10Timeframe;
   assetSpec: OmniV10AssetSpec;
   account: OmniV10AccountState;
   riskConfig: OmniV10RiskConfig;
@@ -225,6 +241,8 @@ export function buildOmniV10PostMortemReport(input: {
   recentCandles: OmniV10Candle[];
   logs: OmniV10DecisionLog[];
   signalLedger: OmniV10SignalLedgerRecord[];
+  activeAssetCostProfile?: AssetRealCostProfile | null;
+  timeframeCostMatrix?: TimeframeCostRow[];
 }): OmniV10PostMortemReport {
   // Calcula Max DD cronológico, perdas seguidas e arrasto de custo (comissão/slippage)
   const chronological = [...input.closedTrades].sort((a, b) => a.closedAt - b.closedAt);
@@ -284,6 +302,7 @@ export function buildOmniV10PostMortemReport(input: {
     executionMode: input.executionMode,
     dataSource: input.dataSource,
     symbol: input.symbol,
+    timeframe: input.timeframe ?? 'M1',
     assetSpec: input.assetSpec,
     account: input.account,
     riskConfig: input.riskConfig,
@@ -307,6 +326,8 @@ export function buildOmniV10PostMortemReport(input: {
       byMode: groupTrades(input.closedTrades, (t) => t.mode),
       byDataSource: groupTrades(input.closedTrades, (t) => t.dataSource),
       byParamVersion: groupTrades(input.closedTrades, (t) => t.paramVersionId ?? 'unknown'),
+      bySizingMode: groupTrades(input.closedTrades, (t) => t.sizingMode ?? 'UNKNOWN'),
+      byTimeframe: groupTrades(input.closedTrades, (t) => t.timeframe ?? 'M1'),
       costDrag: {
         totalCommissionUsd: Number(totalCommissionUsd.toFixed(4)),
         avgCommissionUsd: nTrades > 0 ? Number((totalCommissionUsd / nTrades).toFixed(4)) : 0,
@@ -323,6 +344,11 @@ export function buildOmniV10PostMortemReport(input: {
       blockedSignals,
       byAction,
       byReason,
+    },
+    whyNotTradedSummary: buildWhyNotTradedSummary(input.signalLedger, input.riskConfig),
+    realCostsSummary: {
+      activeAssetProfile: input.activeAssetCostProfile ?? null,
+      timeframeCostMatrix: input.timeframeCostMatrix ?? [],
     },
     signalLedger: input.signalLedger.slice(0, 500),
     equityCurve: input.equityCurve,

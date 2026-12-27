@@ -46,7 +46,26 @@ export type OmniV10StrategyTag =
 
 export type OmniV10StakeMode = 'FIXED_STAKE' | 'BAYESIAN_KELLY';
 
+export type OmniV10SizingMode = 'COLETA' | 'KELLY' | 'FIXED_STAKE';
+
+export type OmniV10Timeframe = 'M1' | 'M5' | 'M15' | 'H1' | 'H4';
+
+export type OmniV10HunterStatus = 'AMOSTRA_INSUFICIENTE' | 'SEM_VANTAGEM' | 'APROVADO';
+
 export type OmniV10HunterVerdict = 'ELITE' | 'APROVADO' | 'OBSERVAR' | 'BLOQUEADO';
+
+export type OmniV10BlockCategory =
+  | 'CUSTO'
+  | 'REGIME'
+  | 'KELLY'
+  | 'ENTROPIA'
+  | 'SPIKE'
+  | 'TRAVA_RISCO'
+  | 'CONEXAO'
+  | 'STOP_CLAMP'
+  | 'COOLDOWN_LIMITE'
+  | 'DESARMADO'
+  | 'OUTROS';
 
 export type OmniV10ConnectionState =
   | 'DISCONNECTED'
@@ -109,6 +128,8 @@ export interface OmniV10Candle {
   kalmanVelocity: number;
   kalmanInnovationZ: number;
   kaufmanEr: number;
+  /** Timeframe explícito da vela (Fase B — impede mistura silenciosa entre timeframes). */
+  timeframe?: OmniV10Timeframe;
 }
 
 export interface OmniV10QuantTelemetry {
@@ -218,6 +239,20 @@ export interface HunterAssetScanResult {
   passedDeepValidation: boolean;
   compositeScore: number; // 0..100
   verdict: OmniV10HunterVerdict;
+  /** Fase D: classificação estatística estrita em 3 estados honestos. */
+  hunterStatus?: OmniV10HunterStatus;
+  /** Fase B: timeframe exato analisado. */
+  timeframe?: OmniV10Timeframe;
+  /** Fase D: quantidade de velas e intervalo real entregue pela Deriv. */
+  deliveredCandles?: number;
+  deliveredFromTs?: number | null;
+  deliveredToTs?: number | null;
+  deliveredSpanDays?: number;
+  /** Fase D: total de hipóteses (ativos × timeframes × estratégias × perfis) na correção Holm/DSR. */
+  totalHypothesesTested?: number;
+  /** Fase C: origem do spread usado no backtest/Caçador (p75 medido ou estimado). */
+  spreadSource?: 'MEASURED_P75' | 'ESTIMATED';
+  effectiveSpreadBps?: number;
   recommendedStrategy: OmniV10ExecutableStrategy | 'WAIT';
   /** Avaliação OOS + Holdout isolada por estratégia (sem usar o regime da última vela). */
   strategyReports?: Record<OmniV10ExecutableStrategy, StrategyOosValidationReport>;
@@ -250,6 +285,9 @@ export interface OmniV10SignalDecision {
   costToStopRatio: number;
   /** Desvio percentual causado por clamp de stop da corretora (recusa se > 5%). */
   clampDriftPct: number;
+  /** Modo de dimensionamento efetivo da entrada (COLETA em Paper/Demo sem amostra suficiente, KELLY ou FIXED_STAKE). */
+  sizingMode?: OmniV10SizingMode;
+  timeframe?: OmniV10Timeframe;
   reason: string;
   blockedBy: string | null;
 }
@@ -293,6 +331,8 @@ export interface OmniV10Position {
   kalmanSlopeAtEntry: number;
   paramVersionId?: string;
   ledgerRecordId?: string;
+  sizingMode?: OmniV10SizingMode;
+  timeframe?: OmniV10Timeframe;
 }
 
 export interface OmniV10ClosedTrade {
@@ -332,6 +372,8 @@ export interface OmniV10ClosedTrade {
   strategyAtEntry: OmniV10StrategyTag;
   paramVersionId?: string;
   ledgerRecordId?: string;
+  sizingMode?: OmniV10SizingMode;
+  timeframe?: OmniV10Timeframe;
 }
 
 export interface OmniV10RiskConfig {
@@ -342,6 +384,8 @@ export interface OmniV10RiskConfig {
   fixedStakeUsd: number;
   /** Percentual máximo de risco por trade no modo Kelly Bayesiano (%). */
   maxKellyRiskPct: number;
+  /** Fase A: número mínimo de trades no trio (versão, ativo, estratégia) antes de o Kelly assumir (padrão 30). */
+  collectionMinTrades: number;
   /** Multiplicador manual ou 0 para seleção automática segura por ATR. */
   multiplierOverride: number;
   /** Máximo de contratos simultâneos abertos. */
@@ -473,6 +517,8 @@ export interface OmniV10SignalLedgerRecord {
   outcomePnlUsd?: number;
   outcomeNetR?: number;
   closeReason?: OmniV10ClosedTrade['closeReason'];
+  sizingMode?: OmniV10SizingMode;
+  timeframe?: OmniV10Timeframe;
 }
 
 export interface OmniV10StrategyParamsSnapshot {
@@ -481,6 +527,7 @@ export interface OmniV10StrategyParamsSnapshot {
   stakeMode: OmniV10StakeMode;
   fixedStakeUsd: number;
   maxKellyRiskPct: number;
+  collectionMinTrades?: number;
   multiplierOverride: number;
   maxConcurrentPositions: number;
   dailyMaxLossUsd: number;
@@ -504,6 +551,7 @@ export interface OmniV10StrategyParamsSnapshot {
 export interface OmniV10DemoTrioBucket {
   symbol: string;
   strategy: OmniV10ExecutableStrategy;
+  timeframe?: OmniV10Timeframe;
   tradesCount: number;
   netRSeries: number[];
   lowerCiR: number;
@@ -522,14 +570,15 @@ export interface OmniV10ParamVersion {
   oosValidated: boolean;
   oosSymbol: string | null;
   oosStrategy: OmniV10StrategyTag | null;
+  oosTimeframe?: OmniV10Timeframe | null;
   oosTrades: number;
   oosLowerCiR: number;
   holdoutLowerCiR: number;
-  /** Contagem e desempenho real em DERIV_API_DEMO para o trio validado ativo (compatibilidade). */
+  /** Contagem e desempenho real em DERIV_API_DEMO para o trio/quádrupla validado ativo (compatibilidade). */
   demoTradesCount: number;
   demoNetRSeries: number[];
   demoLowerCiR: number;
-  /** Contagem e série R líquido em DERIV_API_DEMO segregadas estritamente por (ativo, estratégia) nesta versão. */
+  /** Contagem e série R líquido em DERIV_API_DEMO segregadas por (ativo, estratégia, timeframe) nesta versão. */
   demoBuckets?: Record<string, OmniV10DemoTrioBucket>;
   note?: string;
 }
@@ -546,4 +595,106 @@ export interface AdaptiveGovernanceState {
   demoTradesRequired: number;
   demoTradesCompleted: number;
   versions: OmniV10ParamVersion[];
+}
+
+// ==================== FASE B/C/E: MATRIZ DE TIMEFRAME, CUSTOS REAIS E DIAGNÓSTICO ====================
+
+export interface TimeframeCostRow {
+  timeframe: OmniV10Timeframe;
+  granularitySec: number;
+  candlesCount: number;
+  atrPct: number;
+  stopPct: number;
+  costToStopRatio: number;
+  exceedsCostLimit: boolean;
+  recommendedMultiplier: number | null;
+  multiplierCoherent: boolean;
+  spreadSource: 'MEASURED_P75' | 'ESTIMATED';
+  effectiveSpreadBps: number;
+}
+
+export interface RealSpreadStats {
+  symbol: string;
+  samplesCount: number;
+  medianBps: number;
+  p75Bps: number;
+  minBps: number;
+  maxBps: number;
+  lastBps: number;
+  updatedAt: number;
+}
+
+export interface RealCommissionStats {
+  symbol: string;
+  samplesCount: number;
+  estimatedCommissionBps: number;
+  measuredMedianBps: number;
+  measuredMeanBps: number;
+  diffBps: number;
+  lastCommissionUsd: number;
+  lastEstimatedUsd: number;
+  diffUsd: number;
+  updatedAt: number;
+}
+
+export interface AssetRealCostProfile {
+  symbol: string;
+  spread: RealSpreadStats | null;
+  commission: RealCommissionStats | null;
+  effectiveSpreadBps: number;
+  spreadSource: 'MEASURED_P75' | 'ESTIMATED';
+  effectiveCommissionBps: number;
+  commissionSource: 'MEASURED_DERIV' | 'ESTIMATED';
+  warning: string | null;
+}
+
+export interface RealCostStore {
+  spreadsBySymbol: Record<string, { samples: number[]; updatedAt: number }>;
+  commissionsBySymbol: Record<
+    string,
+    {
+      bpsSamples: number[];
+      estimatedBps: number;
+      lastCommissionUsd: number;
+      lastEstimatedUsd: number;
+      updatedAt: number;
+    }
+  >;
+}
+
+export interface OmniV10MeasuredConstraint {
+  category: OmniV10BlockCategory;
+  label: string;
+  measuredValue: number | null;
+  limitValue: number | null;
+  unit: string;
+  comparisonText: string;
+  isBlocking: boolean;
+}
+
+export interface WhyNotTradedAssetTimeframeRow {
+  key: string;
+  symbol: string;
+  timeframe: OmniV10Timeframe;
+  totalBlocked: number;
+  totalExecuted: number;
+  byFilter: Record<OmniV10BlockCategory, number>;
+  topBlocker: OmniV10BlockCategory | null;
+  latestDetail: string | null;
+}
+
+export interface WhyNotTradedSummary {
+  totalEvaluations: number;
+  totalExecuted: number;
+  totalBlocked: number;
+  byFilter: Record<
+    OmniV10BlockCategory,
+    {
+      label: string;
+      count: number;
+      pct: number;
+      lastMeasuredVsLimit: string | null;
+    }
+  >;
+  byAssetAndTimeframe: WhyNotTradedAssetTimeframeRow[];
 }

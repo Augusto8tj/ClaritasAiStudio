@@ -8,16 +8,22 @@
 
 import type {
   AdaptiveGovernanceState,
+  OmniV10ClosedTrade,
   OmniV10DemoTrioBucket,
   OmniV10ExecutableStrategy,
   OmniV10ExecutionMode,
   OmniV10ParamVersion,
   OmniV10RiskConfig,
   OmniV10SignalLedgerRecord,
+  OmniV10SizingMode,
   OmniV10StrategyParamsSnapshot,
   OmniV10StrategyTag,
+  OmniV10Timeframe,
 } from '@/types/omni-desk-v10';
-import { computeCircularBlockBootstrapLowerCi } from './omni-v10-quant-engine';
+import {
+  computeCircularBlockBootstrapLowerCi,
+  DEFAULT_COLLECTION_MIN_TRADES,
+} from './omni-v10-quant-engine';
 
 export const DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL = 1200;
 const GOVERNANCE_STORAGE_KEY = 'claritas_omni_v10_governance_v1';
@@ -27,8 +33,13 @@ const IDB_VERSION = 1;
 
 export function makeDemoTrioKey(
   symbol: string,
-  strategy: OmniV10ExecutableStrategy
+  strategy: OmniV10ExecutableStrategy,
+  timeframe: OmniV10Timeframe = 'M1'
 ): string {
+  return `${symbol.trim()}::${strategy}::${timeframe}`;
+}
+
+function makeLegacyDemoTrioKey(symbol: string, strategy: OmniV10ExecutableStrategy): string {
   return `${symbol.trim()}::${strategy}`;
 }
 
@@ -41,7 +52,8 @@ export function isExecutableStrategy(
 export function getDemoTrioStats(
   version: OmniV10ParamVersion | undefined,
   symbol: string | null | undefined,
-  strategy: OmniV10StrategyTag | 'WAIT' | null | undefined
+  strategy: OmniV10StrategyTag | 'WAIT' | null | undefined,
+  timeframe: OmniV10Timeframe = 'M1'
 ): { tradesCount: number; netRSeries: number[]; lowerCiR: number } {
   if (!version || !symbol || !isExecutableStrategy(strategy)) {
     return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
@@ -49,7 +61,10 @@ export function getDemoTrioStats(
   const buckets = version.demoBuckets;
   const hasBuckets = Boolean(buckets && Object.keys(buckets).length > 0);
   if (hasBuckets) {
-    const bucket = buckets![makeDemoTrioKey(symbol, strategy)];
+    const exactKey = makeDemoTrioKey(symbol, strategy, timeframe);
+    const bucket =
+      buckets![exactKey] ??
+      (timeframe === 'M1' ? buckets![makeLegacyDemoTrioKey(symbol, strategy)] : undefined);
     if (!bucket) {
       return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
     }
@@ -60,8 +75,9 @@ export function getDemoTrioStats(
     };
   }
   // Compatibilidade apenas quando a versão não possui `demoBuckets` populado (ex.: fixture legada)
-  // e somente quando o trio solicitado bate exatamente com (oosSymbol, oosStrategy).
-  if (version.oosSymbol === symbol && version.oosStrategy === strategy) {
+  // e somente quando a quádrupla solicitada bate exatamente com (oosSymbol, oosStrategy, oosTimeframe ?? 'M1').
+  const versionTf = version.oosTimeframe ?? 'M1';
+  if (version.oosSymbol === symbol && version.oosStrategy === strategy && versionTf === timeframe) {
     return {
       tradesCount: version.demoTradesCount,
       netRSeries: version.demoNetRSeries,
@@ -69,6 +85,68 @@ export function getDemoTrioStats(
     };
   }
   return { tradesCount: 0, netRSeries: [], lowerCiR: 0 };
+}
+
+/**
+ * Fase A + B: Conta a amostra real (`DERIV_WS`) estritamente para a quádrupla (versão, ativo, estratégia, timeframe)
+ * no modo atual, combinando os buckets persistidos em Demo com os trades fechados em memória.
+ */
+export function getTrioSampleForSizing(params: {
+  executionMode: OmniV10ExecutionMode;
+  version: OmniV10ParamVersion | undefined;
+  closedTrades: OmniV10ClosedTrade[];
+  symbol: string;
+  strategy: OmniV10StrategyTag | 'WAIT' | null | undefined;
+  timeframe?: OmniV10Timeframe;
+}): {
+  sampleCount: number;
+  trioTrades: OmniV10ClosedTrade[];
+  trioNetRSeries: number[];
+} {
+  const { executionMode, version, closedTrades, symbol, strategy, timeframe = 'M1' } = params;
+  if (!symbol || !isExecutableStrategy(strategy)) {
+    return { sampleCount: 0, trioTrades: [], trioNetRSeries: [] };
+  }
+
+  const versionId = version?.versionId;
+  const matchingTrades = closedTrades.filter(
+    (t) =>
+      t.dataSource === 'DERIV_WS' &&
+      t.mode === executionMode &&
+      t.symbol === symbol &&
+      t.strategyAtEntry === strategy &&
+      (t.timeframe ?? 'M1') === timeframe &&
+      (!versionId || (t.paramVersionId ?? versionId) === versionId)
+  );
+
+  if (executionMode === 'DERIV_API_DEMO') {
+    const bucket = getDemoTrioStats(version, symbol, strategy, timeframe);
+    const sampleCount = Math.max(bucket.tradesCount, matchingTrades.length);
+    const trioNetRSeries =
+      bucket.netRSeries.length >= matchingTrades.length
+        ? bucket.netRSeries
+        : matchingTrades.map((t) => t.rMultiple);
+    return { sampleCount, trioTrades: matchingTrades, trioNetRSeries };
+  }
+
+  if (executionMode === 'DERIV_API_REAL') {
+    const demoBucket = getDemoTrioStats(version, symbol, strategy, timeframe);
+    const realSeries = matchingTrades.map((t) => t.rMultiple);
+    const combinedSeries =
+      realSeries.length > 0 ? [...demoBucket.netRSeries, ...realSeries] : demoBucket.netRSeries;
+    return {
+      sampleCount: demoBucket.tradesCount + matchingTrades.length,
+      trioTrades: matchingTrades,
+      trioNetRSeries: combinedSeries,
+    };
+  }
+
+  // DERIV_LIVE_PAPER: amostra estritamente dos trades Paper DERIV_WS desta quádrupla
+  return {
+    sampleCount: matchingTrades.length,
+    trioTrades: matchingTrades,
+    trioNetRSeries: matchingTrades.map((t) => t.rMultiple),
+  };
 }
 
 export function isProtectedParamVersion(
@@ -126,6 +204,7 @@ export function extractStrategyParamsSnapshot(
     stakeMode: config.stakeMode,
     fixedStakeUsd: config.fixedStakeUsd,
     maxKellyRiskPct: config.maxKellyRiskPct,
+    collectionMinTrades: config.collectionMinTrades ?? DEFAULT_COLLECTION_MIN_TRADES,
     multiplierOverride: config.multiplierOverride,
     maxConcurrentPositions: config.maxConcurrentPositions,
     dailyMaxLossUsd: config.dailyMaxLossUsd,
@@ -150,9 +229,13 @@ export function areGovernedSnapshotsEqual(
   a: OmniV10StrategyParamsSnapshot,
   b: OmniV10StrategyParamsSnapshot
 ): boolean {
-  const keys = Object.keys(a) as Array<keyof OmniV10StrategyParamsSnapshot>;
+  const keys = Array.from(
+    new Set([...Object.keys(a), ...Object.keys(b)])
+  ) as Array<keyof OmniV10StrategyParamsSnapshot>;
   for (const k of keys) {
-    if (a[k] !== b[k]) return false;
+    const va = k === 'collectionMinTrades' ? (a[k] ?? DEFAULT_COLLECTION_MIN_TRADES) : a[k];
+    const vb = k === 'collectionMinTrades' ? (b[k] ?? DEFAULT_COLLECTION_MIN_TRADES) : b[k];
+    if (va !== vb) return false;
   }
   return true;
 }
@@ -163,6 +246,7 @@ export function evaluateRealModeGate(
   target?: {
     symbol?: string;
     strategy?: OmniV10StrategyTag | 'WAIT';
+    timeframe?: OmniV10Timeframe;
   }
 ): { eligible: boolean; reason: string } {
   if (!version) {
@@ -187,20 +271,27 @@ export function evaluateRealModeGate(
   ) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0, ativo e estratégia definidos) e depois completar ${demoTradesRequired} trades em Demo no mesmo trio.`,
+      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0, ativo, estratégia e timeframe definidos) e depois completar ${demoTradesRequired} trades em Demo na mesma quádrupla.`,
     };
   }
+  const validatedTimeframe: OmniV10Timeframe = version.oosTimeframe ?? 'M1';
   if (target?.symbol && target.symbol !== version.oosSymbol) {
     return {
       eligible: false,
       reason: `Modo Real bloqueado: ativo atual (${target.symbol}) difere do ativo validado (${version.oosSymbol}) para a versão ${version.versionId}.`,
     };
   }
+  if (target?.timeframe && target.timeframe !== validatedTimeframe) {
+    return {
+      eligible: false,
+      reason: `Modo Real bloqueado: timeframe atual (${target.timeframe}) difere do timeframe validado (${validatedTimeframe}) para a versão ${version.versionId}. Aprovação em um timeframe não vale para outro.`,
+    };
+  }
   if (target?.strategy) {
     if (target.strategy === 'WAIT') {
       return {
         eligible: false,
-        reason: `Modo Real bloqueado: estratégia atual em espera (WAIT); versão ${version.versionId} foi validada para ${version.oosStrategy}.`,
+        reason: `Modo Real bloqueado: estratégia atual em espera (WAIT); versão ${version.versionId} foi validada para ${version.oosStrategy} (${validatedTimeframe}).`,
       };
     }
     if (target.strategy !== 'MANUAL' && target.strategy !== version.oosStrategy) {
@@ -211,12 +302,12 @@ export function evaluateRealModeGate(
     }
   }
 
-  // Item 1 (v2): Gate conta ESTRITAMENTE os trades Demo do mesmo trio (versão, ativo, estratégia)
-  const trioStats = getDemoTrioStats(version, version.oosSymbol, version.oosStrategy);
+  // Item 1 (v2) + Fase B: Gate conta ESTRITAMENTE os trades Demo da mesma quádrupla (versão, ativo, estratégia, timeframe)
+  const trioStats = getDemoTrioStats(version, version.oosSymbol, version.oosStrategy, validatedTimeframe);
   if (trioStats.tradesCount < demoTradesRequired) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: ${trioStats.tradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para o trio (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy}).`,
+      reason: `Modo Real bloqueado: ${trioStats.tradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy} · ${validatedTimeframe}).`,
     };
   }
   const lowerCi =
@@ -226,30 +317,39 @@ export function evaluateRealModeGate(
   if (lowerCi <= 0) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: limite inferior do bootstrap por blocos em Demo para (${version.oosSymbol} · ${version.oosStrategy}) está em ${lowerCi.toFixed(3)}R (precisa ser > 0).`,
+      reason: `Modo Real bloqueado: limite inferior do bootstrap por blocos em Demo para (${version.oosSymbol} · ${version.oosStrategy} · ${validatedTimeframe}) está em ${lowerCi.toFixed(3)}R (precisa ser > 0).`,
     };
   }
   return {
     eligible: true,
-    reason: `Trio (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy}) validado em OOS+Holdout e ${trioStats.tradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
+    reason: `Quádrupla (${version.versionId} · ${version.oosSymbol} · ${version.oosStrategy} · ${validatedTimeframe}) validada em OOS+Holdout e ${trioStats.tradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
   };
 }
 
 /**
- * Item 1 + Item 3: Gate único obrigatório antes de enviar qualquer ordem em `openOrder`.
- * Em DERIV_API_REAL exige SEMPRE `realModeGate.eligible` (com trio versão+ativo+estratégia validado)
- * E `realModeConfirmed === true`, INCLUSIVE para ordens `MANUAL`.
+ * Item 1 + Item 3 + Fase A + Fase B: Gate único obrigatório antes de enviar qualquer ordem em `openOrder`.
+ * Em DERIV_API_REAL exige SEMPRE `realModeGate.eligible` (com quádrupla versão+ativo+estratégia+timeframe validada)
+ * E `realModeConfirmed === true`, INCLUSIVE para ordens `MANUAL`, e bloqueia estritamente `COLETA`.
  */
 export function validateOrderExecutionGate(params: {
   mode: OmniV10ExecutionMode;
   symbol: string;
   strategy: OmniV10StrategyTag;
+  timeframe?: OmniV10Timeframe;
   governance: AdaptiveGovernanceState;
   realModeConfirmed: boolean;
+  sizingMode?: OmniV10SizingMode;
 }): { allowed: boolean; reason: string | null } {
-  const { mode, symbol, strategy, governance, realModeConfirmed } = params;
+  const { mode, symbol, strategy, timeframe, governance, realModeConfirmed, sizingMode } = params;
   if (mode !== 'DERIV_API_REAL') {
     return { allowed: true, reason: null };
+  }
+  // Fase A: Modo coleta NUNCA é permitido em DERIV_API_REAL, em nenhuma circunstância.
+  if (sizingMode === 'COLETA') {
+    return {
+      allowed: false,
+      reason: 'Ordem em Conta Real bloqueada: modo coleta (COLETA) nunca é permitido em DERIV_API_REAL.',
+    };
   }
   if (governance.championStatus === 'DEMOTED_NO_TRADE') {
     return {
@@ -261,6 +361,7 @@ export function validateOrderExecutionGate(params: {
   const gate = evaluateRealModeGate(champ, governance.demoTradesRequired, {
     symbol,
     strategy,
+    timeframe,
   });
   if (!gate.eligible) {
     return { allowed: false, reason: gate.reason };
@@ -387,13 +488,16 @@ export function loadAdaptiveGovernanceState(
         return v;
       }
       if (v.demoTradesCount > 0 && v.oosSymbol && isExecutableStrategy(v.oosStrategy)) {
-        const key = makeDemoTrioKey(v.oosSymbol, v.oosStrategy);
+        const tf: OmniV10Timeframe = v.oosTimeframe ?? 'M1';
+        const key = makeDemoTrioKey(v.oosSymbol, v.oosStrategy, tf);
         return {
           ...v,
+          oosTimeframe: tf,
           demoBuckets: {
             [key]: {
               symbol: v.oosSymbol,
               strategy: v.oosStrategy,
+              timeframe: tf,
               tradesCount: v.demoTradesCount,
               netRSeries: Array.isArray(v.demoNetRSeries) ? v.demoNetRSeries : [],
               lowerCiR: v.demoLowerCiR ?? 0,
@@ -416,7 +520,7 @@ export function loadAdaptiveGovernanceState(
       normalizedVersions[0];
     const reqTrades = parsed.demoTradesRequired || DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL;
     const gate = evaluateRealModeGate(champ, reqTrades);
-    const trioStats = getDemoTrioStats(champ, champ.oosSymbol, champ.oosStrategy);
+    const trioStats = getDemoTrioStats(champ, champ.oosSymbol, champ.oosStrategy, champ.oosTimeframe ?? 'M1');
 
     return {
       ...parsed,
@@ -672,6 +776,7 @@ export function recordOosValidationOnChampion(
   summary: {
     symbol: string;
     strategy?: OmniV10StrategyTag | 'WAIT';
+    timeframe?: OmniV10Timeframe;
     passedDeepValidation: boolean;
     oosTrades: number;
     oosLowerCiR: number;
@@ -679,17 +784,22 @@ export function recordOosValidationOnChampion(
   }
 ): AdaptiveGovernanceState {
   const validStrategy = isExecutableStrategy(summary.strategy) ? summary.strategy : null;
+  const validatedTf: OmniV10Timeframe = summary.timeframe ?? 'M1';
   const updatedVersions = state.versions.map((v) => {
     if (v.versionId !== state.championVersionId) return v;
     const buckets = v.demoBuckets ?? {};
-    // Sincroniza campos planos com o bucket EXATO do trio (versão, ativo, estratégia) recém-validado
+    // Sincroniza campos planos com o bucket EXATO da quádrupla (versão, ativo, estratégia, timeframe) recém-validada
     const matchingBucket =
-      validStrategy ? buckets[makeDemoTrioKey(summary.symbol, validStrategy)] : undefined;
+      validStrategy
+        ? buckets[makeDemoTrioKey(summary.symbol, validStrategy, validatedTf)] ??
+          (validatedTf === 'M1' ? buckets[makeLegacyDemoTrioKey(summary.symbol, validStrategy)] : undefined)
+        : undefined;
     return {
       ...v,
       oosValidated: summary.passedDeepValidation && validStrategy !== null,
       oosSymbol: summary.symbol,
       oosStrategy: validStrategy,
+      oosTimeframe: validatedTf,
       oosTrades: summary.oosTrades,
       oosLowerCiR: summary.oosLowerCiR,
       holdoutLowerCiR: summary.holdoutLowerCiR,
@@ -703,8 +813,9 @@ export function recordOosValidationOnChampion(
   const gate = evaluateRealModeGate(champ, state.demoTradesRequired, {
     symbol: summary.symbol,
     strategy: validStrategy ?? undefined,
+    timeframe: validatedTf,
   });
-  const trioStats = getDemoTrioStats(champ, summary.symbol, validStrategy);
+  const trioStats = getDemoTrioStats(champ, summary.symbol, validStrategy, validatedTf);
   return {
     ...state,
     versions: updatedVersions,
@@ -722,6 +833,7 @@ export function recordClosedTradeInGovernance(
     netR: number;
     symbol?: string;
     strategy?: OmniV10StrategyTag;
+    timeframe?: OmniV10Timeframe;
   }
 ): AdaptiveGovernanceState {
   // Fase 0.1 + 2: só considera trades em dados reais DERIV_WS
@@ -731,21 +843,26 @@ export function recordClosedTradeInGovernance(
 
   let updatedVersions = state.versions;
   let activeTrioSeriesForCusum: number[] | null = null;
+  const tradeTf: OmniV10Timeframe = trade.timeframe ?? 'M1';
 
   if (trade.mode === 'DERIV_API_DEMO' && trade.symbol && isExecutableStrategy(trade.strategy)) {
-    const trioKey = makeDemoTrioKey(trade.symbol, trade.strategy);
+    const trioKey = makeDemoTrioKey(trade.symbol, trade.strategy, tradeTf);
     const nowTs = Date.now();
     updatedVersions = state.versions.map((v) => {
       if (v.versionId !== state.championVersionId) return v;
       const existingBuckets = v.demoBuckets ?? {};
-      const prevBucket: OmniV10DemoTrioBucket = existingBuckets[trioKey] ?? {
-        symbol: trade.symbol!,
-        strategy: trade.strategy as OmniV10ExecutableStrategy,
-        tradesCount: 0,
-        netRSeries: [],
-        lowerCiR: 0,
-        lastTradeAt: nowTs,
-      };
+      const legacyPrev =
+        tradeTf === 'M1' ? existingBuckets[makeLegacyDemoTrioKey(trade.symbol!, trade.strategy as OmniV10ExecutableStrategy)] : undefined;
+      const prevBucket: OmniV10DemoTrioBucket = existingBuckets[trioKey] ??
+        legacyPrev ?? {
+          symbol: trade.symbol!,
+          strategy: trade.strategy as OmniV10ExecutableStrategy,
+          timeframe: tradeTf,
+          tradesCount: 0,
+          netRSeries: [],
+          lowerCiR: 0,
+          lastTradeAt: nowTs,
+        };
       const nextSeries = [...prevBucket.netRSeries, trade.netR].slice(-2000);
       const nextCount = prevBucket.tradesCount + 1;
       const shouldComputeCi =
@@ -758,6 +875,7 @@ export function recordClosedTradeInGovernance(
       const updatedBucket: OmniV10DemoTrioBucket = {
         symbol: trade.symbol!,
         strategy: trade.strategy as OmniV10ExecutableStrategy,
+        timeframe: tradeTf,
         tradesCount: nextCount,
         netRSeries: nextSeries,
         lowerCiR: lowerCi,
@@ -770,10 +888,11 @@ export function recordClosedTradeInGovernance(
         [trioKey]: updatedBucket,
       };
 
-      // Campos planos refletem o trio validado (se já houver OOS validado), nunca misturando outros ativos/estratégias
+      // Campos planos refletem a quádrupla validada (se já houver OOS validado), nunca misturando outros ativos/estratégias/timeframes
+      const validatedTf: OmniV10Timeframe = v.oosTimeframe ?? 'M1';
       const validatedKey =
         v.oosSymbol && isExecutableStrategy(v.oosStrategy)
-          ? makeDemoTrioKey(v.oosSymbol, v.oosStrategy)
+          ? makeDemoTrioKey(v.oosSymbol, v.oosStrategy, validatedTf)
           : null;
       const activeFlatBucket = validatedKey ? nextBuckets[validatedKey] : undefined;
 

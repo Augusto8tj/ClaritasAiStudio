@@ -18,6 +18,8 @@ import {
 import {
   generateFallbackSeedCandles,
   OMNI_V10_ASSET_UNIVERSE,
+  OMNI_V10_TIMEFRAMES,
+  OMNI_V10_TIMEFRAME_SECONDS,
   resolveOmniV10AssetSpec,
   runWalkForwardOosValidation,
 } from '@/engines/omni-v10-quant-engine';
@@ -32,6 +34,8 @@ import type {
   OmniV10RiskConfig,
   OmniV10Side,
   OmniV10Tick,
+  OmniV10Timeframe,
+  RealCostStore,
 } from '@/types/omni-desk-v10';
 
 /** Endpoint público oficial da Deriv Options API v1 (o legado ws.derivws.com?app_id=1089 retorna HTTP 530). */
@@ -204,18 +208,38 @@ function readStoredDerivToken(accountType: DerivAccountType): string | null {
 }
 
 /**
- * CAÇADOR MULTI-ATIVOS OOS v10
- * Abre uma conexão WebSocket efêmera na Deriv, consulta 180 velas M1 reais para cada ativo
- * do universo selecionado e roda o validador Walk-Forward OOS sem look-ahead.
+ * CAÇADOR MULTI-ATIVOS OOS v10 (FASE B + C + D):
+ * Baixa histórico paginado real da Deriv no timeframe escolhido (M1/M5/M15/H1/H4),
+ * usa spread p75 real (quando medido), separa AMOSTRA_INSUFICIENTE / SEM_VANTAGEM / APROVADO
+ * e aplica correção de múltiplas comparações contando ativos × timeframes × estratégias.
  */
 export async function scanDerivUniverseOos(params: {
   config: OmniV10RiskConfig;
   filterClass: 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
+  timeframe?: OmniV10Timeframe;
+  targetCandles?: number;
+  timeframesTestedCount?: number;
+  realCostStore?: RealCostStore;
   customAssets?: OmniV10AssetSpec[];
   signal?: AbortSignal;
   onProgress?: (completed: number, total: number, result: HunterAssetScanResult) => void;
 }): Promise<HunterAssetScanResult[]> {
-  const { config, filterClass, customAssets, signal, onProgress } = params;
+  const {
+    config,
+    filterClass,
+    timeframe = 'M1',
+    targetCandles,
+    timeframesTestedCount = 1,
+    realCostStore,
+    customAssets,
+    signal,
+    onProgress,
+  } = params;
+  const granularitySec = OMNI_V10_TIMEFRAME_SECONDS[timeframe];
+  const resolvedTargetCandles = Math.max(
+    400,
+    Math.min(6000, targetCandles ?? (timeframe === 'M1' || timeframe === 'M5' ? 3000 : 2000))
+  );
 
   const sourceUniverse = customAssets && customAssets.length > 0 ? customAssets : OMNI_V10_ASSET_UNIVERSE;
   const assets = sourceUniverse.filter((asset) => {
@@ -286,32 +310,47 @@ export async function scanDerivUniverseOos(params: {
       }
     });
 
-  const requestCandles = (symbol: string): Promise<RawOhlcCandle[] | null> => {
+  const requestCandlesPage = (
+    symbol: string,
+    endParam: string | number,
+    pageSize: number
+  ): Promise<RawOhlcCandle[] | null> => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(null);
     const reqId = nextReqId++;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(reqId);
         resolve(null);
-      }, 6500);
+      }, 7500);
 
       pending.set(reqId, {
         resolve: (msg) => {
           clearTimeout(timer);
-          const rawList = Array.isArray(msg.candles)
-            ? (msg.candles as Array<Record<string, unknown>>)
-            : null;
-          if (!rawList || rawList.length < 40) {
+          if (msg.error) {
             resolve(null);
             return;
           }
-          const mapped: RawOhlcCandle[] = rawList.map((c) => ({
-            timestamp: Number(c.epoch) * 1000,
-            open: Number(c.open),
-            high: Number(c.high),
-            low: Number(c.low),
-            close: Number(c.close),
-          }));
+          const rawList = Array.isArray(msg.candles)
+            ? (msg.candles as Array<Record<string, unknown>>)
+            : null;
+          if (!rawList || rawList.length === 0) {
+            resolve([]);
+            return;
+          }
+          const mapped: RawOhlcCandle[] = rawList
+            .map((c) => ({
+              timestamp: Number(c.epoch) * 1000,
+              open: Number(c.open),
+              high: Number(c.high),
+              low: Number(c.low),
+              close: Number(c.close),
+            }))
+            .filter(
+              (c) =>
+                Number.isFinite(c.timestamp) &&
+                Number.isFinite(c.open) &&
+                Number.isFinite(c.close)
+            );
           resolve(mapped);
         },
         reject: () => {
@@ -325,9 +364,9 @@ export async function scanDerivUniverseOos(params: {
           JSON.stringify({
             ticks_history: symbol,
             adjust_start_time: 1,
-            count: 180,
-            end: 'latest',
-            granularity: 60,
+            count: pageSize,
+            end: endParam,
+            granularity: granularitySec,
             style: 'candles',
             req_id: reqId,
           })
@@ -340,11 +379,45 @@ export async function scanDerivUniverseOos(params: {
     });
   };
 
+  /** Fase D: Baixa histórico paginado real no timeframe escolhido (até `resolvedTargetCandles`). */
+  const requestPaginatedAssetCandles = async (symbol: string): Promise<RawOhlcCandle[] | null> => {
+    const PAGE_SIZE = 1500;
+    const maxPages = Math.min(4, Math.ceil(resolvedTargetCandles / PAGE_SIZE));
+    const byEpoch = new Map<number, RawOhlcCandle>();
+    let endCursor: string | number = 'latest';
+    let anySuccess = false;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      if (signal?.aborted) break;
+      const chunk = await requestCandlesPage(symbol, endCursor, PAGE_SIZE);
+      if (chunk === null) break;
+      anySuccess = true;
+      if (chunk.length === 0) break;
+
+      let oldestTs = Infinity;
+      let added = 0;
+      for (const c of chunk) {
+        if (!byEpoch.has(c.timestamp)) {
+          byEpoch.set(c.timestamp, c);
+          added += 1;
+        }
+        if (c.timestamp < oldestTs) oldestTs = c.timestamp;
+      }
+      if (byEpoch.size >= resolvedTargetCandles || added === 0 || !Number.isFinite(oldestTs)) break;
+      endCursor = Math.floor(oldestTs / 1000) - 1;
+    }
+
+    if (!anySuccess || byEpoch.size === 0) return null;
+    return Array.from(byEpoch.values())
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .slice(-resolvedTargetCandles);
+  };
+
   wsAvailable = await openPublicWs();
 
   const results: HunterAssetScanResult[] = [];
   let completed = 0;
-  const BATCH_SIZE = 3;
+  const BATCH_SIZE = 2;
 
   try {
     for (let i = 0; i < assets.length; i += BATCH_SIZE) {
@@ -355,10 +428,10 @@ export async function scanDerivUniverseOos(params: {
           let candles: RawOhlcCandle[] | null = null;
           let source: 'DERIV_WS' | 'FALLBACK_SIM' = 'DERIV_WS';
           if (wsAvailable) {
-            candles = await requestCandles(spec.symbol);
+            candles = await requestPaginatedAssetCandles(spec.symbol);
           }
           if (!candles) {
-            candles = generateFallbackSeedCandles(spec, 160);
+            candles = generateFallbackSeedCandles(spec, 160, { timeframe });
             source = 'FALLBACK_SIM';
           }
           const report = runWalkForwardOosValidation({
@@ -367,6 +440,9 @@ export async function scanDerivUniverseOos(params: {
             config,
             dataSource: source,
             numTestedTrials: assets.length,
+            timeframe,
+            timeframesTestedCount,
+            realCostStore,
           });
           completed += 1;
           onProgress?.(completed, assets.length, report);
@@ -403,20 +479,41 @@ export async function scanDerivUniverseOos(params: {
 }
 
 /**
- * Fase 1.6: Download paginado de histórico profundo M1 real na Deriv (até 20.000 velas, ~14 dias)
- * via paginação reversa de 2.000 velas por chamada em `ticks_history`.
+ * Fase 1.6 + Fase B/D: Download paginado de histórico profundo real na Deriv no timeframe escolhido
+ * (M1, M5, M15, H1, H4) via paginação reversa de 2.000 velas por chamada em `ticks_history`.
  */
 export async function fetchPaginatedDerivCandles(params: {
   symbol: string;
+  timeframe?: OmniV10Timeframe;
   targetCount?: number;
   signal?: AbortSignal;
   onProgress?: (loaded: number, target: number) => void;
-}): Promise<{ candles: RawOhlcCandle[]; source: 'DERIV_WS' | 'ERROR'; error?: string }> {
+}): Promise<{
+  candles: RawOhlcCandle[];
+  timeframe: OmniV10Timeframe;
+  deliveredCandles: number;
+  deliveredFromTs: number | null;
+  deliveredToTs: number | null;
+  deliveredSpanDays: number;
+  source: 'DERIV_WS' | 'ERROR';
+  error?: string;
+}> {
+  const timeframe: OmniV10Timeframe = params.timeframe ?? 'M1';
+  const granularitySec = OMNI_V10_TIMEFRAME_SECONDS[timeframe];
   const targetCount = Math.max(500, Math.min(25000, params.targetCount ?? 20000));
   const PAGE_SIZE = 2000;
 
   if (typeof WebSocket === 'undefined') {
-    return { candles: [], source: 'ERROR', error: 'WebSocket indisponível neste ambiente.' };
+    return {
+      candles: [],
+      timeframe,
+      deliveredCandles: 0,
+      deliveredFromTs: null,
+      deliveredToTs: null,
+      deliveredSpanDays: 0,
+      source: 'ERROR',
+      error: 'WebSocket indisponível neste ambiente.',
+    };
   }
 
   let ws: WebSocket | null = null;
@@ -471,7 +568,16 @@ export async function fetchPaginatedDerivCandles(params: {
   });
 
   if (!opened || !ws) {
-    return { candles: [], source: 'ERROR', error: 'Não foi possível abrir WebSocket público da Deriv.' };
+    return {
+      candles: [],
+      timeframe,
+      deliveredCandles: 0,
+      deliveredFromTs: null,
+      deliveredToTs: null,
+      deliveredSpanDays: 0,
+      source: 'ERROR',
+      error: 'Não foi possível abrir WebSocket público da Deriv.',
+    };
   }
 
   const requestPage = (endParam: string | number): Promise<RawOhlcCandle[]> => {
@@ -518,7 +624,7 @@ export async function fetchPaginatedDerivCandles(params: {
             adjust_start_time: 1,
             count: PAGE_SIZE,
             end: endParam,
-            granularity: 60,
+            granularity: granularitySec,
             style: 'candles',
             req_id: reqId,
           })
@@ -567,20 +673,175 @@ export async function fetchPaginatedDerivCandles(params: {
   }
 
   const sorted = Array.from(byEpoch.values()).sort((a, b) => a.timestamp - b.timestamp);
-  if (sorted.length < 200) {
+  const sliced = sorted.slice(-targetCount);
+  const fromTs = sliced.length > 0 ? sliced[0].timestamp : null;
+  const toTs = sliced.length > 0 ? sliced[sliced.length - 1].timestamp : null;
+  const spanDays =
+    fromTs !== null && toTs !== null && toTs > fromTs
+      ? Number(((toTs - fromTs) / 86_400_000).toFixed(2))
+      : 0;
+
+  if (sliced.length < 200) {
     return {
-      candles: sorted,
+      candles: sliced,
+      timeframe,
+      deliveredCandles: sliced.length,
+      deliveredFromTs: fromTs,
+      deliveredToTs: toTs,
+      deliveredSpanDays: spanDays,
       source: 'ERROR',
-      error: `A Deriv retornou apenas ${sorted.length} velas M1 para ${params.symbol}.`,
+      error: `A Deriv retornou apenas ${sliced.length} velas ${timeframe} para ${params.symbol}.`,
     };
   }
-  return { candles: sorted.slice(-targetCount), source: 'DERIV_WS' };
+  return {
+    candles: sliced,
+    timeframe,
+    deliveredCandles: sliced.length,
+    deliveredFromTs: fromTs,
+    deliveredToTs: toTs,
+    deliveredSpanDays: spanDays,
+    source: 'DERIV_WS',
+  };
+}
+
+/**
+ * Fase B: Consulta uma amostra rápida (~100 velas reais) nos 5 timeframes (M1..H4) para um ativo
+ * para calcular a matriz custo/stop de cada timeframe na tela sem trocar o timeframe ativo.
+ */
+export async function fetchMultiTimeframeCandlesSnapshot(params: {
+  symbol: string;
+  countPerTimeframe?: number;
+}): Promise<Partial<Record<OmniV10Timeframe, RawOhlcCandle[]>>> {
+  const count = Math.max(30, Math.min(200, params.countPerTimeframe ?? 80));
+  if (typeof WebSocket === 'undefined') return {};
+
+  let ws: WebSocket | null = null;
+  let nextReqId = 900;
+  const pending = new Map<
+    number,
+    { resolve: (data: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+
+  const opened = await new Promise<boolean>((resolve) => {
+    try {
+      const socket = new WebSocket(PUBLIC_DERIV_WS_URL);
+      ws = socket;
+      const timer = setTimeout(() => {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        resolve(false);
+      }, 7000);
+      socket.onopen = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      socket.onerror = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          const reqId = typeof msg.req_id === 'number' ? msg.req_id : null;
+          if (reqId !== null && pending.has(reqId)) {
+            const h = pending.get(reqId)!;
+            pending.delete(reqId);
+            h.resolve(msg);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      socket.onclose = () => {
+        for (const [, h] of pending) h.reject(new Error('WS fechado'));
+        pending.clear();
+      };
+    } catch {
+      resolve(false);
+    }
+  });
+
+  if (!opened || !ws) return {};
+
+  const requestTf = (tf: OmniV10Timeframe): Promise<RawOhlcCandle[]> =>
+    new Promise((resolve) => {
+      const reqId = nextReqId++;
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        resolve([]);
+      }, 5000);
+      pending.set(reqId, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          if (msg.error || !Array.isArray(msg.candles)) {
+            resolve([]);
+            return;
+          }
+          resolve(
+            (msg.candles as Array<Record<string, unknown>>).map((c) => ({
+              timestamp: Number(c.epoch) * 1000,
+              open: Number(c.open),
+              high: Number(c.high),
+              low: Number(c.low),
+              close: Number(c.close),
+            }))
+          );
+        },
+        reject: () => {
+          clearTimeout(timer);
+          resolve([]);
+        },
+      });
+      try {
+        ws?.send(
+          JSON.stringify({
+            ticks_history: params.symbol,
+            adjust_start_time: 1,
+            count,
+            end: 'latest',
+            granularity: OMNI_V10_TIMEFRAME_SECONDS[tf],
+            style: 'candles',
+            req_id: reqId,
+          })
+        );
+      } catch {
+        clearTimeout(timer);
+        pending.delete(reqId);
+        resolve([]);
+      }
+    });
+
+  const out: Partial<Record<OmniV10Timeframe, RawOhlcCandle[]>> = {};
+  try {
+    const entries = await Promise.all(
+      OMNI_V10_TIMEFRAMES.map(async (tf) => [tf, await requestTf(tf)] as const)
+    );
+    for (const [tf, list] of entries) {
+      if (list.length > 0) out[tf] = list;
+    }
+  } finally {
+    try {
+      const sock = ws as WebSocket | null;
+      if (sock && sock.readyState === WebSocket.OPEN) sock.close();
+    } catch {
+      // ignore
+    }
+  }
+  return out;
 }
 
 export interface OmniV10BridgeCallbacks {
   onConnectionChange: (state: OmniV10ConnectionState, detail?: string) => void;
   onAccountInfo: (info: { loginId: string | null; balanceUsd: number; currency: string }) => void;
-  onHistoryCandles: (symbol: string, candles: RawOhlcCandle[], source: OmniV10DataSource) => void;
+  onHistoryCandles: (
+    symbol: string,
+    candles: RawOhlcCandle[],
+    source: OmniV10DataSource,
+    timeframe?: OmniV10Timeframe
+  ) => void;
   onTick: (tick: OmniV10Tick) => void;
   onPing: (pingMs: number) => void;
   onContractUpdate: (update: DerivOpenContractUpdate) => void;
@@ -592,7 +853,7 @@ export interface OmniV10BridgeCallbacks {
 /**
  * PONTE PRINCIPAL AO VIVO DO APEX OMNI-DESK v10
  * Suporta:
- * - DERIV_LIVE_PAPER: WebSocket público da Deriv (velas M1 + ticks 100% reais) sem token
+ * - DERIV_LIVE_PAPER: WebSocket público da Deriv (velas no timeframe escolhido + ticks 100% reais) sem token
  * - DERIV_API_DEMO / DERIV_API_REAL: WebSocket autenticado via deriv-connection-helper (OTP/Token)
  *   com execução real de MULTUP / MULTDOWN, limit_order, contract_update, sell e reconexão automática.
  */
@@ -600,6 +861,7 @@ export class OmniV10DerivBridge {
   private ws: WebSocket | null = null;
   private mode: OmniV10ExecutionMode = 'DERIV_LIVE_PAPER';
   private symbol = '1HZ25V';
+  private timeframe: OmniV10Timeframe = 'M1';
   private callbacks: OmniV10BridgeCallbacks;
   private reqIdCounter = 1000;
   private pending = new Map<
@@ -620,11 +882,16 @@ export class OmniV10DerivBridge {
     this.callbacks = callbacks;
   }
 
-  public async connect(mode: OmniV10ExecutionMode, symbol: string): Promise<void> {
+  public async connect(
+    mode: OmniV10ExecutionMode,
+    symbol: string,
+    timeframe: OmniV10Timeframe = this.timeframe
+  ): Promise<void> {
     this.disconnect();
     this.disposed = false;
     this.mode = mode;
     this.symbol = symbol;
+    this.timeframe = timeframe;
     this.callbacks.onConnectionChange('CONNECTING');
 
     let wsUrl = PUBLIC_DERIV_WS_URL;
@@ -754,7 +1021,7 @@ export class OmniV10DerivBridge {
             );
             this.reconnectTimer = setTimeout(() => {
               if (!this.disposed) {
-                void this.connect(this.mode, this.symbol);
+                void this.connect(this.mode, this.symbol, this.timeframe);
               }
             }, delayMs);
           } else {
@@ -775,17 +1042,26 @@ export class OmniV10DerivBridge {
     }
   }
 
-  public async switchSymbol(nextSymbol: string): Promise<void> {
+  public async switchSymbol(nextSymbol: string, nextTimeframe?: OmniV10Timeframe): Promise<void> {
     this.symbol = nextSymbol;
+    if (nextTimeframe) {
+      this.timeframe = nextTimeframe;
+    }
     if (this.fallbackTimer) {
       this.startFallbackSim(nextSymbol);
       return;
     }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      await this.connect(this.mode, nextSymbol);
+      await this.connect(this.mode, nextSymbol, this.timeframe);
       return;
     }
     await this.subscribeSymbol(nextSymbol);
+  }
+
+  public async switchTimeframe(nextTimeframe: OmniV10Timeframe): Promise<void> {
+    if (this.timeframe === nextTimeframe) return;
+    this.timeframe = nextTimeframe;
+    await this.switchSymbol(this.symbol, nextTimeframe);
   }
 
   public disconnect(): void {
@@ -867,21 +1143,23 @@ export class OmniV10DerivBridge {
       this.tickSubscriptionId = null;
     }
 
-    // 1. Baixa histórico de 160 velas M1 reais da Deriv (Fase 0.1: NUNCA gera fallback sintético em Demo/Real!)
+    // 1. Baixa histórico de 160 velas reais da Deriv no timeframe ativo (Fase 0.1 + Fase B)
+    const activeTf = this.timeframe;
+    const granularitySec = OMNI_V10_TIMEFRAME_SECONDS[activeTf];
     try {
       const res = await this.sendRequest({
         ticks_history: symbol,
         adjust_start_time: 1,
         count: 160,
         end: 'latest',
-        granularity: 60,
+        granularity: granularitySec,
         style: 'candles',
       });
       if (res.error) {
         const errObj = res.error as Record<string, unknown>;
-        const errMsg = `Deriv ticks_history(${symbol}) rejeitado: ${String(errObj.code ?? '')} ${String(errObj.message ?? 'erro desconhecido')}`.trim();
+        const errMsg = `Deriv ticks_history(${symbol}, ${activeTf}) rejeitado: ${String(errObj.code ?? '')} ${String(errObj.message ?? 'erro desconhecido')}`.trim();
         this.callbacks.onConnectionChange(isRealOrDemo ? 'ERROR' : 'LIVE_DERIV', errMsg);
-        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS', activeTf);
         return;
       }
       const raw = Array.isArray(res.candles)
@@ -896,21 +1174,21 @@ export class OmniV10DerivBridge {
           close: Number(c.close),
         }));
         this.lastMidBySymbol.set(symbol, mapped[mapped.length - 1].close);
-        this.callbacks.onHistoryCandles(symbol, mapped, 'DERIV_WS');
+        this.callbacks.onHistoryCandles(symbol, mapped, 'DERIV_WS', activeTf);
       } else {
-        const detail = `Histórico insuficiente da Deriv para ${symbol} (${raw.length} velas — ativo pode estar fechado).`;
+        const detail = `Histórico insuficiente da Deriv para ${symbol} em ${activeTf} (${raw.length} velas — ativo pode estar fechado).`;
         this.callbacks.onConnectionChange(isRealOrDemo ? 'ERROR' : 'LIVE_DERIV', detail);
-        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS', activeTf);
         return;
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Falha ao obter histórico M1 da Deriv.';
+      const errMsg = err instanceof Error ? err.message : `Falha ao obter histórico ${activeTf} da Deriv.`;
       if (isRealOrDemo) {
-        this.callbacks.onConnectionChange('ERROR', `Falha em ticks_history(${symbol}): ${errMsg}`);
-        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        this.callbacks.onConnectionChange('ERROR', `Falha em ticks_history(${symbol}, ${activeTf}): ${errMsg}`);
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS', activeTf);
         return;
       }
-      this.startFallbackSim(symbol, `Falha em ticks_history(${symbol}): ${errMsg}`);
+      this.startFallbackSim(symbol, `Falha em ticks_history(${symbol}, ${activeTf}): ${errMsg}`);
       return;
     }
 
@@ -1398,7 +1676,7 @@ export class OmniV10DerivBridge {
     if (this.fallbackRetryTimer) clearTimeout(this.fallbackRetryTimer);
 
     const spec: OmniV10AssetSpec = resolveOmniV10AssetSpec(symbol);
-    const seed = generateFallbackSeedCandles(spec, 160);
+    const seed = generateFallbackSeedCandles(spec, 160, { timeframe: this.timeframe });
     let price = seed[seed.length - 1].close;
     let anchorMean = price;
     let phase: 'RANGE' | 'TREND_UP' | 'TREND_DOWN' = 'RANGE';
@@ -1407,15 +1685,15 @@ export class OmniV10DerivBridge {
 
     this.callbacks.onConnectionChange(
       'FALLBACK_SIM',
-      `${reasonDetail ? `${reasonDetail} ` : ''}Entrando em pré-visualização simulada (entradas automáticas bloqueadas; reconexão Deriv em 15s).`
+      `${reasonDetail ? `${reasonDetail} ` : ''}Entrando em pré-visualização simulada (${this.timeframe}; entradas automáticas bloqueadas; reconexão Deriv em 15s).`
     );
-    this.callbacks.onHistoryCandles(symbol, seed, 'FALLBACK_SIM');
+    this.callbacks.onHistoryCandles(symbol, seed, 'FALLBACK_SIM', this.timeframe);
     this.callbacks.onPing(0);
 
     // Continua tentando reconectar ao WebSocket real da Deriv a cada 15s (nunca fica preso em simulação!)
     this.fallbackRetryTimer = setTimeout(() => {
       if (!this.disposed && this.mode === 'DERIV_LIVE_PAPER' && this.fallbackTimer) {
-        void this.connect(this.mode, this.symbol);
+        void this.connect(this.mode, this.symbol, this.timeframe);
       }
     }, 15000);
 
