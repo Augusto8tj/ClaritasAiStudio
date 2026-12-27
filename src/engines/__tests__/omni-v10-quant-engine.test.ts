@@ -24,6 +24,8 @@ import {
 } from '../omni-v10-quant-engine';
 import type { OmniV10ClosedTrade, OmniV10Position } from '@/types/omni-desk-v10';
 
+const FIXED_TEST_TS = Date.UTC(2026, 0, 1, 12, 0, 0);
+
 describe('Apex Omni-Desk v10 Quantitative Engine', () => {
   it('computes 1D Kalman Filter tracking a smooth uptrend with positive velocity', () => {
     const closes = Array.from({ length: 40 }, (_, i) => 100 + i * 0.5);
@@ -98,7 +100,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       plannedRiskUsd: 0.84,
       commissionUsd: 0.04,
       slippageBps: 1.5,
-      openedAt: Date.now(),
+      openedAt: FIXED_TEST_TS,
       floatingPnlUsd: -0.04,
       rMultiple: 0,
       maxFavorableR: 0,
@@ -252,7 +254,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       estimatedCommissionBps: 1.0,
       estimatedSpreadBps: 1.0,
     };
-    const now = Date.now();
+    const now = FIXED_TEST_TS;
     // 90 bars of smooth directional downtrend with tradeable volatility (cost_R <= 0.10)
     const raw = Array.from({ length: 90 }, (_, i) => {
       const base = 10000 * Math.pow(0.9965, i) + Math.sin(i * 0.9) * 4;
@@ -327,7 +329,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
 
   it('REFUSES counter-trend MEAN_REVERSION shorts during an active macro rally', () => {
     const spec = getOmniV10AssetSpec('1HZ25V');
-    const now = Date.now();
+    const now = FIXED_TEST_TS;
     // Strong macro uptrend (+12%) that pauses slightly at the top
     const raw = Array.from({ length: 60 }, (_, i) => {
       const base = 1000 + i * 2.2 + (i > 54 ? Math.sin(i * 1.4) * 0.6 : 0);
@@ -375,7 +377,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       estimatedCommissionBps: 1.0,
       estimatedSpreadBps: 1.0,
     };
-    const now = Date.now();
+    const now = FIXED_TEST_TS;
     // Flat ranging market with sharp stretch to upper Keltner and upper rejection wick (tradeable ATR)
     const raw = Array.from({ length: 60 }, (_, i) => {
       const osc = Math.sin(i * 0.55) * 3.5;

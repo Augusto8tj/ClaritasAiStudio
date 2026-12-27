@@ -448,6 +448,21 @@ export interface OmniV10SignalLedgerRecord {
 }
 
 export interface OmniV10StrategyParamsSnapshot {
+  // Parâmetros de risco e dimensionamento
+  bankrollUsd: number;
+  stakeMode: OmniV10StakeMode;
+  fixedStakeUsd: number;
+  maxKellyRiskPct: number;
+  multiplierOverride: number;
+  maxConcurrentPositions: number;
+  dailyMaxLossUsd: number;
+  dailyProfitTargetUsd: number;
+  hwmProfitLockEnabled: boolean;
+  hwmLockMinProfitUsd: number;
+  consecutiveLossLimit: number;
+  cooldownMinutes: number;
+  paperSlippageBps: number;
+  // Parâmetros de estratégia
   erTrendThreshold: number;
   erRangeThreshold: number;
   entropyMaxThreshold: number;
@@ -469,6 +484,7 @@ export interface OmniV10ParamVersion {
   /** Resumo da validação OOS+Holdout para esta versão exata de parâmetros. */
   oosValidated: boolean;
   oosSymbol: string | null;
+  oosStrategy: OmniV10StrategyTag | null;
   oosTrades: number;
   oosLowerCiR: number;
   holdoutLowerCiR: number;

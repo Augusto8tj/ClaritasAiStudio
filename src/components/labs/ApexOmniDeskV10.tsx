@@ -63,6 +63,7 @@ import {
   savePersistedRiskState,
 } from '@/engines/omni-v10-risk-persistence';
 import {
+  applyGovernedConfigChange,
   evaluateChampionPromotion,
   evaluateRealModeGate,
   extractStrategyParamsSnapshot,
@@ -73,6 +74,7 @@ import {
   registerParamVersion,
   rollbackToParamVersion,
   saveAdaptiveGovernanceState,
+  validateOrderExecutionGate,
 } from '@/engines/omni-v10-governance';
 import {
   checkClaritasDerivCredentials,
@@ -334,6 +336,7 @@ export function ApexOmniDeskV10() {
   const riskConfigRef = useRef(riskConfig);
   const governanceRef = useRef(governanceState);
   const armedRef = useRef(armed);
+  const realModeConfirmedRef = useRef(realModeConfirmed);
   const executionModeRef = useRef(executionMode);
   const selectedSymbolRef = useRef(selectedSymbol);
   const positionsRef = useRef(positions);
@@ -359,6 +362,7 @@ export function ApexOmniDeskV10() {
   riskConfigRef.current = riskConfig;
   governanceRef.current = governanceState;
   armedRef.current = armed;
+  realModeConfirmedRef.current = realModeConfirmed;
   executionModeRef.current = executionMode;
   selectedSymbolRef.current = selectedSymbol;
   positionsRef.current = positions;
@@ -512,16 +516,28 @@ export function ApexOmniDeskV10() {
   );
 
   const realModeGate = useMemo(() => {
-    const check = evaluateRealModeGate(activeChampionVersion, governanceState.demoTradesRequired);
+    const targetStrategy =
+      telemetry.recommendedStrategy === 'WAIT' ? undefined : telemetry.recommendedStrategy;
+    const check = evaluateRealModeGate(activeChampionVersion, governanceState.demoTradesRequired, {
+      symbol: selectedSymbol,
+      strategy: targetStrategy,
+    });
     return {
       eligible: check.eligible,
       reason: check.reason,
       demoTradesCompleted: activeChampionVersion?.demoTradesCount ?? 0,
       demoTradesRequired: governanceState.demoTradesRequired,
       oosValidated: Boolean(activeChampionVersion?.oosValidated),
+      oosSymbol: activeChampionVersion?.oosSymbol ?? null,
+      oosStrategy: activeChampionVersion?.oosStrategy ?? null,
       demoLowerCiR: activeChampionVersion?.demoLowerCiR ?? 0,
     };
-  }, [activeChampionVersion, governanceState.demoTradesRequired]);
+  }, [
+    activeChampionVersion,
+    governanceState.demoTradesRequired,
+    selectedSymbol,
+    telemetry.recommendedStrategy,
+  ]);
 
   // Fase 0.1 + 1.2 + 1.6: Métricas de sessão computam ESTRITAMENTE trades em dados reais (DERIV_WS),
   // vitória estritamente pnlUsd > 0 e PF honesto (nunca 3.50 inventado).
@@ -681,12 +697,14 @@ export function ApexOmniDeskV10() {
           .catch(() => {});
       }
 
-      // Fase 2: Atualiza Governança Adaptativa (CUSUM Drift + Contagem de Trades Demo para Gate Real)
+      // Fase 2 + Item 3 + Item 4: Atualiza Governança Adaptativa (exclui MANUAL do gate e do CUSUM)
       setGovernanceState((prevGov) => {
         const nextGov = recordClosedTradeInGovernance(prevGov, {
           mode: closed.mode,
           dataSource: closed.dataSource,
           netR: closed.rMultiple,
+          symbol: closed.symbol,
+          strategy: closed.strategyAtEntry,
         });
         if (
           prevGov.championStatus !== 'DEMOTED_NO_TRADE' &&
@@ -835,6 +853,24 @@ export function ApexOmniDeskV10() {
       const sym = selectedSymbolRef.current;
       const catalogEntry = liveActiveSymbolsRef.current.find((item) => item.symbol === sym);
       const activeSpec = resolveOmniV10AssetSpec(sym, catalogEntry, liveMultipliersRef.current[sym]);
+
+      // Item 1 + Item 3: Em DERIV_API_REAL exige realModeGate.eligible (ativo + estratégia validados)
+      // E realModeConfirmed === true, INCLUSIVE para ordens MANUAL!
+      const realGateCheck = validateOrderExecutionGate({
+        mode,
+        symbol: activeSpec.symbol,
+        strategy: params.strategy,
+        governance: governanceRef.current,
+        realModeConfirmed: realModeConfirmedRef.current,
+      });
+      if (!realGateCheck.allowed) {
+        pushLog(
+          'RISK',
+          activeSpec.symbol,
+          realGateCheck.reason ?? 'Ordem bloqueada pelo Gate de Conta Real.'
+        );
+        return;
+      }
 
       // Fase 0.1: nunca dispara ordens automáticas ou em conta Demo/Real com feed FALLBACK_SIM
       if (currentDataSource !== 'DERIV_WS' && (params.strategy !== 'MANUAL' || mode !== 'DERIV_LIVE_PAPER')) {
@@ -1941,6 +1977,7 @@ export function ApexOmniDeskV10() {
       setGovernanceState((prevGov) =>
         recordOosValidationOnChampion(prevGov, {
           symbol: sym,
+          strategy: report.recommendedStrategy,
           passedDeepValidation: report.passedDeepValidation,
           oosTrades: report.oosTrades,
           oosLowerCiR: report.bootstrapLowerCiR,
@@ -1982,17 +2019,48 @@ export function ApexOmniDeskV10() {
     return () => clearInterval(id);
   }, [riskConfig.autoScanIntervalMin, runHunterScan]);
 
-  // ---- Aplicar Preset de Banca ($10–$500) — FASE 0.6: NUNCA ZERA TRAVAS DIÁRIAS PERSISTIDAS! ----
+  // ---- Item 2: Qualquer mudança em parâmetro de estratégia ou risco cria nova versão não validada e desarma o motor ----
+  const updateGovernedRiskConfig = useCallback(
+    (updater: (prev: OmniV10RiskConfig) => OmniV10RiskConfig, reasonLabel?: string) => {
+      const prevConfig = riskConfigRef.current;
+      const nextConfig = updater(prevConfig);
+      const res = applyGovernedConfigChange({
+        prevConfig,
+        nextConfig,
+        governance: governanceRef.current,
+        armed: armedRef.current,
+        realModeConfirmed: realModeConfirmedRef.current,
+        reasonLabel,
+      });
+      setRiskConfig(res.config);
+      if (res.versionCreated) {
+        setGovernanceState(res.governance);
+        setArmed(false);
+        setRealModeConfirmed(false);
+        pushLog(
+          'GUARD',
+          selectedSymbolRef.current,
+          `Parâmetro alterado (${reasonLabel ?? 'estratégia/risco'}): nova versão não validada ${res.governance.championVersionId} criada e motor desarmado.`
+        );
+      }
+    },
+    [pushLog]
+  );
+
+  // ---- Aplicar Preset de Banca ($10–$500) — FASE 0.6 + Item 2: preserva travas diárias, cria nova versão e desarma ----
   const applyBankrollPreset = useCallback(
     (preset: (typeof OMNI_V10_BANKROLL_PRESETS)[number]) => {
-      setRiskConfig((prev) => ({
-        ...prev,
-        bankrollUsd: preset.bankrollUsd,
-        fixedStakeUsd: preset.fixedStakeUsd,
-        dailyMaxLossUsd: preset.dailyMaxLossUsd,
-        dailyProfitTargetUsd: preset.dailyProfitTargetUsd,
-        hwmLockMinProfitUsd: preset.hwmLockMinProfitUsd,
-      }));
+      updateGovernedRiskConfig(
+        (prev) => ({
+          ...prev,
+          bankrollUsd: preset.bankrollUsd,
+          fixedStakeUsd: preset.fixedStakeUsd,
+          dailyMaxLossUsd: preset.dailyMaxLossUsd,
+          dailyProfitTargetUsd: preset.dailyProfitTargetUsd,
+          hwmLockMinProfitUsd: preset.hwmLockMinProfitUsd,
+        }),
+        `Preset Banca ${preset.label}`
+      );
       if (executionModeRef.current === 'DERIV_LIVE_PAPER') {
         setAccount((prev) => {
           const nextBal = Number(Math.max(0, preset.bankrollUsd + prev.realizedDailyPnlUsd).toFixed(2));
@@ -2009,7 +2077,7 @@ export function ApexOmniDeskV10() {
         `Preset ${preset.label} aplicado (Banca $${preset.bankrollUsd}, Stake $${preset.fixedStakeUsd.toFixed(2)}, Stop -$${preset.dailyMaxLossUsd}). Travas diárias UTC e P&L realizado do dia permanecem intactos (Fase 0.6).`
       );
     },
-    [pushLog]
+    [pushLog, updateGovernedRiskConfig]
   );
 
   // ---- Fase 2: Promoção estatística Campeão x Desafiante (nunca cega!) + Versionamento ----
@@ -2037,6 +2105,8 @@ export function ApexOmniDeskV10() {
         ...variant.overrides,
       };
       setRiskConfig(nextConfig);
+      setArmed(false);
+      setRealModeConfirmed(false);
       setGovernanceState((prevGov) =>
         registerParamVersion(prevGov, {
           label: variant.name,
@@ -2048,7 +2118,7 @@ export function ApexOmniDeskV10() {
       pushLog(
         'INFO',
         selectedSymbolRef.current,
-        `Modelo "${variant.name}" promovido e versionado (Fase 2): ${check.reason}. Nova versão requer revalidação OOS+Demo antes de liberar Conta Real.`
+        `Modelo "${variant.name}" promovido e versionado (Fase 2): ${check.reason}. Motor desarmado — nova versão requer revalidação OOS+Demo antes de liberar Conta Real.`
       );
     },
     [pushLog]
@@ -2061,6 +2131,8 @@ export function ApexOmniDeskV10() {
       const restored = nextGov.versions.find((v) => v.versionId === versionId);
       if (!restored) return;
       setGovernanceState(nextGov);
+      setArmed(false);
+      setRealModeConfirmed(false);
       setRiskConfig((prev) => ({
         ...prev,
         ...restored.params,
@@ -2068,7 +2140,7 @@ export function ApexOmniDeskV10() {
       pushLog(
         'GUARD',
         selectedSymbolRef.current,
-        `Rollback concluído para versão ${versionId} (${restored.label}).`
+        `Rollback concluído para versão ${versionId} (${restored.label}). Motor desarmado.`
       );
     },
     [pushLog]
@@ -2759,7 +2831,11 @@ export function ApexOmniDeskV10() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!lastTick || positions.length >= riskConfig.maxConcurrentPositions}
+                disabled={
+                  !lastTick ||
+                  positions.length >= riskConfig.maxConcurrentPositions ||
+                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
+                }
                 onClick={() => handleManualTrade('MULTUP')}
                 className="h-7 border-emerald-500/40 text-xs text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 whitespace-nowrap"
               >
@@ -2769,7 +2845,11 @@ export function ApexOmniDeskV10() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!lastTick || positions.length >= riskConfig.maxConcurrentPositions}
+                disabled={
+                  !lastTick ||
+                  positions.length >= riskConfig.maxConcurrentPositions ||
+                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
+                }
                 onClick={() => handleManualTrade('MULTDOWN')}
                 className="h-7 border-rose-500/40 text-xs text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 whitespace-nowrap"
               >
@@ -3704,10 +3784,13 @@ export function ApexOmniDeskV10() {
                 <select
                   value={riskConfig.stakeMode}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      stakeMode: e.target.value as OmniV10RiskConfig['stakeMode'],
-                    }))
+                    updateGovernedRiskConfig(
+                      (p) => ({
+                        ...p,
+                        stakeMode: e.target.value as OmniV10RiskConfig['stakeMode'],
+                      }),
+                      'Modo de Stake'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono"
                 >
@@ -3724,10 +3807,13 @@ export function ApexOmniDeskV10() {
                   step={0.5}
                   value={riskConfig.fixedStakeUsd}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      fixedStakeUsd: Math.max(1, Number(e.target.value) || 1),
-                    }))
+                    updateGovernedRiskConfig(
+                      (p) => ({
+                        ...p,
+                        fixedStakeUsd: Math.max(1, Number(e.target.value) || 1),
+                      }),
+                      'Stake Fixo'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3738,7 +3824,10 @@ export function ApexOmniDeskV10() {
                 <select
                   value={riskConfig.multiplierOverride}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({ ...p, multiplierOverride: Number(e.target.value) }))
+                    updateGovernedRiskConfig(
+                      (p) => ({ ...p, multiplierOverride: Number(e.target.value) }),
+                      'Multiplicador'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono"
                 >
@@ -3760,10 +3849,13 @@ export function ApexOmniDeskV10() {
                   step={0.5}
                   value={riskConfig.paperSlippageBps}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      paperSlippageBps: Math.max(0, Number(e.target.value) || 0),
-                    }))
+                    updateGovernedRiskConfig(
+                      (p) => ({
+                        ...p,
+                        paperSlippageBps: Math.max(0, Number(e.target.value) || 0),
+                      }),
+                      'Slippage Paper'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3782,10 +3874,13 @@ export function ApexOmniDeskV10() {
                   step={1}
                   value={riskConfig.dailyMaxLossUsd}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      dailyMaxLossUsd: Math.max(1, Number(e.target.value) || 1),
-                    }))
+                    updateGovernedRiskConfig(
+                      (p) => ({
+                        ...p,
+                        dailyMaxLossUsd: Math.max(1, Number(e.target.value) || 1),
+                      }),
+                      'Stop Diário'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3799,10 +3894,13 @@ export function ApexOmniDeskV10() {
                   step={1}
                   value={riskConfig.dailyProfitTargetUsd}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({
-                      ...p,
-                      dailyProfitTargetUsd: Math.max(0, Number(e.target.value) || 0),
-                    }))
+                    updateGovernedRiskConfig(
+                      (p) => ({
+                        ...p,
+                        dailyProfitTargetUsd: Math.max(0, Number(e.target.value) || 0),
+                      }),
+                      'Meta Diária'
+                    )
                   }
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
@@ -3813,7 +3911,10 @@ export function ApexOmniDeskV10() {
                   type="checkbox"
                   checked={riskConfig.hwmProfitLockEnabled}
                   onChange={(e) =>
-                    setRiskConfig((p) => ({ ...p, hwmProfitLockEnabled: e.target.checked }))
+                    updateGovernedRiskConfig(
+                      (p) => ({ ...p, hwmProfitLockEnabled: e.target.checked }),
+                      'HWM Lock'
+                    )
                   }
                 />
                 <span>Ativar High-Water Mark Lock (protege 50% do pico)</span>
@@ -3828,10 +3929,13 @@ export function ApexOmniDeskV10() {
                     max={10}
                     value={riskConfig.consecutiveLossLimit}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        consecutiveLossLimit: Math.max(1, Number(e.target.value) || 3),
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          consecutiveLossLimit: Math.max(1, Number(e.target.value) || 3),
+                        }),
+                        'Limite Perdas Seguidas'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3841,10 +3945,13 @@ export function ApexOmniDeskV10() {
                     max={60}
                     value={riskConfig.cooldownMinutes}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        cooldownMinutes: Math.max(1, Number(e.target.value) || 5),
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          cooldownMinutes: Math.max(1, Number(e.target.value) || 5),
+                        }),
+                        'Cooldown (min)'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3866,10 +3973,13 @@ export function ApexOmniDeskV10() {
                     step={0.02}
                     value={riskConfig.erTrendThreshold}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        erTrendThreshold: Number(e.target.value) || 0.56,
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          erTrendThreshold: Number(e.target.value) || 0.56,
+                        }),
+                        'ER Tendência'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3883,10 +3993,13 @@ export function ApexOmniDeskV10() {
                     step={0.02}
                     value={riskConfig.erRangeThreshold}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        erRangeThreshold: Number(e.target.value) || 0.34,
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          erRangeThreshold: Number(e.target.value) || 0.34,
+                        }),
+                        'ER Reversão'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3903,10 +4016,13 @@ export function ApexOmniDeskV10() {
                     step={0.05}
                     value={riskConfig.atrStopMult}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        atrStopMult: Number(e.target.value) || 1.35,
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          atrStopMult: Number(e.target.value) || 1.35,
+                        }),
+                        'Stop Loss ATR'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3920,10 +4036,13 @@ export function ApexOmniDeskV10() {
                     step={0.05}
                     value={riskConfig.atrTakeProfitMult}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        atrTakeProfitMult: Number(e.target.value) || 2.15,
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          atrTakeProfitMult: Number(e.target.value) || 2.15,
+                        }),
+                        'Take Profit ATR'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />
@@ -3940,10 +4059,13 @@ export function ApexOmniDeskV10() {
                     step={0.005}
                     value={riskConfig.entropyMaxThreshold}
                     onChange={(e) =>
-                      setRiskConfig((p) => ({
-                        ...p,
-                        entropyMaxThreshold: Number(e.target.value) || 0.965,
-                      }))
+                      updateGovernedRiskConfig(
+                        (p) => ({
+                          ...p,
+                          entropyMaxThreshold: Number(e.target.value) || 0.965,
+                        }),
+                        'Teto Entropia'
+                      )
                     }
                     className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                   />

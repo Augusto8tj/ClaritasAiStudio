@@ -8,10 +8,12 @@
 
 import type {
   AdaptiveGovernanceState,
+  OmniV10ExecutionMode,
   OmniV10ParamVersion,
   OmniV10RiskConfig,
   OmniV10SignalLedgerRecord,
   OmniV10StrategyParamsSnapshot,
+  OmniV10StrategyTag,
 } from '@/types/omni-desk-v10';
 import { computeCircularBlockBootstrapLowerCi } from './omni-v10-quant-engine';
 
@@ -25,6 +27,19 @@ export function extractStrategyParamsSnapshot(
   config: OmniV10RiskConfig
 ): OmniV10StrategyParamsSnapshot {
   return {
+    bankrollUsd: config.bankrollUsd,
+    stakeMode: config.stakeMode,
+    fixedStakeUsd: config.fixedStakeUsd,
+    maxKellyRiskPct: config.maxKellyRiskPct,
+    multiplierOverride: config.multiplierOverride,
+    maxConcurrentPositions: config.maxConcurrentPositions,
+    dailyMaxLossUsd: config.dailyMaxLossUsd,
+    dailyProfitTargetUsd: config.dailyProfitTargetUsd,
+    hwmProfitLockEnabled: config.hwmProfitLockEnabled,
+    hwmLockMinProfitUsd: config.hwmLockMinProfitUsd,
+    consecutiveLossLimit: config.consecutiveLossLimit,
+    cooldownMinutes: config.cooldownMinutes,
+    paperSlippageBps: config.paperSlippageBps,
     erTrendThreshold: config.erTrendThreshold,
     erRangeThreshold: config.erRangeThreshold,
     entropyMaxThreshold: config.entropyMaxThreshold,
@@ -36,9 +51,24 @@ export function extractStrategyParamsSnapshot(
   };
 }
 
+export function areGovernedSnapshotsEqual(
+  a: OmniV10StrategyParamsSnapshot,
+  b: OmniV10StrategyParamsSnapshot
+): boolean {
+  const keys = Object.keys(a) as Array<keyof OmniV10StrategyParamsSnapshot>;
+  for (const k of keys) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 export function evaluateRealModeGate(
   version: OmniV10ParamVersion | undefined,
-  demoTradesRequired: number = DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL
+  demoTradesRequired: number = DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL,
+  target?: {
+    symbol?: string;
+    strategy?: OmniV10StrategyTag | 'WAIT';
+  }
 ): { eligible: boolean; reason: string } {
   if (!version) {
     return {
@@ -52,16 +82,43 @@ export function evaluateRealModeGate(
       reason: 'Versão campeã foi rebaixada por degradação estatística (CUSUM) — modo "não operar".',
     };
   }
-  if (!version.oosValidated || version.oosTrades < 200 || version.oosLowerCiR <= 0 || version.holdoutLowerCiR <= 0) {
+  if (
+    !version.oosValidated ||
+    version.oosTrades < 200 ||
+    version.oosLowerCiR <= 0 ||
+    version.holdoutLowerCiR <= 0 ||
+    !version.oosSymbol ||
+    !version.oosStrategy
+  ) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0) e depois completar ${demoTradesRequired} trades em Demo.`,
+      reason: `Modo Real bloqueado: esta versão (${version.versionId}) precisa passar na Validação Profunda OOS + Holdout (>= 200 trades OOS, CI inferior > 0, ativo e estratégia definidos) e depois completar ${demoTradesRequired} trades em Demo.`,
     };
+  }
+  if (target?.symbol && target.symbol !== version.oosSymbol) {
+    return {
+      eligible: false,
+      reason: `Modo Real bloqueado: ativo atual (${target.symbol}) difere do ativo validado (${version.oosSymbol}) para a versão ${version.versionId}.`,
+    };
+  }
+  if (target?.strategy) {
+    if (target.strategy === 'WAIT') {
+      return {
+        eligible: false,
+        reason: `Modo Real bloqueado: estratégia atual em espera (WAIT); versão ${version.versionId} foi validada para ${version.oosStrategy}.`,
+      };
+    }
+    if (target.strategy !== 'MANUAL' && target.strategy !== version.oosStrategy) {
+      return {
+        eligible: false,
+        reason: `Modo Real bloqueado: estratégia atual (${target.strategy}) difere da estratégia validada (${version.oosStrategy}) para a versão ${version.versionId}.`,
+      };
+    }
   }
   if (version.demoTradesCount < demoTradesRequired) {
     return {
       eligible: false,
-      reason: `Modo Real bloqueado: ${version.demoTradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para a versão ${version.versionId} (necessário ~${demoTradesRequired} trades para detectar +0.10R com desvio ~1.4R).`,
+      reason: `Modo Real bloqueado: ${version.demoTradesCount}/${demoTradesRequired} trades em DERIV_API_DEMO concluídos para a versão ${version.versionId} (${version.oosSymbol} / ${version.oosStrategy}).`,
     };
   }
   const lowerCi =
@@ -76,7 +133,95 @@ export function evaluateRealModeGate(
   }
   return {
     eligible: true,
-    reason: `Versão ${version.versionId} validada em OOS+Holdout e em ${version.demoTradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
+    reason: `Versão ${version.versionId} validada para ${version.oosSymbol} (${version.oosStrategy}) em OOS+Holdout e ${version.demoTradesCount} trades Demo (CI inferior +${lowerCi.toFixed(3)}R).`,
+  };
+}
+
+/**
+ * Item 1 + Item 3: Gate único obrigatório antes de enviar qualquer ordem em `openOrder`.
+ * Em DERIV_API_REAL exige SEMPRE `realModeGate.eligible` (com ativo e estratégia validados)
+ * E `realModeConfirmed === true`, INCLUSIVE para ordens `MANUAL`.
+ */
+export function validateOrderExecutionGate(params: {
+  mode: OmniV10ExecutionMode;
+  symbol: string;
+  strategy: OmniV10StrategyTag;
+  governance: AdaptiveGovernanceState;
+  realModeConfirmed: boolean;
+}): { allowed: boolean; reason: string | null } {
+  const { mode, symbol, strategy, governance, realModeConfirmed } = params;
+  if (mode !== 'DERIV_API_REAL') {
+    return { allowed: true, reason: null };
+  }
+  if (governance.championStatus === 'DEMOTED_NO_TRADE') {
+    return {
+      allowed: false,
+      reason: 'Ordem em Conta Real bloqueada: campeão rebaixado pelo CUSUM (não operar).',
+    };
+  }
+  const champ = governance.versions.find((v) => v.versionId === governance.championVersionId);
+  const gate = evaluateRealModeGate(champ, governance.demoTradesRequired, {
+    symbol,
+    strategy,
+  });
+  if (!gate.eligible) {
+    return { allowed: false, reason: gate.reason };
+  }
+  if (!realModeConfirmed) {
+    return {
+      allowed: false,
+      reason:
+        'Ordem em Conta Real bloqueada: confirmação explícita de operação real (realModeConfirmed) é obrigatória, inclusive para ordens manuais.',
+    };
+  }
+  return { allowed: true, reason: null };
+}
+
+/**
+ * Item 2: Qualquer mudança em parâmetro de estratégia OU risco cria automaticamente
+ * uma nova versão não validada (zerando OOS e Demo), desarma o motor e revoga `realModeConfirmed`.
+ */
+export function applyGovernedConfigChange(params: {
+  prevConfig: OmniV10RiskConfig;
+  nextConfig: OmniV10RiskConfig;
+  governance: AdaptiveGovernanceState;
+  armed: boolean;
+  realModeConfirmed: boolean;
+  reasonLabel?: string;
+}): {
+  config: OmniV10RiskConfig;
+  governance: AdaptiveGovernanceState;
+  armed: boolean;
+  realModeConfirmed: boolean;
+  versionCreated: boolean;
+} {
+  const { prevConfig, nextConfig, governance, armed, realModeConfirmed, reasonLabel } = params;
+  const prevSnap = extractStrategyParamsSnapshot(prevConfig);
+  const nextSnap = extractStrategyParamsSnapshot(nextConfig);
+
+  if (areGovernedSnapshotsEqual(prevSnap, nextSnap)) {
+    return {
+      config: nextConfig,
+      governance,
+      armed,
+      realModeConfirmed,
+      versionCreated: false,
+    };
+  }
+
+  const nextGov = registerParamVersion(governance, {
+    label: reasonLabel ?? 'Alteração de Parâmetro/Risco',
+    source: 'MANUAL_EDIT',
+    params: nextSnap,
+    note: 'Nova versão criada automaticamente após alteração em parâmetro de estratégia ou risco (não validada).',
+  });
+
+  return {
+    config: nextConfig,
+    governance: nextGov,
+    armed: false,
+    realModeConfirmed: false,
+    versionCreated: true,
   };
 }
 
@@ -94,6 +239,7 @@ export function createInitialAdaptiveGovernanceState(
     parentVersionId: null,
     oosValidated: false,
     oosSymbol: null,
+    oosStrategy: null,
     oosTrades: 0,
     oosLowerCiR: 0,
     holdoutLowerCiR: 0,
@@ -270,6 +416,7 @@ export function registerParamVersion(
     parentVersionId: state.championVersionId,
     oosValidated: false,
     oosSymbol: null,
+    oosStrategy: null,
     oosTrades: 0,
     oosLowerCiR: 0,
     holdoutLowerCiR: 0,
@@ -342,18 +489,24 @@ export function recordOosValidationOnChampion(
   state: AdaptiveGovernanceState,
   summary: {
     symbol: string;
+    strategy?: OmniV10StrategyTag | 'WAIT';
     passedDeepValidation: boolean;
     oosTrades: number;
     oosLowerCiR: number;
     holdoutLowerCiR: number;
   }
 ): AdaptiveGovernanceState {
+  const validStrategy =
+    summary.strategy && summary.strategy !== 'WAIT' && summary.strategy !== 'MANUAL'
+      ? summary.strategy
+      : null;
   const updatedVersions = state.versions.map((v) =>
     v.versionId === state.championVersionId
       ? {
           ...v,
-          oosValidated: summary.passedDeepValidation,
+          oosValidated: summary.passedDeepValidation && validStrategy !== null,
           oosSymbol: summary.symbol,
+          oosStrategy: validStrategy,
           oosTrades: summary.oosTrades,
           oosLowerCiR: summary.oosLowerCiR,
           holdoutLowerCiR: summary.holdoutLowerCiR,
@@ -361,7 +514,10 @@ export function recordOosValidationOnChampion(
       : v
   );
   const champ = updatedVersions.find((v) => v.versionId === state.championVersionId);
-  const gate = evaluateRealModeGate(champ, state.demoTradesRequired);
+  const gate = evaluateRealModeGate(champ, state.demoTradesRequired, {
+    symbol: summary.symbol,
+    strategy: validStrategy ?? undefined,
+  });
   return {
     ...state,
     versions: updatedVersions,
@@ -376,15 +532,22 @@ export function recordClosedTradeInGovernance(
     mode: 'DERIV_LIVE_PAPER' | 'DERIV_API_DEMO' | 'DERIV_API_REAL';
     dataSource: 'DERIV_WS' | 'FALLBACK_SIM';
     netR: number;
+    symbol?: string;
+    strategy?: OmniV10StrategyTag;
   }
 ): AdaptiveGovernanceState {
   // Fase 0.1 + 2: só considera trades em dados reais DERIV_WS
   if (trade.dataSource !== 'DERIV_WS') return state;
+  // Item 4: trades MANUAL nunca contam para o gate Demo nem para o detector de deriva CUSUM
+  if (trade.strategy === 'MANUAL') return state;
 
   let updatedVersions = state.versions;
   if (trade.mode === 'DERIV_API_DEMO') {
     updatedVersions = state.versions.map((v) => {
       if (v.versionId !== state.championVersionId) return v;
+      // Item 3: só contabiliza no gate Demo se ativo e estratégia corresponderem aos validados (quando já definidos)
+      if (v.oosSymbol && trade.symbol && trade.symbol !== v.oosSymbol) return v;
+      if (v.oosStrategy && trade.strategy && trade.strategy !== v.oosStrategy) return v;
       const nextSeries = [...v.demoNetRSeries, trade.netR].slice(-2000);
       const nextCount = v.demoTradesCount + 1;
       const lowerCi =

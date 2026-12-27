@@ -1609,7 +1609,6 @@ export function evaluateOmniV10Signal(params: {
 
   const ema8Ago = candles[Math.max(0, candles.length - 9)].keltnerMid;
   const macroEmaSlopeAtr = (latest.keltnerMid - ema8Ago) / atr;
-  const hasLiveTicks = telemetry.aggressionDelta !== 0 || telemetry.tickImbalance !== 0;
 
   let side: OmniV10Side | null = null;
   let strategy: OmniV10StrategyTag = 'TREND_KALMAN_BREAKOUT';
@@ -1646,21 +1645,18 @@ export function evaluateOmniV10Signal(params: {
       latest.close < prev.close &&
       latest.high >= latest.kalmanPrice - atr * 0.65;
 
-    const dirUpOk = hasLiveTicks
-      ? telemetry.tickImbalance >= 0.12
-      : latest.close >= latest.open;
-    const dirDownOk = hasLiveTicks
-      ? telemetry.tickImbalance <= -0.12
-      : latest.close <= latest.open;
+    // Item 5: Regra direcional 100% idêntica entre Backtest, Shadow e Ao Vivo (barra M1 fechada)
+    const dirUpOk = latest.close >= latest.open;
+    const dirDownOk = latest.close <= latest.open;
 
     if (bullishSlope && (breakoutUp || pullbackUp) && dirUpOk) {
       side = 'MULTUP';
-      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Dir. Ticks +${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra M1 fechada compradora · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else if (bearishSlope && (breakoutDown || pullbackDown) && dirDownOk) {
       side = 'MULTDOWN';
-      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Dir. Ticks ${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra M1 fechada vendedora · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else {
-      return hold('Tendência ativa, aguardando rompimento/pullback com direção confirmada');
+      return hold('Tendência ativa, aguardando rompimento/pullback com barra M1 fechada na direção');
     }
   } else if (telemetry.regime === 'MEAN_REVERSION') {
     strategy = 'MEAN_REV_KELTNER_OU';
@@ -1680,13 +1676,10 @@ export function evaluateOmniV10Signal(params: {
       upperRejection &&
       macroNotRallied;
 
-    const revUpDirOk = hasLiveTicks ? telemetry.tickImbalance >= -0.06 : true;
-    const revDownDirOk = hasLiveTicks ? telemetry.tickImbalance <= 0.06 : true;
-
-    if (oversoldTouch && revUpDirOk) {
+    if (oversoldTouch) {
       side = 'MULTUP';
       reason = `Reversão OU Compradora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Inferior / Z=${telemetry.priceZScore.toFixed(2)}`;
-    } else if (overboughtTouch && revDownDirOk) {
+    } else if (overboughtTouch) {
       side = 'MULTDOWN';
       reason = `Reversão OU Vendedora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Superior / Z=+${telemetry.priceZScore.toFixed(2)}`;
     } else {
@@ -2735,16 +2728,20 @@ export function warmStartShadowVariants(params: {
   });
 }
 
-/** Gerador de velas sintéticas de pré-visualização offline (NUNCA usado para sinais, ordens, Kelly ou OOS). */
+/** Gerador determinístico de velas sintéticas offline (sem Date.now; NUNCA usado para sinais, ordens, Kelly ou OOS). */
 export function generateFallbackSeedCandles(
   spec: OmniV10AssetSpec,
-  count = 160
+  count = 160,
+  options?: { seedOffset?: number; baseTimestampMs?: number }
 ): Array<{ timestamp: number; open: number; high: number; low: number; close: number; tickVolume: number }> {
+  const seedOffset = options?.seedOffset ?? 0;
   const rng = createSeededRng(
-    spec.symbol.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 101) +
-      Math.floor(Date.now() / 60000)
+    spec.symbol.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 101) + seedOffset
   );
-  const nowMin = Math.floor(Date.now() / 60000) * 60000;
+  const anchorMin =
+    options?.baseTimestampMs !== undefined
+      ? Math.floor(options.baseTimestampMs / 60000) * 60000
+      : Date.UTC(2026, 0, 1, 0, 0, 0) + count * 60000;
   const out: Array<{ timestamp: number; open: number; high: number; low: number; close: number; tickVolume: number }> = [];
 
   let price = spec.fallbackBasePrice;
@@ -2757,7 +2754,7 @@ export function generateFallbackSeedCandles(
     const wickSpread = Math.abs(open * spec.fallbackBarVolPct * (0.4 + rng() * 0.6));
     const high = Math.max(open, close) + wickSpread * rng();
     const low = Math.max(spec.pipSize * 5, Math.min(open, close) - wickSpread * rng());
-    const ts = nowMin - (count - 1 - i) * 60000;
+    const ts = anchorMin - (count - 1 - i) * 60000;
     out.push({
       timestamp: ts,
       open: Number(open.toFixed(spec.decimals)),

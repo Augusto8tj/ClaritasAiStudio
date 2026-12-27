@@ -133,7 +133,7 @@ describe('Fase 1, 2 e 3 — Rigor Matemático, Governança Adaptativa e Testes d
       estimatedCommissionBps: 35, // Comissão propositalmente alta -> cost_R > 0.10 mesmo com spread normal
       estimatedSpreadBps: 1.0,
     };
-    const now = Date.now();
+    const now = Date.UTC(2026, 0, 1, 12, 0, 0);
     // Tendência altista limpa com ATR amplo (spread/ATR < 0.05) para isolar especificamente o filtro cost_R > 0.10
     const raw = Array.from({ length: 120 }, (_, i) => {
       const base = 10000 * Math.pow(1.0045, i);
@@ -331,10 +331,12 @@ describe('Fase 1, 2 e 3 — Rigor Matemático, Governança Adaptativa e Testes d
     expect(gateBlocked.eligible).toBe(false);
     expect(gateBlocked.reason).toContain('1200');
 
-    // Gate libera somente se a MESMA versão passou em OOS + Holdout E >= 1200 trades Demo com CI > 0
+    // Gate libera somente se a MESMA versão passou em OOS + Holdout (mesmo ativo + estratégia) E >= 1200 trades Demo com CI > 0
     const validatedVersion = {
       ...gov0.versions[0],
       oosValidated: true,
+      oosSymbol: '1HZ25V',
+      oosStrategy: 'TREND_KALMAN_BREAKOUT' as const,
       oosTrades: 240,
       oosLowerCiR: 0.08,
       holdoutLowerCiR: 0.05,
@@ -342,7 +344,10 @@ describe('Fase 1, 2 e 3 — Rigor Matemático, Governança Adaptativa e Testes d
       demoNetRSeries: Array.from({ length: 1200 }, (_, i) => (i % 3 === 0 ? -0.8 : 0.7)),
       demoLowerCiR: 0.11,
     };
-    const gatePassed = evaluateRealModeGate(validatedVersion, 1200);
+    const gatePassed = evaluateRealModeGate(validatedVersion, 1200, {
+      symbol: '1HZ25V',
+      strategy: 'TREND_KALMAN_BREAKOUT',
+    });
     expect(gatePassed.eligible).toBe(true);
   });
 
