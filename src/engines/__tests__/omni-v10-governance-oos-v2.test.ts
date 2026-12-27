@@ -5,7 +5,7 @@
 // 3. Criar versão só ao confirmar campo (blur ou Enter), reutilizar versão com parâmetros idênticos e nunca descartar versões validadas.
 // 4. Relatório post-mortem JSON completo para auditoria, pesquisa e calibração futura.
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as governanceModule from '../omni-v10-governance';

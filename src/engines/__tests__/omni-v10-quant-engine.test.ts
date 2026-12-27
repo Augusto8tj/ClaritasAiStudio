@@ -1,7 +1,7 @@
 // /src/engines/__tests__/omni-v10-quant-engine.test.ts
-// Testes matemáticos determinísticos do motor Apex Omni-Desk v10 (executáveis com `bun test`).
+// Testes matemáticos determinísticos do motor Apex Omni-Desk v10 (executáveis com Vitest).
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'vitest';
 import {
   computeBayesianKellySnapshot,
   computeHurstExponent,

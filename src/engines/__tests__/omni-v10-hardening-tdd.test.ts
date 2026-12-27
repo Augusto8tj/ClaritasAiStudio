@@ -7,7 +7,7 @@
 // 5. Backtest, Shadow e ao vivo usam a mesma regra de direção (sem diferença de hasLiveTicks).
 // 6. Gerador de candles determinístico (sem Date.now no gerador nem nos testes).
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {

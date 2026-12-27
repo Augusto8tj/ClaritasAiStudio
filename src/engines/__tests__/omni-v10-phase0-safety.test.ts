@@ -1,7 +1,7 @@
 // /src/engines/__tests__/omni-v10-phase0-safety.test.ts
 // Testes de segurança completos da Fase 0 (Itens 0.1 a 0.7) + Suporte Universal a Qualquer Ativo Deriv.
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'vitest';
 import {
   computeBayesianKellySnapshot,
   computeBrokerStopLossUsdFromPrice,

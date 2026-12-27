@@ -9,7 +9,7 @@
 // - Fase 2: Governança Adaptativa (Campeão x Desafiante, CUSUM auto-rebaixamento, versionamento/reversão, Gate Demo->Real 1200 trades)
 // - Fase 3: Teste do Acaso (passeio aleatório com custos <= 5% aprovação e nunca Real) + Teste de Sinal Plantado
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'vitest';
 import {
   computeBayesianKellySnapshot,
   computeCircularBlockBootstrapLowerCi,
