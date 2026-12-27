@@ -1,20 +1,26 @@
 // /src/engines/omni-v10-quant-engine.ts
 // Motor matemático e estatístico institucional do Apex Omni-Desk v10:
 // - Filtro de Kalman 1D (posição + velocidade / inclinação normalizada por ATR + inovação Z-Score)
-// - Expoente de Hurst via Rescaled Range (R/S multi-escala)
+// - Expoente de Hurst via Rescaled Range (R/S) com correção Anis-Lloyd EXATA via log-gamma (Lanczos)
+//   + banda de significância nula Monte Carlo (ruído branco)
 // - Entropia Normalizada de Retornos (Shannon + Padrões Ordinais Bandt-Pompe)
 // - Eficiência Fractal de Kaufman (ER) + Wilder ATR(14) + VWAP + Bandas de Keltner
-// - Validador Walk-Forward Out-of-Sample (OOS) com Bootstrap por Bloco (mulberry32)
-// - Dimensionamento Kelly Bayesiano Fracionário (Beta-Binomial + Quarter-Kelly)
-// - Economia exata de Deriv Multipliers (MULTUP/MULTDOWN, seleção segura de multiplicador,
-//   Break-Even 1R e Trailing Stop ATR)
+// - R Líquido (incluindo comissão e slippage ida/volta), filtro estrito cost_R <= 0.10,
+//   validação de clamp de stop (<= 5% de desvio), conversão real Break-Even/Trailing para USD
+// - Kelly Bayesiano Fracionário sobre limite inferior da expectância líquida convertido de risco para stake
+// - Simulador de execução ÚNICO compartilhado (paridade estrita backtest === replay === paper)
+// - Validador Walk-Forward OOS verdadeiro (folds treino/teste rolantes + holdout 20% intocado)
+//   com Bootstrap Circular por Blocos, correção de múltiplos testes (Holm) e Deflated Sharpe.
 
 import type {
   BayesianKellySnapshot,
+  DerivActiveSymbolItem,
   HunterAssetScanResult,
+  OmniV10AssetClass,
   OmniV10AssetSpec,
   OmniV10Candle,
   OmniV10ClosedTrade,
+  OmniV10DataSource,
   OmniV10HunterVerdict,
   OmniV10Position,
   OmniV10QuantTelemetry,
@@ -38,7 +44,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [40, 100, 200, 300, 400],
     defaultMultiplier: 100,
-    estimatedCommissionBps: 3.5,
+    estimatedCommissionBps: 1.0,
     estimatedSpreadBps: 1.5,
     fallbackBasePrice: 9120.4,
     fallbackBarVolPct: 0.00055,
@@ -51,9 +57,9 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     decimals: 2,
     pipSize: 0.01,
     is24x7: true,
-    supportedMultipliers: [20, 40, 100, 200],
-    defaultMultiplier: 40,
-    estimatedCommissionBps: 4.5,
+    supportedMultipliers: [160, 400, 800, 1200, 1600],
+    defaultMultiplier: 160,
+    estimatedCommissionBps: 1.0,
     estimatedSpreadBps: 2.0,
     fallbackBasePrice: 486250.0,
     fallbackBarVolPct: 0.0011,
@@ -66,9 +72,9 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     decimals: 2,
     pipSize: 0.01,
     is24x7: true,
-    supportedMultipliers: [20, 40, 60, 100],
-    defaultMultiplier: 40,
-    estimatedCommissionBps: 5.5,
+    supportedMultipliers: [80, 200, 400, 600, 800],
+    defaultMultiplier: 80,
+    estimatedCommissionBps: 1.5,
     estimatedSpreadBps: 2.5,
     fallbackBasePrice: 281450.0,
     fallbackBarVolPct: 0.0018,
@@ -81,9 +87,9 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     decimals: 2,
     pipSize: 0.01,
     is24x7: true,
-    supportedMultipliers: [20, 40, 60, 100],
-    defaultMultiplier: 20,
-    estimatedCommissionBps: 6.5,
+    supportedMultipliers: [50, 100, 200, 300, 500],
+    defaultMultiplier: 50,
+    estimatedCommissionBps: 2.0,
     estimatedSpreadBps: 3.0,
     fallbackBasePrice: 5420.8,
     fallbackBarVolPct: 0.0026,
@@ -96,9 +102,9 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     decimals: 2,
     pipSize: 0.01,
     is24x7: true,
-    supportedMultipliers: [20, 40, 60, 100],
-    defaultMultiplier: 20,
-    estimatedCommissionBps: 7.5,
+    supportedMultipliers: [40, 100, 200, 300, 400],
+    defaultMultiplier: 40,
+    estimatedCommissionBps: 2.5,
     estimatedSpreadBps: 3.5,
     fallbackBasePrice: 1440.25,
     fallbackBarVolPct: 0.0034,
@@ -113,7 +119,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [40, 100, 200, 300, 400],
     defaultMultiplier: 100,
-    estimatedCommissionBps: 3.5,
+    estimatedCommissionBps: 1.5,
     estimatedSpreadBps: 1.5,
     fallbackBasePrice: 6320.125,
     fallbackBarVolPct: 0.0005,
@@ -128,7 +134,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [20, 40, 100, 200],
     defaultMultiplier: 40,
-    estimatedCommissionBps: 4.5,
+    estimatedCommissionBps: 2.0,
     estimatedSpreadBps: 2.0,
     fallbackBasePrice: 2154.45,
     fallbackBarVolPct: 0.0011,
@@ -143,7 +149,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [20, 40, 60, 100],
     defaultMultiplier: 40,
-    estimatedCommissionBps: 5.5,
+    estimatedCommissionBps: 2.5,
     estimatedSpreadBps: 2.5,
     fallbackBasePrice: 168.425,
     fallbackBarVolPct: 0.0018,
@@ -158,7 +164,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [20, 40, 60, 100],
     defaultMultiplier: 20,
-    estimatedCommissionBps: 6.5,
+    estimatedCommissionBps: 3.0,
     estimatedSpreadBps: 3.0,
     fallbackBasePrice: 125420.5,
     fallbackBarVolPct: 0.0026,
@@ -173,7 +179,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [20, 40, 60, 100],
     defaultMultiplier: 20,
-    estimatedCommissionBps: 7.5,
+    estimatedCommissionBps: 3.5,
     estimatedSpreadBps: 3.5,
     fallbackBasePrice: 1185.6,
     fallbackBarVolPct: 0.0033,
@@ -188,7 +194,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [100, 200, 400, 750],
     defaultMultiplier: 200,
-    estimatedCommissionBps: 2.5,
+    estimatedCommissionBps: 1.5,
     estimatedSpreadBps: 1.0,
     fallbackBasePrice: 8425.3,
     fallbackBarVolPct: 0.00035,
@@ -203,7 +209,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: false,
     supportedMultipliers: [50, 100, 200, 500],
     defaultMultiplier: 200,
-    estimatedCommissionBps: 1.8,
+    estimatedCommissionBps: 1.5,
     estimatedSpreadBps: 1.0,
     fallbackBasePrice: 1.08425,
     fallbackBarVolPct: 0.00032,
@@ -218,7 +224,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: false,
     supportedMultipliers: [50, 100, 200, 500],
     defaultMultiplier: 200,
-    estimatedCommissionBps: 2.1,
+    estimatedCommissionBps: 1.8,
     estimatedSpreadBps: 1.3,
     fallbackBasePrice: 1.2714,
     fallbackBarVolPct: 0.00038,
@@ -233,7 +239,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: false,
     supportedMultipliers: [50, 100, 200, 500],
     defaultMultiplier: 200,
-    estimatedCommissionBps: 2.0,
+    estimatedCommissionBps: 1.6,
     estimatedSpreadBps: 1.2,
     fallbackBasePrice: 152.84,
     fallbackBarVolPct: 0.00036,
@@ -248,7 +254,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: false,
     supportedMultipliers: [20, 50, 100, 200],
     defaultMultiplier: 100,
-    estimatedCommissionBps: 3.0,
+    estimatedCommissionBps: 2.5,
     estimatedSpreadBps: 1.8,
     fallbackBasePrice: 2685.4,
     fallbackBarVolPct: 0.00065,
@@ -263,7 +269,7 @@ export const OMNI_V10_ASSET_UNIVERSE: OmniV10AssetSpec[] = [
     is24x7: true,
     supportedMultipliers: [20, 50, 100],
     defaultMultiplier: 50,
-    estimatedCommissionBps: 8.0,
+    estimatedCommissionBps: 6.0,
     estimatedSpreadBps: 4.5,
     fallbackBasePrice: 92450.0,
     fallbackBarVolPct: 0.0016,
@@ -283,7 +289,7 @@ export const DEFAULT_OMNI_V10_RISK_CONFIG: OmniV10RiskConfig = {
   stakeMode: 'FIXED_STAKE',
   fixedStakeUsd: 2.0,
   maxKellyRiskPct: 5.0,
-  multiplierOverride: 0, // 0 = seleção automática segura por ATR
+  multiplierOverride: 0,
   maxConcurrentPositions: 1,
   dailyMaxLossUsd: 10.0,
   dailyProfitTargetUsd: 20.0,
@@ -304,10 +310,114 @@ export const DEFAULT_OMNI_V10_RISK_CONFIG: OmniV10RiskConfig = {
   autoScanIntervalMin: 0,
 };
 
-export function getOmniV10AssetSpec(symbol: string): OmniV10AssetSpec {
-  return (
-    OMNI_V10_ASSET_UNIVERSE.find((a) => a.symbol === symbol) ?? OMNI_V10_ASSET_UNIVERSE[0]
+export const MAX_ALLOWED_COST_TO_STOP_RATIO = 0.1; // Fase 1.3: bloqueia se cost_R > 0.10
+export const MAX_ALLOWED_STOP_CLAMP_DRIFT = 0.05; // Fase 0.5: recusa ordem se clamp alterar risco > 5%
+
+function decimalsFromPipSize(pipSize: number): number {
+  if (!Number.isFinite(pipSize) || pipSize <= 0) return 2;
+  const exp = Math.round(-Math.log10(pipSize));
+  return Math.max(0, Math.min(6, exp));
+}
+
+function inferAssetClassFromSymbol(symbol: string, market?: string): OmniV10AssetClass {
+  const m = (market || '').toLowerCase();
+  if (m === 'forex' || /^frx(?!XAU|XAG|XPD|XPT)/i.test(symbol)) return 'FOREX';
+  if (m === 'cryptocurrency' || m === 'commodities' || /^cry|^frxX(AU|AG|PD|PT)|^WLD/i.test(symbol)) {
+    return 'METALS_CRYPTO';
+  }
+  if (/^1HZ/i.test(symbol)) return 'SYNTH_1S';
+  if (
+    m === 'synthetic_index' ||
+    /^(R_|JD|BOOM|CRASH|stpRNG|RDBEAR|RDBULL|MULT)/i.test(symbol)
+  ) {
+    return 'SYNTH_CLASSIC';
+  }
+  return 'INDICES_OTHER';
+}
+
+/**
+ * Resolve dinamicamente as especificações de QUALQUER ativo da Deriv (catálogo live ou código digitado),
+ * sem jamais cair silenciosamente em 1HZ25V quando um símbolo novo é escolhido.
+ */
+export function resolveOmniV10AssetSpec(
+  rawSymbol: string,
+  catalogItem?: DerivActiveSymbolItem,
+  liveMultipliers?: number[]
+): OmniV10AssetSpec {
+  const symbol = rawSymbol.trim() || '1HZ25V';
+  const preset = OMNI_V10_ASSET_UNIVERSE.find(
+    (a) => a.symbol.toLowerCase() === symbol.toLowerCase()
   );
+
+  const mults =
+    liveMultipliers && liveMultipliers.length > 0
+      ? [...liveMultipliers].sort((a, b) => a - b)
+      : preset?.supportedMultipliers;
+
+  if (preset) {
+    const pipSize =
+      catalogItem && catalogItem.pipSize > 0 ? catalogItem.pipSize : preset.pipSize;
+    const decimals = catalogItem ? decimalsFromPipSize(pipSize) : preset.decimals;
+    const supportedMultipliers = mults ?? preset.supportedMultipliers;
+    const defaultMultiplier = supportedMultipliers.includes(preset.defaultMultiplier)
+      ? preset.defaultMultiplier
+      : supportedMultipliers[0] ?? preset.defaultMultiplier;
+
+    return {
+      ...preset,
+      label: catalogItem?.displayName || preset.label,
+      pipSize,
+      decimals,
+      supportedMultipliers,
+      defaultMultiplier,
+    };
+  }
+
+  const assetClass = inferAssetClassFromSymbol(symbol, catalogItem?.market);
+  const pipSize =
+    catalogItem && catalogItem.pipSize > 0
+      ? catalogItem.pipSize
+      : assetClass === 'FOREX'
+      ? /JPY/i.test(symbol)
+        ? 0.001
+        : 0.00001
+      : 0.01;
+  const decimals = decimalsFromPipSize(pipSize);
+  const supportedMultipliers =
+    mults ??
+    (assetClass === 'FOREX'
+      ? [50, 100, 200, 500]
+      : assetClass === 'METALS_CRYPTO'
+      ? [20, 50, 100]
+      : [20, 40, 60, 100, 200]);
+
+  const label = catalogItem?.displayName || symbol;
+  const shortLabel =
+    label.length <= 12
+      ? label
+      : symbol.length <= 10
+      ? symbol
+      : label.slice(0, 11).trim();
+
+  return {
+    symbol,
+    label,
+    shortLabel,
+    assetClass,
+    decimals,
+    pipSize,
+    is24x7: assetClass === 'SYNTH_1S' || assetClass === 'SYNTH_CLASSIC' || /^cry/i.test(symbol),
+    supportedMultipliers,
+    defaultMultiplier: supportedMultipliers[0] ?? 40,
+    estimatedCommissionBps: assetClass === 'FOREX' ? 1.8 : assetClass === 'METALS_CRYPTO' ? 5.0 : 2.0,
+    estimatedSpreadBps: assetClass === 'FOREX' ? 1.2 : assetClass === 'METALS_CRYPTO' ? 4.0 : 2.5,
+    fallbackBasePrice: assetClass === 'FOREX' ? 1.0 : 1000.0,
+    fallbackBarVolPct: assetClass === 'FOREX' ? 0.0004 : 0.0012,
+  };
+}
+
+export function getOmniV10AssetSpec(symbol: string): OmniV10AssetSpec {
+  return resolveOmniV10AssetSpec(symbol);
 }
 
 export function formatV10Price(price: number, decimals: number): string {
@@ -323,11 +433,24 @@ export function formatUsd(value: number, showSign = false): string {
   return `$${abs}`;
 }
 
+/** Fase 1.6: nunca exibe PF artificial (ex.: 3.50) quando não houve perdas na amostra. */
+export function formatProfitFactorLabel(
+  profitFactor: number | null,
+  sampleSize: number,
+  grossWin = 0
+): string {
+  if (profitFactor === null) {
+    if (sampleSize > 0 && grossWin > 0) return `sem perdas (n=${sampleSize})`;
+    return '—';
+  }
+  return profitFactor.toFixed(2);
+}
+
 export function clamp(val: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, val));
 }
 
-/** PRNG determinístico Mulberry32 para reprodutibilidade do bootstrap OOS. */
+/** PRNG determinístico Mulberry32 para reprodutibilidade estatística. */
 export function createSeededRng(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -339,10 +462,197 @@ export function createSeededRng(seed: number): () => number {
   };
 }
 
+/** Aproximação Lanczos de ln(Γ(z)) com precisão ~15 dígitos para z > 0 (Fase 1.1). */
+export function logGamma(z: number): number {
+  const g = 7;
+  const p = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ];
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1 - z);
+  }
+  const zm1 = z - 1;
+  let x = p[0];
+  for (let i = 1; i < p.length; i += 1) {
+    x += p[i] / (zm1 + i);
+  }
+  const t = zm1 + g + 0.5;
+  return 0.5 * Math.log(2 * Math.PI) + (zm1 + 0.5) * Math.log(t) - t + Math.log(x);
+}
+
+/**
+ * Fórmula exata de Anis-Lloyd (1976) para E[R/S]_n em ruído branco gaussiano:
+ * E[R/S]_n = [Γ((n-1)/2) / (√π · Γ(n/2))] · Σ_{r=1..n-1} √((n-r)/r)
+ */
+const ANIS_LLOYD_CACHE = new Map<number, number>();
+export function expectedAnisLloydRS(n: number): number {
+  const cached = ANIS_LLOYD_CACHE.get(n);
+  if (cached !== undefined) return cached;
+
+  let sum = 0;
+  for (let r = 1; r < n; r += 1) {
+    sum += Math.sqrt((n - r) / r);
+  }
+  const logCoeff = logGamma((n - 1) / 2) - logGamma(n / 2) - 0.5 * Math.log(Math.PI);
+  const value = Math.max(1e-8, Math.exp(logCoeff) * sum);
+  ANIS_LLOYD_CACHE.set(n, value);
+  return value;
+}
+
+/**
+ * Banda de significância nula (95% bilateral, calibrada via Monte Carlo em ruído branco puro)
+ * para o estimador de Hurst Anis-Lloyd em função do tamanho da janela N.
+ * Qualquer H dentro de [lower, upper] é estatisticamente indistinguível de passeio aleatório.
+ */
+export function getHurstNoiseBand(sampleLength: number): { lower: number; upper: number } {
+  const nEff = Math.max(40, sampleLength);
+  const halfWidth = clamp(1.38 / Math.sqrt(nEff), 0.045, 0.14);
+  return {
+    lower: Number((0.5 - halfWidth).toFixed(3)),
+    upper: Number((0.5 + halfWidth).toFixed(3)),
+  };
+}
+
+/** Função de distribuição acumulada normal padrão Φ(z). */
+function normalCdf(z: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const d = 0.3989422804014327 * Math.exp((-z * z) / 2);
+  const poly =
+    t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+  const p = 1 - d * poly;
+  return z >= 0 ? p : 1 - p;
+}
+
+/** Quantil aproximado Φ⁻¹(p) (Beasley-Springer-Moro) para α ajustado por Holm-Bonferroni. */
+function normalInvCdf(p: number): number {
+  const clamped = clamp(p, 1e-6, 1 - 1e-6);
+  const a = [
+    -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2,
+    -3.066479806614716e1, 2.506628277459239,
+  ];
+  const b = [
+    -5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1,
+    -1.328068155288572e1,
+  ];
+  const c = [
+    -7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734,
+    4.374664141464968, 2.938163982698783,
+  ];
+  const d = [
+    7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416,
+  ];
+  const pLow = 0.02425;
+  const pHigh = 1 - pLow;
+  if (clamped < pLow) {
+    const q = Math.sqrt(-2 * Math.log(clamped));
+    return (
+      (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+      ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+    );
+  }
+  if (clamped <= pHigh) {
+    const q = clamped - 0.5;
+    const r = q * q;
+    return (
+      ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) /
+      (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+    );
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - clamped));
+  return -(
+    (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+    ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+  );
+}
+
+/**
+ * Bootstrap Circular por Blocos (Fase 1.6):
+ * Preserva dependência serial de curto prazo entre trades consecutivos ao calcular
+ * o limite inferior (quantil `alpha`) da média de R líquido.
+ */
+export function computeCircularBlockBootstrapLowerCi(
+  values: number[],
+  blockSize = 5,
+  resamples = 300,
+  alpha = 0.05,
+  seed = 1337
+): number {
+  const n = values.length;
+  if (n === 0) return 0;
+  if (n < 4) return Math.min(...values);
+
+  const bLen = Math.max(1, Math.min(blockSize, Math.floor(n / 2)));
+  const rng = createSeededRng(seed + n * 17);
+  const means: number[] = [];
+
+  for (let rep = 0; rep < resamples; rep += 1) {
+    let sum = 0;
+    let filled = 0;
+    while (filled < n) {
+      const start = Math.floor(rng() * n);
+      for (let k = 0; k < bLen && filled < n; k += 1) {
+        sum += values[(start + k) % n];
+        filled += 1;
+      }
+    }
+    means.push(sum / n);
+  }
+
+  means.sort((a, b) => a - b);
+  const idx = clamp(Math.floor(means.length * alpha), 0, means.length - 1);
+  return means[idx];
+}
+
+/**
+ * Probabilidade de Sharpe Deflacionado (Bailey & López de Prado, aproximação padrão sob retornos R):
+ * Penaliza explicitamente o viés de seleção por testar `numTrials` ativos/variantes.
+ */
+export function computeDeflatedSharpeProbability(
+  returns: number[],
+  numTrials = 1
+): number {
+  const n = returns.length;
+  if (n < 10) return 0;
+  const mean = returns.reduce((s, r) => s + r, 0) / n;
+  const variance = returns.reduce((s, r) => s + (r - mean) * (r - mean), 0) / (n - 1);
+  const std = Math.sqrt(variance);
+  if (std <= 1e-8) return 0;
+
+  const sr = mean / std; // Sharpe por trade
+  let m3 = 0;
+  let m4 = 0;
+  for (const r of returns) {
+    const z = (r - mean) / std;
+    m3 += z * z * z;
+    m4 += z * z * z * z;
+  }
+  const skew = m3 / n;
+  const kurt = m4 / n;
+
+  // Sharpe esperado máximo sob hipótese nula de M tentativas independentes (Euler-Mascheroni γ ≈ 0.5772)
+  const trials = Math.max(1, numTrials);
+  const sr0 =
+    trials <= 1
+      ? 0
+      : (1 / Math.sqrt(n)) *
+        ((1 - 0.57721566) * normalInvCdf(1 - 1 / trials) +
+          0.57721566 * normalInvCdf(1 - 1 / (trials * Math.E)));
+
+  const denomVar = Math.max(1e-6, 1 - skew * sr + ((kurt - 1) / 4) * sr * sr);
+  const zStat = ((sr - sr0) * Math.sqrt(n - 1)) / Math.sqrt(denomVar);
+  return clamp(normalCdf(zStat), 0, 1);
+}
+
 /**
  * 1. FILTRO DE KALMAN 1D (MODELO DE VELOCIDADE CONSTANTE)
- * Estado: [x_t (preço filtrado), v_t (velocidade / drift por barra)]
- * Separa tendência real de ruído de microestrutura com atraso mínimo.
  */
 export interface KalmanPoint {
   price: number;
@@ -354,7 +664,6 @@ export function computeKalmanSeries(closes: number[], atrs: number[]): KalmanPoi
   if (closes.length === 0) return [];
   let x = closes[0];
   let v = 0;
-  // Matriz de covariância P 2x2 simétrica
   let p00 = 1.0;
   let p01 = 0.0;
   let p11 = 0.25;
@@ -364,11 +673,10 @@ export function computeKalmanSeries(closes: number[], atrs: number[]): KalmanPoi
   for (let i = 0; i < closes.length; i += 1) {
     const z = closes[i];
     const atr = Math.max(atrs[i] || Math.abs(z) * 0.0005, 1e-8);
-    const rObs = atr * atr * 1.15; // Variância de medição escalada por ATR²
-    const qPos = atr * atr * 0.14; // Ruído de processo na posição
-    const qVel = atr * atr * 0.035; // Ruído de processo na velocidade
+    const rObs = atr * atr * 1.15;
+    const qPos = atr * atr * 0.14;
+    const qVel = atr * atr * 0.035;
 
-    // Predição: x_pred = x + v, v_pred = 0.92 * v (amortecimento suave para evitar overshoot)
     const decay = 0.92;
     const xPred = x + v;
     const vPred = v * decay;
@@ -377,13 +685,11 @@ export function computeKalmanSeries(closes: number[], atrs: number[]): KalmanPoi
     const pp01 = (p01 + p11) * decay;
     const pp11 = p11 * decay * decay + qVel;
 
-    // Inovação (resíduo)
     const innovation = z - xPred;
     const sVar = Math.max(pp00 + rObs, 1e-12);
     const k0 = pp00 / sVar;
     const k1 = pp01 / sVar;
 
-    // Atualização Bayesiana
     x = xPred + k0 * innovation;
     v = vPred + k1 * innovation;
 
@@ -392,21 +698,15 @@ export function computeKalmanSeries(closes: number[], atrs: number[]): KalmanPoi
     p11 = Math.max(1e-12, pp11 - k1 * pp01);
 
     const innovationZ = clamp(innovation / Math.sqrt(sVar), -6, 6);
-    out.push({
-      price: x,
-      velocity: v,
-      innovationZ,
-    });
+    out.push({ price: x, velocity: v, innovationZ });
   }
 
   return out;
 }
 
 /**
- * 2. EXPOENTE DE HURST (ANÁLISE RESCALED RANGE R/S MULTI-ESCALA)
- * H > 0.55 => Série persistente (tendência)
- * H ~ 0.50 => Passeio aleatório (movimento browniano)
- * H < 0.45 => Anti-persistente (reversão à média / Ornstein-Uhlenbeck)
+ * 2. EXPOENTE DE HURST (R/S MULTI-ESCALA COM ANIS-LLOYD EXATO VIA LOG-GAMMA — FASE 1.1)
+ * Em ruído branco puro a média converge para 0.50 ± 0.02.
  */
 export function computeHurstExponent(closes: number[]): number {
   if (closes.length < 28) return 0.5;
@@ -419,11 +719,14 @@ export function computeHurstExponent(closes: number[]): number {
   const nTotal = returns.length;
   if (nTotal < 24) return 0.5;
 
-  const candidateScales = [8, 12, 16, 24, 32, 48, 64].filter((s) => s <= Math.floor(nTotal / 2));
+  const candidateScales = [8, 12, 16, 24, 32, 48, 64, 96, 128].filter(
+    (s) => s <= Math.floor(nTotal / 2)
+  );
   if (candidateScales.length < 2) return 0.5;
 
   const logX: number[] = [];
   const logY: number[] = [];
+  const expectedLogY: number[] = [];
 
   for (const scale of candidateScales) {
     const blocks = Math.floor(nTotal / scale);
@@ -449,7 +752,8 @@ export function computeHurstExponent(closes: number[]): number {
         sqDiff += diff * diff;
       }
 
-      const std = Math.sqrt(sqDiff / scale);
+      // Desvio padrão amostral não-enviesado (n - 1) alinhado com Anis-Lloyd (1976)
+      const std = Math.sqrt(sqDiff / Math.max(1, scale - 1));
       const range = maxCum - minCum;
       if (std > 1e-12 && range > 0) {
         rsSum += range / std;
@@ -460,27 +764,11 @@ export function computeHurstExponent(closes: number[]): number {
     if (validBlocks > 0) {
       logX.push(Math.log(scale));
       logY.push(Math.log(rsSum / validBlocks));
+      expectedLogY.push(Math.log(expectedAnisLloydRS(scale)));
     }
   }
 
   if (logX.length < 2) return 0.5;
-
-  // Correção de viés de amostra finita de Anis-Lloyd (1976):
-  // Em amostras curtas (N<=120), o R/S clássico de ruído branco tem inclinação esperada ~0.58-0.64 (> 0.50).
-  // Subtraímos o E[R/S] teórico do ruído branco em cada escala e recentramos em 0.50!
-  const expectedWhiteNoiseLogY = logX.map((lx) => {
-    const n = Math.round(Math.exp(lx));
-    let sum = 0;
-    for (let r = 1; r < n; r += 1) {
-      sum += Math.sqrt((n - r) / r);
-    }
-    const factor =
-      n <= 340
-        ? (n - 0.5) / n / Math.sqrt((n * Math.PI) / 2)
-        : 1 / Math.sqrt((n * Math.PI) / 2);
-    const eRs = Math.max(1e-6, factor * sum);
-    return Math.log(eRs);
-  });
 
   const olsSlope = (xs: number[], ys: number[]): number => {
     const mX = xs.reduce((s, v) => s + v, 0) / xs.length;
@@ -496,14 +784,12 @@ export function computeHurstExponent(closes: number[]): number {
   };
 
   const rawSlope = olsSlope(logX, logY);
-  const expectedSlope = olsSlope(logX, expectedWhiteNoiseLogY);
-  const correctedHurst = 0.5 + (rawSlope - expectedSlope);
-  return clamp(correctedHurst, 0.15, 0.85);
+  const expectedSlope = olsSlope(logX, expectedLogY);
+  return clamp(0.5 + (rawSlope - expectedSlope), 0.15, 0.85);
 }
 
 /**
  * 3. ENTROPIA NORMALIZADA DE RETORNOS (SHANNON + PERMUTAÇÃO BANDT-POMPE ORDEM 3)
- * Valor próximo de 1.0 indica ruído máximo / imprevisibilidade (bloqueia entradas).
  */
 export function computeReturnEntropy(closes: number[], window = 64): number {
   const slice = closes.slice(-Math.max(20, window));
@@ -514,7 +800,6 @@ export function computeReturnEntropy(closes: number[], window = 64): number {
     returns.push(slice[i] - slice[i - 1]);
   }
 
-  // Parte A: Entropia de Shannon em 5 faixas normalizadas por desvio-padrão
   const mean = returns.reduce((s, v) => s + v, 0) / returns.length;
   const variance =
     returns.reduce((s, v) => s + (v - mean) * (v - mean), 0) / Math.max(1, returns.length);
@@ -540,7 +825,6 @@ export function computeReturnEntropy(closes: number[], window = 64): number {
   }
   const shannonNorm = clamp(shannon / Math.log2(5), 0, 1);
 
-  // Parte B: Entropia de Permutação (Bandt-Pompe d=3 -> 6 padrões ordinais possíveis)
   const patternCounts = new Map<string, number>();
   const totalPatterns = Math.max(1, slice.length - 2);
   for (let i = 0; i < slice.length - 2; i += 1) {
@@ -632,7 +916,6 @@ export function enrichOmniV10Candles(
     const vol = Math.max(1, c.tickVolume ?? Math.round(((c.high - c.low) / Math.max(atrs[i], 1e-8)) * 18 + 8));
     const typical = (c.high + c.low + c.close) / 3;
 
-    // Reseta âncora VWAP a cada bloco de 120 velas (2h rolling) para manter aderência intraday
     if (i % 120 === 0) {
       cumPv = typical * vol;
       cumVol = vol;
@@ -682,7 +965,6 @@ export function selectOptimalMultiplier(
   if (entryPrice <= 0 || stopDistancePts <= 0) {
     return spec.defaultMultiplier;
   }
-  // Distância percentual do Stop ATR. Margem conservadora (~1.9x abaixo do stop-out Deriv) reduz comissão e protege contra spikes.
   const stopPct = stopDistancePts / entryPrice;
   const maxSafeMultiplier = 0.52 / Math.max(stopPct, 1e-6);
 
@@ -696,7 +978,7 @@ export function selectOptimalMultiplier(
   return chosen;
 }
 
-/** 7. CÁLCULO EXATO DE P&L E NÍVEIS USD PARA CONTRATO DERIV MULTIPLIER */
+/** 7. CÁLCULO EXATO DE P&L, R LÍQUIDO, STOP COERENTE (0.5) E BREAK-EVEN/TRAILING USD (0.4) */
 export function computeMultiplierPnlUsd(params: {
   side: OmniV10Side;
   stakeUsd: number;
@@ -718,39 +1000,201 @@ export function computeMultiplierPnlUsd(params: {
   return { pnlUsd: Number(rawPnl.toFixed(2)), stoppedOut: false };
 }
 
+/** Fase 1.2: R líquido = pnlUsd / perda_planejada_usd (incluindo comissão). */
+export function computeNetRMultiple(params: {
+  pnlUsd: number;
+  plannedRiskUsd: number;
+}): number {
+  const { pnlUsd, plannedRiskUsd } = params;
+  const denom = Math.max(plannedRiskUsd, 0.01);
+  return Number((pnlUsd / denom).toFixed(3));
+}
+
+/** Fase 1.4: calcula o risco real em USD no modo Stake Fixo (inclui comissão). */
+export function computeFixedStakeRiskUsd(params: {
+  stakeUsd: number;
+  multiplier: number;
+  entryPrice: number;
+  stopDistancePts: number;
+  commissionUsd: number;
+}): number {
+  const { stakeUsd, multiplier, entryPrice, stopDistancePts, commissionUsd } = params;
+  if (entryPrice <= 0 || stakeUsd <= 0) return 0;
+  const slPct = stopDistancePts / entryPrice;
+  const rawRisk = stakeUsd * multiplier * slPct + commissionUsd;
+  return Number(Math.min(stakeUsd, Math.max(0, rawRisk)).toFixed(2));
+}
+
+/**
+ * Fase 0.5: Calcula limites de Stop Loss / Take Profit em USD INCLUINDO comissão,
+ * e RECUSA a ordem se o clamp da corretora alterar o risco planejado em mais de 5%.
+ */
+export function computeCoherentMultiplierLimits(params: {
+  stakeUsd: number;
+  multiplier: number;
+  entryPrice: number;
+  stopDistancePts: number;
+  takeProfitDistancePts: number;
+  commissionUsd: number;
+  minStopLossUsd?: number;
+  maxStopLossPctOfStake?: number;
+  maxAllowedDriftPct?: number;
+}): {
+  accepted: boolean;
+  plannedRiskUsd: number;
+  stopLossUsd: number;
+  takeProfitUsd: number;
+  clampDriftPct: number;
+  rejectReason: string | null;
+} {
+  const {
+    stakeUsd,
+    multiplier,
+    entryPrice,
+    stopDistancePts,
+    takeProfitDistancePts,
+    commissionUsd,
+    minStopLossUsd = 0.25,
+    maxStopLossPctOfStake = 0.95,
+    maxAllowedDriftPct = MAX_ALLOWED_STOP_CLAMP_DRIFT,
+  } = params;
+
+  const slPct = stopDistancePts / Math.max(entryPrice, 1e-8);
+  const tpPct = takeProfitDistancePts / Math.max(entryPrice, 1e-8);
+  const plannedRiskUsd = stakeUsd * multiplier * slPct + Math.max(0, commissionUsd);
+  const maxBrokerSl = stakeUsd * maxStopLossPctOfStake;
+  const clampedSl = clamp(plannedRiskUsd, minStopLossUsd, Math.max(minStopLossUsd, maxBrokerSl));
+  const clampDriftPct =
+    plannedRiskUsd > 1e-8 ? Math.abs(clampedSl - plannedRiskUsd) / plannedRiskUsd : 1;
+
+  const plannedTpNet = Math.max(0.1, stakeUsd * multiplier * tpPct - Math.max(0, commissionUsd));
+  const accepted = clampDriftPct <= maxAllowedDriftPct && plannedRiskUsd <= stakeUsd;
+
+  let rejectReason: string | null = null;
+  if (!accepted) {
+    if (plannedRiskUsd < minStopLossUsd) {
+      rejectReason = `Stop planejado ($${plannedRiskUsd.toFixed(2)}) ficaria abaixo do mínimo da corretora ($${minStopLossUsd.toFixed(2)}; desvio ${(clampDriftPct * 100).toFixed(1)}% > 5%).`;
+    } else {
+      rejectReason = `Stop planejado ($${plannedRiskUsd.toFixed(2)}) excede limite seguro do stake ($${maxBrokerSl.toFixed(2)}; desvio ${(clampDriftPct * 100).toFixed(1)}% > 5%).`;
+    }
+  }
+
+  return {
+    accepted,
+    plannedRiskUsd: Number(plannedRiskUsd.toFixed(2)),
+    stopLossUsd: Number(clampedSl.toFixed(2)),
+    takeProfitUsd: Number(plannedTpNet.toFixed(2)),
+    clampDriftPct: Number(clampDriftPct.toFixed(4)),
+    rejectReason,
+  };
+}
+
 export function computeMultiplierOrderUsdLimits(params: {
   stakeUsd: number;
   multiplier: number;
   entryPrice: number;
   stopDistancePts: number;
   takeProfitDistancePts: number;
-}): { stopLossUsd: number; takeProfitUsd: number } {
-  const { stakeUsd, multiplier, entryPrice, stopDistancePts, takeProfitDistancePts } = params;
-  const slPct = stopDistancePts / Math.max(entryPrice, 1e-8);
-  const tpPct = takeProfitDistancePts / Math.max(entryPrice, 1e-8);
-  // Stop Loss em USD nunca excede 95% do stake (para ficar antes do stop-out automático da Deriv)
-  const stopLossUsd = Number(clamp(stakeUsd * multiplier * slPct, 0.25, stakeUsd * 0.95).toFixed(2));
-  const takeProfitUsd = Number(Math.max(0.35, stakeUsd * multiplier * tpPct).toFixed(2));
-  return { stopLossUsd, takeProfitUsd };
+  commissionUsd?: number;
+  minStopLossUsd?: number;
+}): { stopLossUsd: number; takeProfitUsd: number; plannedRiskUsd: number } {
+  const res = computeCoherentMultiplierLimits({
+    ...params,
+    commissionUsd: params.commissionUsd ?? 0,
+  });
+  return {
+    stopLossUsd: res.stopLossUsd,
+    takeProfitUsd: res.takeProfitUsd,
+    plannedRiskUsd: res.plannedRiskUsd,
+  };
 }
 
 /**
- * 8. TELEMETRIA QUANTITATIVA COMPLETA (HURST + ENTROPIA + KALMAN + ER + MICROESTRUTURA)
+ * Fase 0.4: Converte um nível de preço de Stop Loss (Break-Even ou Trailing) para o valor real em USD.
+ * Na API Deriv Multipliers, `limit_order.stop_loss` aceita apenas perda máxima positiva (não aceita travar lucro).
+ * Portanto, quando o nível calculado já está no lucro (Break-Even / Trailing favorável), retorna
+ * `canUpdateBrokerStop: false, mode: 'LOCAL_TRAILING_SELL'` para manter o trailing local com `sell` confirmado.
+ */
+export function computeBrokerStopLossUsdFromPrice(params: {
+  side: OmniV10Side;
+  stakeUsd: number;
+  multiplier: number;
+  entryPrice: number;
+  stopLossPrice: number;
+  commissionUsd: number;
+  minStopLossUsd?: number;
+}): {
+  canUpdateBrokerStop: boolean;
+  stopLossUsd: number | null;
+  mode: 'BROKER_LIMIT' | 'LOCAL_TRAILING_SELL';
+  reason: string;
+} {
+  const {
+    side,
+    stakeUsd,
+    multiplier,
+    entryPrice,
+    stopLossPrice,
+    commissionUsd,
+    minStopLossUsd = 0.1,
+  } = params;
+
+  const dir = side === 'MULTUP' ? 1 : -1;
+  // Distância adversa positiva significa stop ainda na região de perda; <= 0 significa stop no lucro (BE/Trailing)
+  const adversePts = (entryPrice - stopLossPrice) * dir;
+  if (adversePts <= 0) {
+    return {
+      canUpdateBrokerStop: false,
+      stopLossUsd: null,
+      mode: 'LOCAL_TRAILING_SELL',
+      reason:
+        'Stop já está na zona de lucro (Break-Even/Trailing): Deriv limit_order.stop_loss não trava lucro — monitorado localmente via sell confirmado.',
+    };
+  }
+
+  const adversePct = adversePts / Math.max(entryPrice, 1e-8);
+  const lossUsd = stakeUsd * multiplier * adversePct + Math.max(0, commissionUsd);
+  const maxSl = stakeUsd * 0.95;
+
+  if (lossUsd < minStopLossUsd || lossUsd > maxSl) {
+    return {
+      canUpdateBrokerStop: false,
+      stopLossUsd: null,
+      mode: 'LOCAL_TRAILING_SELL',
+      reason: `Stop em USD ($${lossUsd.toFixed(2)}) fora da faixa aceita pela corretora [$${minStopLossUsd.toFixed(2)}, $${maxSl.toFixed(2)}] — mantido via sell local confirmado.`,
+    };
+  }
+
+  return {
+    canUpdateBrokerStop: true,
+    stopLossUsd: Number(lossUsd.toFixed(2)),
+    mode: 'BROKER_LIMIT',
+    reason: `limit_order.stop_loss sincronizado na Deriv em $${lossUsd.toFixed(2)}.`,
+  };
+}
+
+/**
+ * 8. TELEMETRIA QUANTITATIVA COMPLETA (HURST ANIS-LLOYD + BANDA NULA + ENTROPIA + KALMAN + ER)
  */
 export function computeOmniV10Telemetry(
   candles: OmniV10Candle[],
   recentTicks: OmniV10Tick[],
   spec: OmniV10AssetSpec,
   config: OmniV10RiskConfig,
-  precomputed?: { hurstExponent?: number; returnEntropy?: number }
+  precomputed?: { hurstExponent?: number; returnEntropy?: number; hurstSampleLength?: number }
 ): OmniV10QuantTelemetry {
   if (candles.length < 18) {
     const lastPrice = candles[candles.length - 1]?.close ?? spec.fallbackBasePrice;
+    const band = getHurstNoiseBand(candles.length);
     return {
       regime: 'RANDOM_WALK_NOISE',
       regimeLabel: 'Aguardando Histórico',
       regimeConfidence: 0,
       hurstExponent: 0.5,
+      hurstSampleLength: candles.length,
+      hurstNoiseLower: band.lower,
+      hurstNoiseUpper: band.upper,
+      hurstSignificant: false,
       returnEntropy: 0.5,
       kaufmanEr: 0.5,
       kalmanPrice: lastPrice,
@@ -762,6 +1206,7 @@ export function computeOmniV10Telemetry(
       atrZScore: 0,
       priceZScore: 0,
       spreadBps: spec.estimatedSpreadBps,
+      bidAskEstimated: true,
       spreadToAtrRatio: 0.1,
       spreadBlocked: false,
       tickImbalance: 0,
@@ -778,17 +1223,22 @@ export function computeOmniV10Telemetry(
 
   const closes = candles.map((c) => c.close);
   const latest = candles[candles.length - 1];
+  const hurstSlice = closes.slice(-256);
+  const hurstSampleLength = precomputed?.hurstSampleLength ?? hurstSlice.length;
   const hurstExponent =
     typeof precomputed?.hurstExponent === 'number'
       ? precomputed.hurstExponent
-      : computeHurstExponent(closes.slice(-120));
+      : computeHurstExponent(hurstSlice);
+  const hurstBand = getHurstNoiseBand(hurstSampleLength);
+  const hurstSignificant =
+    hurstExponent > hurstBand.upper || hurstExponent < hurstBand.lower;
+
   const returnEntropy =
     typeof precomputed?.returnEntropy === 'number'
       ? precomputed.returnEntropy
       : computeReturnEntropy(closes, 64);
   const kaufmanEr = latest.kaufmanEr;
 
-  // ATR Z-Score (volatilidade relativa sobre janela de 30 velas)
   const atrWindow = candles.slice(-30).map((c) => c.atr);
   const atrMean = atrWindow.reduce((s, v) => s + v, 0) / atrWindow.length;
   const atrStd = Math.sqrt(
@@ -796,7 +1246,6 @@ export function computeOmniV10Telemetry(
   );
   const atrZScore = atrStd > 1e-10 ? clamp((latest.atr - atrMean) / atrStd, -5, 6) : 0;
 
-  // Price Z-Score verdadeiro em janela móvel de 20 velas (igual ao v9.1 — nunca distorce por tendência longa!)
   const zWin = closes.slice(-20);
   const zMean = zWin.reduce((s, v) => s + v, 0) / zWin.length;
   const zStd = Math.sqrt(
@@ -804,40 +1253,37 @@ export function computeOmniV10Telemetry(
   );
   const priceZScore = zStd > 1e-10 ? clamp((latest.close - zMean) / zStd, -5, 5) : 0;
 
-  // Choque instantâneo da última vela (em múltiplos de ATR)
   const lastBarShockAtr = Math.abs(latest.close - latest.open) / Math.max(latest.atr, 1e-8);
-
   const kalmanSlopeNormalized = clamp(
     latest.kalmanVelocity / Math.max(latest.atr, 1e-8),
     -4,
     4
   );
 
-  // Breakout bounds (últimas 8 velas excluindo a atual)
   const lookback = candles.slice(-9, -1);
   const breakoutHigh = Math.max(...lookback.map((c) => c.high));
   const breakoutLow = Math.min(...lookback.map((c) => c.low));
 
-  // Microestrutura de Ticks (últimos 24 ticks)
+  // Direção dos ticks recentes (Fase 1.7: direção dos ticks, não fluxo de livro de ofertas)
   const tickSlice = recentTicks.slice(-24);
-  let buyAgg = 0;
-  let sellAgg = 0;
+  let upTicks = 0;
+  let downTicks = 0;
   for (const t of tickSlice) {
-    if (t.aggressor === 'BUY') buyAgg += 1;
-    else if (t.aggressor === 'SELL') sellAgg += 1;
+    if (t.aggressor === 'BUY') upTicks += 1;
+    else if (t.aggressor === 'SELL') downTicks += 1;
   }
-  const totalAgg = buyAgg + sellAgg;
-  const tickImbalance = totalAgg > 0 ? (buyAgg - sellAgg) / totalAgg : 0;
-  const aggressionDelta = buyAgg - sellAgg;
+  const totalDirTicks = upTicks + downTicks;
+  const tickImbalance = totalDirTicks > 0 ? (upTicks - downTicks) / totalDirTicks : 0;
+  const aggressionDelta = upTicks - downTicks;
 
   const latestTick = tickSlice[tickSlice.length - 1];
   const spreadBps = latestTick ? latestTick.spreadBps : spec.estimatedSpreadBps;
+  const bidAskEstimated = !latestTick || latestTick.bidAskSource !== 'DERIV_QUOTE';
   const atrPct = latest.atr / Math.max(latest.close, 1e-8);
   const spreadPrice = latest.close * (spreadBps / 10000);
   const spreadToAtrRatio = spreadPrice / Math.max(latest.atr, 1e-8);
   const spreadBlocked = spreadToAtrRatio > config.maxSpreadToAtrRatio;
 
-  // Classificação Multi-Regime v10 (Hurst Anis-Lloyd + Entropia + Kaufman ER + Choque real)
   let regime: OmniV10Regime = 'RANDOM_WALK_NOISE';
   let regimeLabel = 'Transição / Monitorando';
   let recommendedStrategy: OmniV10StrategyTag | 'WAIT' = 'WAIT';
@@ -854,11 +1300,12 @@ export function computeOmniV10Telemetry(
     regime = 'ENTROPY_BLOCK';
     regimeLabel = 'Bloqueio por Entropia';
     recommendedStrategy = 'WAIT';
-    vetoReason = `Entropia ${(returnEntropy * 100).toFixed(1)}% >= teto ${(config.entropyMaxThreshold * 100).toFixed(1)}% (ruído puro)`;
+    vetoReason = `Entropia ${(returnEntropy * 100).toFixed(1)}% >= teto ${(config.entropyMaxThreshold * 100).toFixed(1)}% (ruído elevado)`;
     regimeConfidence = 0.85;
   } else if (
     kaufmanEr >= config.erTrendThreshold &&
-    (hurstExponent >= 0.43 || (kaufmanEr >= 0.6 && Math.abs(kalmanSlopeNormalized) >= 0.14))
+    ((hurstSignificant && hurstExponent > hurstBand.upper) ||
+      (kaufmanEr >= 0.56 && Math.abs(kalmanSlopeNormalized) >= 0.14))
   ) {
     regime = 'TREND_PERSISTENT';
     regimeLabel = 'Tendência Persistente';
@@ -868,29 +1315,24 @@ export function computeOmniV10Telemetry(
       0.54,
       0.98
     );
-  } else if (kaufmanEr <= config.erRangeThreshold && hurstExponent <= 0.62) {
+  } else if (
+    kaufmanEr <= config.erRangeThreshold &&
+    ((hurstSignificant && hurstExponent < hurstBand.lower) ||
+      (kaufmanEr <= config.erRangeThreshold * 0.85 && Math.abs(kalmanSlopeNormalized) <= 0.08))
+  ) {
     regime = 'MEAN_REVERSION';
     regimeLabel = 'Reversão à Média (OU)';
     recommendedStrategy = 'MEAN_REV_KELTNER_OU';
     regimeConfidence = clamp(
-      0.54 + (config.erRangeThreshold - kaufmanEr) * 1.1 + (0.52 - hurstExponent) * 0.85,
+      0.54 + (config.erRangeThreshold - kaufmanEr) * 1.1 + Math.max(0, 0.5 - hurstExponent) * 0.85,
       0.52,
       0.96
     );
-  } else if (Math.abs(kalmanSlopeNormalized) >= 0.16 && Math.abs(tickImbalance) >= 0.18) {
-    regime = 'TREND_PERSISTENT';
-    regimeLabel = 'Fluxo Kalman Direcional';
-    recommendedStrategy = 'TREND_KALMAN_BREAKOUT';
-    regimeConfidence = clamp(
-      0.52 + Math.abs(kalmanSlopeNormalized) * 0.35 + Math.abs(tickImbalance) * 0.25,
-      0.52,
-      0.88
-    );
   } else {
     regime = 'RANDOM_WALK_NOISE';
-    regimeLabel = 'Zona Neutra (Aguardando Fluxo)';
+    regimeLabel = 'Sem Vantagem Clara (Não Operar)';
     recommendedStrategy = 'WAIT';
-    vetoReason = `Aguardando confluência direcional (ER=${kaufmanEr.toFixed(2)}, H=${hurstExponent.toFixed(2)}, Kalman=${kalmanSlopeNormalized.toFixed(2)})`;
+    vetoReason = `Dentro da banda de ruído (ER=${kaufmanEr.toFixed(2)}, H=${hurstExponent.toFixed(2)} [${hurstBand.lower.toFixed(2)}–${hurstBand.upper.toFixed(2)}], Kalman=${kalmanSlopeNormalized.toFixed(2)})`;
     regimeConfidence = 0.4;
   }
 
@@ -903,6 +1345,10 @@ export function computeOmniV10Telemetry(
     regimeLabel,
     regimeConfidence,
     hurstExponent,
+    hurstSampleLength,
+    hurstNoiseLower: hurstBand.lower,
+    hurstNoiseUpper: hurstBand.upper,
+    hurstSignificant,
     returnEntropy,
     kaufmanEr,
     kalmanPrice: latest.kalmanPrice,
@@ -914,6 +1360,7 @@ export function computeOmniV10Telemetry(
     atrZScore,
     priceZScore,
     spreadBps,
+    bidAskEstimated,
     spreadToAtrRatio,
     spreadBlocked,
     tickImbalance,
@@ -929,48 +1376,144 @@ export function computeOmniV10Telemetry(
 }
 
 /**
- * 9. DIMENSIONAMENTO KELLY BAYESIANO FRACIONÁRIO (BETA-BINOMIAL + QUARTER-KELLY)
- * Usa prior conservador Beta(6, 6) para evitar super-alavancagem em amostras pequenas.
+ * 9. KELLY BAYESIANO FRACIONÁRIO (FASE 1.4):
+ * - Ignora 100% de trades que não sejam DERIV_WS (Fase 0.1).
+ * - Vitória é estritamente `pnlUsd > 0` (Fase 1.2).
+ * - Usa o LIMITE INFERIOR da expectância líquida (não a média).
+ * - Converte fração de risco `f` em stake via `perda_frac = mult * (stopPct + commPct)`.
+ * - Se `f <= 0` ou `stake < $1.00`, retorna `shouldSkip = true` (NÃO OPERAR — sem piso artificial!).
  */
+export function computeKellyStakeFromRiskFraction(params: {
+  riskFraction: number;
+  bankrollUsd: number;
+  multiplier: number;
+  stopPct: number;
+  commissionPct: number;
+  minStakeUsd?: number;
+  maxStakeFractionOfBankroll?: number;
+}): {
+  stakeUsd: number;
+  lossFractionOfStake: number;
+  shouldSkip: boolean;
+  skipReason: string | null;
+} {
+  const {
+    riskFraction,
+    bankrollUsd,
+    multiplier,
+    stopPct,
+    commissionPct,
+    minStakeUsd = 1.0,
+    maxStakeFractionOfBankroll = 0.25,
+  } = params;
+
+  if (!Number.isFinite(riskFraction) || riskFraction <= 0) {
+    return {
+      stakeUsd: 0,
+      lossFractionOfStake: 0,
+      shouldSkip: true,
+      skipReason: 'Kelly <= 0 (limite inferior da expectância líquida não é positivo — não operar).',
+    };
+  }
+
+  const lossFractionOfStake = Math.min(1.0, Math.max(1e-6, multiplier * (stopPct + commissionPct)));
+  const rawStake = (riskFraction * bankrollUsd) / lossFractionOfStake;
+  const cappedStake = Math.min(rawStake, bankrollUsd * maxStakeFractionOfBankroll);
+
+  if (cappedStake < minStakeUsd) {
+    return {
+      stakeUsd: 0,
+      lossFractionOfStake,
+      shouldSkip: true,
+      skipReason: `Stake Kelly calculado ($${cappedStake.toFixed(2)}) abaixo do mínimo Deriv ($${minStakeUsd.toFixed(2)}) — não operar.`,
+    };
+  }
+
+  return {
+    stakeUsd: Number(cappedStake.toFixed(2)),
+    lossFractionOfStake,
+    shouldSkip: false,
+    skipReason: null,
+  };
+}
+
 export function computeBayesianKellySnapshot(
   closedTrades: OmniV10ClosedTrade[],
   bankrollUsd: number,
-  config: OmniV10RiskConfig
+  config: OmniV10RiskConfig,
+  sizingContext?: { multiplier?: number; stopPct?: number; commissionPct?: number }
 ): BayesianKellySnapshot {
   const priorAlpha = 6;
   const priorBeta = 6;
+
+  // Fase 0.1: somente dados reais DERIV_WS
+  const realTrades = closedTrades.filter((t) => t.dataSource === 'DERIV_WS');
 
   let wins = 0;
   let losses = 0;
   let sumWinR = 0;
   let sumLossR = 0;
+  const netRSeries: number[] = [];
 
-  for (const t of closedTrades) {
-    if (t.rMultiple > 0.05) {
+  for (const t of realTrades) {
+    // Fase 1.2: vitória é estritamente pnlUsd > 0
+    if (t.pnlUsd > 0) {
       wins += 1;
-      sumWinR += t.rMultiple;
-    } else if (t.rMultiple < -0.05) {
+      sumWinR += Math.max(0, t.rMultiple);
+      netRSeries.push(t.rMultiple);
+    } else if (t.pnlUsd < 0) {
       losses += 1;
       sumLossR += Math.abs(t.rMultiple);
+      netRSeries.push(t.rMultiple);
     }
   }
 
   const sampleSize = wins + losses;
   const posteriorWinRate = (priorAlpha + wins) / (priorAlpha + priorBeta + sampleSize);
-  const avgWinR = wins > 0 ? sumWinR / wins : 1.35;
+  const avgWinR = wins > 0 ? sumWinR / wins : 1.0;
   const avgLossR = losses > 0 ? sumLossR / losses : 1.0;
-  const payoffRatio = avgWinR / Math.max(avgLossR, 0.25);
 
-  const expectancyR = posteriorWinRate * avgWinR - (1 - posteriorWinRate) * avgLossR;
-  const rawKellyFraction = Math.max(0, posteriorWinRate - (1 - posteriorWinRate) / payoffRatio);
-  const quarterKellyFraction = rawKellyFraction * 0.25;
+  // Expectância pontual líquida
+  const expectancyR =
+    sampleSize > 0
+      ? netRSeries.reduce((s, r) => s + r, 0) / sampleSize
+      : posteriorWinRate * avgWinR - (1 - posteriorWinRate) * avgLossR;
+
+  // Limite inferior conservador (90% unilateral) da expectância líquida
+  let lowerCiExpectancyR = 0;
+  if (sampleSize >= 12) {
+    const blockSize = Math.max(2, Math.round(Math.pow(sampleSize, 1 / 3)));
+    lowerCiExpectancyR = computeCircularBlockBootstrapLowerCi(netRSeries, blockSize, 200, 0.1, 777);
+  } else if (sampleSize >= 4) {
+    const std = Math.sqrt(
+      netRSeries.reduce((s, r) => s + (r - expectancyR) * (r - expectancyR), 0) / (sampleSize - 1)
+    );
+    lowerCiExpectancyR = expectancyR - 1.645 * (std / Math.sqrt(sampleSize));
+  } else {
+    // Sem amostra suficiente, hipótese padrão é vantagem zero (não inventa edge positivo!)
+    lowerCiExpectancyR = 0;
+  }
+
+  // Fração Kelly derivada do limite inferior da expectância líquida: f* = max(0, E_lower(R) / avgWinR)
+  const rawKellyFraction =
+    lowerCiExpectancyR > 0 ? clamp(lowerCiExpectancyR / Math.max(avgWinR, 0.5), 0, 0.5) : 0;
+  const maxRiskFraction = clamp(config.maxKellyRiskPct / 100, 0.005, 0.15);
+  const quarterKellyFraction = Math.min(rawKellyFraction * 0.25, maxRiskFraction);
+
+  const mult = sizingContext?.multiplier ?? 40;
+  const stopPct = sizingContext?.stopPct ?? 0.004;
+  const commPct = sizingContext?.commissionPct ?? 0.0002;
+
+  const converted = computeKellyStakeFromRiskFraction({
+    riskFraction: quarterKellyFraction,
+    bankrollUsd,
+    multiplier: mult,
+    stopPct,
+    commissionPct: commPct,
+  });
 
   const maxSafeStakeUsd = Number(
-    Math.max(1.0, bankrollUsd * (config.maxKellyRiskPct / 100)).toFixed(2)
-  );
-  const kellyStake = bankrollUsd * quarterKellyFraction;
-  const recommendedStakeUsd = Number(
-    clamp(kellyStake, 1.0, Math.min(maxSafeStakeUsd, Math.max(1.0, bankrollUsd * 0.15))).toFixed(2)
+    Math.max(1.0, (maxRiskFraction * bankrollUsd) / Math.max(0.05, mult * (stopPct + commPct))).toFixed(2)
   );
 
   return {
@@ -980,16 +1523,19 @@ export function computeBayesianKellySnapshot(
     posteriorWinRate,
     avgWinR,
     avgLossR,
-    expectancyR,
-    rawKellyFraction,
-    quarterKellyFraction,
-    recommendedStakeUsd,
+    expectancyR: Number(expectancyR.toFixed(3)),
+    lowerCiExpectancyR: Number(lowerCiExpectancyR.toFixed(3)),
+    rawKellyFraction: Number(rawKellyFraction.toFixed(4)),
+    quarterKellyFraction: Number(quarterKellyFraction.toFixed(4)),
+    recommendedStakeUsd: converted.stakeUsd,
     maxSafeStakeUsd,
+    shouldSkipTrade: converted.shouldSkip,
+    skipReason: converted.skipReason,
   };
 }
 
 /**
- * 10. AVALIADOR DE SINAL QUANTITATIVO v10 (TENDÊNCIA KALMAN BREAKOUT & REVERSÃO KELTNER-OU)
+ * 10. AVALIADOR DE SINAL QUANTITATIVO v10 (FASE 0.5 + 1.3 + 1.4)
  */
 export function evaluateOmniV10Signal(params: {
   candles: OmniV10Candle[];
@@ -999,11 +1545,36 @@ export function evaluateOmniV10Signal(params: {
   kelly: BayesianKellySnapshot;
   currentBid: number;
   currentAsk: number;
+  /** Comissão real obtida da resposta `proposal` da Deriv (Fase 1.3), se disponível. */
+  realCommissionUsd?: number;
+  /** Limite mínimo de stop_loss em USD retornado por `proposal.validation_params.stop_loss.min`. */
+  minBrokerStopLossUsd?: number;
+  /** Enforce Fase 0.5 stop clamp drift <= 5% (default true). */
+  enforceCoherentStop?: boolean;
 }): OmniV10SignalDecision {
-  const { candles, telemetry, spec, config, kelly, currentBid, currentAsk } = params;
+  const {
+    candles,
+    telemetry,
+    spec,
+    config,
+    kelly,
+    currentBid,
+    currentAsk,
+    realCommissionUsd,
+    minBrokerStopLossUsd = 0.1,
+    enforceCoherentStop = true,
+  } = params;
   const mid = (currentBid + currentAsk) / 2;
+  const latestEstAtr = Math.max(telemetry.atr, mid * 0.0002);
+  const estStopPct = (latestEstAtr * config.atrStopMult) / Math.max(mid, 1e-8);
+  const estSpreadPct = Math.max(0, currentAsk - currentBid) / Math.max(mid, 1e-8);
+  const estRoundTripSlipPct = (2 * Math.max(0, config.paperSlippageBps)) / 10000;
+  const estCommPct = spec.estimatedCommissionBps / 10000;
+  const baselineCostToStopRatio = Number(
+    ((estCommPct + estSpreadPct + estRoundTripSlipPct) / Math.max(estStopPct, 1e-8)).toFixed(4)
+  );
 
-  const hold = (blockedBy: string): OmniV10SignalDecision => ({
+  const hold = (blockedBy: string, extra?: Partial<OmniV10SignalDecision>): OmniV10SignalDecision => ({
     action: 'HOLD',
     strategy: 'TREND_KALMAN_BREAKOUT',
     regime: telemetry.regime,
@@ -1014,24 +1585,28 @@ export function evaluateOmniV10Signal(params: {
     stopDistancePts: 0,
     rewardRiskRatio: 0,
     multiplier: spec.defaultMultiplier,
-    stakeUsd: config.fixedStakeUsd,
+    stakeUsd: config.stakeMode === 'BAYESIAN_KELLY' ? 0 : config.fixedStakeUsd,
     stopLossUsd: 0,
     takeProfitUsd: 0,
+    plannedRiskUsd: 0,
+    commissionUsd: 0,
+    costToStopRatio: baselineCostToStopRatio,
+    clampDriftPct: 0,
     reason: blockedBy,
     blockedBy,
+    ...extra,
   });
 
-  if (candles.length < 20) return hold('Aguardando 20 velas M1 para convergência Kalman/ATR');
+  if (candles.length < 20) return hold('Aguardando 20 velas M1 fechadas para convergência Kalman/ATR');
   if (telemetry.spreadBlocked) return hold(telemetry.vetoReason ?? 'Spread acima do limite');
   if (telemetry.regime === 'EXHAUSTION_SPIKE') return hold(telemetry.vetoReason ?? 'Spike extremo');
   if (telemetry.regime === 'ENTROPY_BLOCK') return hold(telemetry.vetoReason ?? 'Entropia elevada');
-  if (telemetry.regime === 'RANDOM_WALK_NOISE') return hold(telemetry.vetoReason ?? 'Regime neutro');
+  if (telemetry.regime === 'RANDOM_WALK_NOISE') return hold(telemetry.vetoReason ?? 'Regime neutro (não operar)');
 
   const latest = candles[candles.length - 1];
   const prev = candles[candles.length - 2];
-  const atr = Math.max(telemetry.atr, mid * 0.0002);
+  const atr = latestEstAtr;
 
-  // Tendência macro da EMA20 nas últimas 8 barras (impede vender reversão contra rali forte ou comprar contra queda livre!)
   const ema8Ago = candles[Math.max(0, candles.length - 9)].keltnerMid;
   const macroEmaSlopeAtr = (latest.keltnerMid - ema8Ago) / atr;
   const hasLiveTicks = telemetry.aggressionDelta !== 0 || telemetry.tickImbalance !== 0;
@@ -1053,7 +1628,6 @@ export function evaluateOmniV10Signal(params: {
       latest.close < latest.keltnerMid &&
       telemetry.priceZScore >= -2.35;
 
-    // Caminho 1: Rompimento de micro-estrutura (8 barras) alinhado com EMA20 e Kalman
     const breakoutUp =
       latest.close >= telemetry.breakoutHigh - atr * 0.14 &&
       latest.close > latest.kalmanPrice;
@@ -1061,7 +1635,6 @@ export function evaluateOmniV10Signal(params: {
       latest.close <= telemetry.breakoutLow + atr * 0.14 &&
       latest.close < latest.kalmanPrice;
 
-    // Caminho 2: Continuação / Pullback na curva de Kalman (alta assertividade em tendências limpas)
     const pullbackUp =
       telemetry.kalmanSlopeNormalized >= 0.12 &&
       latest.close > latest.kalmanPrice &&
@@ -1073,22 +1646,21 @@ export function evaluateOmniV10Signal(params: {
       latest.close < prev.close &&
       latest.high >= latest.kalmanPrice - atr * 0.65;
 
-    // Confirmação real de fluxo direcional (igual ao v9.1 quando há ticks ao vivo; corpo da vela em OOS histórico)
-    const flowUpOk = hasLiveTicks
+    const dirUpOk = hasLiveTicks
       ? telemetry.tickImbalance >= 0.12
       : latest.close >= latest.open;
-    const flowDownOk = hasLiveTicks
+    const dirDownOk = hasLiveTicks
       ? telemetry.tickImbalance <= -0.12
       : latest.close <= latest.open;
 
-    if (bullishSlope && (breakoutUp || pullbackUp) && flowUpOk) {
+    if (bullishSlope && (breakoutUp || pullbackUp) && dirUpOk) {
       side = 'MULTUP';
-      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Fluxo +${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
-    } else if (bearishSlope && (breakoutDown || pullbackDown) && flowDownOk) {
+      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Dir. Ticks +${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+    } else if (bearishSlope && (breakoutDown || pullbackDown) && dirDownOk) {
       side = 'MULTDOWN';
-      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Fluxo ${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Dir. Ticks ${(telemetry.tickImbalance * 100).toFixed(0)}% · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else {
-      return hold('Tendência ativa, aguardando rompimento/pullback com fluxo direcional confirmado');
+      return hold('Tendência ativa, aguardando rompimento/pullback com direção confirmada');
     }
   } else if (telemetry.regime === 'MEAN_REVERSION') {
     strategy = 'MEAN_REV_KELTNER_OU';
@@ -1096,7 +1668,6 @@ export function evaluateOmniV10Signal(params: {
     const lowerRejection = (latest.close - latest.low) / barRange >= 0.18 || latest.close > prev.low;
     const upperRejection = (latest.high - latest.close) / barRange >= 0.18 || latest.close < prev.high;
 
-    // Trava Anti-Contra-Tendência: NUNCA vende reversão contra EMA20/Kalman disparando para cima (e vice-versa!)
     const macroNotCrashing = macroEmaSlopeAtr >= -0.35 && telemetry.kalmanSlopeNormalized >= -0.08;
     const macroNotRallied = macroEmaSlopeAtr <= 0.35 && telemetry.kalmanSlopeNormalized <= 0.08;
 
@@ -1109,18 +1680,17 @@ export function evaluateOmniV10Signal(params: {
       upperRejection &&
       macroNotRallied;
 
-    // Exige desaceleração real do fluxo contra a ponta esticada (igual ao v9.1!)
-    const revUpFlowOk = hasLiveTicks ? telemetry.tickImbalance >= -0.06 : true;
-    const revDownFlowOk = hasLiveTicks ? telemetry.tickImbalance <= 0.06 : true;
+    const revUpDirOk = hasLiveTicks ? telemetry.tickImbalance >= -0.06 : true;
+    const revDownDirOk = hasLiveTicks ? telemetry.tickImbalance <= 0.06 : true;
 
-    if (oversoldTouch && revUpFlowOk) {
+    if (oversoldTouch && revUpDirOk) {
       side = 'MULTUP';
-      reason = `Reversão OU Compradora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Inferior / Z=${telemetry.priceZScore.toFixed(2)} · Fluxo estabilizado`;
-    } else if (overboughtTouch && revDownFlowOk) {
+      reason = `Reversão OU Compradora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Inferior / Z=${telemetry.priceZScore.toFixed(2)}`;
+    } else if (overboughtTouch && revDownDirOk) {
       side = 'MULTDOWN';
-      reason = `Reversão OU Vendedora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Superior / Z=+${telemetry.priceZScore.toFixed(2)} · Fluxo estabilizado`;
+      reason = `Reversão OU Vendedora (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Keltner Superior / Z=+${telemetry.priceZScore.toFixed(2)}`;
     } else {
-      return hold('Consolidação OU ativa, aguardando esticamento Keltner/Z±1.45 sem contra-fluxo');
+      return hold('Consolidação OU ativa, aguardando esticamento Keltner/Z±1.45');
     }
   }
 
@@ -1132,7 +1702,6 @@ export function evaluateOmniV10Signal(params: {
 
   let takeProfitDistancePts: number;
   if (strategy === 'MEAN_REV_KELTNER_OU') {
-    // Geometria vencedora do v9.1: alvo ancorado na média local (72% EMA20 + 28% VWAP), CAPADO em 1.15R–1.48R!
     const meanTarget = latest.keltnerMid * 0.72 + latest.vwap * 0.28;
     const rawMeanDist = Math.abs(meanTarget - entryPrice);
     const candidateDist = rawMeanDist > atr * 0.5 ? rawMeanDist : stopDistancePts * 1.32;
@@ -1157,18 +1726,67 @@ export function evaluateOmniV10Signal(params: {
     config.multiplierOverride
   );
 
-  const stakeUsd =
-    config.stakeMode === 'BAYESIAN_KELLY'
-      ? kelly.recommendedStakeUsd
-      : Number(Math.max(1.0, config.fixedStakeUsd).toFixed(2));
+  const stopPct = stopDistancePts / Math.max(entryPrice, 1e-8);
+  const spreadPct = Math.max(0, currentAsk - currentBid) / Math.max(mid, 1e-8);
+  const roundTripSlippagePct = (2 * Math.max(0, config.paperSlippageBps)) / 10000;
 
-  const { stopLossUsd, takeProfitUsd } = computeMultiplierOrderUsdLimits({
+  // Fase 1.4: Dimensionamento Kelly real de risco -> stake (ou não operar se f <= 0 / < $1)
+  let stakeUsd: number;
+  if (config.stakeMode === 'BAYESIAN_KELLY') {
+    const estCommPct = spec.estimatedCommissionBps / 10000;
+    const kellySizing = computeKellyStakeFromRiskFraction({
+      riskFraction: kelly.quarterKellyFraction,
+      bankrollUsd: config.bankrollUsd,
+      multiplier,
+      stopPct,
+      commissionPct: estCommPct,
+    });
+    if (kellySizing.shouldSkip) {
+      return hold(kellySizing.skipReason ?? 'Kelly <= 0 — não operar');
+    }
+    stakeUsd = kellySizing.stakeUsd;
+  } else {
+    stakeUsd = Number(Math.max(1.0, config.fixedStakeUsd).toFixed(2));
+  }
+
+  const commissionUsd =
+    typeof realCommissionUsd === 'number' && Number.isFinite(realCommissionUsd) && realCommissionUsd >= 0
+      ? Number(realCommissionUsd.toFixed(3))
+      : Number((stakeUsd * multiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3));
+  const commissionPct = commissionUsd / Math.max(stakeUsd * multiplier, 1e-6);
+
+  // Fase 1.3: Filtro de custo cost_R = (comissão + spread + slippage ida/volta) / stop <= 0.10
+  const costToStopRatio = Number(
+    ((commissionPct + spreadPct + roundTripSlippagePct) / Math.max(stopPct, 1e-8)).toFixed(4)
+  );
+  if (costToStopRatio > MAX_ALLOWED_COST_TO_STOP_RATIO) {
+    return hold(
+      `Bloqueado por filtro de custo (Fase 1.3): cost_R=${(costToStopRatio * 100).toFixed(1)}% > 10.0% do stop.`,
+      { costToStopRatio, commissionUsd, multiplier, stakeUsd }
+    );
+  }
+
+  // Fase 0.5: Coerência do stop (com comissão) — recusa se clamp alterar risco em > 5%
+  const coherent = computeCoherentMultiplierLimits({
     stakeUsd,
     multiplier,
     entryPrice,
     stopDistancePts,
     takeProfitDistancePts,
+    commissionUsd,
+    minStopLossUsd: minBrokerStopLossUsd,
   });
+
+  if (enforceCoherentStop && !coherent.accepted) {
+    return hold(coherent.rejectReason ?? 'Stop fora da faixa coerente da corretora (> 5% desvio)', {
+      costToStopRatio,
+      commissionUsd,
+      clampDriftPct: coherent.clampDriftPct,
+      plannedRiskUsd: coherent.plannedRiskUsd,
+      multiplier,
+      stakeUsd,
+    });
+  }
 
   return {
     action: side === 'MULTUP' ? 'BUY_MULTUP' : 'BUY_MULTDOWN',
@@ -1182,15 +1800,19 @@ export function evaluateOmniV10Signal(params: {
     rewardRiskRatio: Number((takeProfitDistancePts / Math.max(stopDistancePts, 1e-8)).toFixed(2)),
     multiplier,
     stakeUsd,
-    stopLossUsd,
-    takeProfitUsd,
+    stopLossUsd: coherent.stopLossUsd,
+    takeProfitUsd: coherent.takeProfitUsd,
+    plannedRiskUsd: coherent.plannedRiskUsd,
+    commissionUsd,
+    costToStopRatio,
+    clampDriftPct: coherent.clampDriftPct,
     reason,
     blockedBy: null,
   };
 }
 
 /**
- * 11. GOVERNADOR DE POSIÇÃO: BREAK-EVEN 1R + TRAILING STOP ATR + CONVERSÃO PARA DERIV CONTRACT_UPDATE
+ * 11. GOVERNADOR DE POSIÇÃO: BREAK-EVEN + TRAILING STOP ATR + R LÍQUIDO
  */
 export function evaluatePositionProtection(params: {
   position: OmniV10Position;
@@ -1211,11 +1833,6 @@ export function evaluatePositionProtection(params: {
     position.entryPrice * 0.0001
   );
 
-  const movePts = (currentPrice - position.entryPrice) * dir;
-  const rMultiple = movePts / initialRiskPts;
-  const maxFavorableR = Math.max(position.maxFavorableR, rMultiple);
-  const maxAdverseR = Math.min(position.maxAdverseR, rMultiple);
-
   const { pnlUsd, stoppedOut } = computeMultiplierPnlUsd({
     side: position.side,
     stakeUsd: position.stakeUsd,
@@ -1225,6 +1842,16 @@ export function evaluatePositionProtection(params: {
     commissionUsd: position.commissionUsd,
   });
 
+  // Fase 1.2: R líquido = pnlUsd / plannedRiskUsd
+  const plannedRiskUsd =
+    Number.isFinite(position.plannedRiskUsd) && position.plannedRiskUsd > 0
+      ? position.plannedRiskUsd
+      : Math.max(0.05, position.stopLossUsd);
+  const netR = computeNetRMultiple({ pnlUsd, plannedRiskUsd });
+  const priceR = ((currentPrice - position.entryPrice) * dir) / initialRiskPts;
+  const maxFavorableR = Math.max(position.maxFavorableR, netR);
+  const maxAdverseR = Math.min(position.maxAdverseR, netR);
+
   let stopLossPrice = position.stopLossPrice;
   let breakEvenArmed = position.breakEvenArmed;
   let trailingUpdates = position.trailingUpdates;
@@ -1232,7 +1859,7 @@ export function evaluatePositionProtection(params: {
   let protectionEvent: string | null = null;
 
   // Passo A: Break-Even automático (trava preço na entrada + folga de comissão + 0.08R positivo)
-  if (!breakEvenArmed && rMultiple >= config.breakEvenTriggerR) {
+  if (!breakEvenArmed && priceR >= config.breakEvenTriggerR) {
     const commissionPts =
       position.entryPrice * (position.commissionUsd / Math.max(position.stakeUsd * position.multiplier, 1));
     const beBuffer = Math.max(commissionPts * 1.4, initialRiskPts * 0.08);
@@ -1251,8 +1878,8 @@ export function evaluatePositionProtection(params: {
     }
   }
 
-  // Passo B: Trailing Stop Dinâmico por ATR após Break-Even armado (trava mais justa em Reversão à Média)
-  if (breakEvenArmed && rMultiple >= config.breakEvenTriggerR + 0.25 && atr > 0) {
+  // Passo B: Trailing Stop Dinâmico por ATR após Break-Even armado
+  if (breakEvenArmed && priceR >= config.breakEvenTriggerR + 0.25 && atr > 0) {
     const effectiveTrailMult =
       position.strategyAtEntry === 'MEAN_REV_KELTNER_OU'
         ? Math.min(config.trailingAtrMult, 0.7)
@@ -1270,11 +1897,10 @@ export function evaluatePositionProtection(params: {
       stopLossPrice = candidateSl;
       trailingUpdates += 1;
       stopLossMoved = true;
-      protectionEvent = `Trailing Stop ATR #${trailingUpdates} elevado para ${candidateSl.toFixed(4)} (${rMultiple.toFixed(2)}R)`;
+      protectionEvent = `Trailing Stop ATR #${trailingUpdates} elevado para ${candidateSl.toFixed(4)} (${netR.toFixed(2)}R líq.)`;
     }
   }
 
-  // Verifica gatilhos de encerramento
   let shouldClose = false;
   let closeReason: OmniV10ClosedTrade['closeReason'] | null = null;
 
@@ -1301,10 +1927,11 @@ export function evaluatePositionProtection(params: {
     ...position,
     currentPrice,
     stopLossPrice,
+    plannedRiskUsd,
     floatingPnlUsd: pnlUsd,
-    rMultiple: Number(rMultiple.toFixed(2)),
-    maxFavorableR: Number(maxFavorableR.toFixed(2)),
-    maxAdverseR: Number(maxAdverseR.toFixed(2)),
+    rMultiple: netR,
+    maxFavorableR: Number(maxFavorableR.toFixed(3)),
+    maxAdverseR: Number(maxAdverseR.toFixed(3)),
     breakEvenArmed,
     trailingUpdates,
   };
@@ -1319,9 +1946,287 @@ export function evaluatePositionProtection(params: {
 }
 
 /**
- * 12. VALIDADOR WALK-FORWARD OUT-OF-SAMPLE (OOS) PARA O CAÇADOR DE MELHORES ATIVOS
- * Roda a estratégia EXATA v10 (Kalman + Hurst + Entropia + ER + Break-Even 1R + Trailing ATR)
- * na cauda Out-of-Sample das velas M1 reais da Deriv, descontando spread, slippage e comissão!
+ * 11B. SIMULADOR UNIFICADO ÚNICO (FASE 1.5 — PARIDADE ESTRITA BACKTEST === REPLAY === ARENA === PAPER)
+ * Aplica: bid/ask, comissão real/estimada, slippage NA ENTRADA E NA SAÍDA,
+ * Break-Even/Trailing idênticos via `evaluatePositionProtection`, e R líquido!
+ */
+export function openUnifiedSimulatedPosition(params: {
+  id: string;
+  decision: OmniV10SignalDecision;
+  spec: OmniV10AssetSpec;
+  config: OmniV10RiskConfig;
+  openedAt: number;
+  dataSource: OmniV10DataSource;
+  telemetry: OmniV10QuantTelemetry;
+}): OmniV10Position {
+  const { id, decision, spec, config, openedAt, dataSource, telemetry } = params;
+  const side: OmniV10Side = decision.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN';
+  const entrySlip = (side === 'MULTUP' ? 1 : -1) * (config.paperSlippageBps / 10000);
+  const fillPrice = decision.entryPrice * (1 + entrySlip);
+  const slDist = Math.abs(decision.entryPrice - decision.stopLossPrice);
+  const tpDist = Math.abs(decision.takeProfitPrice - decision.entryPrice);
+  const adjSl = side === 'MULTUP' ? fillPrice - slDist : fillPrice + slDist;
+  const adjTp = side === 'MULTUP' ? fillPrice + tpDist : fillPrice - tpDist;
+  const plannedRiskUsd =
+    decision.plannedRiskUsd > 0
+      ? decision.plannedRiskUsd
+      : Number(
+          (
+            decision.stakeUsd * decision.multiplier * (slDist / Math.max(fillPrice, 1e-8)) +
+            decision.commissionUsd
+          ).toFixed(2)
+        );
+
+  return {
+    id,
+    contractId: null,
+    symbol: spec.symbol,
+    side,
+    mode: 'DERIV_LIVE_PAPER',
+    dataSource,
+    stakeUsd: decision.stakeUsd,
+    multiplier: decision.multiplier,
+    entryPrice: fillPrice,
+    currentPrice: fillPrice,
+    stopLossPrice: adjSl,
+    initialStopLossPrice: adjSl,
+    takeProfitPrice: adjTp,
+    stopLossUsd: decision.stopLossUsd,
+    takeProfitUsd: decision.takeProfitUsd,
+    plannedRiskUsd,
+    commissionUsd: decision.commissionUsd,
+    slippageBps: config.paperSlippageBps,
+    openedAt,
+    floatingPnlUsd: -decision.commissionUsd,
+    rMultiple: computeNetRMultiple({ pnlUsd: -decision.commissionUsd, plannedRiskUsd }),
+    maxFavorableR: 0,
+    maxAdverseR: 0,
+    breakEvenArmed: false,
+    trailingUpdates: 0,
+    brokerStopMode: 'LOCAL_TRAILING_SELL',
+    regimeAtEntry: decision.regime,
+    strategyAtEntry: decision.strategy,
+    hurstAtEntry: telemetry.hurstExponent,
+    entropyAtEntry: telemetry.returnEntropy,
+    kalmanSlopeAtEntry: telemetry.kalmanSlopeNormalized,
+  };
+}
+
+export function closeUnifiedSimulatedPosition(params: {
+  position: OmniV10Position;
+  rawExitPrice: number;
+  closedAt: number;
+  closeReason: OmniV10ClosedTrade['closeReason'];
+  config: OmniV10RiskConfig;
+}): OmniV10ClosedTrade {
+  const { position, rawExitPrice, closedAt, closeReason, config } = params;
+  // Slippage adverso na SAÍDA (Fase 1.5!)
+  const exitSlip = (position.side === 'MULTUP' ? -1 : 1) * (config.paperSlippageBps / 10000);
+  const exitPrice = rawExitPrice * (1 + exitSlip);
+
+  const pnlRes = computeMultiplierPnlUsd({
+    side: position.side,
+    stakeUsd: position.stakeUsd,
+    multiplier: position.multiplier,
+    entryPrice: position.entryPrice,
+    currentPrice: exitPrice,
+    commissionUsd: position.commissionUsd,
+  });
+
+  const plannedRiskUsd =
+    Number.isFinite(position.plannedRiskUsd) && position.plannedRiskUsd > 0
+      ? position.plannedRiskUsd
+      : Math.max(0.05, position.stopLossUsd);
+  const netR = computeNetRMultiple({ pnlUsd: pnlRes.pnlUsd, plannedRiskUsd });
+  const dir = position.side === 'MULTUP' ? 1 : -1;
+  const initRiskPts = Math.max(
+    Math.abs(position.entryPrice - position.initialStopLossPrice),
+    position.entryPrice * 0.0001
+  );
+  const grossR = Number((((rawExitPrice - position.entryPrice) * dir) / initRiskPts).toFixed(3));
+
+  return {
+    id: position.id,
+    contractId: position.contractId,
+    symbol: position.symbol,
+    side: position.side,
+    mode: position.mode,
+    dataSource: position.dataSource,
+    stakeUsd: position.stakeUsd,
+    multiplier: position.multiplier,
+    entryPrice: position.entryPrice,
+    exitPrice,
+    openedAt: position.openedAt,
+    closedAt,
+    pnlUsd: pnlRes.pnlUsd,
+    plannedRiskUsd,
+    commissionUsd: position.commissionUsd,
+    slippageBps: position.slippageBps,
+    rMultiple: netR,
+    grossRMultiple: grossR,
+    maxFavorableR: position.maxFavorableR,
+    maxAdverseR: position.maxAdverseR,
+    closeReason: pnlRes.stoppedOut ? 'STOP_OUT' : closeReason,
+    regimeAtEntry: position.regimeAtEntry,
+    strategyAtEntry: position.strategyAtEntry,
+  };
+}
+
+/** Avança uma posição simulada 1 barra M1 fechada (conservador: SL antes de TP, com slippage na saída). */
+export function stepUnifiedPositionOnBar(params: {
+  position: OmniV10Position;
+  bar: OmniV10Candle;
+  config: OmniV10RiskConfig;
+}): { updatedPosition: OmniV10Position | null; closedTrade: OmniV10ClosedTrade | null } {
+  const { position, bar, config } = params;
+  const slHit =
+    position.side === 'MULTUP'
+      ? bar.low <= position.stopLossPrice
+      : bar.high >= position.stopLossPrice;
+  const tpHit =
+    position.side === 'MULTUP'
+      ? bar.high >= position.takeProfitPrice
+      : bar.low <= position.takeProfitPrice;
+
+  if (slHit || tpHit) {
+    const rawExit = slHit ? position.stopLossPrice : position.takeProfitPrice;
+    const reason: OmniV10ClosedTrade['closeReason'] =
+      tpHit && !slHit
+        ? 'TAKE_PROFIT'
+        : position.trailingUpdates > 0
+        ? 'TRAILING_STOP'
+        : position.breakEvenArmed
+        ? 'BREAK_EVEN'
+        : 'STOP_LOSS';
+    const closedTrade = closeUnifiedSimulatedPosition({
+      position,
+      rawExitPrice: rawExit,
+      closedAt: bar.timestamp,
+      closeReason: reason,
+      config,
+    });
+    return { updatedPosition: null, closedTrade };
+  }
+
+  const favorable = position.side === 'MULTUP' ? bar.high : bar.low;
+  const evalFav = evaluatePositionProtection({
+    position,
+    currentPrice: favorable,
+    atr: bar.atr,
+    config,
+  });
+
+  // Atualiza marcação de fechamento da barra sem perder trailing/BE armados
+  const closeEval = evaluatePositionProtection({
+    position: evalFav.updatedPosition,
+    currentPrice: bar.close,
+    atr: bar.atr,
+    config,
+  });
+
+  return {
+    updatedPosition: closeEval.updatedPosition,
+    closedTrade: null,
+  };
+}
+
+/**
+ * Motor único de replay histórico em velas fechadas (usado por OOS, Holdout, Arena Shadow e Testes de Paridade).
+ */
+export function runUnifiedStrategyReplay(params: {
+  candles: OmniV10Candle[];
+  spec: OmniV10AssetSpec;
+  config: OmniV10RiskConfig;
+  dataSource: OmniV10DataSource;
+  startIndex: number;
+  endIndex?: number;
+  idPrefix?: string;
+  precomputedHurst?: Map<number, number>;
+  precomputedEntropy?: Map<number, number>;
+}): {
+  closedTrades: OmniV10ClosedTrade[];
+  openPosition: OmniV10Position | null;
+  lastEntryBarTs: number;
+} {
+  const {
+    candles,
+    spec,
+    config,
+    dataSource,
+    startIndex,
+    endIndex = candles.length,
+    idPrefix = 'replay',
+    precomputedHurst,
+    precomputedEntropy,
+  } = params;
+
+  const closedTrades: OmniV10ClosedTrade[] = [];
+  let openPosition: OmniV10Position | null = null;
+  let lastEntryBarTs = 0;
+
+  for (let i = Math.max(20, startIndex); i < Math.min(candles.length, endIndex); i += 1) {
+    const bar = candles[i];
+
+    if (openPosition) {
+      const stepped = stepUnifiedPositionOnBar({
+        position: openPosition,
+        bar,
+        config,
+      });
+      if (stepped.closedTrade) {
+        closedTrades.push(stepped.closedTrade);
+        openPosition = null;
+      } else {
+        openPosition = stepped.updatedPosition;
+      }
+      continue;
+    }
+
+    if (lastEntryBarTs === bar.timestamp) continue;
+
+    const historySlice = candles.slice(Math.max(0, i - 120), i + 1);
+    const tel = computeOmniV10Telemetry(historySlice, [], spec, config, {
+      hurstExponent: precomputedHurst?.get(i),
+      returnEntropy: precomputedEntropy?.get(i),
+    });
+    if (tel.recommendedStrategy === 'WAIT' || tel.spreadBlocked) continue;
+
+    const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
+    const kelly = computeBayesianKellySnapshot(closedTrades, config.bankrollUsd, config);
+    const dec = evaluateOmniV10Signal({
+      candles: historySlice,
+      telemetry: tel,
+      spec,
+      config,
+      kelly,
+      currentBid: bar.close - halfSpread,
+      currentAsk: bar.close + halfSpread,
+    });
+
+    if (dec.action !== 'HOLD') {
+      lastEntryBarTs = bar.timestamp;
+      openPosition = openUnifiedSimulatedPosition({
+        id: `${idPrefix}-${bar.timestamp}`,
+        decision: dec,
+        spec,
+        config,
+        openedAt: bar.timestamp,
+        dataSource,
+        telemetry: tel,
+      });
+    }
+  }
+
+  return { closedTrades, openPosition, lastEntryBarTs };
+}
+
+/**
+ * 12. VALIDADOR WALK-FORWARD OUT-OF-SAMPLE VERDADEIRO + HOLDOUT + BOOTSTRAP POR BLOCOS (FASE 1.6)
+ * - Separa holdout final intocado (20% finais)
+ * - Nos 80% iniciais, executa folds treino/teste rolantes selecionando o melhor perfil no treino
+ *   e avaliando estritamente fora da amostra no teste usando o simulador unificado
+ * - Aplica Bootstrap Circular por Blocos + correção de múltiplos testes (Holm-Bonferroni) + Deflated Sharpe
+ * - Exige >= 200 trades OOS, holdout > 0 e CI ajustado > 0 para aprovar (ELITE/APROVADO).
  */
 export function runWalkForwardOosValidation(params: {
   rawCandles: Array<{
@@ -1334,165 +2239,151 @@ export function runWalkForwardOosValidation(params: {
   }>;
   spec: OmniV10AssetSpec;
   config: OmniV10RiskConfig;
-  dataSource: 'DERIV_WS' | 'FALLBACK_SIM';
+  dataSource: OmniV10DataSource;
+  /** Número total de ativos/variantes testados para correção de múltiplos testes (Holm / DSR). */
+  numTestedTrials?: number;
 }): HunterAssetScanResult {
-  const { rawCandles, spec, config, dataSource } = params;
+  const { rawCandles, spec, config, dataSource, numTestedTrials = 16 } = params;
   const enriched = enrichOmniV10Candles(rawCandles);
   const latest = enriched[enriched.length - 1];
   const currentPrice = latest?.close ?? spec.fallbackBasePrice;
 
-  if (enriched.length < 60) {
-    return {
-      symbol: spec.symbol,
-      label: spec.label,
-      shortLabel: spec.shortLabel,
-      assetClass: spec.assetClass,
-      candlesAnalyzed: enriched.length,
-      currentPrice,
-      hurstExponent: 0.5,
-      returnEntropy: 0.5,
-      kaufmanEr: 0.5,
-      kalmanSlopeNormalized: 0,
-      atrPct: 0.001,
-      oosTrades: 0,
-      oosWinRate: 0,
-      oosProfitFactor: 0,
-      oosExpectancyR: 0,
-      oosSharpe: 0,
-      oosMaxDrawdownR: 0,
-      oosNetR: 0,
-      bootstrapLowerCiR: 0,
-      compositeScore: 0,
-      verdict: 'BLOQUEADO',
-      recommendedStrategy: 'WAIT',
-      recommendedMultiplier: spec.defaultMultiplier,
-      blockReason: 'Histórico insuficiente (< 60 velas M1)',
-      dataSource,
-      scannedAt: Date.now(),
-    };
+  const makeBlocked = (reason: string): HunterAssetScanResult => ({
+    symbol: spec.symbol,
+    label: spec.label,
+    shortLabel: spec.shortLabel,
+    assetClass: spec.assetClass,
+    candlesAnalyzed: enriched.length,
+    currentPrice,
+    hurstExponent: 0.5,
+    returnEntropy: 0.5,
+    kaufmanEr: 0.5,
+    kalmanSlopeNormalized: 0,
+    atrPct: 0.001,
+    oosTrades: 0,
+    oosWinRate: 0,
+    oosProfitFactor: null,
+    oosProfitFactorLabel: '—',
+    oosExpectancyR: 0,
+    oosTStat: 0,
+    oosMaxDrawdownR: 0,
+    oosNetR: 0,
+    bootstrapLowerCiR: 0,
+    rawBlockBootstrapLowerCiR: 0,
+    deflatedSharpeProb: 0,
+    walkForwardFolds: 0,
+    holdoutTrades: 0,
+    holdoutExpectancyR: 0,
+    holdoutLowerCiR: 0,
+    passedDeepValidation: false,
+    compositeScore: 0,
+    verdict: 'BLOQUEADO',
+    recommendedStrategy: 'WAIT',
+    recommendedMultiplier: spec.defaultMultiplier,
+    blockReason: reason,
+    dataSource,
+    scannedAt: Date.now(),
+  });
+
+  // Fase 0.1: dados simulados são bloqueados de imediato
+  if (dataSource !== 'DERIV_WS') {
+    return makeBlocked('Dados simulados (FALLBACK_SIM) — validação desativada até reconexão à Deriv');
   }
 
-  // Warmup nos primeiros 35% e OOS estrito nos últimos 65%
-  const oosStart = Math.max(30, Math.floor(enriched.length * 0.35));
-  const frictionBps =
-    spec.estimatedSpreadBps * 0.5 + config.paperSlippageBps + spec.estimatedCommissionBps;
+  if (enriched.length < 60) {
+    return makeBlocked('Histórico insuficiente (< 60 velas M1)');
+  }
 
-  const rResults: number[] = [];
-  let activeSim: {
-    side: OmniV10Side;
-    entry: number;
-    initialSl: number;
-    sl: number;
-    tp: number;
-    beArmed: boolean;
-    trails: number;
-    riskPts: number;
-  } | null = null;
+  // Separação estrutural: 80% Walk-Forward (folds treino/teste rolantes) + 20% Holdout final intocado
+  const holdoutSplit = Math.floor(enriched.length * 0.8);
+  const candidateProfiles = createInitialV10ShadowVariants(spec.symbol);
 
-  for (let i = oosStart; i < enriched.length; i += 1) {
-    const bar = enriched[i];
-    if (activeSim) {
-      const dir = activeSim.side === 'MULTUP' ? 1 : -1;
-      // Ordem conservadora dentro da vela: verifica stop antes de alvo se ambos tocados
-      const slHit =
-        activeSim.side === 'MULTUP' ? bar.low <= activeSim.sl : bar.high >= activeSim.sl;
-      const tpHit =
-        activeSim.side === 'MULTUP' ? bar.high >= activeSim.tp : bar.low <= activeSim.tp;
+  const oosTradesList: OmniV10ClosedTrade[] = [];
+  let walkForwardFolds = 0;
+  let selectedBestConfig: OmniV10RiskConfig = config;
 
-      if (slHit) {
-        const grossPts = (activeSim.sl - activeSim.entry) * dir;
-        const costPts = activeSim.entry * (frictionBps / 10000);
-        rResults.push((grossPts - costPts) / activeSim.riskPts);
-        activeSim = null;
-        continue;
-      }
+  // Folds Walk-Forward reais quando há histórico suficiente (>= 400 velas); senão 1 janela OOS simples marcada como curta
+  if (holdoutSplit >= 320) {
+    const numFolds = Math.min(4, Math.max(2, Math.floor(holdoutSplit / 600)));
+    const foldSpan = Math.floor((holdoutSplit - 60) / (numFolds + 1));
+    walkForwardFolds = numFolds;
 
-      if (tpHit) {
-        const grossPts = (activeSim.tp - activeSim.entry) * dir;
-        const costPts = activeSim.entry * (frictionBps / 10000);
-        rResults.push((grossPts - costPts) / activeSim.riskPts);
-        activeSim = null;
-        continue;
-      }
+    for (let f = 0; f < numFolds; f += 1) {
+      const trainStart = 60 + f * foldSpan;
+      const trainEnd = trainStart + foldSpan;
+      const testEnd = f === numFolds - 1 ? holdoutSplit : Math.min(holdoutSplit, trainEnd + foldSpan);
 
-      // Simula Break-Even 1R e Trailing Stop ATR na máxima favorável da barra
-      const favorablePrice = activeSim.side === 'MULTUP' ? bar.high : bar.low;
-      const favR = ((favorablePrice - activeSim.entry) * dir) / activeSim.riskPts;
-
-      if (!activeSim.beArmed && favR >= config.breakEvenTriggerR) {
-        const buffer = activeSim.entry * ((frictionBps + 1) / 10000);
-        const bePrice =
-          activeSim.side === 'MULTUP' ? activeSim.entry + buffer : activeSim.entry - buffer;
-        if (
-          (activeSim.side === 'MULTUP' && bePrice > activeSim.sl) ||
-          (activeSim.side === 'MULTDOWN' && bePrice < activeSim.sl)
-        ) {
-          activeSim.sl = bePrice;
-          activeSim.beArmed = true;
+      // Treino: escolhe o perfil com maior expectância líquida no bloco de treino
+      let bestCfg: OmniV10RiskConfig = config;
+      let bestTrainExp = -Infinity;
+      for (const prof of candidateProfiles) {
+        const profCfg: OmniV10RiskConfig = { ...config, ...prof.overrides };
+        const trainRun = runUnifiedStrategyReplay({
+          candles: enriched,
+          spec,
+          config: profCfg,
+          dataSource,
+          startIndex: trainStart,
+          endIndex: trainEnd,
+          idPrefix: `wf-tr-${f}-${prof.id}`,
+        });
+        const trainExp =
+          trainRun.closedTrades.length > 0
+            ? trainRun.closedTrades.reduce((s, t) => s + t.rMultiple, 0) / trainRun.closedTrades.length
+            : -0.01;
+        if (trainExp > bestTrainExp) {
+          bestTrainExp = trainExp;
+          bestCfg = profCfg;
         }
       }
+      selectedBestConfig = bestCfg;
 
-      if (activeSim.beArmed && favR >= config.breakEvenTriggerR + 0.25) {
-        const candSl =
-          activeSim.side === 'MULTUP'
-            ? bar.close - bar.atr * config.trailingAtrMult
-            : bar.close + bar.atr * config.trailingAtrMult;
-        if (
-          (activeSim.side === 'MULTUP' && candSl > activeSim.sl + bar.atr * 0.12) ||
-          (activeSim.side === 'MULTDOWN' && candSl < activeSim.sl - bar.atr * 0.12)
-        ) {
-          activeSim.sl = candSl;
-          activeSim.trails += 1;
-        }
-      }
-      continue;
+      // Teste fora da amostra (OOS estrito)
+      const testRun = runUnifiedStrategyReplay({
+        candles: enriched,
+        spec,
+        config: bestCfg,
+        dataSource,
+        startIndex: trainEnd,
+        endIndex: testEnd,
+        idPrefix: `wf-te-${f}`,
+      });
+      oosTradesList.push(...testRun.closedTrades);
     }
-
-    // Sem posição aberta: avalia sinal OOS usando estritamente velas até i (sem look-ahead!)
-    const historySlice = enriched.slice(Math.max(0, i - 80), i + 1);
-    const localTel = computeOmniV10Telemetry(historySlice, [], spec, config);
-    if (localTel.recommendedStrategy === 'WAIT' || localTel.spreadBlocked) continue;
-
-    const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
-    const decision = evaluateOmniV10Signal({
-      candles: historySlice,
-      telemetry: localTel,
+  } else {
+    walkForwardFolds = 1;
+    const oosStart = Math.max(30, Math.floor(enriched.length * 0.35));
+    const singleRun = runUnifiedStrategyReplay({
+      candles: enriched,
       spec,
       config,
-      kelly: {
-        priorAlpha: 6,
-        priorBeta: 6,
-        sampleSize: 0,
-        posteriorWinRate: 0.5,
-        avgWinR: 1.3,
-        avgLossR: 1.0,
-        expectancyR: 0.15,
-        rawKellyFraction: 0.1,
-        quarterKellyFraction: 0.025,
-        recommendedStakeUsd: config.fixedStakeUsd,
-        maxSafeStakeUsd: config.fixedStakeUsd,
-      },
-      currentBid: bar.close - halfSpread,
-      currentAsk: bar.close + halfSpread,
+      dataSource,
+      startIndex: oosStart,
+      endIndex: enriched.length,
+      idPrefix: 'oos-quick',
     });
-
-    if (decision.action !== 'HOLD' && decision.stopDistancePts > 0) {
-      activeSim = {
-        side: decision.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
-        entry: decision.entryPrice,
-        initialSl: decision.stopLossPrice,
-        sl: decision.stopLossPrice,
-        tp: decision.takeProfitPrice,
-        beArmed: false,
-        trails: 0,
-        riskPts: decision.stopDistancePts,
-      };
-    }
+    oosTradesList.push(...singleRun.closedTrades);
   }
 
-  // Estatísticas finais da janela OOS
-  const latestTelemetry = computeOmniV10Telemetry(enriched.slice(-120), [], spec, config);
+  // Holdout final 20% intocado (avaliado uma única vez com a configuração vencedora do último fold)
+  const holdoutRun =
+    holdoutSplit >= 320 && enriched.length - holdoutSplit >= 40
+      ? runUnifiedStrategyReplay({
+          candles: enriched,
+          spec,
+          config: selectedBestConfig,
+          dataSource,
+          startIndex: holdoutSplit,
+          endIndex: enriched.length,
+          idPrefix: 'holdout',
+        })
+      : { closedTrades: [] as OmniV10ClosedTrade[], openPosition: null, lastEntryBarTs: 0 };
+
+  const rResults = oosTradesList.map((t) => t.rMultiple);
+  const holdoutR = holdoutRun.closedTrades.map((t) => t.rMultiple);
   const oosTrades = rResults.length;
+  const holdoutTrades = holdoutR.length;
+
   let wins = 0;
   let grossWinR = 0;
   let grossLossR = 0;
@@ -1500,14 +2391,15 @@ export function runWalkForwardOosValidation(params: {
   let peakR = 0;
   let maxDdR = 0;
 
-  for (const r of rResults) {
-    if (r >= 0) {
+  for (const t of oosTradesList) {
+    // Fase 1.2: vitória estritamente pnl > 0
+    if (t.pnlUsd > 0) {
       wins += 1;
-      grossWinR += r;
-    } else {
-      grossLossR += Math.abs(r);
+      grossWinR += Math.max(0, t.rMultiple);
+    } else if (t.pnlUsd < 0) {
+      grossLossR += Math.abs(t.rMultiple);
     }
-    cumR += r;
+    cumR += t.rMultiple;
     if (cumR > peakR) peakR = cumR;
     const dd = peakR - cumR;
     if (dd > maxDdR) maxDdR = dd;
@@ -1515,8 +2407,9 @@ export function runWalkForwardOosValidation(params: {
 
   const oosWinRate = oosTrades > 0 ? (wins / oosTrades) * 100 : 0;
   const oosExpectancyR = oosTrades > 0 ? cumR / oosTrades : 0;
-  const oosProfitFactor =
-    grossLossR > 1e-6 ? grossWinR / grossLossR : grossWinR > 0 ? 3.5 : 0;
+  // Fase 1.6: nunca inventa PF = 3.5 quando grossLoss == 0
+  const oosProfitFactor = grossLossR > 1e-6 ? Number((grossWinR / grossLossR).toFixed(2)) : null;
+  const oosProfitFactorLabel = formatProfitFactorLabel(oosProfitFactor, oosTrades, grossWinR);
 
   const rStd =
     oosTrades > 1
@@ -1525,68 +2418,84 @@ export function runWalkForwardOosValidation(params: {
             (oosTrades - 1)
         )
       : 1;
-  const oosSharpe = oosTrades >= 3 && rStd > 1e-6 ? (oosExpectancyR / rStd) * Math.sqrt(oosTrades) : 0;
+  // Renomeado para estatística t (Fase 1.6)
+  const oosTStat = oosTrades >= 3 && rStd > 1e-6 ? (oosExpectancyR / rStd) * Math.sqrt(oosTrades) : 0;
 
-  // Bootstrap determinístico (250 reamostragens) para limite inferior 90% da expectância OOS
-  let bootstrapLowerCiR = oosExpectancyR;
-  if (oosTrades >= 4) {
-    const rng = createSeededRng(
-      spec.symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17)
-    );
-    const bootMeans: number[] = [];
-    for (let rep = 0; rep < 250; rep += 1) {
-      let sum = 0;
-      for (let k = 0; k < oosTrades; k += 1) {
-        sum += rResults[Math.floor(rng() * oosTrades)];
-      }
-      bootMeans.push(sum / oosTrades);
-    }
-    bootMeans.sort((a, b) => a - b);
-    bootstrapLowerCiR = bootMeans[Math.floor(bootMeans.length * 0.1)];
-  }
+  // Bootstrap Circular por Blocos + correção Holm-Bonferroni para múltiplos ativos/variantes
+  const effectiveTrials = Math.max(1, numTestedTrials * candidateProfiles.length);
+  const alphaHolm = clamp(0.05 / effectiveTrials, 0.001, 0.05);
+  const blockSize = Math.max(3, Math.round(Math.pow(Math.max(1, oosTrades), 1 / 3)));
+  const symbolSeed = spec.symbol.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 17);
 
-  // Score composto transparente (0..100)
-  // Combina qualidade estrutural atual (entropia baixa, distância de H=0.5, ER claro) + OOS Expectancy & PF
-  const hurstEdge = Math.abs(latestTelemetry.hurstExponent - 0.5) * 2; // 0..0.7
-  const entropyQuality = clamp((1 - latestTelemetry.returnEntropy) / 0.25, 0, 1);
-  const erClarity =
-    latestTelemetry.kaufmanEr >= config.erTrendThreshold ||
-    latestTelemetry.kaufmanEr <= config.erRangeThreshold
-      ? 1
-      : 0.35;
+  const rawBlockBootstrapLowerCiR =
+    oosTrades >= 8
+      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 300, 0.05, symbolSeed)
+      : -1;
+  const bootstrapLowerCiR =
+    oosTrades >= 8
+      ? computeCircularBlockBootstrapLowerCi(rResults, blockSize, 400, alphaHolm, symbolSeed + 101)
+      : -1;
+  const deflatedSharpeProb = computeDeflatedSharpeProbability(rResults, effectiveTrials);
 
-  const structuralScore = (hurstEdge * 18 + entropyQuality * 14 + erClarity * 10); // até ~42
-  const oosScore =
-    oosTrades >= 3
-      ? clamp(oosExpectancyR * 52, -25, 34) +
-        clamp((Math.min(oosProfitFactor, 3.0) - 1.0) * 12, -15, 24)
-      : 8; // amostra curta recebe pontuação neutra
+  const holdoutExpectancyR =
+    holdoutTrades > 0 ? holdoutR.reduce((s, r) => s + r, 0) / holdoutTrades : 0;
+  const holdoutLowerCiR =
+    holdoutTrades >= 12
+      ? computeCircularBlockBootstrapLowerCi(
+          holdoutR,
+          Math.max(2, Math.round(Math.pow(holdoutTrades, 1 / 3))),
+          300,
+          0.05,
+          symbolSeed + 505
+        )
+      : -1;
 
-  const compositeScore = Math.round(clamp(structuralScore + oosScore, 0, 100));
+  // Critério rigoroso de Validação Profunda (Fase 1.6):
+  // >= 200 trades OOS, limite inferior bootstrap por blocos corrigido por Holm > 0, holdout > 0 e DSR >= 0.95
+  const passedDeepValidation =
+    oosTrades >= 200 &&
+    bootstrapLowerCiR > 0 &&
+    holdoutTrades >= 40 &&
+    holdoutLowerCiR > 0 &&
+    deflatedSharpeProb >= 0.95;
 
-  // Veredicto disciplinado (auto-bloqueio para ruído ou OOS negativo!)
+  const latestTelemetry = computeOmniV10Telemetry(enriched.slice(-256), [], spec, config);
+
+  // Score honesto (0..100) ancorado em evidência estatística real (sem inflar amostra curta)
+  const sampleConfidence = clamp(oosTrades / 200, 0, 1);
+  const statScore =
+    oosTrades >= 20
+      ? clamp(bootstrapLowerCiR * 120, -30, 45) + deflatedSharpeProb * 35
+      : 0;
+  const compositeScore = Math.round(clamp(statScore * sampleConfidence + (passedDeepValidation ? 20 : 0), 0, 100));
+
   let verdict: OmniV10HunterVerdict = 'OBSERVAR';
   let blockReason: string | null = null;
 
   if (latestTelemetry.returnEntropy >= config.entropyMaxThreshold) {
     verdict = 'BLOQUEADO';
-    blockReason = `Entropia ${(latestTelemetry.returnEntropy * 100).toFixed(1)}% (ruído puro)`;
-  } else if (oosTrades >= 4 && oosExpectancyR < -0.05) {
-    verdict = 'BLOQUEADO';
-    blockReason = `Expectância OOS negativa (${oosExpectancyR.toFixed(2)}R em ${oosTrades} trades)`;
+    blockReason = `Entropia ${(latestTelemetry.returnEntropy * 100).toFixed(1)}% (ruído elevado)`;
   } else if (latestTelemetry.spreadBlocked) {
     verdict = 'BLOQUEADO';
     blockReason = 'Spread alto em relação ao ATR atual';
-  } else if (compositeScore >= 66 && oosExpectancyR > 0.12 && oosTrades >= 3) {
+  } else if (oosTrades >= 20 && oosExpectancyR < 0) {
+    verdict = 'BLOQUEADO';
+    blockReason = `Expectância líquida OOS negativa (${oosExpectancyR.toFixed(2)}R em ${oosTrades} trades)`;
+  } else if (passedDeepValidation && compositeScore >= 72) {
     verdict = 'ELITE';
-  } else if (compositeScore >= 48 && oosExpectancyR >= 0) {
+  } else if (passedDeepValidation) {
     verdict = 'APROVADO';
   } else {
     verdict = 'OBSERVAR';
-    blockReason =
-      oosTrades < 3
-        ? `Amostra OOS curta (${oosTrades} trades) — aguarde mais liquidez`
-        : 'Edge moderado, observar evolução de regime';
+    if (oosTrades < 200) {
+      blockReason = `Amostra OOS insuficiente (${oosTrades}/200 trades) — execute Validação Profunda 20k M1`;
+    } else if (bootstrapLowerCiR <= 0) {
+      blockReason = `CI inferior (blocos + Holm) ${bootstrapLowerCiR.toFixed(3)}R <= 0 — indistinguível de acaso`;
+    } else if (holdoutLowerCiR <= 0) {
+      blockReason = `Holdout intocado não confirmou vantagem (CI ${holdoutLowerCiR.toFixed(3)}R <= 0)`;
+    } else {
+      blockReason = `Deflated Sharpe ${(deflatedSharpeProb * 100).toFixed(0)}% < 95% (risco de falso positivo)`;
+    }
   }
 
   const recommendedMultiplier = selectOptimalMultiplier(
@@ -1610,12 +2519,20 @@ export function runWalkForwardOosValidation(params: {
     atrPct: latestTelemetry.atrPct,
     oosTrades,
     oosWinRate: Number(oosWinRate.toFixed(1)),
-    oosProfitFactor: Number(oosProfitFactor.toFixed(2)),
-    oosExpectancyR: Number(oosExpectancyR.toFixed(2)),
-    oosSharpe: Number(oosSharpe.toFixed(2)),
+    oosProfitFactor,
+    oosProfitFactorLabel,
+    oosExpectancyR: Number(oosExpectancyR.toFixed(3)),
+    oosTStat: Number(oosTStat.toFixed(2)),
     oosMaxDrawdownR: Number(maxDdR.toFixed(2)),
     oosNetR: Number(cumR.toFixed(2)),
-    bootstrapLowerCiR: Number(bootstrapLowerCiR.toFixed(2)),
+    bootstrapLowerCiR: Number(bootstrapLowerCiR.toFixed(3)),
+    rawBlockBootstrapLowerCiR: Number(rawBlockBootstrapLowerCiR.toFixed(3)),
+    deflatedSharpeProb: Number(deflatedSharpeProb.toFixed(3)),
+    walkForwardFolds,
+    holdoutTrades,
+    holdoutExpectancyR: Number(holdoutExpectancyR.toFixed(3)),
+    holdoutLowerCiR: Number(holdoutLowerCiR.toFixed(3)),
+    passedDeepValidation,
     compositeScore,
     verdict,
     recommendedStrategy:
@@ -1630,13 +2547,13 @@ export function runWalkForwardOosValidation(params: {
   };
 }
 
-/** 13. MODELOS COMPETITIVOS DA ARENA SHADOW (3 PERFIS PARALELOS AO VIVO + PRÉ-AQUECIMENTO OOS) */
+/** 13. MODELOS COMPETITIVOS DA ARENA SHADOW (USANDO O MESMO SIMULADOR UNIFICADO) */
 export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10ShadowVariant[] {
   return [
     {
       id: 'KALMAN_ALPHA',
       name: 'Kalman Alpha v10 (Balanceado)',
-      description: 'Multi-Regime equilibrado: Hurst + Kalman Breakout + Keltner OU com Break-Even 1R.',
+      description: 'Multi-Regime equilibrado: Hurst Anis-Lloyd + Kalman Breakout + Keltner OU com Break-Even.',
       symbol,
       overrides: {
         erTrendThreshold: 0.48,
@@ -1653,7 +2570,8 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
       liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
-      profitFactor: 0,
+      profitFactor: null,
+      profitFactorLabel: '—',
       expectancyR: 0,
       maxDrawdownUsd: 0,
       peakPnlUsd: 0,
@@ -1661,7 +2579,7 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
     {
       id: 'TREND_SURFER',
       name: 'Hurst Trend Surfer',
-      description: 'Especialista em tendências persistentes (H > 0.55) com alvo longo 2.6x ATR e trailing solto.',
+      description: 'Especialista em tendências persistentes com alvo longo 2.6x ATR e trailing amplo.',
       symbol,
       overrides: {
         erTrendThreshold: 0.44,
@@ -1678,7 +2596,8 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
       liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
-      profitFactor: 0,
+      profitFactor: null,
+      profitFactorLabel: '—',
       expectancyR: 0,
       maxDrawdownUsd: 0,
       peakPnlUsd: 0,
@@ -1686,7 +2605,7 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
     {
       id: 'MEAN_SNIPER',
       name: 'Keltner OU Sniper',
-      description: 'Focado em reversão à média anti-persistente com stops curtos e realização ágil na EMA/VWAP.',
+      description: 'Focado em reversão à média com stops curtos e realização na EMA/VWAP.',
       symbol,
       overrides: {
         erTrendThreshold: 0.56,
@@ -1703,7 +2622,8 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
       liveTradesCount: 0,
       netPnlUsd: 0,
       winRate: 0,
-      profitFactor: 0,
+      profitFactor: null,
+      profitFactorLabel: '—',
       expectancyR: 0,
       maxDrawdownUsd: 0,
       peakPnlUsd: 0,
@@ -1712,20 +2632,21 @@ export function createInitialV10ShadowVariants(symbol = '1HZ25V'): OmniV10Shadow
 }
 
 export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): OmniV10ShadowVariant {
-  const trades = variant.closedTrades;
+  // Fase 0.1: somente trades em DERIV_WS contam nas métricas da Arena
+  const trades = variant.closedTrades.filter((t) => t.dataSource === 'DERIV_WS');
   if (trades.length === 0) {
     return {
       ...variant,
       netPnlUsd: 0,
       winRate: 0,
-      profitFactor: 0,
+      profitFactor: null,
+      profitFactorLabel: '—',
       expectancyR: 0,
       maxDrawdownUsd: 0,
       peakPnlUsd: 0,
     };
   }
 
-  // `closedTrades` é armazenado do mais recente para o mais antigo; percorre em ordem cronológica para drawdown exato!
   const chronological = [...trades].reverse();
   let wins = 0;
   let grossWin = 0;
@@ -1736,10 +2657,11 @@ export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): Om
   let maxDd = 0;
 
   for (const t of chronological) {
-    if (t.pnlUsd >= 0) {
+    // Fase 1.2: vitória estritamente pnlUsd > 0
+    if (t.pnlUsd > 0) {
       wins += 1;
       grossWin += t.pnlUsd;
-    } else {
+    } else if (t.pnlUsd < 0) {
       grossLoss += Math.abs(t.pnlUsd);
     }
     sumR += t.rMultiple;
@@ -1749,209 +2671,71 @@ export function recomputeShadowVariantMetrics(variant: OmniV10ShadowVariant): Om
     if (dd > maxDd) maxDd = dd;
   }
 
+  const profitFactor = grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : null;
+
   return {
     ...variant,
     netPnlUsd: Number(cumPnl.toFixed(2)),
     winRate: Number(((wins / trades.length) * 100).toFixed(1)),
-    profitFactor: Number((grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 3.5 : 0).toFixed(2)),
-    expectancyR: Number((sumR / trades.length).toFixed(2)),
+    profitFactor,
+    profitFactorLabel: formatProfitFactorLabel(profitFactor, trades.length, grossWin),
+    expectancyR: Number((sumR / trades.length).toFixed(3)),
     maxDrawdownUsd: Number(maxDd.toFixed(2)),
     peakPnlUsd: Number(peakPnl.toFixed(2)),
   };
 }
 
 /**
- * Pré-aquecimento instantâneo da Arena Shadow nas velas M1 reais carregadas da Deriv.
- * Roda os 3 perfis em paralelo na cauda Out-of-Sample (últimos 65%) com slippage,
- * comissão, Break-Even 1R, Trailing ATR e trava estrita de 1 entrada por vela M1.
+ * Pré-aquecimento da Arena Shadow usando EXATAMENTE o mesmo simulador unificado (`runUnifiedStrategyReplay`).
  */
 export function warmStartShadowVariants(params: {
   candles: OmniV10Candle[];
   spec: OmniV10AssetSpec;
   config: OmniV10RiskConfig;
+  dataSource?: OmniV10DataSource;
 }): OmniV10ShadowVariant[] {
-  const { candles, spec, config } = params;
+  const { candles, spec, config, dataSource = 'DERIV_WS' } = params;
   const baseVariants = createInitialV10ShadowVariants(spec.symbol);
-  if (candles.length < 45) return baseVariants;
+  if (dataSource !== 'DERIV_WS' || candles.length < 45) return baseVariants;
 
   const startIdx = Math.max(24, Math.floor(candles.length * 0.35));
-
-  // Pré-calcula Hurst e Entropia por barra 1 única vez para os 3 modelos (3x mais rápido!)
   const closes = candles.map((c) => c.close);
   const barHurst = new Map<number, number>();
   const barEntropy = new Map<number, number>();
   for (let i = startIdx; i < candles.length; i += 1) {
-    const winStart = Math.max(0, i - 119);
-    const slice = closes.slice(winStart, i + 1);
+    const slice = closes.slice(Math.max(0, i - 255), i + 1);
     barHurst.set(i, computeHurstExponent(slice));
     barEntropy.set(i, computeReturnEntropy(slice, 64));
   }
 
   return baseVariants.map((variant) => {
     const vCfg: OmniV10RiskConfig = { ...config, ...variant.overrides };
-    const closed: OmniV10ClosedTrade[] = [];
-    let openPos: OmniV10Position | null = null;
-    let lastEntryBarTs = 0;
+    const run = runUnifiedStrategyReplay({
+      candles,
+      spec,
+      config: vCfg,
+      dataSource,
+      startIndex: startIdx,
+      idPrefix: `sh-warm-${variant.id}`,
+      precomputedHurst: barHurst,
+      precomputedEntropy: barEntropy,
+    });
 
-    for (let i = startIdx; i < candles.length; i += 1) {
-      const bar = candles[i];
-
-      if (openPos) {
-        // Verifica stop antes de alvo dentro da barra (conservador)
-        const slHit =
-          openPos.side === 'MULTUP'
-            ? bar.low <= openPos.stopLossPrice
-            : bar.high >= openPos.stopLossPrice;
-        const tpHit =
-          openPos.side === 'MULTUP'
-            ? bar.high >= openPos.takeProfitPrice
-            : bar.low <= openPos.takeProfitPrice;
-
-        if (slHit || tpHit) {
-          const exitPrice = slHit ? openPos.stopLossPrice : openPos.takeProfitPrice;
-          const dir = openPos.side === 'MULTUP' ? 1 : -1;
-          const riskPts = Math.max(
-            Math.abs(openPos.entryPrice - openPos.initialStopLossPrice),
-            openPos.entryPrice * 0.0001
-          );
-          const rMult = Number((((exitPrice - openPos.entryPrice) * dir) / riskPts).toFixed(2));
-          const pnlRes = computeMultiplierPnlUsd({
-            side: openPos.side,
-            stakeUsd: openPos.stakeUsd,
-            multiplier: openPos.multiplier,
-            entryPrice: openPos.entryPrice,
-            currentPrice: exitPrice,
-            commissionUsd: openPos.commissionUsd,
-          });
-          const closeReason: OmniV10ClosedTrade['closeReason'] = pnlRes.stoppedOut
-            ? 'STOP_OUT'
-            : tpHit && !slHit
-            ? 'TAKE_PROFIT'
-            : openPos.trailingUpdates > 0
-            ? 'TRAILING_STOP'
-            : openPos.breakEvenArmed
-            ? 'BREAK_EVEN'
-            : 'STOP_LOSS';
-
-          closed.unshift({
-            id: openPos.id,
-            contractId: null,
-            symbol: spec.symbol,
-            side: openPos.side,
-            mode: 'DERIV_LIVE_PAPER',
-            stakeUsd: openPos.stakeUsd,
-            multiplier: openPos.multiplier,
-            entryPrice: openPos.entryPrice,
-            exitPrice,
-            openedAt: openPos.openedAt,
-            closedAt: bar.timestamp,
-            pnlUsd: pnlRes.pnlUsd,
-            commissionUsd: openPos.commissionUsd,
-            slippageBps: openPos.slippageBps,
-            rMultiple: rMult,
-            maxFavorableR: openPos.maxFavorableR,
-            maxAdverseR: openPos.maxAdverseR,
-            closeReason,
-            regimeAtEntry: openPos.regimeAtEntry,
-            strategyAtEntry: openPos.strategyAtEntry,
-          });
-          openPos = null;
-          continue;
-        }
-
-        // Atualiza Break-Even 1R / Trailing Stop ATR usando o ponto favorável da barra
-        const favorable = openPos.side === 'MULTUP' ? bar.high : bar.low;
-        const evalFav = evaluatePositionProtection({
-          position: openPos,
-          currentPrice: favorable,
-          atr: bar.atr,
-          config: vCfg,
-        });
-        openPos = {
-          ...evalFav.updatedPosition,
-          currentPrice: bar.close,
-        };
-        continue;
-      }
-
-      if (lastEntryBarTs === bar.timestamp) continue;
-
-      const historySlice = candles.slice(Math.max(0, i - 80), i + 1);
-      const tel = computeOmniV10Telemetry(historySlice, [], spec, vCfg, {
-        hurstExponent: barHurst.get(i),
-        returnEntropy: barEntropy.get(i),
-      });
-      if (tel.recommendedStrategy === 'WAIT' || tel.spreadBlocked) continue;
-
-      const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
-      const kelly = computeBayesianKellySnapshot(closed, vCfg.bankrollUsd, vCfg);
-      const dec = evaluateOmniV10Signal({
-        candles: historySlice,
-        telemetry: tel,
-        spec,
-        config: vCfg,
-        kelly,
-        currentBid: bar.close - halfSpread,
-        currentAsk: bar.close + halfSpread,
-      });
-
-      if (dec.action !== 'HOLD') {
-        const side: OmniV10Side = dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN';
-        const slip = (side === 'MULTUP' ? 1 : -1) * (vCfg.paperSlippageBps / 10000);
-        const fill = dec.entryPrice * (1 + slip);
-        const slDist = Math.abs(dec.entryPrice - dec.stopLossPrice);
-        const tpDist = Math.abs(dec.takeProfitPrice - dec.entryPrice);
-        const adjSl = side === 'MULTUP' ? fill - slDist : fill + slDist;
-        const adjTp = side === 'MULTUP' ? fill + tpDist : fill - tpDist;
-        const comm = Number(
-          (dec.stakeUsd * dec.multiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3)
-        );
-        lastEntryBarTs = bar.timestamp;
-        openPos = {
-          id: `sh-warm-${variant.id}-${bar.timestamp}`,
-          contractId: null,
-          symbol: spec.symbol,
-          side,
-          mode: 'DERIV_LIVE_PAPER',
-          stakeUsd: dec.stakeUsd,
-          multiplier: dec.multiplier,
-          entryPrice: fill,
-          currentPrice: fill,
-          stopLossPrice: adjSl,
-          initialStopLossPrice: adjSl,
-          takeProfitPrice: adjTp,
-          stopLossUsd: dec.stopLossUsd,
-          takeProfitUsd: dec.takeProfitUsd,
-          commissionUsd: comm,
-          slippageBps: vCfg.paperSlippageBps,
-          openedAt: bar.timestamp,
-          floatingPnlUsd: -comm,
-          rMultiple: 0,
-          maxFavorableR: 0,
-          maxAdverseR: 0,
-          breakEvenArmed: false,
-          trailingUpdates: 0,
-          regimeAtEntry: dec.regime,
-          strategyAtEntry: dec.strategy,
-          hurstAtEntry: tel.hurstExponent,
-          entropyAtEntry: tel.returnEntropy,
-          kalmanSlopeAtEntry: tel.kalmanSlopeNormalized,
-        };
-      }
-    }
+    // `closedTrades` na Arena fica do mais recente para o mais antigo
+    const newestFirst = [...run.closedTrades].reverse().slice(0, 80);
 
     return recomputeShadowVariantMetrics({
       ...variant,
-      openPosition: openPos,
-      closedTrades: closed.slice(0, 80),
-      lastEntryBarTs,
-      warmupTradesCount: closed.length,
+      openPosition: run.openPosition,
+      closedTrades: newestFirst,
+      lastEntryBarTs: run.lastEntryBarTs,
+      warmupTradesCount: run.closedTrades.length,
       liveTradesCount: 0,
     });
   });
 }
 
-/** Gerador de velas sintéticas de fallback (usado SOMENTE se Deriv WS estiver offline). */
+/** Gerador de velas sintéticas de pré-visualização offline (NUNCA usado para sinais, ordens, Kelly ou OOS). */
 export function generateFallbackSeedCandles(
   spec: OmniV10AssetSpec,
   count = 160
@@ -1964,24 +2748,13 @@ export function generateFallbackSeedCandles(
   const out: Array<{ timestamp: number; open: number; high: number; low: number; close: number; tickVolume: number }> = [];
 
   let price = spec.fallbackBasePrice;
-  let regimeDrift = 0.00025;
   for (let i = 0; i < count; i += 1) {
-    if (i % 32 === 0) {
-      const modePick = rng();
-      if (modePick < 0.38) regimeDrift = spec.fallbackBarVolPct * 0.48;
-      else if (modePick < 0.72) regimeDrift = -spec.fallbackBarVolPct * 0.48;
-      else regimeDrift = 0;
-    }
     const u1 = Math.max(1e-6, rng());
     const u2 = rng();
     const gauss = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-    const meanPull =
-      regimeDrift === 0 ? ((spec.fallbackBasePrice - price) / spec.fallbackBasePrice) * 0.08 : 0;
-
     const open = price;
-    const ret = regimeDrift + meanPull + gauss * spec.fallbackBarVolPct;
-    const close = Math.max(spec.pipSize * 10, open * (1 + ret));
-    const wickSpread = Math.abs(open * spec.fallbackBarVolPct * (0.45 + rng() * 0.85));
+    const close = Math.max(spec.pipSize * 10, open * (1 + gauss * spec.fallbackBarVolPct));
+    const wickSpread = Math.abs(open * spec.fallbackBarVolPct * (0.4 + rng() * 0.6));
     const high = Math.max(open, close) + wickSpread * rng();
     const low = Math.max(spec.pipSize * 5, Math.min(open, close) - wickSpread * rng());
     const ts = nowMin - (count - 1 - i) * 60000;

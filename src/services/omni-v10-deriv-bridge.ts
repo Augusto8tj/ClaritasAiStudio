@@ -17,22 +17,65 @@ import {
 } from '@/features/trading/services/deriv-connection-helper';
 import {
   generateFallbackSeedCandles,
-  getOmniV10AssetSpec,
   OMNI_V10_ASSET_UNIVERSE,
+  resolveOmniV10AssetSpec,
   runWalkForwardOosValidation,
 } from '@/engines/omni-v10-quant-engine';
 import type {
+  DerivActiveSymbolItem,
   HunterAssetScanResult,
   OmniV10AssetClass,
   OmniV10AssetSpec,
   OmniV10ConnectionState,
+  OmniV10DataSource,
   OmniV10ExecutionMode,
   OmniV10RiskConfig,
   OmniV10Side,
   OmniV10Tick,
 } from '@/types/omni-desk-v10';
 
-const PUBLIC_DERIV_WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
+/** Endpoint público oficial da Deriv Options API v1 (o legado ws.derivws.com?app_id=1089 retorna HTTP 530). */
+export const PUBLIC_DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
+
+/** Builders puros e testáveis alinhados ao contrato real da Deriv Options API v1. */
+export function buildDerivActiveSymbolsRequest(): { active_symbols: 'brief' } {
+  return { active_symbols: 'brief' };
+}
+
+export function buildDerivContractsForRequest(symbol: string): { contracts_for: string } {
+  return { contracts_for: symbol };
+}
+
+export function buildDerivMultiplierProposalRequest(params: {
+  symbol: string;
+  side: OmniV10Side;
+  stakeUsd: number;
+  multiplier: number;
+  currency: string;
+  stopLossUsd?: number;
+  takeProfitUsd?: number;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    proposal: 1,
+    amount: Number(params.stakeUsd.toFixed(2)),
+    basis: 'stake',
+    contract_type: params.side,
+    currency: params.currency || 'USD',
+    underlying_symbol: params.symbol,
+    multiplier: params.multiplier,
+  };
+  const limitOrder: Record<string, number> = {};
+  if (typeof params.stopLossUsd === 'number' && Number.isFinite(params.stopLossUsd) && params.stopLossUsd > 0) {
+    limitOrder.stop_loss = Number(Math.max(0.1, Math.min(params.stopLossUsd, params.stakeUsd * 0.95)).toFixed(2));
+  }
+  if (typeof params.takeProfitUsd === 'number' && Number.isFinite(params.takeProfitUsd) && params.takeProfitUsd > 0) {
+    limitOrder.take_profit = Number(Math.max(0.1, params.takeProfitUsd).toFixed(2));
+  }
+  if (Object.keys(limitOrder).length > 0) {
+    payload.limit_order = limitOrder;
+  }
+  return payload;
+}
 
 export interface RawOhlcCandle {
   timestamp: number;
@@ -52,6 +95,74 @@ export interface DerivOpenContractUpdate {
   status: string;
   sellSpot?: number;
   buyPrice?: number;
+  entrySpot?: number;
+  commissionUsd?: number;
+  contractType?: OmniV10Side;
+  multiplier?: number;
+  stakeUsd?: number;
+  stopLossUsd?: number;
+  takeProfitUsd?: number;
+}
+
+export interface DerivProposalQuote {
+  ok: boolean;
+  proposalId?: string;
+  askPrice?: number;
+  spot?: number;
+  commissionUsd?: number;
+  minStopLossUsd?: number;
+  maxStopLossUsd?: number;
+  minTakeProfitUsd?: number;
+  maxTakeProfitUsd?: number;
+  error?: string;
+}
+
+export interface SellWithRetryResult {
+  ok: boolean;
+  soldPrice?: number;
+  profitUsd?: number;
+  attempts: number;
+  error?: string;
+}
+
+/**
+ * Fase 0.3: Retry determinístico com backoff exponencial para fechamento (`sell`) na corretora.
+ * Nunca assume fechamento local em caso de erro — retorna o erro real e o número de tentativas.
+ */
+export async function sellWithRetry(
+  attemptFn: () => Promise<{ ok: boolean; soldPrice?: number; profitUsd?: number; error?: string }>,
+  options?: { maxAttempts?: number; baseDelayMs?: number }
+): Promise<SellWithRetryResult> {
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 3);
+  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? 350);
+  let lastError = 'Falha desconhecida ao enviar sell na corretora.';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await attemptFn();
+      if (res.ok) {
+        return {
+          ok: true,
+          soldPrice: res.soldPrice,
+          profitUsd: res.profitUsd,
+          attempts: attempt,
+        };
+      }
+      lastError = res.error || lastError;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (attempt < maxAttempts && baseDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * Math.pow(2, attempt - 1)));
+    }
+  }
+
+  return {
+    ok: false,
+    attempts: maxAttempts,
+    error: lastError,
+  };
 }
 
 export interface DerivAuthCheckStatus {
@@ -100,12 +211,14 @@ function readStoredDerivToken(accountType: DerivAccountType): string | null {
 export async function scanDerivUniverseOos(params: {
   config: OmniV10RiskConfig;
   filterClass: 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
+  customAssets?: OmniV10AssetSpec[];
   signal?: AbortSignal;
   onProgress?: (completed: number, total: number, result: HunterAssetScanResult) => void;
 }): Promise<HunterAssetScanResult[]> {
-  const { config, filterClass, signal, onProgress } = params;
+  const { config, filterClass, customAssets, signal, onProgress } = params;
 
-  const assets = OMNI_V10_ASSET_UNIVERSE.filter((asset) => {
+  const sourceUniverse = customAssets && customAssets.length > 0 ? customAssets : OMNI_V10_ASSET_UNIVERSE;
+  const assets = sourceUniverse.filter((asset) => {
     if (filterClass === 'ALL') return true;
     if (filterClass === 'SYNTH_24X7') {
       return asset.assetClass === 'SYNTH_1S' || asset.assetClass === 'SYNTH_CLASSIC';
@@ -253,6 +366,7 @@ export async function scanDerivUniverseOos(params: {
             spec,
             config,
             dataSource: source,
+            numTestedTrials: assets.length,
           });
           completed += 1;
           onProgress?.(completed, assets.length, report);
@@ -288,14 +402,191 @@ export async function scanDerivUniverseOos(params: {
   });
 }
 
+/**
+ * Fase 1.6: Download paginado de histórico profundo M1 real na Deriv (até 20.000 velas, ~14 dias)
+ * via paginação reversa de 2.000 velas por chamada em `ticks_history`.
+ */
+export async function fetchPaginatedDerivCandles(params: {
+  symbol: string;
+  targetCount?: number;
+  signal?: AbortSignal;
+  onProgress?: (loaded: number, target: number) => void;
+}): Promise<{ candles: RawOhlcCandle[]; source: 'DERIV_WS' | 'ERROR'; error?: string }> {
+  const targetCount = Math.max(500, Math.min(25000, params.targetCount ?? 20000));
+  const PAGE_SIZE = 2000;
+
+  if (typeof WebSocket === 'undefined') {
+    return { candles: [], source: 'ERROR', error: 'WebSocket indisponível neste ambiente.' };
+  }
+
+  let ws: WebSocket | null = null;
+  let nextReqId = 500;
+  const pending = new Map<
+    number,
+    { resolve: (data: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+
+  const opened = await new Promise<boolean>((resolve) => {
+    try {
+      const socket = new WebSocket(PUBLIC_DERIV_WS_URL);
+      ws = socket;
+      const timer = setTimeout(() => {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        resolve(false);
+      }, 9000);
+      socket.onopen = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      socket.onerror = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          const reqId = typeof msg.req_id === 'number' ? msg.req_id : null;
+          if (reqId !== null && pending.has(reqId)) {
+            const handler = pending.get(reqId)!;
+            pending.delete(reqId);
+            handler.resolve(msg);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      socket.onclose = () => {
+        for (const [, h] of pending) {
+          h.reject(new Error('WebSocket fechado durante download paginado'));
+        }
+        pending.clear();
+      };
+    } catch {
+      resolve(false);
+    }
+  });
+
+  if (!opened || !ws) {
+    return { candles: [], source: 'ERROR', error: 'Não foi possível abrir WebSocket público da Deriv.' };
+  }
+
+  const requestPage = (endParam: string | number): Promise<RawOhlcCandle[]> => {
+    const reqId = nextReqId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        resolve([]);
+      }, 9000);
+
+      pending.set(reqId, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          if (msg.error || !Array.isArray(msg.candles)) {
+            resolve([]);
+            return;
+          }
+          const mapped: RawOhlcCandle[] = (msg.candles as Array<Record<string, unknown>>)
+            .map((c) => ({
+              timestamp: Number(c.epoch) * 1000,
+              open: Number(c.open),
+              high: Number(c.high),
+              low: Number(c.low),
+              close: Number(c.close),
+            }))
+            .filter(
+              (c) =>
+                Number.isFinite(c.timestamp) &&
+                Number.isFinite(c.open) &&
+                Number.isFinite(c.close)
+            );
+          resolve(mapped);
+        },
+        reject: () => {
+          clearTimeout(timer);
+          resolve([]);
+        },
+      });
+
+      try {
+        ws?.send(
+          JSON.stringify({
+            ticks_history: params.symbol,
+            adjust_start_time: 1,
+            count: PAGE_SIZE,
+            end: endParam,
+            granularity: 60,
+            style: 'candles',
+            req_id: reqId,
+          })
+        );
+      } catch {
+        clearTimeout(timer);
+        pending.delete(reqId);
+        resolve([]);
+      }
+    });
+  };
+
+  const byEpoch = new Map<number, RawOhlcCandle>();
+  let endCursor: string | number = 'latest';
+  const maxPages = Math.ceil(targetCount / PAGE_SIZE) + 2;
+
+  try {
+    for (let page = 0; page < maxPages; page += 1) {
+      if (params.signal?.aborted) break;
+      const chunk = await requestPage(endCursor);
+      if (chunk.length === 0) break;
+
+      let oldestTs = Infinity;
+      let added = 0;
+      for (const c of chunk) {
+        if (!byEpoch.has(c.timestamp)) {
+          byEpoch.set(c.timestamp, c);
+          added += 1;
+        }
+        if (c.timestamp < oldestTs) oldestTs = c.timestamp;
+      }
+
+      params.onProgress?.(Math.min(targetCount, byEpoch.size), targetCount);
+      if (byEpoch.size >= targetCount || added === 0 || !Number.isFinite(oldestTs)) break;
+
+      endCursor = Math.floor(oldestTs / 1000) - 1;
+      await new Promise((r) => setTimeout(r, 140));
+    }
+  } finally {
+    try {
+      const sock = ws as WebSocket | null;
+      if (sock && sock.readyState === WebSocket.OPEN) sock.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  const sorted = Array.from(byEpoch.values()).sort((a, b) => a.timestamp - b.timestamp);
+  if (sorted.length < 200) {
+    return {
+      candles: sorted,
+      source: 'ERROR',
+      error: `A Deriv retornou apenas ${sorted.length} velas M1 para ${params.symbol}.`,
+    };
+  }
+  return { candles: sorted.slice(-targetCount), source: 'DERIV_WS' };
+}
+
 export interface OmniV10BridgeCallbacks {
   onConnectionChange: (state: OmniV10ConnectionState, detail?: string) => void;
   onAccountInfo: (info: { loginId: string | null; balanceUsd: number; currency: string }) => void;
-  onHistoryCandles: (symbol: string, candles: RawOhlcCandle[], source: 'DERIV_WS' | 'FALLBACK_SIM') => void;
+  onHistoryCandles: (symbol: string, candles: RawOhlcCandle[], source: OmniV10DataSource) => void;
   onTick: (tick: OmniV10Tick) => void;
   onPing: (pingMs: number) => void;
   onContractUpdate: (update: DerivOpenContractUpdate) => void;
+  onRecoveredPortfolio?: (contracts: DerivOpenContractUpdate[]) => void;
   onLiveMultipliers?: (symbol: string, multipliers: number[]) => void;
+  onActiveSymbols?: (symbols: DerivActiveSymbolItem[]) => void;
 }
 
 /**
@@ -318,6 +609,7 @@ export class OmniV10DerivBridge {
   private tickSubscriptionId: string | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  private fallbackRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private lastMidBySymbol = new Map<string, number>();
@@ -373,10 +665,11 @@ export class OmniV10DerivBridge {
           } catch {
             // ignore
           }
+          const timeoutMsg = `Timeout (10s) ao conectar em ${wsUrl.split('?')[0]}.`;
           if (this.mode === 'DERIV_LIVE_PAPER') {
-            this.startFallbackSim(this.symbol);
+            this.startFallbackSim(this.symbol, timeoutMsg);
           } else {
-            this.callbacks.onConnectionChange('ERROR', 'Timeout ao conectar na API WebSocket da Deriv.');
+            this.callbacks.onConnectionChange('ERROR', timeoutMsg);
           }
         }
       }, 10000);
@@ -418,11 +711,15 @@ export class OmniV10DerivBridge {
           this.callbacks.onConnectionChange(
             this.mode === 'DERIV_API_REAL' ? 'AUTHORIZED_REAL' : 'AUTHORIZED_DEMO'
           );
+
+          // Fase 0.3: Reconcilia portfólio aberto na corretora ao conectar/reconectar
+          void this.reconcileOpenPortfolio();
         } else {
-          this.callbacks.onConnectionChange('LIVE_DERIV');
+          this.callbacks.onConnectionChange('LIVE_DERIV', `Conectado ao feed real Deriv (${wsUrl.split('?')[0]}).`);
         }
 
         this.startPingLoop();
+        void this.fetchActiveSymbols();
         await this.subscribeSymbol(this.symbol);
       };
 
@@ -433,17 +730,18 @@ export class OmniV10DerivBridge {
       socket.onerror = () => {
         clearTimeout(connectTimeout);
         if (this.disposed) return;
+        const errDetail = `Erro de handshake WebSocket em ${wsUrl.split('?')[0]} (rede/proxy/firewall).`;
         if (this.mode === 'DERIV_LIVE_PAPER' && !this.fallbackTimer) {
-          this.startFallbackSim(this.symbol);
+          this.startFallbackSim(this.symbol, errDetail);
         } else if (this.mode !== 'DERIV_LIVE_PAPER') {
-          this.callbacks.onConnectionChange('ERROR', 'Erro de comunicação WebSocket com a Deriv.');
+          this.callbacks.onConnectionChange('ERROR', errDetail);
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (closeEv) => {
         clearTimeout(connectTimeout);
         for (const [, p] of this.pending) {
-          p.reject(new Error('Conexão WebSocket fechada'));
+          p.reject(new Error(`Conexão WebSocket fechada (code=${closeEv.code}${closeEv.reason ? `, reason=${closeEv.reason}` : ''})`));
         }
         this.pending.clear();
         if (!this.disposed && !this.fallbackTimer) {
@@ -452,7 +750,7 @@ export class OmniV10DerivBridge {
             const delayMs = Math.min(15000, 1800 * Math.pow(2, this.reconnectAttempts - 1));
             this.callbacks.onConnectionChange(
               'CONNECTING',
-              `Conexão Deriv interrompida — reconectando em ${Math.round(delayMs / 1000)}s (tentativa ${this.reconnectAttempts}/5)...`
+              `WebSocket Deriv fechado (code=${closeEv.code}${closeEv.reason ? `, ${closeEv.reason}` : ''}) — reconectando em ${Math.round(delayMs / 1000)}s (tentativa ${this.reconnectAttempts}/5)...`
             );
             this.reconnectTimer = setTimeout(() => {
               if (!this.disposed) {
@@ -460,15 +758,19 @@ export class OmniV10DerivBridge {
               }
             }, delayMs);
           } else {
-            this.callbacks.onConnectionChange('DISCONNECTED', 'WebSocket Deriv encerrado após 5 tentativas de reconexão.');
+            this.callbacks.onConnectionChange(
+              'DISCONNECTED',
+              `WebSocket Deriv encerrado após 5 tentativas (último code=${closeEv.code}).`
+            );
           }
         }
       };
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Exceção ao abrir WebSocket Deriv.';
       if (this.mode === 'DERIV_LIVE_PAPER') {
-        this.startFallbackSim(symbol);
+        this.startFallbackSim(symbol, msg);
       } else {
-        this.callbacks.onConnectionChange('ERROR', 'Não foi possível inicializar WebSocket Deriv.');
+        this.callbacks.onConnectionChange('ERROR', msg);
       }
     }
   }
@@ -491,6 +793,10 @@ export class OmniV10DerivBridge {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.fallbackRetryTimer) {
+      clearTimeout(this.fallbackRetryTimer);
+      this.fallbackRetryTimer = null;
     }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
@@ -519,8 +825,37 @@ export class OmniV10DerivBridge {
     this.pending.clear();
   }
 
+  private async fetchActiveSymbols(): Promise<void> {
+    if (!this.callbacks.onActiveSymbols || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const res = await this.sendRequest(buildDerivActiveSymbolsRequest());
+      const rawList = Array.isArray(res.active_symbols)
+        ? (res.active_symbols as Array<Record<string, unknown>>)
+        : [];
+      const items: DerivActiveSymbolItem[] = [];
+      for (const rec of rawList) {
+        const sym = String(rec.underlying_symbol ?? rec.symbol ?? '').trim();
+        if (!sym) continue;
+        items.push({
+          symbol: sym,
+          displayName: String(rec.underlying_symbol_name ?? rec.display_name ?? sym),
+          market: String(rec.market ?? 'other'),
+          submarket: String(rec.submarket ?? ''),
+          pipSize: Number(rec.pip_size ?? rec.pip ?? 0.01) || 0.01,
+          exchangeIsOpen: Number(rec.exchange_is_open ?? 1) === 1,
+          isTradingSuspended: Number(rec.is_trading_suspended ?? 0) === 1,
+        });
+      }
+      if (items.length > 0) {
+        this.callbacks.onActiveSymbols(items);
+      }
+    } catch {
+      // Mantém lista padrão caso active_symbols falhe transitoriamente
+    }
+  }
+
   private async subscribeSymbol(symbol: string): Promise<void> {
-    const spec = getOmniV10AssetSpec(symbol);
+    const isRealOrDemo = this.mode === 'DERIV_API_DEMO' || this.mode === 'DERIV_API_REAL';
 
     // Cancela assinatura anterior de ticks
     if (this.tickSubscriptionId && this.ws?.readyState === WebSocket.OPEN) {
@@ -532,7 +867,7 @@ export class OmniV10DerivBridge {
       this.tickSubscriptionId = null;
     }
 
-    // 1. Baixa histórico de 160 velas M1 reais da Deriv
+    // 1. Baixa histórico de 160 velas M1 reais da Deriv (Fase 0.1: NUNCA gera fallback sintético em Demo/Real!)
     try {
       const res = await this.sendRequest({
         ticks_history: symbol,
@@ -542,6 +877,13 @@ export class OmniV10DerivBridge {
         granularity: 60,
         style: 'candles',
       });
+      if (res.error) {
+        const errObj = res.error as Record<string, unknown>;
+        const errMsg = `Deriv ticks_history(${symbol}) rejeitado: ${String(errObj.code ?? '')} ${String(errObj.message ?? 'erro desconhecido')}`.trim();
+        this.callbacks.onConnectionChange(isRealOrDemo ? 'ERROR' : 'LIVE_DERIV', errMsg);
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        return;
+      }
       const raw = Array.isArray(res.candles)
         ? (res.candles as Array<Record<string, unknown>>)
         : [];
@@ -556,41 +898,56 @@ export class OmniV10DerivBridge {
         this.lastMidBySymbol.set(symbol, mapped[mapped.length - 1].close);
         this.callbacks.onHistoryCandles(symbol, mapped, 'DERIV_WS');
       } else {
-        const seed = generateFallbackSeedCandles(spec, 160);
-        this.lastMidBySymbol.set(symbol, seed[seed.length - 1].close);
-        this.callbacks.onHistoryCandles(symbol, seed, 'FALLBACK_SIM');
+        const detail = `Histórico insuficiente da Deriv para ${symbol} (${raw.length} velas — ativo pode estar fechado).`;
+        this.callbacks.onConnectionChange(isRealOrDemo ? 'ERROR' : 'LIVE_DERIV', detail);
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        return;
       }
-    } catch {
-      const seed = generateFallbackSeedCandles(spec, 160);
-      this.lastMidBySymbol.set(symbol, seed[seed.length - 1].close);
-      this.callbacks.onHistoryCandles(symbol, seed, 'FALLBACK_SIM');
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Falha ao obter histórico M1 da Deriv.';
+      if (isRealOrDemo) {
+        this.callbacks.onConnectionChange('ERROR', `Falha em ticks_history(${symbol}): ${errMsg}`);
+        this.callbacks.onHistoryCandles(symbol, [], 'DERIV_WS');
+        return;
+      }
+      this.startFallbackSim(symbol, `Falha em ticks_history(${symbol}): ${errMsg}`);
+      return;
     }
 
     // 2. Assina stream de ticks em tempo real
     try {
       const tickRes = await this.sendRequest({ ticks: symbol, subscribe: 1 });
-      const sub = tickRes.subscription as Record<string, unknown> | undefined;
-      if (sub?.id) {
-        this.tickSubscriptionId = String(sub.id);
+      if (tickRes.error) {
+        const errObj = tickRes.error as Record<string, unknown>;
+        this.callbacks.onConnectionChange(
+          isRealOrDemo ? 'ERROR' : 'LIVE_DERIV',
+          `Deriv ticks(${symbol}) indisponível: ${String(errObj.message ?? 'mercado fechado')}`
+        );
+      } else {
+        const sub = tickRes.subscription as Record<string, unknown> | undefined;
+        if (sub?.id) {
+          this.tickSubscriptionId = String(sub.id);
+        }
+        if (tickRes.tick) {
+          this.emitTickFrame(tickRes.tick as Record<string, unknown>);
+        }
       }
-      if (tickRes.tick) {
-        this.emitTickFrame(tickRes.tick as Record<string, unknown>);
-      }
-    } catch {
-      // Se mercado fechado (ex.: Forex fim de semana), avisa mantendo o histórico carregado
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'erro na assinatura de ticks';
+      this.callbacks.onConnectionChange(
+        isRealOrDemo ? 'ERROR' : 'LIVE_DERIV',
+        `Assinatura ticks(${symbol}) falhou: ${errMsg}`
+      );
     }
 
-    // 3. Descobre multiplicadores reais ativos na Deriv via contracts_for (em paralelo, não bloqueante)
+    // 3. Descobre multiplicadores reais ativos na Deriv via contracts_for (sem `currency`, conforme API Options v1)
     void this.fetchLiveMultipliers(symbol);
   }
 
   private async fetchLiveMultipliers(symbol: string): Promise<void> {
     if (!this.callbacks.onLiveMultipliers || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
-      const res = await this.sendRequest({
-        contracts_for: symbol,
-        currency: this.currency || 'USD',
-      });
+      const res = await this.sendRequest(buildDerivContractsForRequest(symbol));
       const cf = res.contracts_for as Record<string, unknown> | undefined;
       const available = Array.isArray(cf?.available)
         ? (cf?.available as Array<Record<string, unknown>>)
@@ -615,6 +972,115 @@ export class OmniV10DerivBridge {
   }
 
   /**
+   * Fase 0.3: Consulta `{ portfolio: 1 }` ao conectar/reconectar em Demo/Real e re-assina
+   * `proposal_open_contract` para cada contrato Multiplier aberto, garantindo a corretora
+   * como única fonte da verdade.
+   */
+  public async reconcileOpenPortfolio(): Promise<DerivOpenContractUpdate[]> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return [];
+    if (this.mode !== 'DERIV_API_DEMO' && this.mode !== 'DERIV_API_REAL') return [];
+
+    try {
+      const res = await this.sendRequest({ portfolio: 1 });
+      const portfolio = res.portfolio as Record<string, unknown> | undefined;
+      const contracts = Array.isArray(portfolio?.contracts)
+        ? (portfolio.contracts as Array<Record<string, unknown>>)
+        : [];
+      const recovered: DerivOpenContractUpdate[] = [];
+
+      for (const item of contracts) {
+        const contractId = Number(item.contract_id ?? 0);
+        const cType = String(item.contract_type ?? '');
+        if (!contractId || (cType !== 'MULTUP' && cType !== 'MULTDOWN')) continue;
+
+        try {
+          const pocRes = await this.sendRequest({
+            proposal_open_contract: 1,
+            contract_id: contractId,
+            subscribe: 1,
+          });
+          const poc = pocRes.proposal_open_contract as Record<string, unknown> | undefined;
+          if (poc) {
+            const mapped = this.parseOpenContract(poc);
+            if (mapped && !mapped.isSold) {
+              recovered.push(mapped);
+            }
+          }
+        } catch {
+          // Segue reconciliando os demais contratos
+        }
+      }
+
+      if (this.callbacks.onRecoveredPortfolio) {
+        this.callbacks.onRecoveredPortfolio(recovered);
+      }
+      return recovered;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Fase 0.5 & 1.3: Consulta uma cotação `proposal` real antes da compra para ler a comissão
+   * exata em USD e os limites `validation_params.stop_loss.{min,max}` reais da Deriv.
+   */
+  public async quoteMultiplierProposal(params: {
+    symbol: string;
+    side: OmniV10Side;
+    stakeUsd: number;
+    multiplier: number;
+    stopLossUsd?: number;
+    takeProfitUsd?: number;
+  }): Promise<DerivProposalQuote> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return { ok: false, error: 'WebSocket da Deriv não está conectado.' };
+    }
+    try {
+      const res = await this.sendRequest(
+        buildDerivMultiplierProposalRequest({
+          symbol: params.symbol,
+          side: params.side,
+          stakeUsd: params.stakeUsd,
+          multiplier: params.multiplier,
+          currency: this.currency || 'USD',
+          stopLossUsd: params.stopLossUsd,
+          takeProfitUsd: params.takeProfitUsd,
+        })
+      );
+      if (res.error) {
+        const errObj = res.error as Record<string, unknown>;
+        return { ok: false, error: String(errObj.message || 'Cotação proposal rejeitada pela Deriv') };
+      }
+      const proposal = res.proposal as Record<string, unknown> | undefined;
+      if (!proposal?.id) {
+        return { ok: false, error: 'Cotação proposal sem ID.' };
+      }
+      const valParams = proposal.validation_params as Record<string, Record<string, unknown>> | undefined;
+      const slMin = Number(valParams?.stop_loss?.min);
+      const slMax = Number(valParams?.stop_loss?.max);
+      const tpMin = Number(valParams?.take_profit?.min);
+      const tpMax = Number(valParams?.take_profit?.max);
+      const commission = Number(proposal.commission);
+      return {
+        ok: true,
+        proposalId: String(proposal.id),
+        askPrice: Number(proposal.ask_price ?? params.stakeUsd),
+        spot: Number(proposal.spot ?? this.lastMidBySymbol.get(params.symbol) ?? 0),
+        commissionUsd: Number.isFinite(commission) ? commission : 0,
+        minStopLossUsd: Number.isFinite(slMin) ? slMin : undefined,
+        maxStopLossUsd: Number.isFinite(slMax) ? slMax : undefined,
+        minTakeProfitUsd: Number.isFinite(tpMin) ? tpMin : undefined,
+        maxTakeProfitUsd: Number.isFinite(tpMax) ? tpMax : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro ao consultar proposal na Deriv.',
+      };
+    }
+  }
+
+  /**
    * Executa ordem nativa Deriv Multiplier (MULTUP / MULTDOWN) via API real/demo.
    */
   public async executeMultiplierOrder(params: {
@@ -629,6 +1095,7 @@ export class OmniV10DerivBridge {
     contractId?: number;
     buyPrice?: number;
     entrySpot?: number;
+    commissionUsd?: number;
     error?: string;
   }> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -636,19 +1103,18 @@ export class OmniV10DerivBridge {
     }
 
     try {
-      const proposalRes = await this.sendRequest({
-        proposal: 1,
-        amount: Number(params.stakeUsd.toFixed(2)),
-        basis: 'stake',
-        contract_type: params.side,
-        currency: this.currency || 'USD',
-        symbol: params.symbol,
-        multiplier: params.multiplier,
-        limit_order: {
-          stop_loss: Number(Math.max(0.2, Math.min(params.stopLossUsd, params.stakeUsd * 0.95)).toFixed(2)),
-          take_profit: Number(Math.max(0.3, params.takeProfitUsd).toFixed(2)),
-        },
-      });
+      // Fase 0.2: usa `underlying_symbol` (contrato real da Deriv Options API v1)
+      const proposalRes = await this.sendRequest(
+        buildDerivMultiplierProposalRequest({
+          symbol: params.symbol,
+          side: params.side,
+          stakeUsd: params.stakeUsd,
+          multiplier: params.multiplier,
+          currency: this.currency || 'USD',
+          stopLossUsd: params.stopLossUsd,
+          takeProfitUsd: params.takeProfitUsd,
+        })
+      );
 
       if (proposalRes.error) {
         const errObj = proposalRes.error as Record<string, unknown>;
@@ -676,18 +1142,20 @@ export class OmniV10DerivBridge {
         return { ok: false, error: 'Contrato Multiplier não retornou contract_id.' };
       }
 
-      // Assina atualizações em tempo real do contrato aberto
+      // Assina atualizações em tempo real do contrato aberto (sobrevive a trocas de símbolo)
       this.sendRequest({
         proposal_open_contract: 1,
         contract_id: contractId,
         subscribe: 1,
       }).catch(() => {});
 
+      const realCommission = Number(proposal.commission);
       return {
         ok: true,
         contractId,
         buyPrice: Number(buy?.buy_price ?? params.stakeUsd),
         entrySpot: Number(proposal.spot ?? this.lastMidBySymbol.get(params.symbol) ?? 0),
+        commissionUsd: Number.isFinite(realCommission) ? realCommission : undefined,
       };
     } catch (err) {
       return {
@@ -698,7 +1166,8 @@ export class OmniV10DerivBridge {
   }
 
   /**
-   * Atualiza o Stop Loss / Take Profit de um contrato Multiplier aberto (Break-Even 1R / Trailing).
+   * Atualiza o Stop Loss / Take Profit de um contrato Multiplier aberto (apenas redução de perda;
+   * proteção no lucro deve usar fechamento local via `sellMultiplierContract`).
    */
   public async updateMultiplierLimits(params: {
     contractId: number;
@@ -725,18 +1194,36 @@ export class OmniV10DerivBridge {
     }
   }
 
-  /** Fecha imediatamente um contrato Multiplier aberto na Deriv (Manual / Kill Switch / HWM Lock). */
-  public async sellMultiplierContract(contractId: number): Promise<boolean> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-    try {
-      const res = await this.sendRequest({
-        sell: contractId,
-        price: 0,
-      });
-      return !res.error;
-    } catch {
-      return false;
-    }
+  /**
+   * Fase 0.3: Fecha contrato Multiplier aberto na Deriv com retry (até 3 tentativas)
+   * e retorna resultado explícito (nunca assume sucesso silencioso).
+   */
+  public async sellMultiplierContract(contractId: number): Promise<SellWithRetryResult> {
+    return sellWithRetry(
+      async () => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          return { ok: false, error: 'WebSocket da Deriv fechado durante sell.' };
+        }
+        const res = await this.sendRequest({
+          sell: contractId,
+          price: 0,
+        });
+        if (res.error) {
+          const errObj = res.error as Record<string, unknown>;
+          return {
+            ok: false,
+            error: String(errObj.message || errObj.code || 'Deriv rejeitou sell'),
+          };
+        }
+        const sellObj = res.sell as Record<string, unknown> | undefined;
+        const soldFor = Number(sellObj?.sold_for);
+        return {
+          ok: true,
+          soldPrice: Number.isFinite(soldFor) ? soldFor : undefined,
+        };
+      },
+      { maxAttempts: 3, baseDelayMs: 350 }
+    );
   }
 
   private sendRequest(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -818,21 +1305,43 @@ export class OmniV10DerivBridge {
         });
       }
     } else if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract) {
-      const poc = msg.proposal_open_contract as Record<string, unknown>;
-      const contractId = Number(poc.contract_id ?? 0);
-      if (contractId > 0) {
-        this.callbacks.onContractUpdate({
-          contractId,
-          symbol: String(poc.underlying ?? this.symbol),
-          currentSpot: Number(poc.current_spot ?? poc.entry_spot ?? 0),
-          profitUsd: Number(poc.profit ?? 0),
-          isSold: Boolean(poc.is_sold),
-          status: String(poc.status ?? 'open'),
-          sellSpot: poc.exit_tick ? Number(poc.exit_tick) : undefined,
-          buyPrice: poc.buy_price ? Number(poc.buy_price) : undefined,
-        });
+      const parsed = this.parseOpenContract(msg.proposal_open_contract as Record<string, unknown>);
+      if (parsed) {
+        this.callbacks.onContractUpdate(parsed);
       }
     }
+  }
+
+  private parseOpenContract(poc: Record<string, unknown>): DerivOpenContractUpdate | null {
+    const contractId = Number(poc.contract_id ?? 0);
+    if (!contractId || contractId <= 0) return null;
+    const limitOrder = poc.limit_order as Record<string, Record<string, unknown>> | undefined;
+    const slVal = Number(limitOrder?.stop_loss?.order_amount);
+    const tpVal = Number(limitOrder?.take_profit?.order_amount);
+    const cType = String(poc.contract_type ?? '');
+    const contractType: OmniV10Side | undefined =
+      cType === 'MULTUP' || cType === 'MULTDOWN' ? cType : undefined;
+    const mult = Number(poc.multiplier);
+    const entrySpot = Number(poc.entry_spot);
+    const comm = Number(poc.commission);
+    const buyPrice = Number(poc.buy_price);
+    return {
+      contractId,
+      symbol: String(poc.underlying ?? poc.underlying_symbol ?? this.symbol),
+      currentSpot: Number(poc.current_spot ?? poc.entry_spot ?? 0),
+      profitUsd: Number(poc.profit ?? 0),
+      isSold: Boolean(poc.is_sold),
+      status: String(poc.status ?? 'open'),
+      sellSpot: poc.exit_tick ? Number(poc.exit_tick) : undefined,
+      buyPrice: Number.isFinite(buyPrice) ? buyPrice : undefined,
+      entrySpot: Number.isFinite(entrySpot) && entrySpot > 0 ? entrySpot : undefined,
+      commissionUsd: Number.isFinite(comm) ? comm : undefined,
+      contractType,
+      multiplier: Number.isFinite(mult) && mult > 0 ? mult : undefined,
+      stakeUsd: Number.isFinite(buyPrice) && buyPrice > 0 ? buyPrice : undefined,
+      stopLossUsd: Number.isFinite(slVal) && slVal > 0 ? Math.abs(slVal) : undefined,
+      takeProfitUsd: Number.isFinite(tpVal) && tpVal > 0 ? Math.abs(tpVal) : undefined,
+    };
   }
 
   private emitTickFrame(tick: Record<string, unknown>): void {
@@ -842,9 +1351,18 @@ export class OmniV10DerivBridge {
     const quote = Number(tick.quote ?? 0);
     if (!Number.isFinite(quote) || quote <= 0) return;
 
-    const spec = getOmniV10AssetSpec(symbol);
-    const bid = Number(tick.bid ?? quote - quote * (spec.estimatedSpreadBps / 20000));
-    const ask = Number(tick.ask ?? quote + quote * (spec.estimatedSpreadBps / 20000));
+    const spec = resolveOmniV10AssetSpec(symbol);
+    const hasNativeBidAsk =
+      tick.bid !== undefined &&
+      tick.ask !== undefined &&
+      Number.isFinite(Number(tick.bid)) &&
+      Number.isFinite(Number(tick.ask));
+    const bid = hasNativeBidAsk
+      ? Number(tick.bid)
+      : quote - quote * (spec.estimatedSpreadBps / 20000);
+    const ask = hasNativeBidAsk
+      ? Number(tick.ask)
+      : quote + quote * (spec.estimatedSpreadBps / 20000);
     const mid = (bid + ask) / 2;
     const prevMid = this.lastMidBySymbol.get(symbol) ?? mid;
     this.lastMidBySymbol.set(symbol, mid);
@@ -861,12 +1379,25 @@ export class OmniV10DerivBridge {
       mid,
       spreadBps: Number(spreadBps.toFixed(2)),
       aggressor,
+      dataSource: 'DERIV_WS',
+      bidAskSource: hasNativeBidAsk ? 'DERIV_QUOTE' : 'ESTIMATED',
     });
   }
 
-  private startFallbackSim(symbol: string): void {
+  private startFallbackSim(symbol: string, reasonDetail?: string): void {
+    // Fase 0.1: NUNCA entra em simulação sintética nos modos Demo ou Real!
+    if (this.mode !== 'DERIV_LIVE_PAPER') {
+      this.callbacks.onConnectionChange(
+        'ERROR',
+        reasonDetail || 'Feed Deriv indisponível — modo simulado proibido em conta Demo/Real.'
+      );
+      return;
+    }
+
     if (this.fallbackTimer) clearInterval(this.fallbackTimer);
-    const spec: OmniV10AssetSpec = getOmniV10AssetSpec(symbol);
+    if (this.fallbackRetryTimer) clearTimeout(this.fallbackRetryTimer);
+
+    const spec: OmniV10AssetSpec = resolveOmniV10AssetSpec(symbol);
     const seed = generateFallbackSeedCandles(spec, 160);
     let price = seed[seed.length - 1].close;
     let anchorMean = price;
@@ -876,17 +1407,23 @@ export class OmniV10DerivBridge {
 
     this.callbacks.onConnectionChange(
       'FALLBACK_SIM',
-      'WebSocket Deriv indisponível neste ambiente — operando em fallback sintético local.'
+      `${reasonDetail ? `${reasonDetail} ` : ''}Entrando em pré-visualização simulada (entradas automáticas bloqueadas; reconexão Deriv em 15s).`
     );
     this.callbacks.onHistoryCandles(symbol, seed, 'FALLBACK_SIM');
-    this.callbacks.onPing(12);
+    this.callbacks.onPing(0);
+
+    // Continua tentando reconectar ao WebSocket real da Deriv a cada 15s (nunca fica preso em simulação!)
+    this.fallbackRetryTimer = setTimeout(() => {
+      if (!this.disposed && this.mode === 'DERIV_LIVE_PAPER' && this.fallbackTimer) {
+        void this.connect(this.mode, this.symbol);
+      }
+    }, 15000);
 
     this.fallbackTimer = setInterval(() => {
       if (this.disposed) return;
       step += 1;
       phaseRemaining -= 1;
 
-      // Alterna realisticamente entre consolidação Ornstein-Uhlenbeck e tendências estruturadas (sem explosão linear artificial)
       if (phaseRemaining <= 0) {
         const pick = Math.random();
         if (phase === 'RANGE') {
@@ -905,12 +1442,10 @@ export class OmniV10DerivBridge {
       let driftPct = 0;
 
       if (phase === 'RANGE') {
-        // Força de retorno elástico Ornstein-Uhlenbeck em direção à média local
         const distPct = (price - anchorMean) / Math.max(anchorMean, 1e-6);
         driftPct = -distPct * 0.045;
       } else {
         const dir = phase === 'TREND_UP' ? 1 : -1;
-        // Tendência com micro-pullbacks senoidais realistas
         const pullbackWave = Math.sin(step * 0.22) * 0.35;
         driftPct = dir * spec.fallbackBarVolPct * (0.065 + pullbackWave * 0.05);
         anchorMean = anchorMean * 0.985 + price * 0.015;
@@ -929,6 +1464,8 @@ export class OmniV10DerivBridge {
         mid: price,
         spreadBps: spec.estimatedSpreadBps,
         aggressor: price > prev ? 'BUY' : price < prev ? 'SELL' : 'NEUTRAL',
+        dataSource: 'FALLBACK_SIM',
+        bidAskSource: 'ESTIMATED',
       });
     }, 900);
   }

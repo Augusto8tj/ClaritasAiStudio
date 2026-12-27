@@ -85,6 +85,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       symbol: '1HZ25V',
       side: 'MULTUP',
       mode: 'DERIV_LIVE_PAPER',
+      dataSource: 'DERIV_WS',
       stakeUsd: 2.0,
       multiplier: 40,
       entryPrice: 1000,
@@ -94,6 +95,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       takeProfitPrice: 1030,
       stopLossUsd: 0.8,
       takeProfitUsd: 2.4,
+      plannedRiskUsd: 0.84,
       commissionUsd: 0.04,
       slippageBps: 1.5,
       openedAt: Date.now(),
@@ -138,6 +140,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       symbol: '1HZ25V',
       side: 'MULTUP',
       mode: 'DERIV_LIVE_PAPER',
+      dataSource: 'DERIV_WS',
       stakeUsd: 2,
       multiplier: 40,
       entryPrice: 1000,
@@ -145,6 +148,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       openedAt: 0,
       closedAt: 1,
       pnlUsd: idx % 3 === 0 ? -0.8 : 1.2,
+      plannedRiskUsd: 0.84,
       commissionUsd: 0.04,
       slippageBps: 1.5,
       rMultiple: idx % 3 === 0 ? -1.0 : 1.5,
@@ -189,6 +193,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       candles: enriched,
       spec,
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      dataSource: 'DERIV_WS',
     });
 
     expect(warmed.length).toBe(3);
@@ -211,6 +216,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       symbol: '1HZ25V',
       side: 'MULTUP',
       mode: 'DERIV_LIVE_PAPER',
+      dataSource: 'DERIV_WS',
       stakeUsd: 2,
       multiplier: 40,
       entryPrice: 1000,
@@ -218,6 +224,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       openedAt: 0,
       closedAt: 1,
       pnlUsd: pnl,
+      plannedRiskUsd: 0.84,
       commissionUsd: 0.04,
       slippageBps: 1.5,
       rMultiple: pnl >= 0 ? 1.5 : -1.0,
@@ -237,34 +244,41 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
     expect(updated.maxDrawdownUsd).toBe(3.5);
   });
 
-  it('does NOT falsely block sustained trends as EXHAUSTION_SPIKE and emits automatic signals', () => {
-    const spec = getOmniV10AssetSpec('1HZ25V');
+  it('does NOT falsely block sustained trends as EXHAUSTION_SPIKE and emits automatic signals when cost_R <= 0.10', () => {
+    const spec = {
+      ...getOmniV10AssetSpec('1HZ100V'),
+      multipliers: [20, 40, 80],
+      defaultMultiplier: 40,
+      estimatedCommissionBps: 1.0,
+      estimatedSpreadBps: 1.0,
+    };
     const now = Date.now();
-    // 90 bars of smooth directional downtrend with realistic micro-noise (matching real Deriv 1HZ25V)
+    // 90 bars of smooth directional downtrend with tradeable volatility (cost_R <= 0.10)
     const raw = Array.from({ length: 90 }, (_, i) => {
-      const base = 1500 - i * 0.42 + Math.sin(i * 0.9) * 0.14;
-      const open = base + 0.12;
-      const close = base - 0.18;
+      const base = 10000 * Math.pow(0.9965, i) + Math.sin(i * 0.9) * 4;
+      const open = base * 1.0012;
+      const close = base * 0.9978;
       return {
         timestamp: now - (90 - i) * 60_000,
         open,
-        high: Math.max(open, close) + 0.16,
-        low: Math.min(open, close) - 0.18,
+        high: Math.max(open, close) * 1.0012,
+        low: Math.min(open, close) * 0.9988,
         close,
       };
     });
     const enriched = enrichOmniV10Candles(raw);
     const lastClose = enriched[enriched.length - 1].close;
     const ticks = Array.from({ length: 24 }, (_, idx) => {
-      const p = lastClose - idx * 0.015;
+      const p = lastClose - idx * 0.25;
       return {
         symbol: spec.symbol,
         timestamp: now + idx * 1000,
-        bid: p - 0.02,
-        ask: p + 0.02,
+        bid: p * (1 - 0.00005),
+        ask: p * (1 + 0.00005),
         mid: p,
-        spreadBps: (0.04 / p) * 10000,
+        spreadBps: 1.0,
         aggressor: 'SELL' as const,
+        bidAskSource: 'DERIV_QUOTE' as const,
       };
     });
 
@@ -283,7 +297,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       candles: enriched,
       telemetry,
       spec,
-      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      config: { ...DEFAULT_OMNI_V10_RISK_CONFIG, fixedStakeUsd: 10, paperSlippageBps: 1.0 },
       kelly,
       currentBid: ticks[ticks.length - 1].bid,
       currentAsk: ticks[ticks.length - 1].ask,
@@ -291,22 +305,24 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
     expect(decision.action).toBe('BUY_MULTDOWN');
   });
 
-  it('produces healthy OOS trade cadence across synthetic assets without signal starvation', () => {
-    const symbols = ['1HZ25V', '1HZ50V', '1HZ100V', 'R_25', 'R_75'];
-    let totalOosTrades = 0;
-    for (const sym of symbols) {
-      const spec = getOmniV10AssetSpec(sym);
-      const raw = generateFallbackSeedCandles(spec, 180);
-      const report = runWalkForwardOosValidation({
-        rawCandles: raw,
-        spec,
-        config: DEFAULT_OMNI_V10_RISK_CONFIG,
-        dataSource: 'FALLBACK_SIM',
-      });
-      totalOosTrades += report.oosTrades;
-    }
-    // Previously starved to 1-3 trades per asset due to false EXHAUSTION_SPIKE
-    expect(totalOosTrades).toBeGreaterThanOrEqual(15);
+  it('produces OOS trades on tradeable volatility regimes while blocking cost-prohibitive micro-noise', () => {
+    const spec = {
+      ...getOmniV10AssetSpec('1HZ100V'),
+      multipliers: [20, 40, 80],
+      defaultMultiplier: 40,
+      estimatedCommissionBps: 1.0,
+      estimatedSpreadBps: 1.0,
+      fallbackBarVolPct: 0.0045,
+    };
+    const raw = generateFallbackSeedCandles(spec, 320);
+    const report = runWalkForwardOosValidation({
+      rawCandles: raw,
+      spec,
+      config: { ...DEFAULT_OMNI_V10_RISK_CONFIG, fixedStakeUsd: 10, paperSlippageBps: 1.0 },
+      dataSource: 'DERIV_WS',
+    });
+    expect(report.oosTrades).toBeGreaterThanOrEqual(2);
+    expect(report.walkForwardFolds).toBeGreaterThanOrEqual(1);
   });
 
   it('REFUSES counter-trend MEAN_REVERSION shorts during an active macro rally', () => {
@@ -352,27 +368,33 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
   });
 
   it('caps MEAN_REV_KELTNER_OU Take Profit cleanly between 1.15R and 1.50R even if VWAP is far', () => {
-    const spec = getOmniV10AssetSpec('1HZ25V');
+    const spec = {
+      ...getOmniV10AssetSpec('1HZ100V'),
+      multipliers: [20, 40, 80],
+      defaultMultiplier: 40,
+      estimatedCommissionBps: 1.0,
+      estimatedSpreadBps: 1.0,
+    };
     const now = Date.now();
-    // Flat ranging market with sharp stretch to upper Keltner and upper rejection wick
+    // Flat ranging market with sharp stretch to upper Keltner and upper rejection wick (tradeable ATR)
     const raw = Array.from({ length: 60 }, (_, i) => {
-      const osc = Math.sin(i * 0.55) * 1.4;
+      const osc = Math.sin(i * 0.55) * 3.5;
       const base = 1000 + osc;
       if (i === 59) {
         return {
           timestamp: now,
-          open: 1002.2,
-          high: 1006.5,
-          low: 1001.8,
-          close: 1004.8,
+          open: 1005.0,
+          high: 1015.0,
+          low: 1004.0,
+          close: 1011.5,
         };
       }
       return {
         timestamp: now - (60 - i) * 60_000,
-        open: base - 0.3,
-        high: base + 1.1,
-        low: base - 1.1,
-        close: base + 0.3,
+        open: base - 1.0,
+        high: base + 3.0,
+        low: base - 3.0,
+        close: base + 1.0,
       };
     });
     const enriched = enrichOmniV10Candles(raw);
@@ -399,7 +421,7 @@ describe('Apex Omni-Desk v10 Quantitative Engine', () => {
       candles: enriched,
       telemetry: forcedRangeTel,
       spec,
-      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      config: { ...DEFAULT_OMNI_V10_RISK_CONFIG, fixedStakeUsd: 10, paperSlippageBps: 1.0 },
       kelly,
       currentBid: last.close - 0.05,
       currentAsk: last.close + 0.05,

@@ -1,18 +1,31 @@
 // /src/types/omni-desk-v10.ts
 // Contratos de tipos estritos do Apex Omni-Desk v10 — Execução nativa Deriv.com Multipliers
-// + Caçador Multi-Ativos com Validação Walk-Forward OOS, Filtro de Kalman, Expoente de Hurst,
-// Entropia de Retornos e Dimensionamento Kelly Bayesiano.
+// + Validação Walk-Forward OOS/Holdout, Filtro de Kalman, Hurst Anis-Lloyd, Entropia,
+// Governança Adaptativa (Campeão/Desafiante + CUSUM + Versionamento + Gate Demo→Real).
 
 export type OmniV10ExecutionMode =
   | 'DERIV_LIVE_PAPER'
   | 'DERIV_API_DEMO'
   | 'DERIV_API_REAL';
 
+export type OmniV10DataSource = 'DERIV_WS' | 'FALLBACK_SIM';
+
 export type OmniV10AssetClass =
   | 'SYNTH_1S'
   | 'SYNTH_CLASSIC'
   | 'FOREX'
-  | 'METALS_CRYPTO';
+  | 'METALS_CRYPTO'
+  | 'INDICES_OTHER';
+
+export interface DerivActiveSymbolItem {
+  symbol: string;
+  displayName: string;
+  market: string;
+  submarket: string;
+  pipSize: number;
+  exchangeIsOpen: boolean;
+  isTradingSuspended: boolean;
+}
 
 export type OmniV10Side = 'MULTUP' | 'MULTDOWN';
 
@@ -53,13 +66,13 @@ export interface OmniV10AssetSpec {
   supportedMultipliers: number[];
   /** Multiplicador base conservador recomendado para bancas $10–$100. */
   defaultMultiplier: number;
-  /** Comissão média de abertura do Multiplier em bps do nocional (estimativa conservadora). */
+  /** Comissão média de abertura do Multiplier em bps do nocional (fallback quando sem cotação proposal). */
   estimatedCommissionBps: number;
-  /** Spread médio típico em bps do preço. */
+  /** Spread médio típico em bps do preço (fallback quando a API não envia bid/ask). */
   estimatedSpreadBps: number;
   /** Preço base de fallback caso o WebSocket da Deriv esteja indisponível offline. */
   fallbackBasePrice: number;
-  /** Volatilidade por barra M1 usada apenas no modo fallback offline. */
+  /** Volatilidade por barra M1 usada apenas na pré-visualização offline (nunca para sinais/ordens). */
   fallbackBarVolPct: number;
 }
 
@@ -70,7 +83,11 @@ export interface OmniV10Tick {
   ask: number;
   mid: number;
   spreadBps: number;
+  /** Direção do tick (variação de mid entre ticks consecutivos — não é livro de ofertas). */
   aggressor: 'BUY' | 'SELL' | 'NEUTRAL';
+  /** Indica se bid/ask vieram diretamente da cotação Deriv ou foram estimados pelo spread médio. */
+  bidAskSource?: 'DERIV_QUOTE' | 'ESTIMATED';
+  dataSource?: OmniV10DataSource;
 }
 
 export interface OmniV10Candle {
@@ -95,7 +112,11 @@ export interface OmniV10QuantTelemetry {
   regime: OmniV10Regime;
   regimeLabel: string;
   regimeConfidence: number; // 0..1
-  hurstExponent: number; // ~0.15..0.85 (>0.55 trend, <0.45 mean-rev)
+  hurstExponent: number; // Anis-Lloyd exato (~0.50 em ruído puro)
+  hurstSampleLength: number;
+  hurstNoiseLower: number; // Banda inferior de significância Monte Carlo (ruído branco)
+  hurstNoiseUpper: number; // Banda superior de significância Monte Carlo (ruído branco)
+  hurstSignificant: boolean; // true somente fora da banda nula de ruído
   returnEntropy: number; // 0..1 (>=0.96 ruído puro)
   kaufmanEr: number; // 0..1
   kalmanPrice: number;
@@ -107,9 +128,12 @@ export interface OmniV10QuantTelemetry {
   atrZScore: number;
   priceZScore: number;
   spreadBps: number;
+  bidAskEstimated: boolean;
   spreadToAtrRatio: number;
   spreadBlocked: boolean;
-  tickImbalance: number; // -1..+1
+  /** Desequilíbrio direcional dos últimos ticks (-1..+1; direção dos ticks, não fluxo de ordens). */
+  tickImbalance: number;
+  /** Saldo líquido de ticks de alta menos ticks de baixa nos últimos 24 ticks. */
   aggressionDelta: number;
   vwap: number;
   keltnerUpper: number;
@@ -124,14 +148,17 @@ export interface BayesianKellySnapshot {
   priorAlpha: number;
   priorBeta: number;
   sampleSize: number;
-  posteriorWinRate: number; // 0..1
-  avgWinR: number;
-  avgLossR: number;
-  expectancyR: number;
-  rawKellyFraction: number; // 0..1
-  quarterKellyFraction: number; // 0..1
-  recommendedStakeUsd: number;
+  posteriorWinRate: number; // 0..1 (somente trades DERIV_WS com pnl > 0)
+  avgWinR: number; // R líquido médio dos ganhos
+  avgLossR: number; // |R líquido| médio das perdas
+  expectancyR: number; // Expectância líquida pontual E(R_liq)
+  lowerCiExpectancyR: number; // Limite inferior conservador de E(R_liq) usado no dimensionamento
+  rawKellyFraction: number; // Fração de risco f* baseada no limite inferior
+  quarterKellyFraction: number; // Fração de risco 0.25 * f* (limitada por maxKellyRiskPct)
+  recommendedStakeUsd: number; // Convertido de fração de risco para stake (0 se não operar)
   maxSafeStakeUsd: number;
+  shouldSkipTrade: boolean; // true se f <= 0 ou stake < $1.00 (não operar!)
+  skipReason: string | null;
 }
 
 export interface HunterAssetScanResult {
@@ -147,19 +174,31 @@ export interface HunterAssetScanResult {
   kalmanSlopeNormalized: number;
   atrPct: number;
   oosTrades: number;
-  oosWinRate: number; // 0..100
-  oosProfitFactor: number;
-  oosExpectancyR: number;
-  oosSharpe: number;
+  oosWinRate: number; // 0..100 (vitória = pnl > 0)
+  /** null quando não houve perdas na amostra (nunca inventa 3.5). */
+  oosProfitFactor: number | null;
+  oosProfitFactorLabel: string;
+  oosExpectancyR: number; // E(R_liq) fora da amostra
+  /** Estatística t dos retornos líquidos OOS (renomeado de oosSharpe na Fase 1.6). */
+  oosTStat: number;
   oosMaxDrawdownR: number;
   oosNetR: number;
+  /** Limite inferior do bootstrap por blocos (corrigido por múltiplos testes). */
   bootstrapLowerCiR: number;
+  /** Limite inferior sem correção de múltiplos testes (95% unilateral). */
+  rawBlockBootstrapLowerCiR: number;
+  deflatedSharpeProb: number; // 0..1
+  walkForwardFolds: number;
+  holdoutTrades: number;
+  holdoutExpectancyR: number;
+  holdoutLowerCiR: number;
+  passedDeepValidation: boolean;
   compositeScore: number; // 0..100
   verdict: OmniV10HunterVerdict;
   recommendedStrategy: 'TREND_KALMAN_BREAKOUT' | 'MEAN_REV_KELTNER_OU' | 'WAIT';
   recommendedMultiplier: number;
   blockReason: string | null;
-  dataSource: 'DERIV_WS' | 'FALLBACK_SIM';
+  dataSource: OmniV10DataSource;
   scannedAt: number;
 }
 
@@ -177,6 +216,13 @@ export interface OmniV10SignalDecision {
   stakeUsd: number;
   stopLossUsd: number;
   takeProfitUsd: number;
+  /** Risco real planejado em USD incluindo comissão (denominador de R_liq). */
+  plannedRiskUsd: number;
+  commissionUsd: number;
+  /** Razão (comissão + spread + slippage ida/volta) / distância do stop. Bloqueia se > 0.10. */
+  costToStopRatio: number;
+  /** Desvio percentual causado por clamp de stop da corretora (recusa se > 5%). */
+  clampDriftPct: number;
   reason: string;
   blockedBy: string | null;
 }
@@ -187,6 +233,7 @@ export interface OmniV10Position {
   symbol: string;
   side: OmniV10Side;
   mode: OmniV10ExecutionMode;
+  dataSource: OmniV10DataSource;
   stakeUsd: number;
   multiplier: number;
   entryPrice: number;
@@ -196,20 +243,28 @@ export interface OmniV10Position {
   takeProfitPrice: number;
   stopLossUsd: number;
   takeProfitUsd: number;
+  /** Perda planejada total em USD (stop + comissão), base de R_liq. */
+  plannedRiskUsd: number;
   commissionUsd: number;
   slippageBps: number;
   openedAt: number;
   floatingPnlUsd: number;
+  /** R líquido atual: floatingPnlUsd / plannedRiskUsd. */
   rMultiple: number;
   maxFavorableR: number;
   maxAdverseR: number;
   breakEvenArmed: boolean;
   trailingUpdates: number;
+  /** Informa explicitamente se o trailing está em limit_order na corretora ou via sell local confirmado. */
+  brokerStopMode?: 'BROKER_LIMIT' | 'LOCAL_TRAILING_SELL';
+  /** Em Demo/Real: aguarda confirmação de venda (`is_sold` / `sell`) pela corretora antes de encerrar. */
+  pendingClose?: boolean;
   regimeAtEntry: OmniV10Regime;
   strategyAtEntry: OmniV10StrategyTag;
   hurstAtEntry: number;
   entropyAtEntry: number;
   kalmanSlopeAtEntry: number;
+  ledgerRecordId?: string;
 }
 
 export interface OmniV10ClosedTrade {
@@ -218,6 +273,7 @@ export interface OmniV10ClosedTrade {
   symbol: string;
   side: OmniV10Side;
   mode: OmniV10ExecutionMode;
+  dataSource: OmniV10DataSource;
   stakeUsd: number;
   multiplier: number;
   entryPrice: number;
@@ -225,9 +281,13 @@ export interface OmniV10ClosedTrade {
   openedAt: number;
   closedAt: number;
   pnlUsd: number;
+  plannedRiskUsd?: number;
   commissionUsd: number;
   slippageBps: number;
+  /** R líquido: pnlUsd / plannedRiskUsd (inclui comissão e slippage). */
   rMultiple: number;
+  grossRMultiple?: number;
+  costR?: number;
   maxFavorableR: number;
   maxAdverseR: number;
   closeReason:
@@ -242,6 +302,8 @@ export interface OmniV10ClosedTrade {
     | 'DAILY_DD_LOCK';
   regimeAtEntry: OmniV10Regime;
   strategyAtEntry: OmniV10StrategyTag;
+  paramVersionId?: string;
+  ledgerRecordId?: string;
 }
 
 export interface OmniV10RiskConfig {
@@ -279,7 +341,7 @@ export interface OmniV10RiskConfig {
   atrTakeProfitMult: number;
   trailingAtrMult: number;
   breakEvenTriggerR: number;
-  /** Fricção realista de slippage (bps) no modo Paper Ao Vivo. */
+  /** Fricção realista de slippage (bps) no modo Paper Ao Vivo (aplicada na entrada e na saída). */
   paperSlippageBps: number;
   /** Rotaciona automaticamente para o ativo #1 aprovado pelo Caçador OOS. */
   autoRotateToBestAsset: boolean;
@@ -322,7 +384,9 @@ export interface OmniV10ShadowVariant {
   liveTradesCount: number;
   netPnlUsd: number;
   winRate: number;
-  profitFactor: number;
+  /** null quando não há perdas na amostra. */
+  profitFactor: number | null;
+  profitFactorLabel: string;
   expectancyR: number;
   maxDrawdownUsd: number;
   peakPnlUsd: number;
@@ -342,4 +406,89 @@ export interface OmniV10DecisionLog {
   symbol: string;
   message: string;
   meta?: string;
+}
+
+// ==================== FASE 0.6: TRAVAS DE RISCO PERSISTENTES POR CONTA E DIA UTC ====================
+
+export interface PersistedRiskLockState {
+  accountKey: string;
+  utcDay: string; // YYYY-MM-DD (UTC)
+  realizedDailyPnlUsd: number;
+  sessionPeakPnlUsd: number;
+  hwmFloorUsd: number | null;
+  hardLockReason: string | null;
+  consecutiveLosses: number;
+  cooldownUntil: number | null;
+  updatedAt: number;
+}
+
+// ==================== FASE 2: APRENDIZADO ADAPTATIVO, VERSIONAMENTO & GATE DEMO→REAL ====================
+
+export interface OmniV10SignalLedgerRecord {
+  id: string;
+  timestamp: number;
+  symbol: string;
+  mode: OmniV10ExecutionMode;
+  dataSource: OmniV10DataSource;
+  paramVersionId: string;
+  action: OmniV10SignalDecision['action'];
+  blockedBy: string | null;
+  strategy: OmniV10StrategyTag;
+  regime: OmniV10Regime;
+  hurstExponent: number;
+  returnEntropy: number;
+  kaufmanEr: number;
+  kalmanSlopeNormalized: number;
+  costToStopRatio: number;
+  plannedRiskUsd: number;
+  /** Preenchido após encerramento quando o sinal resultou em operação. */
+  outcomePnlUsd?: number;
+  outcomeNetR?: number;
+  closeReason?: OmniV10ClosedTrade['closeReason'];
+}
+
+export interface OmniV10StrategyParamsSnapshot {
+  erTrendThreshold: number;
+  erRangeThreshold: number;
+  entropyMaxThreshold: number;
+  maxSpreadToAtrRatio: number;
+  atrStopMult: number;
+  atrTakeProfitMult: number;
+  trailingAtrMult: number;
+  breakEvenTriggerR: number;
+}
+
+export interface OmniV10ParamVersion {
+  versionId: string;
+  label: string;
+  createdAt: number;
+  source: 'DEFAULT' | 'SHADOW_PROMOTION' | 'MANUAL_EDIT' | 'ROLLBACK';
+  params: OmniV10StrategyParamsSnapshot;
+  status: 'CANDIDATE' | 'CHAMPION' | 'DEMOTED' | 'REVERTED';
+  parentVersionId: string | null;
+  /** Resumo da validação OOS+Holdout para esta versão exata de parâmetros. */
+  oosValidated: boolean;
+  oosSymbol: string | null;
+  oosTrades: number;
+  oosLowerCiR: number;
+  holdoutLowerCiR: number;
+  /** Contagem e desempenho real em DERIV_API_DEMO para esta versão exata. */
+  demoTradesCount: number;
+  demoNetRSeries: number[];
+  demoLowerCiR: number;
+  note?: string;
+}
+
+export interface AdaptiveGovernanceState {
+  championVersionId: string;
+  championStatus: 'ACTIVE' | 'DEMOTED_NO_TRADE';
+  cusumScore: number;
+  cusumThreshold: number;
+  cusumTriggered: boolean;
+  demotionReason: string | null;
+  realModeEligible: boolean;
+  realModeGateReason: string;
+  demoTradesRequired: number;
+  demoTradesCompleted: number;
+  versions: OmniV10ParamVersion[];
 }
