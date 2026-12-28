@@ -372,6 +372,7 @@ export function ApexOmniDeskV10({
   const [rawCandles, setRawCandles] = useState<RawOhlcCandle[]>([]);
   const [recentTicks, setRecentTicks] = useState<OmniV10Tick[]>([]);
   const [lastTick, setLastTick] = useState<OmniV10Tick | null>(null);
+  const lastTickRef = useRef<OmniV10Tick | null>(null);
 
   // ---- Conta, Posições, Histórico, Arena & Logs ----
   const [account, setAccount] = useState<OmniV10AccountState>(() => {
@@ -1368,8 +1369,9 @@ export function ApexOmniDeskV10({
         const refSpot = quote.spot && quote.spot > 0 ? quote.spot : params.entryPrice;
         const stopPct = slDist / Math.max(refSpot, 1e-8);
         const commPct = realCommissionUsd / Math.max(params.stakeUsd * params.multiplier, 1e-6);
-        const latestSpreadPct = lastTick
-          ? Math.max(0, lastTick.ask - lastTick.bid) / Math.max(lastTick.mid, 1e-8)
+        const latestTick = lastTickRef.current;
+        const latestSpreadPct = latestTick
+          ? Math.max(0, latestTick.ask - latestTick.bid) / Math.max(latestTick.mid, 1e-8)
           : activeSpec.estimatedSpreadBps / 10000;
         const realCostR = (commPct + latestSpreadPct) / Math.max(stopPct, 1e-8);
 
@@ -1487,7 +1489,7 @@ export function ApexOmniDeskV10({
         orderInFlightRef.current = false;
       }
     },
-    [lastTick, pushLog]
+    [pushLog]
   );
 
   // ---- Encerrar posição manualmente ou Kill Switch (Fase 0.3: corretora é única fonte da verdade!) ----
@@ -1628,6 +1630,7 @@ export function ApexOmniDeskV10({
   const processIncomingTick = useCallback(
     (tick: OmniV10Tick) => {
       if (tick.symbol !== selectedSymbolRef.current) return;
+      lastTickRef.current = tick;
       setLastTick(tick);
 
       const nextTicks = [...recentTicksRef.current, tick].slice(-MAX_TICKS);
@@ -2180,6 +2183,16 @@ export function ApexOmniDeskV10({
     [pushLog]
   );
 
+  // Refs estáveis para callbacks da ponte WebSocket — impede reconexão a cada tick ou re-render
+  const onTickCallbackRef = useRef(processIncomingTick);
+  onTickCallbackRef.current = processIncomingTick;
+  const onContractUpdateCallbackRef = useRef(handleBrokerContractUpdate);
+  onContractUpdateCallbackRef.current = handleBrokerContractUpdate;
+  const onRecoveredPortfolioCallbackRef = useRef(handleRecoveredPortfolio);
+  onRecoveredPortfolioCallbackRef.current = handleRecoveredPortfolio;
+  const pushLogCallbackRef = useRef(pushLog);
+  pushLogCallbackRef.current = pushLog;
+
   // ---- Ciclo de Vida da Ponte Deriv WebSocket ----
   useEffect(() => {
     const bridge = new OmniV10DerivBridge({
@@ -2198,7 +2211,11 @@ export function ApexOmniDeskV10({
           lastError: state === 'ERROR' ? detail ?? 'Erro na conexão Deriv' : null,
         }));
         if (detail) {
-          pushLog(state === 'ERROR' || state === 'FALLBACK_SIM' ? 'RISK' : 'INFO', selectedSymbolRef.current, detail);
+          pushLogCallbackRef.current(
+            state === 'ERROR' || state === 'FALLBACK_SIM' ? 'RISK' : 'INFO',
+            selectedSymbolRef.current,
+            detail
+          );
         }
       },
       onAccountInfo: (info) => {
@@ -2213,7 +2230,7 @@ export function ApexOmniDeskV10({
       onActiveSymbols: (symbols) => {
         setLiveActiveSymbols(symbols);
         liveActiveSymbolsRef.current = symbols;
-        pushLog(
+        pushLogCallbackRef.current(
           'INFO',
           selectedSymbolRef.current,
           `Catálogo Deriv sincronizado: ${symbols.length} ativos reais disponíveis para operação.`
@@ -2254,7 +2271,7 @@ export function ApexOmniDeskV10({
         setShadowVariants(warmed);
 
         const totalWarmTrades = warmed.reduce((acc, v) => acc + v.warmupTradesCount, 0);
-        pushLog(
+        pushLogCallbackRef.current(
           source === 'DERIV_WS' ? 'INFO' : 'RISK',
           sym,
           source === 'DERIV_WS'
@@ -2262,12 +2279,12 @@ export function ApexOmniDeskV10({
             : `AVISO (Fase 0.1): ${candles.length} velas ${activeTf} em FALLBACK_SIM (dados sintéticos). Arena Shadow zerada e auto-trading bloqueado até reconexão Deriv.`
         );
       },
-      onTick: processIncomingTick,
+      onTick: (tick) => onTickCallbackRef.current(tick),
       onPing: (pingMs) => {
         setAccount((prev) => ({ ...prev, pingMs }));
       },
-      onContractUpdate: handleBrokerContractUpdate,
-      onRecoveredPortfolio: handleRecoveredPortfolio,
+      onContractUpdate: (upd) => onContractUpdateCallbackRef.current(upd),
+      onRecoveredPortfolio: (contracts) => onRecoveredPortfolioCallbackRef.current(contracts),
       onLiveMultipliers: (sym, multipliers) => {
         setLiveMultipliersBySymbol((prev) => ({ ...prev, [sym]: multipliers }));
       },
@@ -2280,7 +2297,7 @@ export function ApexOmniDeskV10({
       bridge.disconnect();
       bridgeRef.current = null;
     };
-  }, [executionMode, processIncomingTick, handleBrokerContractUpdate, handleRecoveredPortfolio, pushLog]);
+  }, [executionMode]);
 
   // ---- Fase B: Atualiza matriz custo/stop nos 5 timeframes (M1, M5, M15, H1, H4) sem trocar timeframe automaticamente ----
   const refreshTimeframeMatrix = useCallback(async (sym: string) => {
@@ -2360,6 +2377,7 @@ export function ApexOmniDeskV10({
       setRawCandles([]);
       recentTicksRef.current = [];
       setRecentTicks([]);
+      lastTickRef.current = null;
       setLastTick(null);
       setShadowVariants(createInitialV10ShadowVariants(nextSymbol));
       const catalogEntry = liveActiveSymbolsRef.current.find((item) => item.symbol === nextSymbol);
