@@ -13,11 +13,14 @@
 //   com Bootstrap Circular por Blocos, correção de múltiplos testes (Holm) e Deflated Sharpe.
 
 import type {
+  BacktestBlockDiagnostics,
+  BacktestBlockReasonCount,
   BayesianKellySnapshot,
   DerivActiveSymbolItem,
   HunterAssetScanResult,
   OmniV10AssetClass,
   OmniV10AssetSpec,
+  OmniV10BlockCategory,
   OmniV10Candle,
   OmniV10ClosedTrade,
   OmniV10DataSource,
@@ -2564,8 +2567,149 @@ export function stepUnifiedPositionOnBar(params: {
   };
 }
 
+/** Stake unitário canônico usado em backtest, Caçador, Validação Profunda e Arena Shadow para medir E[R] sem dependência de stakeMode/Kelly. */
+export const SIMULATION_UNIT_STAKE_USD = 2.0;
+
+/**
+ * Converte qualquer config de risco para avaliação em R com stake unitário fixo.
+ * O Kelly Bayesiano dimensiona apenas ordens Paper/Demo/Real — NUNCA decide a amostra do backtest ou Arena Shadow.
+ */
+export function toUnitStakeSimulationConfig(config: OmniV10RiskConfig): OmniV10RiskConfig {
+  return {
+    ...config,
+    stakeMode: 'FIXED_STAKE',
+    fixedStakeUsd: SIMULATION_UNIT_STAKE_USD,
+  };
+}
+
+function createEmptyBacktestBlockCounts(): Record<OmniV10BlockCategory, number> {
+  return {
+    CUSTO: 0,
+    REGIME: 0,
+    KELLY: 0,
+    ENTROPIA: 0,
+    SPIKE: 0,
+    TRAVA_RISCO: 0,
+    CONEXAO: 0,
+    STOP_CLAMP: 0,
+    COOLDOWN_LIMITE: 0,
+    DESARMADO: 0,
+    OUTROS: 0,
+  };
+}
+
+export function classifyBacktestBlockReason(
+  reason: string,
+  regime?: OmniV10Regime
+): OmniV10BlockCategory {
+  const text = reason.toLowerCase();
+  if (
+    text.includes('custo') ||
+    text.includes('cost_r') ||
+    text.includes('spread acima') ||
+    text.includes('spread/atr')
+  ) {
+    return 'CUSTO';
+  }
+  if (
+    text.includes('clamp') ||
+    text.includes('multiplicador') ||
+    text.includes('stop planejado') ||
+    text.includes('stop coerente')
+  ) {
+    return 'STOP_CLAMP';
+  }
+  if (text.includes('kelly') || text.includes('f*') || text.includes('stake zero')) {
+    return 'KELLY';
+  }
+  if (text.includes('entropia') || regime === 'ENTROPY_BLOCK') {
+    return 'ENTROPIA';
+  }
+  if (text.includes('spike') || text.includes('exaust') || regime === 'EXHAUSTION_SPIKE') {
+    return 'SPIKE';
+  }
+  if (text.includes('fallback') || text.includes('conex') || text.includes('feed')) {
+    return 'CONEXAO';
+  }
+  if (text.includes('cooldown') || text.includes('simultâne')) {
+    return 'COOLDOWN_LIMITE';
+  }
+  if (
+    text.includes('regime') ||
+    text.includes('neutro') ||
+    text.includes('tendência') ||
+    text.includes('consolidação') ||
+    text.includes('gatilho') ||
+    text.includes('aguardando') ||
+    text.includes('timeframe') ||
+    text.includes('estratégia avaliada')
+  ) {
+    return 'REGIME';
+  }
+  return 'OUTROS';
+}
+
+export function mergeBacktestBlockDiagnostics(
+  items: BacktestBlockDiagnostics[]
+): BacktestBlockDiagnostics {
+  const byCategory = createEmptyBacktestBlockCounts();
+  const reasonMap = new Map<string, { category: OmniV10BlockCategory; count: number }>();
+  let totalEvaluatedBars = 0;
+  let totalBlockedBars = 0;
+  let totalOpenedTrades = 0;
+
+  for (const item of items) {
+    totalEvaluatedBars += item.totalEvaluatedBars;
+    totalBlockedBars += item.totalBlockedBars;
+    totalOpenedTrades += item.totalOpenedTrades;
+    for (const cat of Object.keys(byCategory) as OmniV10BlockCategory[]) {
+      byCategory[cat] += item.byCategory[cat] ?? 0;
+    }
+    for (const r of item.topReasons) {
+      const prev = reasonMap.get(r.reason);
+      if (prev) {
+        prev.count += r.count;
+      } else {
+        reasonMap.set(r.reason, { category: r.category, count: r.count });
+      }
+    }
+  }
+
+  const topReasons: BacktestBlockReasonCount[] = Array.from(reasonMap.entries())
+    .map(([reason, info]) => ({ reason, category: info.category, count: info.count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  return {
+    totalEvaluatedBars,
+    totalBlockedBars,
+    totalOpenedTrades,
+    byCategory,
+    topReasons,
+  };
+}
+
+const NEUTRAL_SIM_KELLY_SNAPSHOT: BayesianKellySnapshot = {
+  priorAlpha: 2,
+  priorBeta: 2,
+  sampleSize: 0,
+  posteriorWinRate: 0.5,
+  avgWinR: 1,
+  avgLossR: 1,
+  expectancyR: 0,
+  lowerCiExpectancyR: 0,
+  rawKellyFraction: 0,
+  quarterKellyFraction: 0,
+  recommendedStakeUsd: 0,
+  maxSafeStakeUsd: SIMULATION_UNIT_STAKE_USD,
+  shouldSkipTrade: true,
+  skipReason: 'Simulação em stake unitário — Kelly não utilizado',
+};
+
 /**
  * Motor único de replay histórico em velas fechadas (usado por OOS, Holdout, Arena Shadow e Testes de Paridade).
+ * Mede a vantagem em R com stake unitário constante, independente de `config.stakeMode`,
+ * e registra todos os motivos de bloqueio encontrados durante a simulação.
  */
 export function runUnifiedStrategyReplay(params: {
   candles: OmniV10Candle[];
@@ -2582,6 +2726,7 @@ export function runUnifiedStrategyReplay(params: {
   closedTrades: OmniV10ClosedTrade[];
   openPosition: OmniV10Position | null;
   lastEntryBarTs: number;
+  blockDiagnostics: BacktestBlockDiagnostics;
 } {
   const {
     candles,
@@ -2596,9 +2741,30 @@ export function runUnifiedStrategyReplay(params: {
     precomputedEntropy,
   } = params;
 
+  // Simulação SEMPRE mede vantagem em R com stake unitário, independente de stakeMode (Kelly nunca zera backtest)
+  const simConfig = toUnitStakeSimulationConfig(config);
+
   const closedTrades: OmniV10ClosedTrade[] = [];
   let openPosition: OmniV10Position | null = null;
   let lastEntryBarTs = 0;
+
+  const byCategory = createEmptyBacktestBlockCounts();
+  const reasonMap = new Map<string, { category: OmniV10BlockCategory; count: number }>();
+  let totalEvaluatedBars = 0;
+  let totalBlockedBars = 0;
+  let totalOpenedTrades = 0;
+
+  const recordBlock = (reason: string, regime?: OmniV10Regime) => {
+    totalBlockedBars += 1;
+    const category = classifyBacktestBlockReason(reason, regime);
+    byCategory[category] += 1;
+    const existing = reasonMap.get(reason);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      reasonMap.set(reason, { category, count: 1 });
+    }
+  };
 
   for (let i = Math.max(20, startIndex); i < Math.min(candles.length, endIndex); i += 1) {
     const bar = candles[i];
@@ -2607,7 +2773,7 @@ export function runUnifiedStrategyReplay(params: {
       const stepped = stepUnifiedPositionOnBar({
         position: openPosition,
         bar,
-        config,
+        config: simConfig,
       });
       if (stepped.closedTrade) {
         closedTrades.push(stepped.closedTrade);
@@ -2620,41 +2786,75 @@ export function runUnifiedStrategyReplay(params: {
 
     if (lastEntryBarTs === bar.timestamp) continue;
 
+    totalEvaluatedBars += 1;
+
     const historySlice = candles.slice(Math.max(0, i - 120), i + 1);
-    const tel = computeOmniV10Telemetry(historySlice, [], spec, config, {
+    const tel = computeOmniV10Telemetry(historySlice, [], spec, simConfig, {
       hurstExponent: precomputedHurst?.get(i),
       returnEntropy: precomputedEntropy?.get(i),
     });
-    if (tel.recommendedStrategy === 'WAIT' || tel.spreadBlocked) continue;
-    if (allowedStrategy && tel.recommendedStrategy !== allowedStrategy) continue;
+
+    if (tel.spreadBlocked) {
+      recordBlock(tel.vetoReason ?? 'Spread acima do limite em relação ao ATR', tel.regime);
+      continue;
+    }
+    if (tel.recommendedStrategy === 'WAIT') {
+      recordBlock(tel.vetoReason ?? 'Regime neutro (não operar)', tel.regime);
+      continue;
+    }
+    if (allowedStrategy && tel.recommendedStrategy !== allowedStrategy) {
+      recordBlock(
+        `Regime ativo (${tel.recommendedStrategy}) diferente da estratégia avaliada (${allowedStrategy})`,
+        tel.regime
+      );
+      continue;
+    }
 
     const halfSpread = bar.close * (spec.estimatedSpreadBps / 20000);
-    const kelly = computeBayesianKellySnapshot(closedTrades, config.bankrollUsd, config);
     const dec = evaluateOmniV10Signal({
       candles: historySlice,
       telemetry: tel,
       spec,
-      config,
-      kelly,
+      config: simConfig,
+      kelly: NEUTRAL_SIM_KELLY_SNAPSHOT,
       currentBid: bar.close - halfSpread,
       currentAsk: bar.close + halfSpread,
     });
 
     if (dec.action !== 'HOLD') {
       lastEntryBarTs = bar.timestamp;
+      totalOpenedTrades += 1;
       openPosition = openUnifiedSimulatedPosition({
         id: `${idPrefix}-${bar.timestamp}`,
         decision: dec,
         spec,
-        config,
+        config: simConfig,
         openedAt: bar.timestamp,
         dataSource,
         telemetry: tel,
       });
+    } else {
+      recordBlock(dec.blockedBy ?? dec.reason ?? 'Sem gatilho confirmado', dec.regime);
     }
   }
 
-  return { closedTrades, openPosition, lastEntryBarTs };
+  const topReasons: BacktestBlockReasonCount[] = Array.from(reasonMap.entries())
+    .map(([reason, info]) => ({ reason, category: info.category, count: info.count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  return {
+    closedTrades,
+    openPosition,
+    lastEntryBarTs,
+    blockDiagnostics: {
+      totalEvaluatedBars,
+      totalBlockedBars,
+      totalOpenedTrades,
+      byCategory,
+      topReasons,
+    },
+  };
 }
 
 const EXECUTABLE_STRATEGIES: OmniV10ExecutableStrategy[] = [
@@ -3023,11 +3223,13 @@ export function runWalkForwardOosValidation(params: {
     TREND_KALMAN_BREAKOUT: [],
     MEAN_REV_KELTNER_OU: [],
   };
+  const collectedBlockDiagnostics: BacktestBlockDiagnostics[] = [];
+  const simBaseConfig = toUnitStakeSimulationConfig(config);
 
   let walkForwardFolds = 0;
 
   for (const strategy of EXECUTABLE_STRATEGIES) {
-    let selectedBestConfig: OmniV10RiskConfig = config;
+    let selectedBestConfig: OmniV10RiskConfig = simBaseConfig;
 
     if (holdoutSplit >= 320) {
       const numFolds = Math.min(4, Math.max(2, Math.floor(holdoutSplit / 600)));
@@ -3039,10 +3241,10 @@ export function runWalkForwardOosValidation(params: {
         const trainEnd = trainStart + foldSpan;
         const testEnd = f === numFolds - 1 ? holdoutSplit : Math.min(holdoutSplit, trainEnd + foldSpan);
 
-        let bestCfg: OmniV10RiskConfig = config;
+        let bestCfg: OmniV10RiskConfig = simBaseConfig;
         let bestTrainExp = -Infinity;
         for (const prof of candidateProfiles) {
-          const profCfg: OmniV10RiskConfig = { ...config, ...prof.overrides };
+          const profCfg: OmniV10RiskConfig = { ...simBaseConfig, ...prof.overrides };
           const trainRun = runUnifiedStrategyReplay({
             candles: enriched,
             spec,
@@ -3079,6 +3281,7 @@ export function runWalkForwardOosValidation(params: {
           precomputedEntropy: preEntropy,
         });
         oosTradesByStrategy[strategy].push(...testRun.closedTrades);
+        collectedBlockDiagnostics.push(testRun.blockDiagnostics);
       }
 
       if (enriched.length - holdoutSplit >= 40) {
@@ -3095,6 +3298,7 @@ export function runWalkForwardOosValidation(params: {
           precomputedEntropy: preEntropy,
         });
         holdoutTradesByStrategy[strategy].push(...holdoutRun.closedTrades);
+        collectedBlockDiagnostics.push(holdoutRun.blockDiagnostics);
       }
     } else {
       walkForwardFolds = 1;
@@ -3102,7 +3306,7 @@ export function runWalkForwardOosValidation(params: {
       const singleRun = runUnifiedStrategyReplay({
         candles: enriched,
         spec,
-        config,
+        config: simBaseConfig,
         dataSource,
         startIndex: oosStart,
         endIndex: enriched.length,
@@ -3112,8 +3316,11 @@ export function runWalkForwardOosValidation(params: {
         precomputedEntropy: preEntropy,
       });
       oosTradesByStrategy[strategy].push(...singleRun.closedTrades);
+      collectedBlockDiagnostics.push(singleRun.blockDiagnostics);
     }
   }
+
+  const backtestBlocks = mergeBacktestBlockDiagnostics(collectedBlockDiagnostics);
 
   // Avaliação estritamente separada por estratégia (sem jamais usar o regime da última vela)
   const perStrategyEval = evaluatePerStrategyOosValidation({
@@ -3192,9 +3399,14 @@ export function runWalkForwardOosValidation(params: {
     blockReason = `Expectância líquida OOS negativa (${summaryReport.oosExpectancyR.toFixed(2)}R em ${summaryReport.oosTrades} trades)`;
   } else {
     verdict = 'OBSERVAR';
-    blockReason =
+    const topBlock = backtestBlocks.topReasons[0];
+    const baseBlockReason =
       summaryReport.blockReason ??
       'Nenhuma estratégia atingiu aprovação individual (>= 200 trades OOS, Holdout >= 40, CI > 0, DSR >= 95%)';
+    blockReason =
+      summaryReport.oosTrades === 0 && topBlock
+        ? `${baseBlockReason} · Principal bloqueio: ${topBlock.category} (${topBlock.count}x) — ${topBlock.reason}`
+        : baseBlockReason;
   }
 
   const recommendedMultiplier = selectOptimalMultiplier(
@@ -3255,6 +3467,7 @@ export function runWalkForwardOosValidation(params: {
     approvedStrategies,
     recommendedMultiplier,
     blockReason,
+    backtestBlocks,
     dataSource,
     scannedAt: Date.now(),
   };
@@ -3426,7 +3639,7 @@ export function warmStartShadowVariants(params: {
   }
 
   return baseVariants.map((variant) => {
-    const vCfg: OmniV10RiskConfig = { ...config, ...variant.overrides };
+    const vCfg: OmniV10RiskConfig = toUnitStakeSimulationConfig({ ...config, ...variant.overrides });
     const run = runUnifiedStrategyReplay({
       candles,
       spec,
@@ -3450,6 +3663,70 @@ export function warmStartShadowVariants(params: {
       liveTradesCount: 0,
     });
   });
+}
+
+/**
+ * Avaliação ao vivo de uma variante da Arena Shadow no fechamento de barra.
+ * Usa stake unitário (`toUnitStakeSimulationConfig`), independente de `config.stakeMode`,
+ * garantindo paridade exata entre FIXED_STAKE e BAYESIAN_KELLY na Arena Shadow.
+ */
+export function evaluateShadowVariantOnClosedBar(params: {
+  variant: OmniV10ShadowVariant;
+  closedBars: OmniV10Candle[];
+  recentTicks: OmniV10Tick[];
+  spec: OmniV10AssetSpec;
+  config: OmniV10RiskConfig;
+  currentBid: number;
+  currentAsk: number;
+  bucketTs: number;
+  timeframe: OmniV10Timeframe;
+  openedAt?: number;
+  sharedStructural?: {
+    hurstExponent: number;
+    hurstSampleLength: number;
+    returnEntropy: number;
+  };
+}): OmniV10ShadowVariant {
+  const {
+    variant,
+    closedBars,
+    recentTicks,
+    spec,
+    config,
+    currentBid,
+    currentAsk,
+    bucketTs,
+    timeframe,
+    openedAt = bucketTs,
+    sharedStructural,
+  } = params;
+
+  if (variant.openPosition || variant.lastEntryBarTs === bucketTs) return variant;
+
+  const vSimCfg = toUnitStakeSimulationConfig({ ...config, ...variant.overrides });
+  const vTel = computeOmniV10Telemetry(closedBars, recentTicks, spec, vSimCfg, sharedStructural);
+  const vDec = evaluateOmniV10Signal({
+    candles: closedBars,
+    telemetry: vTel,
+    spec,
+    config: vSimCfg,
+    kelly: NEUTRAL_SIM_KELLY_SNAPSHOT,
+    currentBid,
+    currentAsk,
+    timeframe,
+  });
+  if (vDec.action === 'HOLD') return variant;
+
+  const shadowPos = openUnifiedSimulatedPosition({
+    id: `sh-${variant.id}-${openedAt}`,
+    decision: vDec,
+    spec,
+    config: vSimCfg,
+    openedAt,
+    dataSource: 'DERIV_WS',
+    telemetry: vTel,
+  });
+  return { ...variant, openPosition: shadowPos, lastEntryBarTs: bucketTs };
 }
 
 /** Gerador determinístico de velas sintéticas offline (sem Date.now; NUNCA usado para sinais, ordens, Kelly ou OOS). */

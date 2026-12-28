@@ -45,6 +45,7 @@ import {
   enrichOmniV10Candles,
   evaluateOmniV10Signal,
   evaluatePositionProtection,
+  evaluateShadowVariantOnClosedBar,
   findCoherentMultiplier,
   formatProfitFactorLabel,
   formatUsd,
@@ -1885,53 +1886,24 @@ export function ApexOmniDeskV10({
         sharedClosedStructural
       );
 
-      // 3a. Avalia novas entradas da Arena Shadow na barra fechada (usando simulador unificado no mesmo timeframe!)
+      // 3a. Avalia novas entradas da Arena Shadow na barra fechada com stake unitário (independente de Kelly/stakeMode)
+      const shadowOpenedAt = Date.now();
       setShadowVariants((prevVariants) =>
-        prevVariants.map((variant) => {
-          if (variant.openPosition || variant.lastEntryBarTs === bucketTs) return variant;
-          const vCfg: OmniV10RiskConfig = { ...cfg, ...variant.overrides };
-          const vTel = computeOmniV10Telemetry(
+        prevVariants.map((variant) =>
+          evaluateShadowVariantOnClosedBar({
+            variant,
             closedBars,
-            nextTicks,
-            activeSpec,
-            vCfg,
-            sharedClosedStructural
-          );
-          const refPrice = Math.max(tick.mid, 1e-6);
-          const vMult = selectOptimalMultiplier(
-            activeSpec,
-            refPrice,
-            vTel.atr * vCfg.atrStopMult,
-            vCfg.multiplierOverride
-          );
-          const vKelly = computeBayesianKellySnapshot(variant.closedTrades, cfg.bankrollUsd, vCfg, {
-            multiplier: vMult,
-            stopPct: (vTel.atr * vCfg.atrStopMult) / refPrice,
-            commissionPct: activeSpec.estimatedCommissionBps / 10000,
-          });
-          const vDec = evaluateOmniV10Signal({
-            candles: closedBars,
-            telemetry: vTel,
+            recentTicks: nextTicks,
             spec: activeSpec,
-            config: vCfg,
-            kelly: vKelly,
+            config: cfg,
             currentBid: tick.bid,
             currentAsk: tick.ask,
+            bucketTs,
             timeframe: activeTf,
-          });
-          if (vDec.action === 'HOLD') return variant;
-
-          const shadowPos = openUnifiedSimulatedPosition({
-            id: `sh-${variant.id}-${Date.now()}`,
-            decision: vDec,
-            spec: activeSpec,
-            config: vCfg,
-            openedAt: Date.now(),
-            dataSource: 'DERIV_WS',
-            telemetry: vTel,
-          });
-          return { ...variant, openPosition: shadowPos, lastEntryBarTs: bucketTs };
-        })
+            openedAt: shadowOpenedAt,
+            sharedStructural: sharedClosedStructural,
+          })
+        )
       );
 
       // 3b. Avalia sinal do Motor Principal na barra fechada + GRAVA NO LEDGER (inclusive HOLDs!)
@@ -4137,6 +4109,27 @@ export function ApexOmniDeskV10({
                         })}
                       </div>
                     )}
+                    {deepValidation.result.backtestBlocks &&
+                      deepValidation.result.backtestBlocks.totalBlockedBars > 0 && (
+                        <div className="rounded border border-border/70 bg-background/60 px-2.5 py-1.5 text-[10px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-muted-foreground">
+                            <span className="font-sans font-semibold text-foreground">
+                              Diagnóstico de bloqueios no backtest (stake unitário):
+                            </span>
+                            <span>
+                              {deepValidation.result.backtestBlocks.totalBlockedBars.toLocaleString()} /{' '}
+                              {deepValidation.result.backtestBlocks.totalEvaluatedBars.toLocaleString()} barras bloqueadas
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                            {deepValidation.result.backtestBlocks.topReasons.slice(0, 4).map((entry) => (
+                              <span key={`${entry.category}-${entry.reason}`}>
+                                [{entry.category}] {entry.count}x — {entry.reason}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                   </div>
                 )}
               </div>

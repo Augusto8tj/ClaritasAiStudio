@@ -260,6 +260,8 @@ export interface HunterAssetScanResult {
   approvedStrategies?: OmniV10ExecutableStrategy[];
   recommendedMultiplier: number;
   blockReason: string | null;
+  /** Contagem estruturada de bloqueios durante o backtest OOS + Holdout (por categoria e motivo). */
+  backtestBlocks?: BacktestBlockDiagnostics;
   dataSource: OmniV10DataSource;
   scannedAt: number;
 }
@@ -697,4 +699,18 @@ export interface WhyNotTradedSummary {
     }
   >;
   byAssetAndTimeframe: WhyNotTradedAssetTimeframeRow[];
+}
+
+export interface BacktestBlockReasonCount {
+  reason: string;
+  category: OmniV10BlockCategory;
+  count: number;
+}
+
+export interface BacktestBlockDiagnostics {
+  totalEvaluatedBars: number;
+  totalBlockedBars: number;
+  totalOpenedTrades: number;
+  byCategory: Record<OmniV10BlockCategory, number>;
+  topReasons: BacktestBlockReasonCount[];
 }
