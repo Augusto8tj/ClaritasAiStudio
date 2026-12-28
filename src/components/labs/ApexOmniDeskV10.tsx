@@ -482,6 +482,14 @@ export function ApexOmniDeskV10({
     result: HunterAssetScanResult | null;
     error: string | null;
   }>({ running: false, loaded: 0, target: 20000, result: null, error: null });
+  const [manualOrderFeedback, setManualOrderFeedback] = useState<{
+    tone: 'error' | 'success';
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setManualOrderFeedback(null);
+  }, [selectedSymbol, selectedTimeframe, executionMode]);
 
   // ---- Refs estáveis para callbacks de alta frequência ----
   const bridgeRef = useRef<OmniV10DerivBridge | null>(null);
@@ -1184,8 +1192,10 @@ export function ApexOmniDeskV10({
       sizingMode?: OmniV10SizingMode;
       timeframe?: OmniV10Timeframe;
       ledgerRecordId?: string;
-    }) => {
-      if (orderInFlightRef.current) return;
+    }): Promise<{ ok: boolean; message?: string }> => {
+      if (orderInFlightRef.current) {
+        return { ok: false, message: 'Já existe uma ordem em envio — aguarde a confirmação da corretora.' };
+      }
       const cfg = riskConfigRef.current;
       const mode = executionModeRef.current;
       const currentDataSource = dataSourceRef.current;
@@ -1210,38 +1220,31 @@ export function ApexOmniDeskV10({
         sizingMode: params.sizingMode,
       });
       if (!realGateCheck.allowed) {
-        pushLog(
-          'RISK',
-          activeSpec.symbol,
-          realGateCheck.reason ?? 'Ordem bloqueada pelo Gate de Conta Real.'
-        );
-        return;
+        const msg = realGateCheck.reason ?? 'Ordem bloqueada pelo Gate de Conta Real.';
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       // Fase 0.1: nunca dispara ordens automáticas ou em conta Demo/Real com feed FALLBACK_SIM
       if (currentDataSource !== 'DERIV_WS' && (params.strategy !== 'MANUAL' || mode !== 'DERIV_LIVE_PAPER')) {
-        pushLog(
-          'RISK',
-          activeSpec.symbol,
-          'Ordem bloqueada (Fase 0.1): feed atual está em FALLBACK_SIM. Aguarde reconexão ao WebSocket real da Deriv.'
-        );
-        return;
+        const msg =
+          'Ordem bloqueada (Fase 0.1): feed atual está em FALLBACK_SIM. Aguarde reconexão ao WebSocket real da Deriv.';
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       // Fase 2: Campeão rebaixado pelo CUSUM bloqueia entradas automáticas
       if (params.strategy !== 'MANUAL' && governanceRef.current.championStatus === 'DEMOTED_NO_TRADE') {
-        pushLog(
-          'RISK',
-          activeSpec.symbol,
-          'Ordem automática bloqueada (Fase 2 CUSUM): campeão rebaixado para NÃO OPERAR.'
-        );
-        return;
+        const msg = 'Ordem automática bloqueada (Fase 2 CUSUM): campeão rebaixado para NÃO OPERAR.';
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       // Fase 0.6: Trava diária persistida + verificação de risco aberto somado ao realizado
       if (hardLockRef.current) {
-        pushLog('RISK', activeSpec.symbol, `Ordem bloqueada por trava diária: ${hardLockRef.current}`);
-        return;
+        const msg = `Ordem bloqueada por trava diária: ${hardLockRef.current}`;
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
       const dailyExposure = evaluateDailyRiskWithOpenExposure({
         realizedDailyPnlUsd: accountRef.current.realizedDailyPnlUsd,
@@ -1250,26 +1253,21 @@ export function ApexOmniDeskV10({
         dailyMaxLossUsd: cfg.dailyMaxLossUsd,
       });
       if (dailyExposure.exceedsDailyLimit) {
-        pushLog(
-          'RISK',
-          activeSpec.symbol,
-          `Ordem bloqueada (Fase 0.6): perda potencial total (-$${dailyExposure.totalPotentialLossUsd.toFixed(2)}, incluindo risco aberto $${dailyExposure.openRiskUsd.toFixed(2)} + nova ordem $${params.plannedRiskUsd.toFixed(2)}) excede limite diário -$${cfg.dailyMaxLossUsd.toFixed(2)}.`
-        );
-        return;
+        const msg = `Ordem bloqueada (Fase 0.6): perda potencial total (-$${dailyExposure.totalPotentialLossUsd.toFixed(2)}, incluindo risco aberto $${dailyExposure.openRiskUsd.toFixed(2)} + nova ordem $${params.plannedRiskUsd.toFixed(2)}) excede limite diário -$${cfg.dailyMaxLossUsd.toFixed(2)}.`;
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       if (positionsRef.current.length >= cfg.maxConcurrentPositions) {
-        pushLog('GUARD', activeSpec.symbol, 'Ordem bloqueada: limite de posições simultâneas atingido.');
-        return;
+        const msg = 'Ordem bloqueada: limite de posições simultâneas atingido.';
+        pushLog('GUARD', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       if (accountRef.current.balanceUsd < Math.max(1, params.stakeUsd)) {
-        pushLog(
-          'RISK',
-          activeSpec.symbol,
-          `Saldo insuficiente ($${accountRef.current.balanceUsd.toFixed(2)}) para stake $${params.stakeUsd.toFixed(2)}.`
-        );
-        return;
+        const msg = `Saldo insuficiente ($${accountRef.current.balanceUsd.toFixed(2)}) para stake $${params.stakeUsd.toFixed(2)}.`;
+        pushLog('RISK', activeSpec.symbol, msg);
+        return { ok: false, message: msg };
       }
 
       orderInFlightRef.current = true;
@@ -1322,19 +1320,16 @@ export function ApexOmniDeskV10({
           simPos.paramVersionId = governanceRef.current.championVersionId;
           simPos.ledgerRecordId = params.ledgerRecordId;
           setPositions((prev) => [simPos, ...prev]);
-          pushLog(
-            'EXEC',
-            activeSpec.symbol,
-            `OPEN PAPER [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} ${params.side} $${simPos.stakeUsd.toFixed(2)} x${simPos.multiplier} @ ${formatV10Price(simPos.entryPrice, activeSpec.decimals)} | Risco $${simPos.plannedRiskUsd.toFixed(2)} (SL $${simPos.stopLossUsd.toFixed(2)} + Com. $${simPos.commissionUsd.toFixed(2)})`,
-            params.reason
-          );
-          return;
+          const paperMsg = `OPEN PAPER [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} ${params.side} $${simPos.stakeUsd.toFixed(2)} x${simPos.multiplier} @ ${formatV10Price(simPos.entryPrice, activeSpec.decimals)} | Risco $${simPos.plannedRiskUsd.toFixed(2)} (SL $${simPos.stopLossUsd.toFixed(2)} + Com. $${simPos.commissionUsd.toFixed(2)})`;
+          pushLog('EXEC', activeSpec.symbol, paperMsg, params.reason);
+          return { ok: true, message: paperMsg };
         }
 
         // Demo / Real API: Fase 0.5, 1.3 & Fase C — consulta `proposal` real, mede comissão Deriv vs estimada e valida clamp <= 5%
         if (!bridgeRef.current) {
-          pushLog('RISK', activeSpec.symbol, 'Ponte Deriv API não conectada.');
-          return;
+          const msg = 'Ponte Deriv API não conectada.';
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
         }
 
         const quote = await bridgeRef.current.quoteMultiplierProposal({
@@ -1347,8 +1342,9 @@ export function ApexOmniDeskV10({
         });
 
         if (!quote.ok) {
-          pushLog('RISK', activeSpec.symbol, `Cotação Deriv falhou: ${quote.error ?? 'Erro desconhecido'}`);
-          return;
+          const msg = `Cotação Deriv falhou: ${quote.error ?? 'Erro desconhecido'}`;
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
         }
 
         // Fase C: Registra comissão real retornada pela Deriv (`proposal`) comparada à estimada
@@ -1377,12 +1373,9 @@ export function ApexOmniDeskV10({
         const realCostR = (commPct + latestSpreadPct) / Math.max(stopPct, 1e-8);
 
         if (params.strategy !== 'MANUAL' && realCostR > MAX_ALLOWED_COST_TO_STOP_RATIO) {
-          pushLog(
-            'RISK',
-            activeSpec.symbol,
-            `Ordem recusada na cotação Deriv (Fase 1.3): comissão real $${realCommissionUsd.toFixed(2)} gera cost_R=${(realCostR * 100).toFixed(1)}% > 10.0% do stop.`
-          );
-          return;
+          const msg = `Ordem recusada na cotação Deriv (Fase 1.3): comissão real $${realCommissionUsd.toFixed(2)} gera cost_R=${(realCostR * 100).toFixed(1)}% > 10.0% do stop.`;
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
         }
 
         const coherent = computeCoherentMultiplierLimits({
@@ -1396,12 +1389,9 @@ export function ApexOmniDeskV10({
         });
 
         if (params.strategy !== 'MANUAL' && !coherent.accepted) {
-          pushLog(
-            'RISK',
-            activeSpec.symbol,
-            `Ordem recusada na corretora (Fase 0.5): ${coherent.rejectReason ?? 'clamp alterou risco > 5%'}`
-          );
-          return;
+          const msg = `Ordem recusada na corretora (Fase 0.5): ${coherent.rejectReason ?? 'clamp alterou risco > 5%'}`;
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
         }
 
         const res = await bridgeRef.current.executeMultiplierOrder({
@@ -1414,8 +1404,9 @@ export function ApexOmniDeskV10({
         });
 
         if (!res.ok || !res.contractId) {
-          pushLog('RISK', activeSpec.symbol, `Deriv rejeitou ordem: ${res.error ?? 'Erro desconhecido'}`);
-          return;
+          const msg = `Deriv rejeitou ordem: ${res.error ?? 'Erro desconhecido'}`;
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
         }
 
         const fillPrice = res.entrySpot && res.entrySpot > 0 ? res.entrySpot : refSpot;
@@ -1480,12 +1471,9 @@ export function ApexOmniDeskV10({
         };
 
         setPositions((prev) => [newPos, ...prev]);
-        pushLog(
-          'EXEC',
-          activeSpec.symbol,
-          `OPEN ${mode === 'DERIV_API_REAL' ? 'REAL' : 'DEMO'} [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} #${res.contractId} ${params.side} $${newPos.stakeUsd.toFixed(2)} x${params.multiplier} @ ${formatV10Price(fillPrice, activeSpec.decimals)} | SL $${coherent.stopLossUsd.toFixed(2)} | Com. $${finalComm.toFixed(2)}`,
-          params.reason
-        );
+        const brokerMsg = `OPEN ${mode === 'DERIV_API_REAL' ? 'REAL' : 'DEMO'} [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} #${res.contractId} ${params.side} $${newPos.stakeUsd.toFixed(2)} x${params.multiplier} @ ${formatV10Price(fillPrice, activeSpec.decimals)} | SL $${coherent.stopLossUsd.toFixed(2)} | Com. $${finalComm.toFixed(2)}`;
+        pushLog('EXEC', activeSpec.symbol, brokerMsg, params.reason);
+        return { ok: true, message: brokerMsg };
       } finally {
         orderInFlightRef.current = false;
       }
@@ -1552,8 +1540,21 @@ export function ApexOmniDeskV10({
 
   // ---- Ordem Manual Rápida (MULTUP / MULTDOWN) ----
   const handleManualTrade = useCallback(
-    (side: OmniV10Side) => {
-      if (!lastTick || enrichedCandles.length < 10) return;
+    async (side: OmniV10Side) => {
+      setManualOrderFeedback(null);
+      if (!lastTick) {
+        setManualOrderFeedback({
+          tone: 'error',
+          message: 'Aguardando primeira cotação ao vivo do ativo.',
+        });
+        return;
+      }
+      if (enrichedCandles.length < 10) {
+        const msg = `Aguardando histórico mínimo (${enrichedCandles.length}/10 velas ${selectedTimeframe}) para calcular stop ATR.`;
+        pushLog('GUARD', spec.symbol, msg);
+        setManualOrderFeedback({ tone: 'error', message: msg });
+        return;
+      }
       const entry = side === 'MULTUP' ? lastTick.ask : lastTick.bid;
       const atr = Math.max(telemetry.atr, entry * 0.0004);
       const stopDist = atr * riskConfig.atrStopMult;
@@ -1561,28 +1562,30 @@ export function ApexOmniDeskV10({
       const stopLossPrice = side === 'MULTUP' ? entry - stopDist : entry + stopDist;
       const takeProfitPrice = side === 'MULTUP' ? entry + tpDist : entry - tpDist;
       if (!coherentMultiplierCheck.coherent) {
-        pushLog(
-          'GUARD',
-          spec.symbol,
-          `Ordem manual bloqueada (${selectedTimeframe}): ${coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente para o stop atual.'}`
-        );
+        const msg = `Ordem manual bloqueada (${selectedTimeframe}): ${coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente para o stop atual.'}`;
+        pushLog('GUARD', spec.symbol, msg);
+        setManualOrderFeedback({ tone: 'error', message: msg });
         return;
       }
       const multiplier = coherentMultiplierCheck.multiplier;
 
-      if (riskConfig.stakeMode === 'BAYESIAN_KELLY' && kellySnapshot.shouldSkipTrade) {
-        pushLog(
-          'GUARD',
-          spec.symbol,
-          `Ordem manual bloqueada no modo Kelly: ${kellySnapshot.skipReason ?? 'f* <= 0 (não operar)'}. Troque para Stake Fixo se desejar operar manualmente.`
-        );
-        return;
+      let stakeUsd = Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, riskConfig.fixedStakeUsd);
+      let sizingMode: OmniV10SizingMode = 'FIXED_STAKE';
+      if (riskConfig.stakeMode === 'BAYESIAN_KELLY') {
+        if (activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL') {
+          stakeUsd = activeTrioSizing.stakeUsd;
+          sizingMode = 'COLETA';
+        } else if (activeTrioSizing.shouldSkip || kellySnapshot.shouldSkipTrade) {
+          const msg = `Ordem manual bloqueada no modo Kelly: ${activeTrioSizing.skipReason ?? kellySnapshot.skipReason ?? 'f* <= 0 (não operar)'}. Troque para Stake Fixo se desejar operar manualmente.`;
+          pushLog('GUARD', spec.symbol, msg);
+          setManualOrderFeedback({ tone: 'error', message: msg });
+          return;
+        } else {
+          stakeUsd = activeTrioSizing.stakeUsd;
+          sizingMode = 'KELLY';
+        }
       }
 
-      const stakeUsd =
-        riskConfig.stakeMode === 'BAYESIAN_KELLY'
-          ? kellySnapshot.recommendedStakeUsd
-          : Math.max(1.0, riskConfig.fixedStakeUsd);
       const estComm = Number((stakeUsd * multiplier * (spec.estimatedCommissionBps / 10000)).toFixed(3));
       const coherent = computeCoherentMultiplierLimits({
         stakeUsd,
@@ -1593,7 +1596,7 @@ export function ApexOmniDeskV10({
         commissionUsd: estComm,
       });
 
-      void openOrder({
+      const outcome = await openOrder({
         side,
         strategy: 'MANUAL',
         entryPrice: entry,
@@ -1608,10 +1611,16 @@ export function ApexOmniDeskV10({
         hurst: telemetry.hurstExponent,
         entropy: telemetry.returnEntropy,
         kalmanSlope: telemetry.kalmanSlopeNormalized,
-        sizingMode: riskConfig.stakeMode === 'BAYESIAN_KELLY' ? 'KELLY' : 'FIXED_STAKE',
+        sizingMode,
         timeframe: selectedTimeframe,
         reason: `Ordem manual ${side} (${selectedTimeframe}) protegida por SL ATR (${riskConfig.atrStopMult}x) + Break-Even ${riskConfig.breakEvenTriggerR}R`,
       });
+      if (outcome.message) {
+        setManualOrderFeedback({
+          tone: outcome.ok ? 'success' : 'error',
+          message: outcome.message,
+        });
+      }
     },
     [
       lastTick,
@@ -1620,7 +1629,9 @@ export function ApexOmniDeskV10({
       riskConfig,
       spec,
       kellySnapshot,
-      coherentMultiplierCheck.multiplier,
+      activeTrioSizing,
+      executionMode,
+      coherentMultiplierCheck,
       selectedTimeframe,
       openOrder,
       pushLog,
@@ -3590,7 +3601,20 @@ export function ApexOmniDeskV10({
                   positions.length >= riskConfig.maxConcurrentPositions ||
                   (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
                 }
-                onClick={() => handleManualTrade('MULTUP')}
+                title={
+                  !lastTick
+                    ? 'Aguardando cotação do ativo'
+                    : positions.length >= riskConfig.maxConcurrentPositions
+                    ? `Limite de ${riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
+                    ? 'Conta Real bloqueada pelo Gate de Governança'
+                    : !coherentMultiplierCheck.coherent
+                    ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
+                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL'
+                    ? `Abrir MULTUP manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    : `Abrir MULTUP manual (x${currentRecommendedMultiplier})`
+                }
+                onClick={() => void handleManualTrade('MULTUP')}
                 className="h-7 border-emerald-500/40 text-xs text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400 whitespace-nowrap"
               >
                 <ArrowUpRight className="mr-1 h-3.5 w-3.5" />
@@ -3604,7 +3628,20 @@ export function ApexOmniDeskV10({
                   positions.length >= riskConfig.maxConcurrentPositions ||
                   (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
                 }
-                onClick={() => handleManualTrade('MULTDOWN')}
+                title={
+                  !lastTick
+                    ? 'Aguardando cotação do ativo'
+                    : positions.length >= riskConfig.maxConcurrentPositions
+                    ? `Limite de ${riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
+                    ? 'Conta Real bloqueada pelo Gate de Governança'
+                    : !coherentMultiplierCheck.coherent
+                    ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
+                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL'
+                    ? `Abrir MULTDOWN manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    : `Abrir MULTDOWN manual (x${currentRecommendedMultiplier})`
+                }
+                onClick={() => void handleManualTrade('MULTDOWN')}
                 className="h-7 border-rose-500/40 text-xs text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 whitespace-nowrap"
               >
                 <ArrowDownRight className="mr-1 h-3.5 w-3.5" />
@@ -3612,6 +3649,29 @@ export function ApexOmniDeskV10({
               </Button>
             </div>
           </div>
+
+          {manualOrderFeedback && (
+            <div
+              role="status"
+              data-testid="omni-v10-manual-order-feedback"
+              className={cn(
+                'flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs',
+                manualOrderFeedback.tone === 'error'
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+              )}
+            >
+              <span>{manualOrderFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setManualOrderFeedback(null)}
+                aria-label="Fechar aviso da ordem manual"
+                className="shrink-0 opacity-70 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           <OmniV10Chart
             candles={enrichedCandles}
