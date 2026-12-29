@@ -3,7 +3,7 @@
   "version": "5.5.0",
   "private": true,
   "scripts": {
-    "dev": "sh -c 'exec next dev --turbopack -p 3000'",
+    "dev": "sh -c 'exec env NODE_OPTIONS=--max-old-space-size=1536 next dev --turbopack -p 3000 -H 0.0.0.0'",
     "clean": "rm -rf .next",
     "build": "NODE_OPTIONS='--max-old-space-size=1536' next build",
     "start": "next start",

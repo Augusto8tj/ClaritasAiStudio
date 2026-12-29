@@ -13,6 +13,7 @@ import {
   hasDerivServerSecret,
   resolveUnifiedDerivWsUrl,
   authorizeDerivSocketIfNeeded,
+  normalizeDerivActiveSymbol,
   type DerivServerSecretsStatus,
 } from '../services/deriv-connection-helper';
 
@@ -165,6 +166,7 @@ export const DerivApiProviderV1 = ({ children }: { children: ReactNode }) => {
   const [toastQueue, setToastQueue] = useState<any[]>([]);
 
   const [activeSymbol, setActiveSymbol] = useState<string | null>('1HZ100V');
+  const activeSymbolRef = useRef<string | null>('1HZ100V');
   const [chartData, setChartData] = useState<ChartData[]>([]);
   const [priceTicks, setPriceTicks] = useState<TickData[]>([]); 
   const [isChartLoading, setIsChartLoading] = useState(true);
@@ -209,6 +211,10 @@ export const DerivApiProviderV1 = ({ children }: { children: ReactNode }) => {
         return newLog;
     });
   }, []);
+
+  useEffect(() => {
+    activeSymbolRef.current = activeSymbol;
+  }, [activeSymbol]);
 
   useEffect(() => {
     chartTypeRef.current = chartType;
@@ -398,29 +404,34 @@ const subscribeToMarketData = useCallback(async (symbol: string) => {
     setPriceTicks([]); 
 
     try {
-        const contractsRes: any = await makeRequest({ contracts_for: symbol });
-        if (contractsRes.error) throw new Error(contractsRes.error.message);
-        const tradingPeriod = contractsRes.contracts_for?.trading_period;
-        const riseFallPeriod = tradingPeriod?.rise_fall;
-
-        const newLimits: DurationLimits = { t: {min:0, max:0}, s: {min:0, max:0}, m: {min:0, max:0}, h: {min:0, max:0}, d: {min:0, max:0} };
-        
-        if (riseFallPeriod) {
-            Object.keys(riseFallPeriod).forEach(unit => {
-                const typedUnit = unit as keyof typeof riseFallPeriod;
-                const durationData = riseFallPeriod[typedUnit];
-                if(durationData && newLimits[typedUnit as DurationUnit]) {
-                   newLimits[typedUnit as DurationUnit] = { min: durationData.min, max: durationData.max };
+        try {
+            const contractsRes: any = await makeRequest({ contracts_for: symbol });
+            if (!contractsRes?.error) {
+                const tradingPeriod = contractsRes.contracts_for?.trading_period;
+                const riseFallPeriod = tradingPeriod?.rise_fall;
+                const newLimits: DurationLimits = { t: {min:0, max:0}, s: {min:0, max:0}, m: {min:0, max:0}, h: {min:0, max:0}, d: {min:0, max:0} };
+                if (riseFallPeriod) {
+                    Object.keys(riseFallPeriod).forEach(unit => {
+                        const typedUnit = unit as keyof typeof riseFallPeriod;
+                        const durationData = riseFallPeriod[typedUnit];
+                        if(durationData && newLimits[typedUnit as DurationUnit]) {
+                           newLimits[typedUnit as DurationUnit] = { min: durationData.min, max: durationData.max };
+                        }
+                    });
                 }
-            });
+                setDurationLimits(newLimits);
+            }
+        } catch (contractsErr) {
+            console.warn(`[Market Data V1] contracts_for indisponível para ${symbol}:`, contractsErr);
         }
-        setDurationLimits(newLimits);
 
         const historyStyle = chartTypeRef.current === 'Candle' ? 'candles' : 'ticks';
         const history = await getHistoricalData(symbol, historyStyle, 1000, timePeriodRef.current);
         setChartData(history as ChartData[]);
         if (historyStyle === 'ticks') {
             setPriceTicks(history as TickData[]);
+        } else {
+            setPriceTicks(history.map(c => ({ epoch: c.epoch, price: c.close ?? c.price })) as TickData[]);
         }
 
         let subRequest: any;
@@ -442,7 +453,10 @@ const subscribeToMarketData = useCallback(async (symbol: string) => {
             };
         }
         
-        makeRequest(subRequest, true);
+        const subRes: any = await makeRequest(subRequest);
+        if (subRes?.subscription?.id) {
+            activeSubscriptionIdRef.current = subRes.subscription.id;
+        }
 
     } catch (error: any) {
         console.error(`[Market Data] Error for ${symbol}:`, error);
@@ -470,16 +484,25 @@ const executeTrade = useCallback(async (
         const sanitizedStake = parseFloat(stake.toFixed(2));
         const sanitizedDuration = Math.round(duration);
 
-        const proposalResponse: any = await makeRequest({ 
+        const baseProposal = {
             "proposal": 1,
             "amount": sanitizedStake,
             "basis": "stake",
             "contract_type": contractType,
-            "currency": "USD",
+            "currency": accountBalance.currency || "USD",
             "duration": sanitizedDuration,
             "duration_unit": durationUnit,
-            "symbol": symbol,
+        };
+        let proposalResponse: any = await makeRequest({
+            ...baseProposal,
+            "underlying_symbol": symbol,
         });
+        if (proposalResponse?.error && /underlying_symbol|InputValidationFailed/i.test(String(proposalResponse.error.message || proposalResponse.error.code || ''))) {
+            proposalResponse = await makeRequest({
+                ...baseProposal,
+                "symbol": symbol,
+            });
+        }
         if(proposalResponse.error) throw new Error(proposalResponse.error.message);
 
         const proposal = proposalResponse.proposal;
@@ -595,12 +618,16 @@ const executeTrade = useCallback(async (
       return;
     }
     
+    let isCancelled = false;
+    allowAutoReconnectRef.current = true;
+
     const connect = async () => {
         setIsConnecting(true);
         setConnectionError(null);
         setIsAssetsLoading(true);
 
         const otpResult = await resolveUnifiedDerivWsUrl({ activeToken, accountType });
+        if (isCancelled) return;
         if (!otpResult.success || !otpResult.url) {
             setConnectionError(otpResult.error || 'Falha ao obter URL segura (OTP) da Deriv.');
             setIsConnecting(false);
@@ -610,6 +637,7 @@ const executeTrade = useCallback(async (
         }
       
         if (wsRef.current) {
+            wsRef.current.onclose = null;
             wsRef.current.close();
             wsRef.current = null;
         }
@@ -618,6 +646,7 @@ const executeTrade = useCallback(async (
         wsRef.current = ws;
         
         ws.onmessage = (event) => {
+            if (wsRef.current !== ws) return;
             try {
                 const response = JSON.parse(event.data);
                 const reqId = response.req_id;
@@ -711,7 +740,7 @@ const executeTrade = useCallback(async (
     
                                 const newOperation: Operation = {
                                     id: contract.contract_id,
-                                    asset: contract.symbol,
+                                    asset: contract.underlying_symbol || contract.symbol || 'N/A',
                                     direction: direction,
                                     stake: contract.buy_price || 0,
                                     status: 'pending',
@@ -746,7 +775,7 @@ const executeTrade = useCallback(async (
                         });
                         break;
                     case 'tick':
-                        if (response.tick?.symbol === activeSymbol) {
+                        if (response.tick?.symbol === activeSymbolRef.current) {
                             const tick = response.tick;
                             const newTick = { epoch: tick.epoch, price: tick.quote };
                             if (chartTypeRef.current === 'Area') {
@@ -764,7 +793,11 @@ const executeTrade = useCallback(async (
                     
                     case 'ohlc':
                     case 'candles':
-                        if (chartTypeRef.current === 'Candle' && response.ohlc?.symbol === activeSymbol) {
+                        if (
+                            chartTypeRef.current === 'Candle' &&
+                            response.ohlc &&
+                            (response.ohlc.symbol === activeSymbolRef.current || response.subscription?.id === activeSubscriptionIdRef.current)
+                        ) {
                             const ohlc = response.ohlc;
                             const newCandle: CandleData = {
                                 epoch: ohlc.open_time,
@@ -794,11 +827,13 @@ const executeTrade = useCallback(async (
         };
     
         ws.onopen = async () => {
+          if (wsRef.current !== ws || isCancelled) return;
           try {
               reconnectInProgressRef.current = false;
               if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
 
-              const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken);
+              const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken, otpResult.authMode);
+              if (wsRef.current !== ws || isCancelled) return;
               if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação Deriv.');
 
               setIsConnected(true);
@@ -810,28 +845,31 @@ const executeTrade = useCallback(async (
               
               startConnectionMonitor();
               
-              const assetsRes: any = await makeRequest({ active_symbols: 'full' });
-              if (assetsRes.error) throw new Error(assetsRes.error.message);
-              
-              const groupedAssets: { [key: string]: Asset[] } = {};
-              assetsRes.active_symbols.forEach((symbol: any) => {
-                  const marketKey = (symbol.market === 'synthetic_index' && symbol.submarket === 'basket_index') ? 'basket_index' : symbol.market;
-                  const groupName = marketNameMapping[marketKey] || 'Outros';
-                  if (!groupedAssets[groupName]) groupedAssets[groupName] = [];
-                  groupedAssets[groupName].push({
-                      value: symbol.symbol,
-                      label: symbol.display_name,
-                      marketIsOpen: symbol.exchange_is_open === 1,
-                      submarket: symbol.submarket,
-                      market: marketKey,
-                      minDuration: symbol.min_contract_duration ?? '5t', 
+              try {
+                  let assetsRes: any = await makeRequest({ active_symbols: 'brief' });
+                  if (assetsRes?.error || !Array.isArray(assetsRes?.active_symbols)) {
+                      assetsRes = await makeRequest({ active_symbols: 'full' });
+                  }
+                  if (wsRef.current !== ws || isCancelled) return;
+                  if (assetsRes?.error) throw new Error(assetsRes.error.message);
+                  
+                  const groupedAssets: { [key: string]: Asset[] } = {};
+                  (assetsRes.active_symbols || []).forEach((rawSymbol: any) => {
+                      const normalized = normalizeDerivActiveSymbol(rawSymbol);
+                      if (!normalized) return;
+                      const groupName = marketNameMapping[normalized.market] || 'Outros';
+                      if (!groupedAssets[groupName]) groupedAssets[groupName] = [];
+                      groupedAssets[groupName].push(normalized);
                   });
-              });
-              
-              setAssetGroups(Object.keys(groupedAssets)
-                  .map(label => ({ label, options: groupedAssets[label].sort((a, b) => a.label.localeCompare(b.label)) }))
-                  .sort((a, b) => a.label.localeCompare(b.label)));
-              setIsAssetsLoading(false);
+                  
+                  setAssetGroups(Object.keys(groupedAssets)
+                      .map(label => ({ label, options: groupedAssets[label].sort((a, b) => a.label.localeCompare(b.label)) }))
+                      .sort((a, b) => a.label.localeCompare(b.label)));
+              } catch (assetErr: any) {
+                  console.error('[Deriv WS V1] Falha parcial ao carregar ativos (conexão mantida):', assetErr);
+              } finally {
+                  setIsAssetsLoading(false);
+              }
       
           } catch (error: any) {
               console.error('[Deriv WS V1] Erro na abertura/autorização WebSocket:', error);
@@ -850,7 +888,7 @@ const executeTrade = useCallback(async (
       };
     
         ws.onclose = (event) => {
-          if (!wsRef.current || reconnectInProgressRef.current) return;
+          if (wsRef.current !== ws || reconnectInProgressRef.current) return;
           
           if (pingIntervalRef.current) {
               clearInterval(pingIntervalRef.current);
@@ -895,6 +933,7 @@ const executeTrade = useCallback(async (
     connect();
   
     return () => {
+      isCancelled = true;
       allowAutoReconnectRef.current = false;
       if (wsRef.current) {
         wsRef.current.onclose = null;
@@ -926,7 +965,7 @@ const executeTrade = useCallback(async (
             activeSubscriptionIdRef.current = null;
         }
     };
-  }, [isConnected, activeSymbol, subscribeToMarketData]);
+  }, [isConnected, activeSymbol, chartType, timePeriod, subscribeToMarketData]);
 
   const setAccountType = useCallback((type: AccountType) => {
     try {

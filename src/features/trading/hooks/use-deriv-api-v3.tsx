@@ -15,6 +15,7 @@ import {
   hasDerivServerSecret,
   resolveUnifiedDerivWsUrl,
   authorizeDerivSocketIfNeeded,
+  normalizeDerivActiveSymbol,
   type DerivServerSecretsStatus,
 } from '../services/deriv-connection-helper';
 
@@ -168,6 +169,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
   const [toastQueue, setToastQueue] = useState<any[]>([]);
 
   const [activeSymbol, setActiveSymbol] = useState<string | null>('1HZ100V');
+  const activeSymbolRef = useRef<string | null>('1HZ100V');
   const [chartData, setChartData] = useState<ChartData[]>([]);
   const [priceTicks, setPriceTicks] = useState<TickData[]>([]); 
   const [isChartLoading, setIsChartLoading] = useState(true);
@@ -212,6 +214,10 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
             return newLog;
         });
     }, []);
+
+  useEffect(() => {
+    activeSymbolRef.current = activeSymbol;
+  }, [activeSymbol]);
 
   useEffect(() => {
     chartTypeRef.current = chartType;
@@ -402,16 +408,25 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
           const sanitizedStake = parseFloat(stake.toFixed(2));
           const sanitizedDuration = Math.round(duration);
 
-          const proposalResponse: any = await makeRequest({ 
+          const baseProposal = {
               "proposal": 1,
               "amount": sanitizedStake,
               "basis": "stake",
               "contract_type": contractType,
-              "currency": "USD",
+              "currency": accountBalance.currency || "USD",
               "duration": sanitizedDuration,
               "duration_unit": durationUnit,
-              "symbol": symbol,
+          };
+          let proposalResponse: any = await makeRequest({
+              ...baseProposal,
+              "underlying_symbol": symbol,
           });
+          if (proposalResponse?.error && /underlying_symbol|InputValidationFailed/i.test(String(proposalResponse.error.message || proposalResponse.error.code || ''))) {
+              proposalResponse = await makeRequest({
+                  ...baseProposal,
+                  "symbol": symbol,
+              });
+          }
           if (proposalResponse.error) throw new Error(proposalResponse.error.message);
 
           const proposal = proposalResponse.proposal;
@@ -541,23 +556,28 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
         const currentChartType = chartTypeRef.current;
         const currentTimePeriod = timePeriodRef.current;
 
-        const contractsRes: any = await makeRequest({ contracts_for: symbol });
-        if (contractsRes.error) throw new Error(contractsRes.error.message);
-        const tradingPeriod = contractsRes.contracts_for?.trading_period;
-        const riseFallPeriod = tradingPeriod?.rise_fall;
+        try {
+            const contractsRes: any = await makeRequest({ contracts_for: symbol });
+            if (!contractsRes?.error) {
+                const tradingPeriod = contractsRes.contracts_for?.trading_period;
+                const riseFallPeriod = tradingPeriod?.rise_fall;
 
-        const newLimits: DurationLimits = { t: {min:0, max:0}, s: {min:0, max:0}, m: {min:0, max:0}, h: {min:0, max:0}, d: {min:0, max:0} };
-        
-        if (riseFallPeriod) {
-            Object.keys(riseFallPeriod).forEach(unit => {
-                const typedUnit = unit as keyof typeof riseFallPeriod;
-                const durationData = riseFallPeriod[typedUnit];
-                if(durationData && newLimits[typedUnit as DurationUnit]) {
-                   newLimits[typedUnit as DurationUnit] = { min: durationData.min, max: durationData.max };
+                const newLimits: DurationLimits = { t: {min:0, max:0}, s: {min:0, max:0}, m: {min:0, max:0}, h: {min:0, max:0}, d: {min:0, max:0} };
+                
+                if (riseFallPeriod) {
+                    Object.keys(riseFallPeriod).forEach(unit => {
+                        const typedUnit = unit as keyof typeof riseFallPeriod;
+                        const durationData = riseFallPeriod[typedUnit];
+                        if(durationData && newLimits[typedUnit as DurationUnit]) {
+                           newLimits[typedUnit as DurationUnit] = { min: durationData.min, max: durationData.max };
+                        }
+                    });
                 }
-            });
+                setDurationLimits(newLimits);
+            }
+        } catch (contractsErr) {
+            console.warn(`[Market Data V3] contracts_for indisponível para ${symbol}:`, contractsErr);
         }
-        setDurationLimits(newLimits);
         
         const historyStyle = currentChartType === 'Candle' ? 'candles' : 'ticks';
         const history = await getHistoricalData(symbol, historyStyle, 1000, currentTimePeriod);
@@ -572,6 +592,8 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
         setChartData(chartHistory as ChartData[]);
         if (historyStyle === 'ticks') {
             setPriceTicks(history as TickData[]);
+        } else {
+            setPriceTicks(history.map(h => ({ epoch: h.epoch, price: h.close ?? h.price ?? 0 })) as TickData[]);
         }
         setDataVersion(v => v + 1);
 
@@ -593,7 +615,10 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
             };
         }
         
-        makeRequest(subRequest, true);
+        const subRes: any = await makeRequest(subRequest);
+        if (subRes?.subscription?.id) {
+            activeSubscriptionIdRef.current = subRes.subscription.id;
+        }
 
     } catch (error: any) {
         const msg = error instanceof Error ? error.message : String(error || '');
@@ -613,12 +638,16 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
       return;
     }
     
+    let isCancelled = false;
+    allowAutoReconnectRef.current = true;
+
     const connect = async () => {
         setIsConnecting(true);
         setConnectionError(null);
         setIsAssetsLoading(true);
 
         const otpResult = await resolveUnifiedDerivWsUrl({ activeToken, accountType });
+        if (isCancelled) return;
         if (!otpResult.success || !otpResult.url) {
             setConnectionError(otpResult.error || 'Falha ao obter URL segura (OTP) da Deriv.');
             setIsConnecting(false);
@@ -628,6 +657,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
         }
       
         if (wsRef.current) {
+            wsRef.current.onclose = null;
             wsRef.current.close();
             wsRef.current = null;
         }
@@ -636,6 +666,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
         wsRef.current = ws;
         
         ws.onmessage = (event) => {
+            if (wsRef.current !== ws) return;
             try {
                 const response = JSON.parse(event.data);
                 const reqId = response.req_id;
@@ -723,7 +754,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
     
                                 const newOperation: Operation = {
                                     id: contract.contract_id,
-                                    asset: contract.symbol,
+                                    asset: contract.underlying_symbol || contract.symbol || 'N/A',
                                     direction: direction,
                                     stake: contract.buy_price || 0,
                                     status: 'pending',
@@ -759,7 +790,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
                         break;
                   case 'tick':
                       const tick = response.tick;
-                      if (tick?.symbol === activeSymbol) {
+                      if (tick?.symbol === activeSymbolRef.current) {
                           const newTick = { epoch: tick.epoch, price: tick.quote };
                           if (chartTypeRef.current === 'Area') {
                              setChartData(prev => addDataPoint(prev, newTick));
@@ -778,7 +809,10 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
                   case 'ohlc':
                   case 'candles':
                       const candleData = response.ohlc || (response.candles && response.candles[0]);
-                      if (response.subscription?.id === activeSubscriptionIdRef.current && chartTypeRef.current === 'Candle' && candleData) {
+                      const matchesSub =
+                          (activeSubscriptionIdRef.current && response.subscription?.id === activeSubscriptionIdRef.current) ||
+                          candleData?.symbol === activeSymbolRef.current;
+                      if (matchesSub && chartTypeRef.current === 'Candle' && candleData) {
                           const newCandle: CandleData = {
                               epoch: candleData.open_time || candleData.epoch,
                               open: parseFloat(candleData.open),
@@ -808,11 +842,13 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
       };
   
         ws.onopen = async () => {
+          if (wsRef.current !== ws || isCancelled) return;
           try {
               reconnectInProgressRef.current = false;
               if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
 
-              const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken);
+              const authCheck = await authorizeDerivSocketIfNeeded(makeRequest, activeToken, otpResult.authMode);
+              if (wsRef.current !== ws || isCancelled) return;
               if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação Deriv.');
 
               setIsConnected(true);
@@ -824,28 +860,31 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
               
               startConnectionMonitor();
               
-              const assetsRes: any = await makeRequest({ active_symbols: 'full' });
-              if (assetsRes.error) throw new Error(assetsRes.error.message);
-              
-              const groupedAssets: { [key: string]: Asset[] } = {};
-              assetsRes.active_symbols.forEach((symbol: any) => {
-                  const marketKey = (symbol.market === 'synthetic_index' && symbol.submarket === 'basket_index') ? 'basket_index' : symbol.market;
-                  const groupName = marketNameMapping[marketKey] || 'Outros';
-                  if (!groupedAssets[groupName]) groupedAssets[groupName] = [];
-                  groupedAssets[groupName].push({
-                      value: symbol.symbol,
-                      label: symbol.display_name,
-                      marketIsOpen: symbol.exchange_is_open === 1,
-                      submarket: symbol.submarket,
-                      market: marketKey,
-                      minDuration: symbol.min_contract_duration ?? '5t', 
+              try {
+                  let assetsRes: any = await makeRequest({ active_symbols: 'brief' });
+                  if (assetsRes?.error || !Array.isArray(assetsRes?.active_symbols)) {
+                      assetsRes = await makeRequest({ active_symbols: 'full' });
+                  }
+                  if (wsRef.current !== ws || isCancelled) return;
+                  if (assetsRes?.error) throw new Error(assetsRes.error.message);
+                  
+                  const groupedAssets: { [key: string]: Asset[] } = {};
+                  (assetsRes.active_symbols || []).forEach((rawSymbol: any) => {
+                      const normalized = normalizeDerivActiveSymbol(rawSymbol);
+                      if (!normalized) return;
+                      const groupName = marketNameMapping[normalized.market] || 'Outros';
+                      if (!groupedAssets[groupName]) groupedAssets[groupName] = [];
+                      groupedAssets[groupName].push(normalized);
                   });
-              });
-              
-              setAssetGroups(Object.keys(groupedAssets)
-                  .map(label => ({ label, options: groupedAssets[label].sort((a, b) => a.label.localeCompare(b.label)) }))
-                  .sort((a, b) => a.label.localeCompare(b.label)));
-              setIsAssetsLoading(false);
+                  
+                  setAssetGroups(Object.keys(groupedAssets)
+                      .map(label => ({ label, options: groupedAssets[label].sort((a, b) => a.label.localeCompare(b.label)) }))
+                      .sort((a, b) => a.label.localeCompare(b.label)));
+              } catch (assetErr: any) {
+                  console.error('[Deriv WS V3] Falha parcial ao carregar ativos (conexão mantida):', assetErr);
+              } finally {
+                  setIsAssetsLoading(false);
+              }
       
           } catch (error: any) {
               console.error('[Deriv WS V3] Erro na abertura/autorização WebSocket:', error);
@@ -864,7 +903,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
       };
     
         ws.onclose = (event) => {
-          if (!wsRef.current || reconnectInProgressRef.current) return;
+          if (wsRef.current !== ws || reconnectInProgressRef.current) return;
           
           if (pingIntervalRef.current) {
               clearInterval(pingIntervalRef.current);
@@ -909,6 +948,7 @@ export const DerivApiProviderV3 = ({ children }: { children: ReactNode }) => {
     connect();
   
     return () => {
+      isCancelled = true;
       allowAutoReconnectRef.current = false;
       if (wsRef.current) {
         wsRef.current.onclose = null;

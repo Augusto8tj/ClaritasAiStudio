@@ -84,16 +84,75 @@ export async function resolveUnifiedDerivWsUrl(params: {
 }
 
 /**
- * Executa `authorize` somente quando há token clássico (sem prefixo `pat_`) no cliente.
+ * Converte o valor de `pip` ou `pip_size` retornado pela Deriv em número inteiro de casas decimais.
+ * Ex.: `0.01` -> 2, `0.001` -> 3, `0.0001` -> 4, `2` -> 2, `3` -> 3.
+ */
+export function resolveDerivDecimalPlaces(pipSize?: number | null, pip?: number | null): number {
+  if (typeof pipSize === 'number' && Number.isFinite(pipSize) && pipSize >= 0 && Number.isInteger(pipSize) && pipSize <= 8) {
+    return pipSize;
+  }
+  const candidate = typeof pip === 'number' && Number.isFinite(pip) && pip > 0 ? pip : pipSize;
+  if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate <= 0) {
+    return 2;
+  }
+  if (candidate >= 1 && Number.isInteger(candidate) && candidate <= 8) {
+    return candidate;
+  }
+  if (candidate < 1) {
+    const places = Math.round(-Math.log10(candidate));
+    if (Number.isFinite(places) && places >= 0 && places <= 8) {
+      return places;
+    }
+  }
+  return 2;
+}
+
+/**
+ * Normaliza um item retornado por `active_symbols` tanto na Deriv Options API v1 (OTP)
+ * quanto no WebSocket v3 clássico (`underlying_symbol` vs `symbol`).
+ */
+export function normalizeDerivActiveSymbol(raw: any): {
+  value: string;
+  label: string;
+  marketIsOpen: boolean;
+  submarket: string;
+  market: string;
+  minDuration: string;
+  pip: number;
+} | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = String(raw.underlying_symbol || raw.symbol || '').trim();
+  if (!value) return null;
+  const label = String(raw.underlying_symbol_name || raw.display_name || value).trim();
+  const market =
+    raw.market === 'synthetic_index' && raw.submarket === 'basket_index'
+      ? 'basket_index'
+      : String(raw.market || 'other');
+  const decimalPlaces = resolveDerivDecimalPlaces(raw.pip_size, raw.pip);
+  return {
+    value,
+    label,
+    marketIsOpen: raw.exchange_is_open === 1 || raw.exchange_is_open === true,
+    submarket: String(raw.submarket || ''),
+    market,
+    minDuration: String(raw.min_contract_duration || '5t'),
+    pip: decimalPlaces,
+  };
+}
+
+/**
+ * Executa `authorize` somente quando há token clássico (sem prefixo `pat_`) no cliente
+ * e o túnel retornado não for OTP.
  * Em conexões OTP (PAT ou Secrets do servidor), o túnel WebSocket já nasce autenticado —
  * enviar `{ authorize }` retorna `UnknownMethod: no recognized method in request`.
  */
 export async function authorizeDerivSocketIfNeeded(
   makeRequest: (req: any) => Promise<any>,
-  activeToken: string | null
-): Promise<{ ok: boolean; viaOtp: boolean; error?: string }> {
+  activeToken: string | null,
+  authMode?: 'otp' | 'classic'
+): Promise<{ ok: boolean; viaOtp: boolean; loginid?: string; error?: string }> {
   const trimmed = activeToken ? activeToken.trim() : '';
-  if (!trimmed || /^pat_/i.test(trimmed)) {
+  if (authMode === 'otp' || !trimmed || /^pat_/i.test(trimmed)) {
     return { ok: true, viaOtp: true };
   }
 
@@ -106,7 +165,7 @@ export async function authorizeDerivSocketIfNeeded(
       }
       return { ok: false, viaOtp: false, error: msg || 'Falha na autenticação Deriv.' };
     }
-    return { ok: true, viaOtp: false };
+    return { ok: true, viaOtp: false, loginid: authRes?.authorize?.loginid };
   } catch (err: any) {
     const msg = String(err?.message || err || '');
     if (msg.includes('no recognized method')) {
