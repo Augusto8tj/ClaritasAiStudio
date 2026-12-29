@@ -10,10 +10,13 @@
 
 import {
   computeBayesianKellySnapshot,
+  computeBrokerStopLossUsdFromPrice,
+  computeNetRMultiple,
   computeOmniV10Telemetry,
   DERIV_MIN_MULTIPLIER_STAKE_USD,
   enrichOmniV10Candles,
   evaluateOmniV10Signal,
+  evaluatePositionProtection,
   getMinPostCloseCooldownMs,
   MAX_ALLOWED_COST_TO_STOP_RATIO,
   OMNI_V10_ASSET_UNIVERSE,
@@ -621,4 +624,115 @@ export function evaluateRadarExecutionGuard(
   }
 
   return { allowed: true, reason: null, barKey };
+}
+
+export interface DemoRadarProtectionStepResult {
+  updatedPosition: OmniV10Position;
+  stopLossMoved: boolean;
+  protectionEvent: string | null;
+  brokerStopUpdateUsd: number | null;
+  brokerStopNotice: string | null;
+  shouldTriggerLocalSell: boolean;
+  localSellReason: 'BREAK_EVEN' | 'TRAILING_STOP' | null;
+}
+
+/**
+ * Avalia Break-Even e Trailing ATR para uma posição DERIV_API_DEMO a partir do tick
+ * do feed do Radar do respectivo ativo.
+ * - Preserva o P&L real reportado pela corretora (`proposal_open_contract`) e nunca fecha localmente.
+ * - Se o novo stop ainda estiver em zona de perda, retorna `brokerStopUpdateUsd` para `contract_update`.
+ * - Se o stop já estiver no lucro (Break-Even / Trailing), ativa `LOCAL_PROFIT_TRAIL` e retorna
+ *   `shouldTriggerLocalSell = true` quando o tick romper o piso protegido (para `sellMultiplierContract`).
+ * - NÃO altera posições de conta Real (`DERIV_API_REAL`) nem Piloto Real (`DERIV_API_REAL_PILOT`).
+ */
+export function evaluateDemoPositionProtectionFromRadarTick(params: {
+  position: OmniV10Position;
+  radarPrice: number;
+  estimatedSpreadBps: number;
+  atr: number;
+  config: OmniV10RiskConfig;
+}): DemoRadarProtectionStepResult {
+  const { position, radarPrice, estimatedSpreadBps, atr, config } = params;
+
+  // Garante estritamente que conta Real e Piloto Real nunca sejam alterados por esta rotina
+  if (position.mode !== 'DERIV_API_DEMO' || !Number.isFinite(radarPrice) || radarPrice <= 0) {
+    return {
+      updatedPosition: position,
+      stopLossMoved: false,
+      protectionEvent: null,
+      brokerStopUpdateUsd: null,
+      brokerStopNotice: null,
+      shouldTriggerLocalSell: false,
+      localSellReason: null,
+    };
+  }
+
+  const halfSpread = radarPrice * (Math.max(0, estimatedSpreadBps) / 20000);
+  const markPrice = position.side === 'MULTUP' ? radarPrice - halfSpread : radarPrice + halfSpread;
+  const safeAtr = Math.max(
+    Number.isFinite(atr) && atr > 0 ? atr : 0,
+    Math.abs(position.entryPrice - position.initialStopLossPrice) / Math.max(config.atrStopMult, 0.5),
+    radarPrice * 1e-5
+  );
+
+  const evalRes = evaluatePositionProtection({
+    position,
+    currentPrice: markPrice,
+    atr: safeAtr,
+    config,
+  });
+
+  // Em conta Demo preserva o P&L real reportado pela corretora até o próximo frame `proposal_open_contract`
+  let nextPos: OmniV10Position = {
+    ...evalRes.updatedPosition,
+    floatingPnlUsd: position.floatingPnlUsd,
+    rMultiple: computeNetRMultiple({
+      pnlUsd: position.floatingPnlUsd,
+      plannedRiskUsd: position.plannedRiskUsd,
+    }),
+  };
+
+  let brokerStopUpdateUsd: number | null = null;
+  let brokerStopNotice: string | null = null;
+
+  if (evalRes.stopLossMoved && position.contractId) {
+    const conv = computeBrokerStopLossUsdFromPrice({
+      side: position.side,
+      stakeUsd: position.stakeUsd,
+      multiplier: position.multiplier,
+      entryPrice: position.entryPrice,
+      stopLossPrice: nextPos.stopLossPrice,
+      commissionUsd: position.commissionUsd,
+    });
+    nextPos = { ...nextPos, brokerStopMode: conv.mode };
+    if (conv.canUpdateBrokerStop && conv.stopLossUsd !== null) {
+      brokerStopUpdateUsd = conv.stopLossUsd;
+    } else {
+      brokerStopNotice = conv.reason;
+    }
+  }
+
+  let shouldTriggerLocalSell = false;
+  let localSellReason: 'BREAK_EVEN' | 'TRAILING_STOP' | null = null;
+
+  if (
+    evalRes.shouldClose &&
+    (evalRes.closeReason === 'BREAK_EVEN' || evalRes.closeReason === 'TRAILING_STOP') &&
+    position.contractId &&
+    !position.pendingClose
+  ) {
+    nextPos = { ...nextPos, pendingClose: true };
+    shouldTriggerLocalSell = true;
+    localSellReason = evalRes.closeReason;
+  }
+
+  return {
+    updatedPosition: nextPos,
+    stopLossMoved: evalRes.stopLossMoved,
+    protectionEvent: evalRes.protectionEvent,
+    brokerStopUpdateUsd,
+    brokerStopNotice,
+    shouldTriggerLocalSell,
+    localSellReason,
+  };
 }

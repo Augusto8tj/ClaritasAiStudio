@@ -125,6 +125,7 @@ import {
 import {
   createSyncingRadarSlot,
   DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
+  evaluateDemoPositionProtectionFromRadarTick,
   evaluateRadarExecutionGuard,
   evaluateRadarSlotSnapshot,
   MAX_RADAR_WATCHLIST_SLOTS,
@@ -618,6 +619,9 @@ export function ApexOmniDeskV10({
   const deepAbortRef = useRef<AbortController | null>(null);
   const mtfAbortRef = useRef<AbortController | null>(null);
   const orderInFlightRef = useRef(false);
+  // Fila do Radar: velas fecham juntas; cada sinal espera a ordem anterior em vez de ser descartado
+  const radarQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const radarAtrBySymbolRef = useRef<Map<string, number>>(new Map());
   const pendingPortfolioVerificationRef = useRef<UnknownBuyPortfolioVerificationPending | null>(
     pendingPortfolioVerification
   );
@@ -1411,6 +1415,10 @@ export function ApexOmniDeskV10({
         return { ok: false, message: msg };
       }
 
+      if (params.strategy !== 'MANUAL' && positionsRef.current.some((p) => p.symbol === sym)) {
+        return { ok: false, message: `Já existe posição aberta em ${sym}.` };
+      }
+
       const effectiveMaxConcurrent =
         mode === 'DERIV_API_REAL_PILOT'
           ? REAL_PILOT_FIXED_MAX_POSITIONS
@@ -1487,6 +1495,7 @@ export function ApexOmniDeskV10({
           simPos.timeframe = activeTf;
           simPos.paramVersionId = governanceRef.current.championVersionId;
           simPos.ledgerRecordId = params.ledgerRecordId;
+          positionsRef.current = [simPos, ...positionsRef.current];
           setPositions((prev) => [simPos, ...prev]);
           const paperMsg = `OPEN PAPER [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} ${params.side} $${simPos.stakeUsd.toFixed(2)} x${simPos.multiplier} @ ${formatV10Price(simPos.entryPrice, activeSpec.decimals)} | Risco $${simPos.plannedRiskUsd.toFixed(2)} (SL $${simPos.stopLossUsd.toFixed(2)} + Com. $${simPos.commissionUsd.toFixed(2)})`;
           pushLog('EXEC', activeSpec.symbol, paperMsg, params.reason);
@@ -1690,6 +1699,8 @@ export function ApexOmniDeskV10({
           paramVersionId: governanceRef.current.championVersionId,
           ledgerRecordId: params.ledgerRecordId,
         };
+
+        positionsRef.current = [newPos, ...positionsRef.current];
 
         setPositions((prev) => [newPos, ...prev]);
         const modeTag =
@@ -2681,6 +2692,13 @@ export function ApexOmniDeskV10({
       formingBar: RadarLiveFormingBar | null
     ) => {
       if (timeframe !== selectedTimeframeRef.current) return;
+      if (closedCandles.length >= 22) {
+        const enrichedForAtr = enrichOmniV10Candles(closedCandles, 14, 20, 1.8, timeframe);
+        const latestAtr = enrichedForAtr[enrichedForAtr.length - 1]?.atr;
+        if (typeof latestAtr === 'number' && Number.isFinite(latestAtr) && latestAtr > 0) {
+          radarAtrBySymbolRef.current.set(symbol, latestAtr);
+        }
+      }
       const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === symbol);
       const hunterMatch = hunterResultsRef.current.find(
         (r) => r.symbol === symbol && (r.timeframe ?? 'M1') === timeframe
@@ -2736,13 +2754,17 @@ export function ApexOmniDeskV10({
         };
       });
 
-      // Atualiza mark-to-market e proteção SL/TP de posições Paper abertas em ativos não focados no gráfico principal
-      if (
+      const hasPaperNonFocused =
         bar.symbol !== selectedSymbolRef.current &&
         positionsRef.current.some(
           (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === bar.symbol
-        )
-      ) {
+        );
+      // Aplica break-even e trailing a TODAS as posições Demo usando os ticks do Radar de cada ativo (sem alterar Real nem Piloto)
+      const hasDemoForSymbol = positionsRef.current.some(
+        (p) => p.mode === 'DERIV_API_DEMO' && p.symbol === bar.symbol
+      );
+
+      if (hasPaperNonFocused || hasDemoForSymbol) {
         const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === bar.symbol);
         const baseActiveSpec = resolveOmniV10AssetSpec(
           bar.symbol,
@@ -2755,6 +2777,7 @@ export function ApexOmniDeskV10({
         ).specWithRealCosts;
         const halfSpread = bar.close * (activeSpec.estimatedSpreadBps / 20000);
         const cfg = riskConfigRef.current;
+        const cachedAtr = radarAtrBySymbolRef.current.get(bar.symbol);
 
         const stillOpen: OmniV10Position[] = [];
         const paperToClose: Array<{
@@ -2766,16 +2789,101 @@ export function ApexOmniDeskV10({
 
         for (const pos of positionsRef.current) {
           if (closingPositionIdsRef.current.has(pos.id)) continue;
-          if (pos.mode !== 'DERIV_LIVE_PAPER' || pos.symbol !== bar.symbol) {
+
+          if (pos.mode === 'DERIV_API_DEMO' && pos.symbol === bar.symbol) {
+            const estAtr =
+              cachedAtr && cachedAtr > 0
+                ? cachedAtr
+                : Math.max(
+                    Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
+                    bar.close * 1e-5
+                  );
+            const demoStep = evaluateDemoPositionProtectionFromRadarTick({
+              position: pos,
+              radarPrice: bar.close,
+              estimatedSpreadBps: activeSpec.estimatedSpreadBps,
+              atr: estAtr,
+              config: cfg,
+            });
+            const nextPos = demoStep.updatedPosition;
+            if (
+              demoStep.stopLossMoved ||
+              demoStep.shouldTriggerLocalSell ||
+              nextPos.currentPrice !== pos.currentPrice ||
+              nextPos.maxFavorableR !== pos.maxFavorableR ||
+              nextPos.maxAdverseR !== pos.maxAdverseR
+            ) {
+              changed = true;
+            }
+
+            if (demoStep.stopLossMoved && demoStep.protectionEvent) {
+              pushLog('GUARD', pos.symbol, `[Radar Demo] ${demoStep.protectionEvent}`);
+              if (demoStep.brokerStopUpdateUsd !== null && pos.contractId && bridgeRef.current) {
+                void bridgeRef.current.updateMultiplierLimits({
+                  contractId: pos.contractId,
+                  stopLossUsd: demoStep.brokerStopUpdateUsd,
+                });
+              } else if (demoStep.brokerStopNotice) {
+                pushLog('GUARD', pos.symbol, `[Radar Demo] ${demoStep.brokerStopNotice}`);
+              }
+            }
+
+            if (demoStep.shouldTriggerLocalSell && pos.contractId && bridgeRef.current) {
+              const cId = pos.contractId;
+              const pSym = pos.symbol;
+              const pId = pos.id;
+              const wasAuto = pos.strategyAtEntry !== 'MANUAL';
+              void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
+                if (!sellRes.ok) {
+                  setPositions((prev) =>
+                    prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
+                  );
+                  const errText = sellRes.error ?? 'Deriv rejeitou sell de trailing local (Radar Demo)';
+                  if (wasAuto) {
+                    setRealPilotState((prevPilot) => {
+                      const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                        symbol: pSym,
+                        stage: 'SELL',
+                        message: errText,
+                      });
+                      realPilotStateRef.current = nextPilot;
+                      return nextPilot;
+                    });
+                  }
+                  setUnclosedBrokerAlerts((prev) => [
+                    ...prev.filter((a) => a.contractId !== cId),
+                    { contractId: cId, symbol: pSym, error: errText },
+                  ]);
+                  pushLog(
+                    'RISK',
+                    pSym,
+                    `FALHA NO TRAILING SELL [Radar Demo] (#${cId}): ${errText}. Posição continua aberta na Deriv!`
+                  );
+                }
+              });
+            }
+
+            stillOpen.push(nextPos);
+            continue;
+          }
+
+          if (
+            pos.mode !== 'DERIV_LIVE_PAPER' ||
+            pos.symbol !== bar.symbol ||
+            bar.symbol === selectedSymbolRef.current
+          ) {
             stillOpen.push(pos);
             continue;
           }
           changed = true;
           const markPrice = pos.side === 'MULTUP' ? bar.close - halfSpread : bar.close + halfSpread;
-          const estAtr = Math.max(
-            Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
-            bar.close * 1e-5
-          );
+          const estAtr =
+            cachedAtr && cachedAtr > 0
+              ? cachedAtr
+              : Math.max(
+                  Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
+                  bar.close * 1e-5
+                );
           const evalRes = evaluatePositionProtection({
             position: pos,
             currentPrice: markPrice,
@@ -2803,7 +2911,7 @@ export function ApexOmniDeskV10({
         }
       }
     },
-    [finalizeClosedPosition]
+    [finalizeClosedPosition, pushLog]
   );
 
   const handleRadarClosedBar = useCallback(
@@ -2816,6 +2924,13 @@ export function ApexOmniDeskV10({
     }) => {
       const { symbol, timeframe, closedCandles, closedBar, latestPrice } = params;
       if (timeframe !== selectedTimeframeRef.current) return;
+      if (closedCandles.length >= 22) {
+        const enrichedForAtr = enrichOmniV10Candles(closedCandles, 14, 20, 1.8, timeframe);
+        const latestAtr = enrichedForAtr[enrichedForAtr.length - 1]?.atr;
+        if (typeof latestAtr === 'number' && Number.isFinite(latestAtr) && latestAtr > 0) {
+          radarAtrBySymbolRef.current.set(symbol, latestAtr);
+        }
+      }
 
       const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === symbol);
       const hunterMatch = hunterResultsRef.current.find(
@@ -2856,6 +2971,10 @@ export function ApexOmniDeskV10({
       const dec = evaluated.decision;
       if (!dec || dec.action === 'HOLD') return;
 
+      const runSignal = async () => {
+      for (let i = 0; i < 80 && orderInFlightRef.current; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
       const guard = evaluateRadarExecutionGuard({
         slot: evaluated,
         barTimestamp: closedBar.timestamp,
@@ -2876,7 +2995,9 @@ export function ApexOmniDeskV10({
         pendingPortfolioVerification: pendingPortfolioVerificationRef.current !== null,
         lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
         lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
-        maxPositionsPerAssetClass: DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
+        maxPositionsPerAssetClass: isRealAccountMode(executionModeRef.current)
+          ? DEFAULT_RADAR_MAX_OPEN_PER_CLASS
+          : riskConfigRef.current.maxConcurrentPositions,
       });
 
       if (!guard.allowed) {
@@ -2922,10 +3043,10 @@ export function ApexOmniDeskV10({
         .then(() => omniV10SignalLedger.count().then(setLedgerCount))
         .catch(() => {});
 
-      void openOrder({
+      await openOrder({
         symbol,
         dataSourceOverride: 'DERIV_WS',
-        enforceAssetClassDiversity: true,
+        enforceAssetClassDiversity: isRealAccountMode(executionModeRef.current),
         side: dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
         strategy: dec.strategy,
         entryPrice: dec.entryPrice,
@@ -2964,8 +3085,12 @@ export function ApexOmniDeskV10({
           radarInFlightSymbolsRef.current.delete(symbol);
           radarInFlightClassesRef.current.delete(symbol);
         });
+      };
+      radarQueueRef.current = radarQueueRef.current.then(runSignal).catch((err) => {
+        pushLog('RISK', symbol, `Radar: falha ao processar sinal (${String(err)})`);
+      });
     },
-    [openOrder]
+    [openOrder, pushLog]
   );
 
   const handleRadarSymbolError = useCallback((symbol: string, message: string) => {
@@ -5521,6 +5646,20 @@ export function ApexOmniDeskV10({
 
         {/* ---------- ABA 1B: RADAR SIMULTÂNEO TOP 8 ---------- */}
         {activeTab === 'RADAR' && (
+          <>
+          <label className="mb-2 flex items-center gap-2 text-xs">
+            <span>Posições simultâneas (uma por ativo)</span>
+            <select
+              value={riskConfig.maxConcurrentPositions}
+              onChange={(e) => updateGovernedRiskConfig((prev) => ({ ...prev, maxConcurrentPositions: Number(e.target.value) }))}
+              className="h-7 rounded border border-border bg-background px-2"
+              aria-label="Máximo de posições simultâneas"
+            >
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                <option key={n} value={n}>{n}</option>
+              ))}
+            </select>
+          </label>
           <OmniV10RadarTop8Panel
             slots={orderedRadarSlots}
             selectedSymbol={selectedSymbol}
@@ -5558,6 +5697,7 @@ export function ApexOmniDeskV10({
             }}
             onRemoveSymbol={handleRemoveSymbolFromRadar}
           />
+          </>
         )}
 
         {/* ---------- ABA 2: POSIÇÕES ABERTAS, CURVA DE CAPITAL & HISTÓRICO ---------- */}
