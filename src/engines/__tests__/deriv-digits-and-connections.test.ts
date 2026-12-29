@@ -7,18 +7,25 @@ import {
   resolveDerivDecimalPlaces,
 } from '@/features/trading/services/deriv-connection-helper';
 import {
+  analyzeStakeEfficiency,
   applySettledTradeToCasinoState,
+  buildDigitsSessionStudyReport,
   CASINO_STRATEGY_PROFILES,
   computeDigitDistribution,
   computeNextCasinoOrder,
+  computeTrailingProfitLockStatus,
   createInitialCasinoSessionState,
   DEFAULT_DIGITS_CASINO_CONFIG,
   DEFAULT_LIVE_DIGIT_PAYOUTS,
   extractOfficialLastDigit,
+  formatDigitsStudyReportCsv,
+  formatDigitsStudyReportMarkdown,
+  isDerivDigitsEligibleSymbol,
   MIN_DERIV_DIGIT_STAKE_USD,
   previewRecoveryLadder,
   runDigitsMonteCarloSimulation,
   type DigitsCasinoConfig,
+  type LiveDigitPayoutMap,
 } from '@/engines/deriv-digits-casino-engine';
 
 describe('Deriv Connection Helper & Wiring (V1, V3, Digits)', () => {
@@ -127,9 +134,20 @@ describe('Deriv Connection Helper & Wiring (V1, V3, Digits)', () => {
     expect(digits).toContain('executeAndAwaitDigitTrade');
     expect(digits).toContain('proposal_open_contract');
     expect(digits).toContain('underlying_symbol');
-    // Garante que refreshLivePayouts usa refs estáveis e não causa loop infinito de re-subscrição
+    // Garante correções da auditoria: sem loop de re-subscrição, sem vazamento de assinatura por contrato,
+    // sem priceTicks em sendBuyOrder, com cache de liquidação, RTT via ping e reconciliação de pendentes
     expect(digits).toContain('livePayoutsRef');
+    expect(digits).toContain('settledResultsCacheRef');
+    expect(digits).toContain('measureWsPing');
+    expect(digits).toContain('reconcilePendingContracts');
+    expect(digits).toContain('isDerivDigitsEligibleSymbol');
+    expect(digits).toContain('exit_spot_display_value');
+    expect(digits).toContain('DIGITEVEN');
+    expect(digits).toContain('quotedStake');
     expect(digits).not.toMatch(/\[\s*accountBalance\.currency\s*,\s*livePayouts\s*,\s*makeRequest\s*\]/);
+    expect(digits).not.toContain('saveLiveTickForDigits');
+    expect(digits).not.toContain('contract_id: contractId, subscribe: 1');
+    expect(digits).not.toMatch(/\[\s*accountBalance\.currency\s*,\s*makeRequest\s*,\s*priceTicks/);
   });
 });
 
@@ -215,7 +233,7 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
     expect(ladder.rows[0].winProbPct).toBe(80);
     expect(ladder.rows[1].winProbPct).toBe(60);
     expect(ladder.cycleSurvivalPct).toBeGreaterThan(98.5);
-    expect(CASINO_STRATEGY_PROFILES).toHaveLength(4);
+    expect(CASINO_STRATEGY_PROFILES).toHaveLength(5);
   });
 
   it('respeita estritamente o teto de 3 martingales (RESET_CYCLE e PAUSE_SESSION)', () => {
@@ -398,16 +416,488 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
       seed: 424242,
     });
 
-    // Determinismo exato pela semente
+    // Determinismo exato pela semente e soma exata das 4 saídas possíveis (Meta + Trava 70% + Stop + Timeout)
     expect(simA).toEqual(simB);
     expect(simA.sessions).toBe(1000);
-    expect(simA.stopWinHitRatePct + simA.stopLossHitRatePct + simA.timeoutRatePct).toBeCloseTo(
-      100,
-      0
+    expect(
+      simA.stopWinHitRatePct +
+        simA.trailingLockHitRatePct +
+        simA.stopLossHitRatePct +
+        simA.timeoutRatePct
+    ).toBeCloseTo(100, 0);
+    expect(simA.trailingLockHitRatePct).toBeGreaterThan(0);
+    expect(simA.positiveCloseRatePct).toBeGreaterThanOrEqual(
+      simA.stopWinHitRatePct + simA.trailingLockHitRatePct - 0.5
     );
     expect(simA.avgWinRatePct).toBeGreaterThan(55);
     expect(simA.avgWinRatePct).toBeLessThan(76);
     expect(simA.worstDrawdownUsd).toBeLessThanOrEqual(cfg.stopLossUsd + 5);
     expect(simA.cycleSurvivalPct).toBeGreaterThan(96);
+  });
+
+  it('filtra apenas ativos compatíveis com contratos de Dígitos da Deriv (rejeita Forex, Cripto, Crash/Boom, Step e Jump)', () => {
+    expect(isDerivDigitsEligibleSymbol({ value: '1HZ10V', market: 'synthetic_index', submarket: 'random_index' })).toBe(true);
+    expect(isDerivDigitsEligibleSymbol({ value: '1HZ100V', market: 'synthetic_index', submarket: 'random_index' })).toBe(true);
+    expect(isDerivDigitsEligibleSymbol({ value: 'R_50', market: 'synthetic_index', submarket: 'random_index' })).toBe(true);
+    expect(isDerivDigitsEligibleSymbol({ value: 'RDBEAR', market: 'synthetic_index', submarket: 'random_daily' })).toBe(true);
+    expect(isDerivDigitsEligibleSymbol({ value: 'RDBULL', market: 'synthetic_index', submarket: 'random_daily' })).toBe(true);
+
+    expect(isDerivDigitsEligibleSymbol({ value: 'frxEURUSD', market: 'forex', submarket: 'major_pairs' })).toBe(false);
+    expect(isDerivDigitsEligibleSymbol({ value: 'cryBTCUSD', market: 'cryptocurrency', submarket: 'non_stable_coin' })).toBe(false);
+    expect(isDerivDigitsEligibleSymbol({ value: 'BOOM1000', market: 'synthetic_index', submarket: 'crash_index' })).toBe(false);
+    expect(isDerivDigitsEligibleSymbol({ value: 'CRASH300N', market: 'synthetic_index', submarket: 'crash_index' })).toBe(false);
+    expect(isDerivDigitsEligibleSymbol({ value: 'stpRNG', market: 'synthetic_index', submarket: 'step_index' })).toBe(false);
+    expect(isDerivDigitsEligibleSymbol({ value: 'JD100', market: 'synthetic_index', submarket: 'jump_index' })).toBe(false);
+  });
+
+  it('bloqueia ordem quando saldo disponível é insuficiente e evita aposta parcial quebrada na borda do Stop-Loss', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'HYBRID_70_TO_50',
+      baseStakeUsd: 0.35,
+      stopLossUsd: 1.5,
+    };
+
+    // Saldo abaixo do stake mínimo -> bloqueia antes de enviar à corretora
+    const initial = createInitialCasinoSessionState();
+    const lowBalPlan = computeNextCasinoOrder(initial, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [1, 2, 3], 0.2);
+    expect(lowBalPlan.shouldTrade).toBe(false);
+    expect(lowBalPlan.insufficientBalance).toBe(true);
+
+    // Após perder G0 ($0.35) e G1 ($0.52) = -$0.87, restam $0.63 de Stop-Loss, mas G2 precisa ~$1.06
+    // Não deve disparar aposta parcial mutilada -> encerra limpo no STOP_LOSS
+    let state = applySettledTradeToCasinoState(
+      initial,
+      cfg,
+      { won: false, stakeUsd: 0.35, profitUsd: -0.35, exitDigit: 9 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    state = applySettledTradeToCasinoState(
+      state,
+      cfg,
+      { won: false, stakeUsd: 0.52, profitUsd: -0.52, exitDigit: 8 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    const g2EdgePlan = computeNextCasinoOrder(state, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [1, 2, 3], 100);
+    expect(g2EdgePlan.shouldTrade).toBe(false);
+    expect(g2EdgePlan.stopTriggered).toBe('STOP_LOSS');
+  });
+
+  it('trava o lado (OVER/UNDER) durante a recuperação no modo AUTO_BALANCE e impõe teto rígido de exposição por ciclo', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'AMORTIZED_70_SPLIT',
+      direction: 'AUTO_BALANCE',
+      baseStakeUsd: 0.35,
+      maxMartingaleSteps: 3,
+      maxAlternations: 6,
+      stopLossUsd: 50,
+      onMaxGaleReached: 'PAUSE_SESSION',
+    };
+
+    const ladder = previewRecoveryLadder(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS);
+    // Perde G0 -> trava lado no ciclo
+    let state = applySettledTradeToCasinoState(
+      createInitialCasinoSessionState(),
+      cfg,
+      { won: false, stakeUsd: 0.35, profitUsd: -0.35, exitDigit: 9 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    expect(state.lockedCycleSide).not.toBeNull();
+    const locked = state.lockedCycleSide;
+
+    // Mesmo recebendo dígitos extremos opostos, o plano mantém o mesmo contrato durante o ciclo ativo
+    const planA = computeNextCasinoOrder(state, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [0, 0, 0, 0, 0, 0], 100);
+    const planB = computeNextCasinoOrder(state, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [9, 9, 9, 9, 9, 9], 100);
+    expect(planA.contractType).toBe(planB.contractType);
+    expect(planA.barrier).toBe(planB.barrier);
+    expect(state.lockedCycleSide).toBe(locked);
+
+    // Simula déficit alto próximo ao teto da escada -> computeNextCasinoOrder aciona teto rígido sem ultrapassar exposição
+    const nearCapState = {
+      ...state,
+      cycleStep: 2,
+      cycleDebtUsd: Number((ladder.totalMaxExposureUsd - 0.5).toFixed(2)),
+    };
+    const capPlan = computeNextCasinoOrder(nearCapState, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [1, 2, 3], 100);
+    expect(capPlan.shouldTrade).toBe(false);
+    expect(capPlan.cycleExposureCapped).toBe(true);
+    expect(capPlan.stopTriggered).toBe('MAX_GALE_PAUSE');
+  });
+
+  it('arma a Trava de Lucro 70% do pico apenas após o gatilho mínimo e encerra no verde antes de Martingale que rompa o piso', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'HYBRID_70_TO_50',
+      baseStakeUsd: 0.35,
+      stopWinUsd: 3.0,
+      stopLossUsd: 8.0,
+      trailingProfitLockEnabled: true,
+      trailingProfitLockRatio: 0.7,
+      trailingProfitActivationPct: 0.4, // 40% de $3.00 = $1.20 (folga de 30% = $0.36 >= $0.35 G0)
+    };
+
+    // Com pico de $0.80 (< $1.20), a trava ainda NÃO deve estar armada
+    const earlyStatus = computeTrailingProfitLockStatus(
+      { sessionPnlUsd: 0.8, peakPnlUsd: 0.8 },
+      cfg
+    );
+    expect(earlyStatus.armed).toBe(false);
+    expect(earlyStatus.activationThresholdUsd).toBe(1.2);
+    expect(earlyStatus.floorPnlUsd).toBeNull();
+
+    // Ao atingir pico de $1.50, a trava ARMA com piso em 70% = +$1.05 (folga $0.45 >= $0.35 G0)
+    let state = createInitialCasinoSessionState();
+    state = {
+      ...state,
+      totalTrades: 11,
+      totalWins: 11,
+      sessionPnlUsd: 1.5,
+      peakPnlUsd: 1.5,
+    };
+    const armedStatus = computeTrailingProfitLockStatus(state, cfg);
+    expect(armedStatus.armed).toBe(true);
+    expect(armedStatus.floorPnlUsd).toBe(1.05);
+    expect(armedStatus.roomAboveFloorUsd).toBe(0.45);
+
+    // G0 ($0.35) cabe na folga ($0.45) -> permitido!
+    const g0Plan = computeNextCasinoOrder(state, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [1, 2, 3], 100);
+    expect(g0Plan.shouldTrade).toBe(true);
+    expect(g0Plan.stakeUsd).toBe(0.35);
+
+    // Perde G0 (-$0.35) -> saldo cai para +$1.15 (ainda acima de +$1.05, folga $0.10)
+    // Próximo passo seria G1 ($0.52), que romperia o piso de +$1.05 -> bloqueia e encerra no lucro protegido!
+    const afterLoss = applySettledTradeToCasinoState(
+      state,
+      cfg,
+      { won: false, stakeUsd: 0.35, profitUsd: -0.35, exitDigit: 9 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    expect(afterLoss.sessionPnlUsd).toBe(1.15);
+    expect(afterLoss.stopReason).toBeNull(); // ainda não cruzou $1.05
+    const g1Plan = computeNextCasinoOrder(afterLoss, cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, [1, 2, 3], 100);
+    expect(g1Plan.shouldTrade).toBe(false);
+    expect(g1Plan.stopTriggered).toBe('TRAILING_PROFIT_LOCK');
+  });
+
+  it('Monte Carlo Condicional reflete risco real do estado atual (0% Stop-Loss com trava armada; risco elevado após perdas seguidas)', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'HYBRID_70_TO_50',
+      baseStakeUsd: 0.35,
+      stopWinUsd: 3.0,
+      stopLossUsd: 8.0,
+      trailingProfitLockEnabled: true,
+      trailingProfitLockRatio: 0.7,
+      trailingProfitActivationPct: 0.4,
+    };
+
+    const baseline = runDigitsMonteCarloSimulation(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, {
+      sessions: 500,
+      maxTradesPerSession: 180,
+      seed: 777,
+    });
+    expect(baseline.isConditional).toBe(false);
+
+    // Estado 1: Trava 70% já armada (pico $1.80, piso $1.26) -> 0% de chance de bater Stop-Loss e 100% no verde!
+    const lockedGreenState = {
+      ...createInitialCasinoSessionState(),
+      totalTrades: 13,
+      totalWins: 13,
+      sessionPnlUsd: 1.8,
+      peakPnlUsd: 1.8,
+    };
+    const mcLocked = runDigitsMonteCarloSimulation(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, {
+      sessions: 500,
+      maxTradesPerSession: 180,
+      seed: 777,
+      initialState: lockedGreenState,
+    });
+    expect(mcLocked.isConditional).toBe(true);
+    expect(mcLocked.stopLossHitRatePct).toBe(0);
+    expect(mcLocked.positiveCloseRatePct).toBe(100);
+    expect(mcLocked.trailingLockHitRatePct + mcLocked.stopWinHitRatePct).toBeCloseTo(100, 0);
+
+    // Estado 2: Sessão prejudicada (já perdeu $5.50 em G2) -> chance de Stop-Loss muito maior que na base
+    const impairedState = {
+      ...createInitialCasinoSessionState(),
+      totalTrades: 5,
+      totalLosses: 4,
+      totalWins: 1,
+      sessionPnlUsd: -5.5,
+      peakPnlUsd: 0.14,
+      cycleStep: 2,
+      cycleDebtUsd: 1.4,
+    };
+    const mcImpaired = runDigitsMonteCarloSimulation(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, {
+      sessions: 500,
+      maxTradesPerSession: 180,
+      seed: 777,
+      initialState: impairedState,
+    });
+    expect(mcImpaired.isConditional).toBe(true);
+    expect(mcImpaired.stopLossHitRatePct).toBeGreaterThan(baseline.stopLossHitRatePct);
+    expect(mcImpaired.positiveCloseRatePct).toBeLessThan(baseline.positiveCloseRatePct);
+  });
+
+  it('gera relatório completo de estudo da sessão com curva cronológica, métricas financeiras e exportação CSV/Markdown', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'HYBRID_70_TO_50',
+      baseStakeUsd: 0.35,
+      stopWinUsd: 3.0,
+      stopLossUsd: 8.0,
+      trailingProfitLockEnabled: true,
+      trailingProfitLockRatio: 0.7,
+      trailingProfitActivationPct: 0.4,
+    };
+
+    let state = createInitialCasinoSessionState();
+    state = applySettledTradeToCasinoState(
+      state,
+      cfg,
+      { won: true, stakeUsd: 0.35, profitUsd: 0.14, exitDigit: 3 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    state = applySettledTradeToCasinoState(
+      state,
+      cfg,
+      { won: false, stakeUsd: 0.35, profitUsd: -0.35, exitDigit: 9 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    state = applySettledTradeToCasinoState(
+      state,
+      cfg,
+      { won: true, stakeUsd: 0.52, profitUsd: 0.49, exitDigit: 2 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+
+    const mcBase = runDigitsMonteCarloSimulation(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, {
+      sessions: 100,
+      maxTradesPerSession: 80,
+      seed: 101,
+    });
+    const mcCond = runDigitsMonteCarloSimulation(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS, {
+      sessions: 100,
+      maxTradesPerSession: 80,
+      seed: 101,
+      initialState: state,
+    });
+
+    // Passa operações fora de ordem (mais recente primeiro, igual ao operationsLog) para validar ordenação cronológica
+    const report = buildDigitsSessionStudyReport({
+      generatedAtIso: '2026-12-29T18:00:00.000Z',
+      accountType: 'demo',
+      accountId: 'VRTC99999',
+      symbol: '1HZ10V',
+      symbolLabel: 'Volatility 10 (1s) Index',
+      pipSize: 2,
+      config: cfg,
+      payouts: DEFAULT_LIVE_DIGIT_PAYOUTS,
+      sessionState: state,
+      monteCarloBaseline: mcBase,
+      monteCarloConditional: mcCond,
+      recentDigits: [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 3, 9, 2],
+      freqWindow: 100,
+      telemetry: { confirmedContracts: 3, pendingContracts: 0, wsRttMs: 42, avgWsRttMs: 45 },
+      operations: [
+        {
+          id: 3003,
+          accountType: 'demo',
+          timestamp: 1700000003000,
+          asset: '1HZ10V',
+          contractType: 'DIGITUNDER',
+          barrier: 5,
+          strategy: 'HYBRID_70_TO_50 · G1',
+          stakeUsd: 0.52,
+          status: 'won',
+          profitUsd: 0.49,
+          exitQuote: '9850.12',
+          exitDigit: 2,
+          buyAckMs: 90,
+          settlementMs: 1120,
+        },
+        {
+          id: 3002,
+          accountType: 'demo',
+          timestamp: 1700000002000,
+          asset: '1HZ10V',
+          contractType: 'DIGITUNDER',
+          barrier: 7,
+          strategy: 'HYBRID_70_TO_50 · G0',
+          stakeUsd: 0.35,
+          status: 'lost',
+          profitUsd: -0.35,
+          exitQuote: '9850.09',
+          exitDigit: 9,
+          buyAckMs: 110,
+          settlementMs: 1180,
+        },
+        {
+          id: 3001,
+          accountType: 'demo',
+          timestamp: 1700000001000,
+          asset: '1HZ10V',
+          contractType: 'DIGITUNDER',
+          barrier: 7,
+          strategy: 'HYBRID_70_TO_50 · G0',
+          stakeUsd: 0.35,
+          status: 'won',
+          profitUsd: 0.14,
+          exitQuote: '9850.03',
+          exitDigit: 3,
+          buyAckMs: 100,
+          settlementMs: 1060,
+        },
+      ],
+    });
+
+    expect(report.session.totalStakedUsd).toBe(1.22);
+    expect(report.session.grossProfitUsd).toBe(0.63);
+    expect(report.session.grossLossUsd).toBe(0.35);
+    expect(report.session.profitFactor).toBe(1.8);
+    expect(report.session.sessionPnlUsd).toBe(0.28);
+    expect(report.executionQuality.avgBuyAckMs).toBe(100);
+    expect(report.executionQuality.avgSettlementMs).toBe(1120);
+    expect(report.executionQuality.maxSettlementMs).toBe(1180);
+
+    // Curva de patrimônio precisa estar ordenada cronologicamente (#3001 -> #3002 -> #3003)
+    expect(report.equityCurve.map((p) => p.contractId)).toEqual(['3001', '3002', '3003']);
+    expect(report.equityCurve.map((p) => p.cumulativePnlUsd)).toEqual([0.14, -0.21, 0.28]);
+    expect(report.equityCurve[1].drawdownFromPeakUsd).toBe(0.35);
+
+    const csv = formatDigitsStudyReportCsv(report);
+    expect(csv).toContain('Relatorio,Deriv Digits — Estudo de Sessao');
+    expect(csv).toContain('Trade #,Data/Hora (ISO),Conta,Contrato ID');
+    expect(csv).toContain('3001');
+    expect(csv).toContain('3003');
+
+    const md = formatDigitsStudyReportMarkdown(report);
+    expect(md).toContain('# Relatório de Estudo — Deriv Digits');
+    expect(md).toContain('VRTC99999');
+    expect(md).toContain('Profit Factor:** 1.80');
+    expect(md).toContain('### Desempenho por Etapa do Ciclo');
+    expect(md).toContain('| G0 | 2 | 1 | 1 |');
+    expect(md).toContain('| G1 | 1 | 1 | 0 |');
+    expect(md).toContain('| 1 | #3001 |');
+    expect(md).toContain('| 3 | #3003 |');
+    expect(report.stepBreakdown).toHaveLength(2);
+  });
+
+  it('suporta estratégia Par / Ímpar (EVEN_ODD_50), detecta penalidade de arredondamento em $0,35 e ordena curva por contractId quando timestamp é nulo', () => {
+    const payoutsAt35c: LiveDigitPayoutMap = {
+      payout70: 0.3429, // $0.35 -> +$0.12 real na Deriv
+      payout80: 0.2,
+      payout60: 0.6,
+      payout50: 0.9429, // $0.35 -> +$0.33 real na Deriv
+      payoutEvenOdd: 0.9429,
+      quotedStakeUsd: 0.35,
+      benchmarkPayout70: 0.39,
+      benchmarkPayout80: 0.22,
+      benchmarkPayout60: 0.62,
+      benchmarkPayout50: 0.953,
+      benchmarkPayoutEvenOdd: 0.953,
+      source: 'DERIV_LIVE_PROPOSAL',
+      updatedAtMs: Date.now(),
+    };
+
+    // 1. Detector de arredondamento acusa margem da casa saltando de 2.7% para ~6.0% em 70% a $0.35
+    const eff70 = analyzeStakeEfficiency(
+      { ...DEFAULT_DIGITS_CASINO_CONFIG, mode: 'HYBRID_70_TO_50', baseStakeUsd: 0.35 },
+      payoutsAt35c
+    );
+    expect(eff70.actualHouseEdgePct).toBeCloseTo(6.0, 1);
+    expect(eff70.benchmarkHouseEdgePct).toBeCloseTo(2.7, 1);
+    expect(eff70.roundingPenaltyPct).toBeGreaterThan(3.0);
+    expect(eff70.hasSignificantRoundingPenalty).toBe(true);
+    expect(eff70.recommendedMinStakeUsd).toBe(1.0);
+
+    // 2. Par / Ímpar em $0.35 sofre muito menos com arredondamento (~2.86% vs 2.35%)
+    const evenOddCfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'EVEN_ODD_50',
+      direction: 'UNDER_7', // mapeia para DIGITEVEN (Par)
+      baseStakeUsd: 0.35,
+      maxMartingaleSteps: 3,
+      stopWinUsd: 3.0,
+      stopLossUsd: 8.0,
+    };
+    const effEven = analyzeStakeEfficiency(evenOddCfg, payoutsAt35c);
+    expect(effEven.actualHouseEdgePct).toBeLessThan(3.0);
+    expect(effEven.hasSignificantRoundingPenalty).toBe(false);
+
+    const evenLadder = previewRecoveryLadder(evenOddCfg, payoutsAt35c);
+    expect(evenLadder.rows[0].contractType).toBe('DIGITEVEN');
+    expect(evenLadder.rows[0].winProbPct).toBe(50);
+    expect(evenLadder.cycleSurvivalPct).toBe(93.75);
+
+    const oddPlan = computeNextCasinoOrder(
+      createInitialCasinoSessionState(),
+      { ...evenOddCfg, direction: 'OVER_2' },
+      payoutsAt35c,
+      [2, 4, 6, 8, 0]
+    );
+    expect(oddPlan.contractType).toBe('DIGITODD');
+    expect(oddPlan.winDigits).toEqual([1, 3, 5, 7, 9]);
+
+    const mcEven = runDigitsMonteCarloSimulation(evenOddCfg, payoutsAt35c, {
+      sessions: 300,
+      maxTradesPerSession: 150,
+      seed: 999,
+    });
+    expect(mcEven.trailingLockArmedRatePct).toBeGreaterThanOrEqual(0);
+    expect(mcEven.trailingLockArmedRatePct).toBeLessThanOrEqual(100);
+    expect(mcEven.p90PeakPnlUsd).toBeGreaterThanOrEqual(mcEven.p75PeakPnlUsd);
+
+    // 3. Regressão Bug 1: mesmo com timestamp null e entrada mais-recente-primeiro, ordena por contractId crescente
+    const reportNullTs = buildDigitsSessionStudyReport({
+      accountType: 'demo',
+      symbol: '1HZ10V',
+      pipSize: 2,
+      config: evenOddCfg,
+      payouts: payoutsAt35c,
+      sessionState: createInitialCasinoSessionState(),
+      monteCarloBaseline: mcEven,
+      monteCarloConditional: mcEven,
+      recentDigits: [0, 1, 2, 3, 4],
+      freqWindow: 100,
+      operations: [
+        {
+          id: 25575946999,
+          accountType: 'demo',
+          timestamp: null,
+          asset: '1HZ10V',
+          contractType: 'DIGITEVEN',
+          strategy: 'EVEN_ODD_50 · G0',
+          stakeUsd: 0.35,
+          status: 'lost',
+          profitUsd: -0.35,
+          exitQuote: '1000.01',
+          exitDigit: 1,
+          buyAckMs: 250,
+          settlementMs: 2100,
+        },
+        {
+          id: 25574535219,
+          accountType: 'demo',
+          timestamp: null,
+          asset: '1HZ10V',
+          contractType: 'DIGITEVEN',
+          strategy: 'EVEN_ODD_50 · G0',
+          stakeUsd: 0.35,
+          status: 'won',
+          profitUsd: 0.33,
+          exitQuote: '1000.04',
+          exitDigit: 4,
+          buyAckMs: 220,
+          settlementMs: 1900,
+        },
+      ],
+    });
+    expect(reportNullTs.equityCurve.map((p) => p.contractId)).toEqual([
+      '25574535219',
+      '25575946999',
+    ]);
+    expect(reportNullTs.equityCurve.map((p) => p.cumulativePnlUsd)).toEqual([0.33, -0.02]);
   });
 });

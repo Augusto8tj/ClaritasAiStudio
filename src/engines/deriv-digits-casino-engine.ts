@@ -24,21 +24,32 @@ export type CasinoRecoveryMode =
   | 'HYBRID_70_TO_50'
   | 'AMORTIZED_70_SPLIT'
   | 'CLASSIC_70_TURBO'
-  | 'SNIPER_80_TO_60';
+  | 'SNIPER_80_TO_60'
+  | 'EVEN_ODD_50';
 
 export type CasinoDirectionMode = 'UNDER_7' | 'OVER_2' | 'AUTO_BALANCE';
 
 export type LimitReachedBehavior = 'RESET_CYCLE' | 'PAUSE_SESSION';
 
 export interface LiveDigitPayoutMap {
-  /** Retorno líquido por $1 apostado em contrato ~70% (OVER 2 / UNDER 7). Ex: 0.39 = +39%. */
+  /** Retorno líquido por $1 apostado em contrato ~70% (OVER 2 / UNDER 7) no stake base atual. Ex: 0.39 = +39%. */
   payout70: number;
-  /** Retorno líquido por $1 apostado em contrato ~80% (OVER 1 / UNDER 8). Ex: 0.22 = +22%. */
+  /** Retorno líquido por $1 apostado em contrato ~80% (OVER 1 / UNDER 8) no stake base atual. Ex: 0.22 = +22%. */
   payout80: number;
-  /** Retorno líquido por $1 apostado em contrato ~60% (OVER 3 / UNDER 6). Ex: 0.62 = +62%. */
+  /** Retorno líquido por $1 apostado em contrato ~60% (OVER 3 / UNDER 6) no stake base atual. Ex: 0.62 = +62%. */
   payout60: number;
-  /** Retorno líquido por $1 apostado em contrato ~50% (OVER 4 / UNDER 5 / EVEN / ODD). Ex: 0.95 = +95%. */
+  /** Retorno líquido por $1 apostado em contrato ~50% (OVER 4 / UNDER 5) no stake base atual. Ex: 0.95 = +95%. */
   payout50: number;
+  /** Retorno líquido por $1 apostado em contrato Par/Ímpar (DIGITEVEN / DIGITODD) no stake base atual. Ex: 0.95 = +95%. */
+  payoutEvenOdd?: number;
+  /** Stake USD usado na cotação ao vivo dos contratos de entrada (captura arredondamento de centavos da Deriv). */
+  quotedStakeUsd?: number;
+  /** Payouts de referência em stake maior ($10) sem distorção de arredondamento de centavos (usados em passos de recuperação e diagnóstico). */
+  benchmarkPayout70?: number;
+  benchmarkPayout80?: number;
+  benchmarkPayout60?: number;
+  benchmarkPayout50?: number;
+  benchmarkPayoutEvenOdd?: number;
   /** Origem da calibração: cotação ao vivo da Deriv ou estimativa padrão inicial. */
   source: 'DERIV_LIVE_PROPOSAL' | 'DEFAULT_ESTIMATE';
   updatedAtMs: number | null;
@@ -49,6 +60,13 @@ export const DEFAULT_LIVE_DIGIT_PAYOUTS: LiveDigitPayoutMap = {
   payout80: 0.22,
   payout60: 0.62,
   payout50: 0.95,
+  payoutEvenOdd: 0.95,
+  quotedStakeUsd: 1.0,
+  benchmarkPayout70: 0.39,
+  benchmarkPayout80: 0.22,
+  benchmarkPayout60: 0.62,
+  benchmarkPayout50: 0.95,
+  benchmarkPayoutEvenOdd: 0.95,
   source: 'DEFAULT_ESTIMATE',
   updatedAtMs: null,
 };
@@ -65,6 +83,12 @@ export interface DigitsCasinoConfig {
   onMaxGaleReached: LimitReachedBehavior;
   /** Duração do contrato em ticks (padrão 1 tick para execução ágil). */
   durationTicks: number;
+  /** Ativa o Trailing Stop de lucro travado em % do pico máximo obtido na sessão. */
+  trailingProfitLockEnabled?: boolean;
+  /** Fração do pico máximo de lucro protegida (padrão 0.70 = 70% do pico). */
+  trailingProfitLockRatio?: number;
+  /** Gatilho mínimo de ativação como fração do Stop-Win (padrão 0.40 = 40% do Stop-Win, respeitando folga para G0). */
+  trailingProfitActivationPct?: number;
 }
 
 export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
@@ -78,12 +102,16 @@ export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
   stopLossUsd: 8.0,
   onMaxGaleReached: 'RESET_CYCLE',
   durationTicks: 1,
+  trailingProfitLockEnabled: true,
+  trailingProfitLockRatio: 0.7,
+  trailingProfitActivationPct: 0.4,
 };
 
 export interface CasinoSessionState {
   cycleStep: number; // 0 = Entrada (G0), 1..maxMartingaleSteps = Recuperação
   cycleDebtUsd: number; // Déficit acumulado no ciclo atual (>= 0)
   cycleTargetProfitUsd: number; // Lucro alvo do ciclo atual
+  lockedCycleSide: 'OVER' | 'UNDER' | null; // Trava o lado (OVER/UNDER) durante o ciclo no modo AUTO_BALANCE
   alternationCount: number; // Contagem de alternâncias W<->L enquanto o ciclo ainda tem déficit
   lastOutcomeInCycle: 'won' | 'lost' | null;
   sessionPnlUsd: number;
@@ -101,8 +129,24 @@ export interface CasinoSessionState {
   currentLossStreak: number;
   bestWinStreak: number;
   worstLossStreak: number;
-  stopReason: 'STOP_WIN' | 'STOP_LOSS' | 'MAX_GALE_PAUSE' | 'MAX_ALTERNATION_PAUSE' | null;
+  stopReason:
+    | 'STOP_WIN'
+    | 'TRAILING_PROFIT_LOCK'
+    | 'STOP_LOSS'
+    | 'MAX_GALE_PAUSE'
+    | 'MAX_ALTERNATION_PAUSE'
+    | null;
   lastEventNote: string | null;
+}
+
+export interface TrailingProfitLockStatus {
+  enabled: boolean;
+  armed: boolean;
+  lockRatio: number;
+  activationThresholdUsd: number;
+  peakPnlUsd: number;
+  floorPnlUsd: number | null;
+  roomAboveFloorUsd: number | null;
 }
 
 export interface RecoveryLadderRow {
@@ -132,6 +176,8 @@ export interface NextCasinoOrderPlan {
   winDigits: number[];
   lossDigits: number[];
   stopTriggered: CasinoSessionState['stopReason'];
+  insufficientBalance?: boolean;
+  cycleExposureCapped?: boolean;
 }
 
 export interface SettledDigitTradeInput {
@@ -155,12 +201,17 @@ export interface MonteCarloSimulationResult {
   sessions: number;
   maxTradesPerSession: number;
   stopWinHitRatePct: number;
+  trailingLockHitRatePct: number;
+  trailingLockArmedRatePct: number;
   stopLossHitRatePct: number;
   timeoutRatePct: number;
+  positiveCloseRatePct: number;
   avgFinalPnlUsd: number;
   medianFinalPnlUsd: number;
   p10PnlUsd: number;
   p90PnlUsd: number;
+  p75PeakPnlUsd: number;
+  p90PeakPnlUsd: number;
   avgTradesToFinish: number;
   avgWinRatePct: number;
   avgMaxDrawdownUsd: number;
@@ -169,6 +220,25 @@ export interface MonteCarloSimulationResult {
   pctSessionsWithin3Alternations: number;
   maxExposure4StepsUsd: number;
   cycleSurvivalPct: number;
+  isConditional: boolean;
+  startingPnlUsd: number;
+  startingCycleStep: number;
+  startingDebtUsd: number;
+}
+
+export interface StakeEfficiencyAnalysis {
+  baseStakeUsd: number;
+  entryContractLabel: string;
+  entryWinProbPct: number;
+  actualEntryPayoutPct: number;
+  benchmarkEntryPayoutPct: number;
+  actualHouseEdgePct: number;
+  benchmarkHouseEdgePct: number;
+  roundingPenaltyPct: number;
+  expectedNetProfitPerWinUsd: number;
+  expectedEvPerEntryUsd: number;
+  hasSignificantRoundingPenalty: boolean;
+  recommendedMinStakeUsd: number | null;
 }
 
 export interface StrategyProfileMeta {
@@ -213,6 +283,16 @@ export const CASINO_STRATEGY_PROFILES: StrategyProfileMeta[] = [
     highlight: '80% no 1º tick · 98,72% em 3 gales',
   },
   {
+    id: 'EVEN_ODD_50',
+    name: 'Par / Ímpar 50% (Even/Odd)',
+    shortName: 'Par / Ímpar 50%',
+    entryWinProbPct: 50,
+    recoveryWinProbPct: 50,
+    summary:
+      'Opera Par (0,2,4,6,8) ou Ímpar (1,3,5,7,9) com payout ~95%. Sofre muito menos arredondamento de centavos em stakes pequenos ($0.35) e fecha metas em menos trades, mas tem maior variância (6,25% de 4 perdas seguidas).',
+    highlight: 'Menor margem em $0,35 · Payout ~95% · 93,75% em 3 gales',
+  },
+  {
     id: 'CLASSIC_70_TURBO',
     name: 'Clássico 70% Direto',
     shortName: 'Clássico 70%',
@@ -233,6 +313,31 @@ function clampStake(value: number): number {
     return MIN_DERIV_DIGIT_STAKE_USD;
   }
   return roundCents(value);
+}
+
+/**
+ * Verifica se um ativo da Deriv suporta contratos de Dígitos (`DIGITOVER`/`DIGITUNDER` etc.).
+ * A Deriv oferece Dígitos exclusivamente nos Índices Sintéticos Contínuos e Diários (Volatilidade 1s/clássicos e Bull/Bear),
+ * não em Forex, Cripto, Commodities, Cestas, Ações, Crash/Boom, Step Index ou Jump/DEX.
+ */
+export function isDerivDigitsEligibleSymbol(asset: {
+  value: string;
+  market?: string;
+  submarket?: string;
+}): boolean {
+  const sym = String(asset.value || '').trim().toUpperCase();
+  if (!sym) return false;
+  if (/^(1HZ\d+V|R_\d+|RDBEAR|RDBULL)$/.test(sym)) return true;
+  if (
+    /^(BOOM|CRASH|STPRNG|STP|JD\d|RDB|RB|DEX|DRIFT|FRX|CRY|WLD|OTC_|WLDAUD|WLDEUR|WLDGBP|WLDUSD|WLDXAU)/.test(
+      sym
+    )
+  ) {
+    return false;
+  }
+  const market = String(asset.market || '').toLowerCase();
+  const submarket = String(asset.submarket || '').toLowerCase();
+  return market === 'synthetic_index' && (submarket === 'random_index' || submarket === 'random_daily');
 }
 
 /**
@@ -348,19 +453,29 @@ export function formatDigitContractLabel(
 function resolveSidePreference(
   direction: CasinoDirectionMode,
   recentDigits: readonly number[],
-  stepIndex: number
+  stepIndex: number,
+  lockedCycleSide?: 'OVER' | 'UNDER' | null,
+  mode?: CasinoRecoveryMode
 ): 'OVER' | 'UNDER' {
   if (direction === 'OVER_2') return 'OVER';
   if (direction === 'UNDER_7') return 'UNDER';
 
-  // AUTO_BALANCE: observa últimos 25 ticks e escolhe a ponta com menor concentração recente nos extremos (0-2 vs 7-9)
+  // AUTO_BALANCE: trava o lado durante o ciclo ativo para evitar oscilação visual e manter coerência na recuperação
+  if (lockedCycleSide) return lockedCycleSide;
+
   const sample = recentDigits.slice(-25);
   if (sample.length < 5) {
     return stepIndex % 2 === 0 ? 'UNDER' : 'OVER';
   }
+  if (mode === 'EVEN_ODD_50') {
+    const evenCount = sample.filter((d) => d % 2 === 0).length;
+    const oddCount = sample.length - evenCount;
+    // 'UNDER' mapeia para Par (DIGITEVEN) e 'OVER' para Ímpar (DIGITODD)
+    return oddCount >= evenCount ? 'UNDER' : 'OVER';
+  }
+  // Em G0, observa últimos 25 ticks e escolhe a ponta com menor concentração recente nos extremos (0-2 vs 7-9)
   const lowExtremes = sample.filter((d) => d <= 2).length;
   const highExtremes = sample.filter((d) => d >= 7).length;
-  // Se saíram mais dígitos baixos (0,1,2), UNDER 7 ganhou menos recentemente ou equilíbrio aponta OVER 2
   return highExtremes >= lowExtremes ? 'UNDER' : 'OVER';
 }
 
@@ -369,65 +484,146 @@ function resolveStepContractSpec(
   direction: CasinoDirectionMode,
   stepIndex: number,
   payouts: LiveDigitPayoutMap,
-  recentDigits: readonly number[]
+  recentDigits: readonly number[],
+  lockedCycleSide?: 'OVER' | 'UNDER' | null
 ): {
   contractType: DigitContractCode;
   barrier?: number;
   payoutRatio: number;
+  benchmarkPayoutRatio: number;
   winProb: number;
   recoveryFraction: number;
+  side: 'OVER' | 'UNDER';
 } {
-  const side = resolveSidePreference(direction, recentDigits, stepIndex);
-  const p70 = Math.max(0.25, payouts.payout70);
-  const p80 = Math.max(0.15, payouts.payout80);
-  const p60 = Math.max(0.45, payouts.payout60);
-  const p50 = Math.max(0.8, payouts.payout50);
+  const side = resolveSidePreference(direction, recentDigits, stepIndex, lockedCycleSide, mode);
+  const p70Entry = Math.max(0.25, payouts.payout70);
+  const p70Rec = Math.max(0.25, payouts.benchmarkPayout70 ?? payouts.payout70);
+  const p80Entry = Math.max(0.15, payouts.payout80);
+  const p80Rec = Math.max(0.15, payouts.benchmarkPayout80 ?? payouts.payout80);
+  const p60Entry = Math.max(0.45, payouts.payout60);
+  const p60Rec = Math.max(0.45, payouts.benchmarkPayout60 ?? payouts.payout60);
+  const p50Entry = Math.max(0.8, payouts.payout50);
+  const p50Rec = Math.max(0.8, payouts.benchmarkPayout50 ?? payouts.payout50);
+  const pEvenOddEntry = Math.max(0.8, payouts.payoutEvenOdd ?? payouts.payout50);
+  const pEvenOddRec = Math.max(
+    0.8,
+    payouts.benchmarkPayoutEvenOdd ?? payouts.payoutEvenOdd ?? payouts.benchmarkPayout50 ?? payouts.payout50
+  );
+
+  if (mode === 'EVEN_ODD_50') {
+    const payoutRatio = stepIndex === 0 ? pEvenOddEntry : pEvenOddRec;
+    return side === 'UNDER'
+      ? {
+          contractType: 'DIGITEVEN',
+          payoutRatio,
+          benchmarkPayoutRatio: pEvenOddRec,
+          winProb: 0.5,
+          recoveryFraction: 1,
+          side,
+        }
+      : {
+          contractType: 'DIGITODD',
+          payoutRatio,
+          benchmarkPayoutRatio: pEvenOddRec,
+          winProb: 0.5,
+          recoveryFraction: 1,
+          side,
+        };
+  }
 
   if (mode === 'HYBRID_70_TO_50') {
     if (stepIndex === 0) {
       return side === 'UNDER'
-        ? { contractType: 'DIGITUNDER', barrier: 7, payoutRatio: p70, winProb: 0.7, recoveryFraction: 1 }
-        : { contractType: 'DIGITOVER', barrier: 2, payoutRatio: p70, winProb: 0.7, recoveryFraction: 1 };
+        ? { contractType: 'DIGITUNDER', barrier: 7, payoutRatio: p70Entry, benchmarkPayoutRatio: p70Rec, winProb: 0.7, recoveryFraction: 1, side }
+        : { contractType: 'DIGITOVER', barrier: 2, payoutRatio: p70Entry, benchmarkPayoutRatio: p70Rec, winProb: 0.7, recoveryFraction: 1, side };
     }
     return side === 'UNDER'
-      ? { contractType: 'DIGITUNDER', barrier: 5, payoutRatio: p50, winProb: 0.5, recoveryFraction: 1 }
-      : { contractType: 'DIGITOVER', barrier: 4, payoutRatio: p50, winProb: 0.5, recoveryFraction: 1 };
+      ? { contractType: 'DIGITUNDER', barrier: 5, payoutRatio: p50Rec, benchmarkPayoutRatio: p50Rec, winProb: 0.5, recoveryFraction: 1, side }
+      : { contractType: 'DIGITOVER', barrier: 4, payoutRatio: p50Rec, benchmarkPayoutRatio: p50Rec, winProb: 0.5, recoveryFraction: 1, side };
   }
 
   if (mode === 'AMORTIZED_70_SPLIT') {
+    const payoutRatio = stepIndex === 0 ? p70Entry : p70Rec;
     // Mantém 70% em todos os passos, amortizando o déficit em 2 acertos (55% do déficit por vitória)
     return side === 'UNDER'
       ? {
           contractType: 'DIGITUNDER',
           barrier: 7,
-          payoutRatio: p70,
+          payoutRatio,
+          benchmarkPayoutRatio: p70Rec,
           winProb: 0.7,
           recoveryFraction: stepIndex === 0 ? 1 : 0.55,
+          side,
         }
       : {
           contractType: 'DIGITOVER',
           barrier: 2,
-          payoutRatio: p70,
+          payoutRatio,
+          benchmarkPayoutRatio: p70Rec,
           winProb: 0.7,
           recoveryFraction: stepIndex === 0 ? 1 : 0.55,
+          side,
         };
   }
 
   if (mode === 'SNIPER_80_TO_60') {
     if (stepIndex === 0) {
       return side === 'UNDER'
-        ? { contractType: 'DIGITUNDER', barrier: 8, payoutRatio: p80, winProb: 0.8, recoveryFraction: 1 }
-        : { contractType: 'DIGITOVER', barrier: 1, payoutRatio: p80, winProb: 0.8, recoveryFraction: 1 };
+        ? { contractType: 'DIGITUNDER', barrier: 8, payoutRatio: p80Entry, benchmarkPayoutRatio: p80Rec, winProb: 0.8, recoveryFraction: 1, side }
+        : { contractType: 'DIGITOVER', barrier: 1, payoutRatio: p80Entry, benchmarkPayoutRatio: p80Rec, winProb: 0.8, recoveryFraction: 1, side };
     }
     return side === 'UNDER'
-      ? { contractType: 'DIGITUNDER', barrier: 6, payoutRatio: p60, winProb: 0.6, recoveryFraction: 1 }
-      : { contractType: 'DIGITOVER', barrier: 3, payoutRatio: p60, winProb: 0.6, recoveryFraction: 1 };
+      ? { contractType: 'DIGITUNDER', barrier: 6, payoutRatio: p60Rec, benchmarkPayoutRatio: p60Rec, winProb: 0.6, recoveryFraction: 1, side }
+      : { contractType: 'DIGITOVER', barrier: 3, payoutRatio: p60Rec, benchmarkPayoutRatio: p60Rec, winProb: 0.6, recoveryFraction: 1, side };
   }
 
   // CLASSIC_70_TURBO
+  const payoutRatio = stepIndex === 0 ? p70Entry : p70Rec;
   return side === 'UNDER'
-    ? { contractType: 'DIGITUNDER', barrier: 7, payoutRatio: p70, winProb: 0.7, recoveryFraction: 1 }
-    : { contractType: 'DIGITOVER', barrier: 2, payoutRatio: p70, winProb: 0.7, recoveryFraction: 1 };
+    ? { contractType: 'DIGITUNDER', barrier: 7, payoutRatio, benchmarkPayoutRatio: p70Rec, winProb: 0.7, recoveryFraction: 1, side }
+    : { contractType: 'DIGITOVER', barrier: 2, payoutRatio, benchmarkPayoutRatio: p70Rec, winProb: 0.7, recoveryFraction: 1, side };
+}
+
+/**
+ * Mede a vantagem real da casa (house edge) na entrada G0 considerando o arredondamento de centavos
+ * da Deriv em stakes pequenos (ex.: $0,35 em 70% paga +$0,12 = 34,3% em vez de 39%, elevando a margem da casa).
+ */
+export function analyzeStakeEfficiency(
+  config: DigitsCasinoConfig,
+  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
+): StakeEfficiencyAnalysis {
+  const baseStake = clampStake(config.baseStakeUsd);
+  const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
+  const actualRatio = g0Spec.payoutRatio;
+  const benchmarkRatio = Math.max(actualRatio, g0Spec.benchmarkPayoutRatio);
+  const actualHouseEdgePct = Number(((1 - g0Spec.winProb * (1 + actualRatio)) * 100).toFixed(2));
+  const benchmarkHouseEdgePct = Number(((1 - g0Spec.winProb * (1 + benchmarkRatio)) * 100).toFixed(2));
+  const roundingPenaltyPct = Number(Math.max(0, actualHouseEdgePct - benchmarkHouseEdgePct).toFixed(2));
+  const expectedNetProfitPerWinUsd = roundCents(baseStake * actualRatio);
+  const expectedEvPerEntryUsd = Number(
+    (baseStake * (g0Spec.winProb * (1 + actualRatio) - 1)).toFixed(4)
+  );
+  const hasSignificantRoundingPenalty = roundingPenaltyPct >= 1.2;
+  const recommendedMinStakeUsd = hasSignificantRoundingPenalty
+    ? baseStake < 1
+      ? 1.0
+      : roundCents(baseStake * 2)
+    : null;
+
+  return {
+    baseStakeUsd: baseStake,
+    entryContractLabel: formatDigitContractLabel(g0Spec.contractType, g0Spec.barrier),
+    entryWinProbPct: Math.round(g0Spec.winProb * 100),
+    actualEntryPayoutPct: Number((actualRatio * 100).toFixed(1)),
+    benchmarkEntryPayoutPct: Number((benchmarkRatio * 100).toFixed(1)),
+    actualHouseEdgePct,
+    benchmarkHouseEdgePct,
+    roundingPenaltyPct,
+    expectedNetProfitPerWinUsd,
+    expectedEvPerEntryUsd,
+    hasSignificantRoundingPenalty,
+    recommendedMinStakeUsd,
+  };
 }
 
 export function createInitialCasinoSessionState(): CasinoSessionState {
@@ -435,6 +631,7 @@ export function createInitialCasinoSessionState(): CasinoSessionState {
     cycleStep: 0,
     cycleDebtUsd: 0,
     cycleTargetProfitUsd: 0,
+    lockedCycleSide: null,
     alternationCount: 0,
     lastOutcomeInCycle: null,
     sessionPnlUsd: 0,
@@ -454,6 +651,47 @@ export function createInitialCasinoSessionState(): CasinoSessionState {
     worstLossStreak: 0,
     stopReason: null,
     lastEventNote: null,
+  };
+}
+
+/**
+ * Calcula o estado da Trava de Lucro (Trailing Stop sobre o pico máximo de lucro da sessão).
+ * Só arma após atingir o gatilho mínimo para que a folga (1 - lockRatio) comporte ao menos o stake base G0
+ * sem encerrar a sessão prematuramente nas primeiras vitórias.
+ */
+export function computeTrailingProfitLockStatus(
+  state: Pick<CasinoSessionState, 'sessionPnlUsd' | 'peakPnlUsd'>,
+  config: DigitsCasinoConfig
+): TrailingProfitLockStatus {
+  const enabled = Boolean(config.trailingProfitLockEnabled);
+  const lockRatio = Math.max(0.1, Math.min(0.95, config.trailingProfitLockRatio ?? 0.7));
+  const activationPct = Math.max(0.1, Math.min(0.95, config.trailingProfitActivationPct ?? 0.4));
+  const baseStake = clampStake(config.baseStakeUsd);
+
+  // Garante que ao armar a trava, a folga (1 - lockRatio) * pico cubra ao menos o stake base G0
+  const minPeakForBaseStake = roundCents(baseStake / Math.max(0.05, 1 - lockRatio));
+  const configuredThreshold =
+    config.stopWinUsd > 0 ? roundCents(config.stopWinUsd * activationPct) : minPeakForBaseStake;
+  const activationThresholdUsd =
+    config.stopWinUsd > 0
+      ? roundCents(
+          Math.min(config.stopWinUsd * 0.92, Math.max(minPeakForBaseStake, configuredThreshold))
+        )
+      : minPeakForBaseStake;
+
+  const armed = enabled && activationThresholdUsd > 0 && state.peakPnlUsd >= activationThresholdUsd;
+  const floorPnlUsd = armed ? roundCents(state.peakPnlUsd * lockRatio) : null;
+  const roomAboveFloorUsd =
+    floorPnlUsd !== null ? roundCents(state.sessionPnlUsd - floorPnlUsd) : null;
+
+  return {
+    enabled,
+    armed,
+    lockRatio,
+    activationThresholdUsd,
+    peakPnlUsd: state.peakPnlUsd,
+    floorPnlUsd,
+    roomAboveFloorUsd,
   };
 }
 
@@ -531,13 +769,28 @@ export function computeNextCasinoOrder(
   state: CasinoSessionState,
   config: DigitsCasinoConfig,
   payouts: LiveDigitPayoutMap,
-  recentDigits: readonly number[]
+  recentDigits: readonly number[],
+  availableBalanceUsd?: number | null
 ): NextCasinoOrderPlan {
   const baseStake = clampStake(config.baseStakeUsd);
-  const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, recentDigits);
+  const g0Spec = resolveStepContractSpec(
+    config.mode,
+    config.direction,
+    0,
+    payouts,
+    recentDigits,
+    state.lockedCycleSide
+  );
   const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
   const stepIndex = Math.max(0, Math.min(config.maxMartingaleSteps, state.cycleStep));
-  const spec = resolveStepContractSpec(config.mode, config.direction, stepIndex, payouts, recentDigits);
+  const spec = resolveStepContractSpec(
+    config.mode,
+    config.direction,
+    stepIndex,
+    payouts,
+    recentDigits,
+    state.lockedCycleSide
+  );
   const { winDigits, lossDigits } = getWinLossDigitsForContract(spec.contractType, spec.barrier);
   const contractLabel = formatDigitContractLabel(spec.contractType, spec.barrier);
 
@@ -559,6 +812,8 @@ export function computeNextCasinoOrder(
     };
   }
 
+  const trailingStatus = computeTrailingProfitLockStatus(state, config);
+
   if (config.stopWinUsd > 0 && state.sessionPnlUsd >= config.stopWinUsd) {
     return {
       shouldTrade: false,
@@ -573,6 +828,27 @@ export function computeNextCasinoOrder(
       winDigits,
       lossDigits,
       stopTriggered: 'STOP_WIN',
+    };
+  }
+
+  if (
+    trailingStatus.armed &&
+    trailingStatus.floorPnlUsd !== null &&
+    state.sessionPnlUsd <= trailingStatus.floorPnlUsd + 0.0001
+  ) {
+    return {
+      shouldTrade: false,
+      reason: `Trava de lucro ${Math.round(trailingStatus.lockRatio * 100)}% atingida (+$${state.sessionPnlUsd.toFixed(2)} ≤ piso +$${trailingStatus.floorPnlUsd.toFixed(2)} sobre pico +$${trailingStatus.peakPnlUsd.toFixed(2)}).`,
+      contractType: spec.contractType,
+      barrier: spec.barrier,
+      contractLabel,
+      stakeUsd: baseStake,
+      stepIndex,
+      expectedWinProb: spec.winProb,
+      expectedPayoutRatio: spec.payoutRatio,
+      winDigits,
+      lossDigits,
+      stopTriggered: 'TRAILING_PROFIT_LOCK',
     };
   }
 
@@ -595,6 +871,7 @@ export function computeNextCasinoOrder(
 
   // 2. Calcula stake exato para o passo atual
   let stakeUsd = baseStake;
+  let cycleExposureCapped = false;
   if (state.cycleDebtUsd > 0.005) {
     const targetProfit = state.cycleTargetProfitUsd > 0 ? state.cycleTargetProfitUsd : baseTargetProfit;
     const desiredGain =
@@ -602,15 +879,71 @@ export function computeNextCasinoOrder(
         ? state.cycleDebtUsd * spec.recoveryFraction + targetProfit * 0.65
         : state.cycleDebtUsd + targetProfit;
     stakeUsd = clampStake(desiredGain / spec.payoutRatio);
+
+    // Teto rígido de exposição por ciclo (protege contra escalada em zigue-zague W/L no modo Amortizado)
+    const ladder = previewRecoveryLadder(config, payouts);
+    const maxAllowedCycleRisk = roundCents(ladder.totalMaxExposureUsd + 0.05);
+    if (roundCents(state.cycleDebtUsd + stakeUsd) > maxAllowedCycleRisk) {
+      cycleExposureCapped = true;
+      if (config.onMaxGaleReached === 'PAUSE_SESSION') {
+        return {
+          shouldTrade: false,
+          reason: `Teto de exposição do ciclo ($${ladder.totalMaxExposureUsd.toFixed(2)}) atingido — sessão pausada para preservar a banca.`,
+          contractType: spec.contractType,
+          barrier: spec.barrier,
+          contractLabel,
+          stakeUsd: baseStake,
+          stepIndex: 0,
+          expectedWinProb: g0Spec.winProb,
+          expectedPayoutRatio: g0Spec.payoutRatio,
+          winDigits: getWinLossDigitsForContract(g0Spec.contractType, g0Spec.barrier).winDigits,
+          lossDigits: getWinLossDigitsForContract(g0Spec.contractType, g0Spec.barrier).lossDigits,
+          stopTriggered: 'MAX_GALE_PAUSE',
+          cycleExposureCapped: true,
+        };
+      }
+      // Em modo RESET_CYCLE, limita o stake ao teto restante do ciclo ou reinicia em G0
+      const remainingCycleRoom = roundCents(ladder.totalMaxExposureUsd - state.cycleDebtUsd);
+      stakeUsd = remainingCycleRoom >= MIN_DERIV_DIGIT_STAKE_USD ? clampStake(remainingCycleRoom) : baseStake;
+    }
   }
 
-  // 3. Proteção rígida de Stop-Loss ANTES de enviar: nunca arrisca mais do que o orçamento restante do Stop-Loss
+  // 3a. Proteção rígida da Trava de Lucro (Trailing Stop 70% do pico):
+  // Se armada e a próxima aposta (ex.: G1/G2) puder romper o piso travado de lucro, encerra no positivo sem Martingale pesado
+  if (
+    trailingStatus.armed &&
+    trailingStatus.floorPnlUsd !== null &&
+    trailingStatus.roomAboveFloorUsd !== null &&
+    stakeUsd > trailingStatus.roomAboveFloorUsd + 0.005
+  ) {
+    return {
+      shouldTrade: false,
+      reason: `Lucro protegido (+$${state.sessionPnlUsd.toFixed(2)}): próxima entrada ($${stakeUsd.toFixed(2)}) ultrapassaria a folga ($${Math.max(0, trailingStatus.roomAboveFloorUsd).toFixed(2)}) até o piso de ${Math.round(trailingStatus.lockRatio * 100)}% do pico (+$${trailingStatus.floorPnlUsd.toFixed(2)}) — sessão encerrada no verde.`,
+      contractType: spec.contractType,
+      barrier: spec.barrier,
+      contractLabel,
+      stakeUsd,
+      stepIndex,
+      expectedWinProb: spec.winProb,
+      expectedPayoutRatio: spec.payoutRatio,
+      winDigits,
+      lossDigits,
+      stopTriggered: 'TRAILING_PROFIT_LOCK',
+      cycleExposureCapped,
+    };
+  }
+
+  // 3b. Proteção rígida de Stop-Loss ANTES de enviar: nunca envia aposta que ultrapasse Stop-Loss
+  // nem envia recuperação parcial mutilada que não recuperaria o ciclo
   if (config.stopLossUsd > 0) {
     const remainingBudget = roundCents(config.stopLossUsd + state.sessionPnlUsd);
-    if (remainingBudget < MIN_DERIV_DIGIT_STAKE_USD) {
+    if (remainingBudget < MIN_DERIV_DIGIT_STAKE_USD || stakeUsd > remainingBudget + 0.005) {
       return {
         shouldTrade: false,
-        reason: `Orçamento restante de Stop-Loss ($${remainingBudget.toFixed(2)}) menor que stake mínimo ($0.35).`,
+        reason:
+          state.cycleDebtUsd > 0.005
+            ? `Orçamento restante do Stop-Loss ($${Math.max(0, remainingBudget).toFixed(2)}) insuficiente para G${stepIndex} ($${stakeUsd.toFixed(2)}) — sessão encerrada para proteger a banca.`
+            : `Orçamento restante do Stop-Loss ($${Math.max(0, remainingBudget).toFixed(2)}) menor que o stake inicial ($${stakeUsd.toFixed(2)}).`,
         contractType: spec.contractType,
         barrier: spec.barrier,
         contractLabel,
@@ -621,15 +954,37 @@ export function computeNextCasinoOrder(
         winDigits,
         lossDigits,
         stopTriggered: 'STOP_LOSS',
+        cycleExposureCapped,
       };
-    }
-    if (stakeUsd > remainingBudget) {
-      // Se o gale excederia o Stop-Loss, limita o stake ao orçamento disponível (se >= $0.35) ou para
-      stakeUsd = clampStake(remainingBudget);
     }
   }
 
-  // 4. Filtro opcional de ritmo / virtual opposite filter (só aplicado na entrada G0 para não travar recuperação)
+  // 4. Checagem de saldo real/demo disponível ANTES de acionar a corretora
+  if (
+    availableBalanceUsd !== null &&
+    availableBalanceUsd !== undefined &&
+    Number.isFinite(availableBalanceUsd) &&
+    availableBalanceUsd < stakeUsd
+  ) {
+    return {
+      shouldTrade: false,
+      reason: `Saldo disponível ($${availableBalanceUsd.toFixed(2)}) insuficiente para o stake de $${stakeUsd.toFixed(2)}.`,
+      contractType: spec.contractType,
+      barrier: spec.barrier,
+      contractLabel,
+      stakeUsd,
+      stepIndex,
+      expectedWinProb: spec.winProb,
+      expectedPayoutRatio: spec.payoutRatio,
+      winDigits,
+      lossDigits,
+      stopTriggered: null,
+      insufficientBalance: true,
+      cycleExposureCapped,
+    };
+  }
+
+  // 5. Filtro opcional de ritmo / virtual opposite filter (só aplicado na entrada G0 para não travar recuperação)
   const filterTicks = Math.max(0, Math.min(3, Math.round(config.virtualOppositeFilter)));
   if (stepIndex === 0 && filterTicks > 0) {
     const tail = recentDigits.slice(-filterTicks);
@@ -649,6 +1004,7 @@ export function computeNextCasinoOrder(
         winDigits,
         lossDigits,
         stopTriggered: null,
+        cycleExposureCapped,
       };
     }
   }
@@ -669,6 +1025,7 @@ export function computeNextCasinoOrder(
     winDigits,
     lossDigits,
     stopTriggered: null,
+    cycleExposureCapped,
   };
 }
 
@@ -703,6 +1060,7 @@ export function applySettledTradeToCasinoState(
   let cycleStep = prev.cycleStep;
   let cycleDebtUsd = prev.cycleDebtUsd;
   let cycleTargetProfitUsd = prev.cycleTargetProfitUsd || baseTargetProfit;
+  let lockedCycleSide: 'OVER' | 'UNDER' | null = prev.lockedCycleSide ?? null;
   let alternationCount = prev.alternationCount;
   let lastOutcomeInCycle: 'won' | 'lost' | null = prev.lastOutcomeInCycle;
   let completedCycles = prev.completedCycles;
@@ -715,6 +1073,7 @@ export function applySettledTradeToCasinoState(
 
   const outcome: 'won' | 'lost' = settled.won ? 'won' : 'lost';
   const wasInRecovery = prev.cycleDebtUsd > 0.005 || prev.cycleStep > 0;
+  const ladderCap = previewRecoveryLadder(config, payouts).totalMaxExposureUsd;
 
   if (wasInRecovery && lastOutcomeInCycle && lastOutcomeInCycle !== outcome) {
     alternationCount += 1;
@@ -728,6 +1087,7 @@ export function applySettledTradeToCasinoState(
       cycleStep = 0;
       cycleDebtUsd = 0;
       cycleTargetProfitUsd = baseTargetProfit;
+      lockedCycleSide = null;
       alternationCount = 0;
       lastOutcomeInCycle = null;
       completedCycles += 1;
@@ -742,23 +1102,27 @@ export function applySettledTradeToCasinoState(
   } else {
     // Perda confirmada
     cycleDebtUsd = roundCents(cycleDebtUsd + Math.abs(deltaPnl));
+    if (!lockedCycleSide && config.direction === 'AUTO_BALANCE') {
+      lockedCycleSide = g0Spec.side;
+    }
     const nextStep = cycleStep + 1;
     maxGaleHit = Math.max(maxGaleHit, Math.min(nextStep, config.maxMartingaleSteps));
     lastOutcomeInCycle = 'lost';
 
-    if (nextStep > config.maxMartingaleSteps) {
-      // Teto de martingales atingido (ex.: perdeu G3) -> corta risco imediatamente!
+    if (nextStep > config.maxMartingaleSteps || cycleDebtUsd >= roundCents(ladderCap - 0.02)) {
+      // Teto de martingales ou teto de exposição do ciclo atingido -> corta risco imediatamente!
       bustedCycles += 1;
       cycleStep = 0;
       cycleDebtUsd = 0;
       cycleTargetProfitUsd = baseTargetProfit;
+      lockedCycleSide = null;
       alternationCount = 0;
       lastOutcomeInCycle = null;
       if (config.onMaxGaleReached === 'PAUSE_SESSION') {
         stopReason = 'MAX_GALE_PAUSE';
-        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales atingido — sessão pausada para preservar a banca.`;
+        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales / exposição ($${ladderCap.toFixed(2)}) atingido — sessão pausada.`;
       } else {
-        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales atingido — ciclo resetado para $0.35 (proteção de banca).`;
+        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales atingido — ciclo resetado para $${baseStake.toFixed(2)} (proteção de banca).`;
       }
     } else {
       cycleStep = nextStep;
@@ -772,6 +1136,7 @@ export function applySettledTradeToCasinoState(
     cycleStep = 0;
     cycleDebtUsd = 0;
     cycleTargetProfitUsd = baseTargetProfit;
+    lockedCycleSide = null;
     alternationCount = 0;
     lastOutcomeInCycle = null;
     if (config.onMaxGaleReached === 'PAUSE_SESSION') {
@@ -782,10 +1147,18 @@ export function applySettledTradeToCasinoState(
     }
   }
 
-  // Stop-Win / Stop-Loss finais da sessão
+  // Stop-Win / Trava de Lucro 70% do Pico / Stop-Loss finais da sessão
+  const trailingAfter = computeTrailingProfitLockStatus({ sessionPnlUsd, peakPnlUsd }, config);
   if (config.stopWinUsd > 0 && sessionPnlUsd >= config.stopWinUsd) {
     stopReason = 'STOP_WIN';
     lastEventNote = `Meta da sessão batida: +$${sessionPnlUsd.toFixed(2)}!`;
+  } else if (
+    trailingAfter.armed &&
+    trailingAfter.floorPnlUsd !== null &&
+    sessionPnlUsd <= trailingAfter.floorPnlUsd + 0.0001
+  ) {
+    stopReason = 'TRAILING_PROFIT_LOCK';
+    lastEventNote = `Lucro travado (${Math.round(trailingAfter.lockRatio * 100)}% do pico): encerrado em +$${sessionPnlUsd.toFixed(2)} (pico +$${peakPnlUsd.toFixed(2)}).`;
   } else if (config.stopLossUsd > 0 && sessionPnlUsd <= -config.stopLossUsd) {
     stopReason = 'STOP_LOSS';
     lastEventNote = `Stop-Loss da sessão acionado: $${sessionPnlUsd.toFixed(2)}.`;
@@ -795,6 +1168,7 @@ export function applySettledTradeToCasinoState(
     cycleStep,
     cycleDebtUsd,
     cycleTargetProfitUsd,
+    lockedCycleSide,
     alternationCount,
     lastOutcomeInCycle,
     sessionPnlUsd,
@@ -829,8 +1203,8 @@ function createMulberry32(seed: number): () => number {
 
 /**
  * Simulador Monte Carlo com dígitos puramente aleatórios (uniforme 0..9) e payouts reais da Deriv.
- * Permite validar matematicamente quantas sessões batem Stop-Win, quantas batem Stop-Loss,
- * drawdown máximo e se a estratégia permanece dentro dos tetos de 3 martingales / 3 alternâncias.
+ * Suporta tanto simulação base (do zero) quanto simulação CONDICIONAL partindo do estado real atual
+ * da sessão (saldo da sessão, pico de lucro para trava de 70%, dívida e passo do ciclo).
  */
 export function runDigitsMonteCarloSimulation(
   config: DigitsCasinoConfig,
@@ -839,17 +1213,28 @@ export function runDigitsMonteCarloSimulation(
     sessions?: number;
     maxTradesPerSession?: number;
     seed?: number;
+    initialState?: CasinoSessionState;
+    recentDigits?: readonly number[];
   }
 ): MonteCarloSimulationResult {
   const sessions = Math.max(50, Math.min(5000, options?.sessions ?? 1000));
   const maxTradesPerSession = Math.max(20, Math.min(500, options?.maxTradesPerSession ?? 200));
   const rand = createMulberry32(options?.seed ?? 20261229);
+  const baseInitialState = options?.initialState ?? null;
+  const isConditional = Boolean(baseInitialState && baseInitialState.totalTrades > 0);
+  const seedDigits =
+    options?.recentDigits && options.recentDigits.length > 0
+      ? options.recentDigits.slice(-25)
+      : null;
 
   const ladder = previewRecoveryLadder(config, payouts);
 
   let stopWinHits = 0;
+  let trailingLockHits = 0;
+  let trailingLockArmedCount = 0;
   let stopLossHits = 0;
   let timeouts = 0;
+  let positiveCloses = 0;
   let totalTradesSum = 0;
   let totalWinsSum = 0;
   let totalExecutedTradesSum = 0;
@@ -859,18 +1244,26 @@ export function runDigitsMonteCarloSimulation(
   let within3Alts = 0;
 
   const finalPnls: number[] = [];
+  const peakPnls: number[] = [];
 
   for (let s = 0; s < sessions; s += 1) {
-    let state = createInitialCasinoSessionState();
-    const recentDigits: number[] = [];
-    // Aquecimento de 10 dígitos aleatórios
-    for (let w = 0; w < 10; w += 1) {
+    let state: CasinoSessionState = baseInitialState
+      ? { ...baseInitialState }
+      : createInitialCasinoSessionState();
+    const startingTrades = state.totalTrades;
+    const recentDigits: number[] = seedDigits ? [...seedDigits] : [];
+    // Completa aquecimento até 10 dígitos aleatórios se necessário
+    while (recentDigits.length < 10) {
       recentDigits.push(Math.floor(rand() * 10));
     }
 
     let ticksBudget = maxTradesPerSession * Math.max(1, config.virtualOppositeFilter + 2);
 
-    while (state.totalTrades < maxTradesPerSession && !state.stopReason && ticksBudget > 0) {
+    while (
+      state.totalTrades - startingTrades < maxTradesPerSession &&
+      !state.stopReason &&
+      ticksBudget > 0
+    ) {
       ticksBudget -= 1;
       const plan = computeNextCasinoOrder(state, config, payouts, recentDigits);
       if (plan.stopTriggered) {
@@ -899,12 +1292,19 @@ export function runDigitsMonteCarloSimulation(
       );
     }
 
+    const finalTrailingStatus = computeTrailingProfitLockStatus(state, config);
+    if (finalTrailingStatus.armed) trailingLockArmedCount += 1;
+
     if (state.stopReason === 'STOP_WIN') stopWinHits += 1;
+    else if (state.stopReason === 'TRAILING_PROFIT_LOCK') trailingLockHits += 1;
     else if (state.stopReason === 'STOP_LOSS') stopLossHits += 1;
     else timeouts += 1;
 
+    if (state.sessionPnlUsd > 0) positiveCloses += 1;
+
     finalPnls.push(state.sessionPnlUsd);
-    totalTradesSum += state.totalTrades;
+    peakPnls.push(state.peakPnlUsd);
+    totalTradesSum += state.totalTrades - startingTrades;
     totalWinsSum += state.totalWins;
     totalExecutedTradesSum += state.totalTrades;
     maxDrawdownSum += state.maxDrawdownUsd;
@@ -914,21 +1314,29 @@ export function runDigitsMonteCarloSimulation(
   }
 
   finalPnls.sort((a, b) => a - b);
+  peakPnls.sort((a, b) => a - b);
   const avgFinalPnlUsd = roundCents(finalPnls.reduce((acc, v) => acc + v, 0) / sessions);
   const medianFinalPnlUsd = finalPnls[Math.floor(sessions * 0.5)] ?? 0;
   const p10PnlUsd = finalPnls[Math.floor(sessions * 0.1)] ?? 0;
   const p90PnlUsd = finalPnls[Math.floor(sessions * 0.9)] ?? 0;
+  const p75PeakPnlUsd = roundCents(peakPnls[Math.floor(sessions * 0.75)] ?? 0);
+  const p90PeakPnlUsd = roundCents(peakPnls[Math.floor(sessions * 0.9)] ?? 0);
 
   return {
     sessions,
     maxTradesPerSession,
     stopWinHitRatePct: Number(((stopWinHits / sessions) * 100).toFixed(1)),
+    trailingLockHitRatePct: Number(((trailingLockHits / sessions) * 100).toFixed(1)),
+    trailingLockArmedRatePct: Number(((trailingLockArmedCount / sessions) * 100).toFixed(1)),
     stopLossHitRatePct: Number(((stopLossHits / sessions) * 100).toFixed(1)),
     timeoutRatePct: Number(((timeouts / sessions) * 100).toFixed(1)),
+    positiveCloseRatePct: Number(((positiveCloses / sessions) * 100).toFixed(1)),
     avgFinalPnlUsd,
     medianFinalPnlUsd,
     p10PnlUsd,
     p90PnlUsd,
+    p75PeakPnlUsd,
+    p90PeakPnlUsd,
     avgTradesToFinish: Number((totalTradesSum / sessions).toFixed(1)),
     avgWinRatePct:
       totalExecutedTradesSum > 0
@@ -940,5 +1348,622 @@ export function runDigitsMonteCarloSimulation(
     pctSessionsWithin3Alternations: Number(((within3Alts / sessions) * 100).toFixed(1)),
     maxExposure4StepsUsd: ladder.totalMaxExposureUsd,
     cycleSurvivalPct: ladder.cycleSurvivalPct,
+    isConditional,
+    startingPnlUsd: baseInitialState?.sessionPnlUsd ?? 0,
+    startingCycleStep: baseInitialState?.cycleStep ?? 0,
+    startingDebtUsd: baseInitialState?.cycleDebtUsd ?? 0,
   };
+}
+
+export interface DigitsSessionStudyOperation {
+  id: number | string;
+  accountType: 'demo' | 'real';
+  timestamp: number | null;
+  asset: string;
+  contractType: string;
+  barrier?: number | string | null;
+  strategy?: string | null;
+  stakeUsd: number;
+  status: 'won' | 'lost' | 'pending';
+  profitUsd: number;
+  exitQuote: string | null;
+  exitDigit: number | null;
+  buyAckMs: number | null;
+  settlementMs: number | null;
+}
+
+export interface DigitsEquityPoint {
+  tradeIndex: number;
+  timestamp: number | null;
+  contractId: string;
+  won: boolean;
+  stakeUsd: number;
+  profitUsd: number;
+  cumulativePnlUsd: number;
+  peakPnlUsd: number;
+  drawdownFromPeakUsd: number;
+  exitDigit: number | null;
+}
+
+export interface DigitsStepBreakdownRow {
+  stepLabel: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  totalStakedUsd: number;
+  netPnlUsd: number;
+  avgRealWinPayoutPct: number | null;
+}
+
+export interface DigitsSessionStudyReport {
+  generatedAtIso: string;
+  accountType: 'demo' | 'real';
+  accountId: string | null;
+  symbol: string;
+  symbolLabel: string;
+  pipSize: number;
+  config: DigitsCasinoConfig;
+  payouts: LiveDigitPayoutMap;
+  stakeEfficiency: StakeEfficiencyAnalysis;
+  trailingLock: TrailingProfitLockStatus;
+  ladder: ReturnType<typeof previewRecoveryLadder>;
+  session: {
+    sessionPnlUsd: number;
+    peakPnlUsd: number;
+    maxDrawdownUsd: number;
+    profitRetentionPct: number | null;
+    totalTrades: number;
+    totalWins: number;
+    totalLosses: number;
+    winRatePct: number;
+    totalStakedUsd: number;
+    grossProfitUsd: number;
+    grossLossUsd: number;
+    profitFactor: number | null;
+    roiOnTurnoverPct: number;
+    avgStakeUsd: number;
+    avgWinUsd: number;
+    avgLossUsd: number;
+    completedCycles: number;
+    bustedCycles: number;
+    alternationStops: number;
+    maxGaleHit: number;
+    maxAlternationHit: number;
+    bestWinStreak: number;
+    worstLossStreak: number;
+    currentWinStreak: number;
+    currentLossStreak: number;
+    cycleStep: number;
+    cycleDebtUsd: number;
+    stopReason: CasinoSessionState['stopReason'];
+    lastEventNote: string | null;
+  };
+  stepBreakdown: DigitsStepBreakdownRow[];
+  executionQuality: {
+    confirmedContracts: number;
+    pendingContracts: number;
+    wsRttMs: number | null;
+    avgWsRttMs: number | null;
+    avgBuyAckMs: number | null;
+    avgSettlementMs: number | null;
+    maxSettlementMs: number | null;
+  };
+  monteCarloBaseline: MonteCarloSimulationResult;
+  monteCarloConditional: MonteCarloSimulationResult;
+  digitDistributionWindow: {
+    windowSize: number;
+    sampleSize: number;
+    digits: DigitFrequencyStat[];
+  };
+  equityCurve: DigitsEquityPoint[];
+  operations: DigitsSessionStudyOperation[];
+}
+
+export interface BuildDigitsSessionStudyReportInput {
+  generatedAtIso?: string;
+  accountType: 'demo' | 'real';
+  accountId?: string | null;
+  symbol: string;
+  symbolLabel?: string;
+  pipSize: number;
+  config: DigitsCasinoConfig;
+  payouts: LiveDigitPayoutMap;
+  sessionState: CasinoSessionState;
+  monteCarloBaseline: MonteCarloSimulationResult;
+  monteCarloConditional: MonteCarloSimulationResult;
+  recentDigits: readonly number[];
+  freqWindow: number;
+  operations: readonly DigitsSessionStudyOperation[];
+  telemetry?: {
+    confirmedContracts?: number;
+    pendingContracts?: number;
+    wsRttMs?: number | null;
+    avgWsRttMs?: number | null;
+    avgBuyAckMs?: number | null;
+    avgSettlementMs?: number | null;
+  };
+}
+
+/**
+ * Monta o relatório estruturado completo da sessão de Deriv Digits para estudos,
+ * incluindo curva de patrimônio, métricas financeiras (volume, ROI, profit factor, retenção de pico),
+ * qualidade de execução na Deriv, distribuição de dígitos e comparação Monte Carlo base vs. condicional.
+ */
+export function buildDigitsSessionStudyReport(
+  input: BuildDigitsSessionStudyReportInput
+): DigitsSessionStudyReport {
+  const generatedAtIso = input.generatedAtIso ?? new Date().toISOString();
+  const ladder = previewRecoveryLadder(input.config, input.payouts);
+  const stakeEfficiency = analyzeStakeEfficiency(input.config, input.payouts);
+  const trailingLock = computeTrailingProfitLockStatus(input.sessionState, input.config);
+  const digits = computeDigitDistribution(input.recentDigits, input.freqWindow);
+
+  // Ordena operações cronologicamente (mais antiga -> mais recente), com desempate por contract_id numérico
+  const parseNumericId = (id: number | string): number => {
+    const n = Number(id);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const orderedOps = [...input.operations].sort((a, b) => {
+    const ta = typeof a.timestamp === 'number' && Number.isFinite(a.timestamp) ? a.timestamp : 0;
+    const tb = typeof b.timestamp === 'number' && Number.isFinite(b.timestamp) ? b.timestamp : 0;
+    if (ta !== tb) return ta - tb;
+    return parseNumericId(a.id) - parseNumericId(b.id);
+  });
+  const settledOps = orderedOps.filter((op) => op.status === 'won' || op.status === 'lost');
+
+  let totalStakedUsd = 0;
+  let grossProfitUsd = 0;
+  let grossLossUsd = 0;
+  let winCountFromOps = 0;
+  let lossCountFromOps = 0;
+  let cumulativePnlUsd = 0;
+  let runningPeakUsd = 0;
+  const equityCurve: DigitsEquityPoint[] = [];
+
+  const buyAcks: number[] = [];
+  const settlements: number[] = [];
+  const stepAgg = new Map<
+    string,
+    {
+      trades: number;
+      wins: number;
+      losses: number;
+      totalStakedUsd: number;
+      netPnlUsd: number;
+      winPayoutRatios: number[];
+    }
+  >();
+
+  for (const op of settledOps) {
+    const stake = Number.isFinite(op.stakeUsd) ? op.stakeUsd : 0;
+    const profit = Number.isFinite(op.profitUsd) ? op.profitUsd : 0;
+    totalStakedUsd += stake;
+    if (op.status === 'won') {
+      grossProfitUsd += Math.max(0, profit);
+      winCountFromOps += 1;
+    } else {
+      grossLossUsd += Math.abs(profit);
+      lossCountFromOps += 1;
+    }
+    cumulativePnlUsd = roundCents(cumulativePnlUsd + profit);
+    runningPeakUsd = Math.max(runningPeakUsd, cumulativePnlUsd);
+    const drawdownFromPeakUsd = roundCents(Math.max(0, runningPeakUsd - cumulativePnlUsd));
+
+    const stepMatch = String(op.strategy || '').match(/\b(G\d+)\b/i);
+    const stepLabel = stepMatch ? stepMatch[1].toUpperCase() : 'Outro';
+    const bucket = stepAgg.get(stepLabel) ?? {
+      trades: 0,
+      wins: 0,
+      losses: 0,
+      totalStakedUsd: 0,
+      netPnlUsd: 0,
+      winPayoutRatios: [],
+    };
+    bucket.trades += 1;
+    if (op.status === 'won') {
+      bucket.wins += 1;
+      if (stake > 0) bucket.winPayoutRatios.push((profit / stake) * 100);
+    } else {
+      bucket.losses += 1;
+    }
+    bucket.totalStakedUsd = roundCents(bucket.totalStakedUsd + stake);
+    bucket.netPnlUsd = roundCents(bucket.netPnlUsd + profit);
+    stepAgg.set(stepLabel, bucket);
+
+    equityCurve.push({
+      tradeIndex: equityCurve.length + 1,
+      timestamp: op.timestamp,
+      contractId: String(op.id),
+      won: op.status === 'won',
+      stakeUsd: roundCents(stake),
+      profitUsd: roundCents(profit),
+      cumulativePnlUsd,
+      peakPnlUsd: roundCents(runningPeakUsd),
+      drawdownFromPeakUsd,
+      exitDigit: op.exitDigit,
+    });
+
+    if (typeof op.buyAckMs === 'number' && Number.isFinite(op.buyAckMs) && op.buyAckMs >= 0) {
+      buyAcks.push(op.buyAckMs);
+    }
+    if (
+      typeof op.settlementMs === 'number' &&
+      Number.isFinite(op.settlementMs) &&
+      op.settlementMs >= 0
+    ) {
+      settlements.push(op.settlementMs);
+    }
+  }
+
+  const stepBreakdown: DigitsStepBreakdownRow[] = Array.from(stepAgg.entries())
+    .sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+    .map(([stepLabel, b]) => ({
+      stepLabel,
+      trades: b.trades,
+      wins: b.wins,
+      losses: b.losses,
+      winRatePct: b.trades > 0 ? Number(((b.wins / b.trades) * 100).toFixed(1)) : 0,
+      totalStakedUsd: b.totalStakedUsd,
+      netPnlUsd: b.netPnlUsd,
+      avgRealWinPayoutPct:
+        b.winPayoutRatios.length > 0
+          ? Number(
+              (
+                b.winPayoutRatios.reduce((acc, v) => acc + v, 0) / b.winPayoutRatios.length
+              ).toFixed(1)
+            )
+          : null,
+    }));
+
+  totalStakedUsd = roundCents(totalStakedUsd);
+  grossProfitUsd = roundCents(grossProfitUsd);
+  grossLossUsd = roundCents(grossLossUsd);
+
+  const st = input.sessionState;
+  const effectiveTrades = st.totalTrades > 0 ? st.totalTrades : settledOps.length;
+  const effectiveWins = st.totalTrades > 0 ? st.totalWins : winCountFromOps;
+  const effectiveLosses = st.totalTrades > 0 ? st.totalLosses : lossCountFromOps;
+  const winRatePct =
+    effectiveTrades > 0 ? Number(((effectiveWins / effectiveTrades) * 100).toFixed(1)) : 0;
+
+  const profitRetentionPct =
+    st.peakPnlUsd > 0.005 ? Number(((st.sessionPnlUsd / st.peakPnlUsd) * 100).toFixed(1)) : null;
+
+  const profitFactor =
+    grossLossUsd > 0.005
+      ? Number((grossProfitUsd / grossLossUsd).toFixed(2))
+      : grossProfitUsd > 0.005
+      ? 999
+      : null;
+
+  const roiOnTurnoverPct =
+    totalStakedUsd > 0.005
+      ? Number((((st.totalTrades > 0 ? st.sessionPnlUsd : cumulativePnlUsd) / totalStakedUsd) * 100).toFixed(2))
+      : 0;
+
+  const avgStakeUsd =
+    settledOps.length > 0 ? roundCents(totalStakedUsd / settledOps.length) : clampStake(input.config.baseStakeUsd);
+  const avgWinUsd = winCountFromOps > 0 ? roundCents(grossProfitUsd / winCountFromOps) : 0;
+  const avgLossUsd = lossCountFromOps > 0 ? roundCents(grossLossUsd / lossCountFromOps) : 0;
+
+  const avgBuyAckMs =
+    buyAcks.length > 0
+      ? Math.round(buyAcks.reduce((acc, v) => acc + v, 0) / buyAcks.length)
+      : input.telemetry?.avgBuyAckMs ?? null;
+  const avgSettlementMs =
+    settlements.length > 0
+      ? Math.round(settlements.reduce((acc, v) => acc + v, 0) / settlements.length)
+      : input.telemetry?.avgSettlementMs ?? null;
+  const maxSettlementMs = settlements.length > 0 ? Math.max(...settlements) : null;
+
+  return {
+    generatedAtIso,
+    accountType: input.accountType,
+    accountId: input.accountId ?? null,
+    symbol: input.symbol,
+    symbolLabel: input.symbolLabel || input.symbol,
+    pipSize: input.pipSize,
+    config: { ...input.config },
+    payouts: { ...input.payouts },
+    stakeEfficiency,
+    trailingLock,
+    ladder,
+    session: {
+      sessionPnlUsd: st.sessionPnlUsd,
+      peakPnlUsd: st.peakPnlUsd,
+      maxDrawdownUsd: st.maxDrawdownUsd,
+      profitRetentionPct,
+      totalTrades: effectiveTrades,
+      totalWins: effectiveWins,
+      totalLosses: effectiveLosses,
+      winRatePct,
+      totalStakedUsd,
+      grossProfitUsd,
+      grossLossUsd,
+      profitFactor,
+      roiOnTurnoverPct,
+      avgStakeUsd,
+      avgWinUsd,
+      avgLossUsd,
+      completedCycles: st.completedCycles,
+      bustedCycles: st.bustedCycles,
+      alternationStops: st.alternationStops,
+      maxGaleHit: st.maxGaleHit,
+      maxAlternationHit: st.maxAlternationHit,
+      bestWinStreak: st.bestWinStreak,
+      worstLossStreak: st.worstLossStreak,
+      currentWinStreak: st.currentWinStreak,
+      currentLossStreak: st.currentLossStreak,
+      cycleStep: st.cycleStep,
+      cycleDebtUsd: st.cycleDebtUsd,
+      stopReason: st.stopReason,
+      lastEventNote: st.lastEventNote,
+    },
+    stepBreakdown,
+    executionQuality: {
+      confirmedContracts: input.telemetry?.confirmedContracts ?? settledOps.length,
+      pendingContracts:
+        input.telemetry?.pendingContracts ??
+        orderedOps.filter((op) => op.status === 'pending').length,
+      wsRttMs: input.telemetry?.wsRttMs ?? null,
+      avgWsRttMs: input.telemetry?.avgWsRttMs ?? null,
+      avgBuyAckMs,
+      avgSettlementMs,
+      maxSettlementMs,
+    },
+    monteCarloBaseline: input.monteCarloBaseline,
+    monteCarloConditional: input.monteCarloConditional,
+    digitDistributionWindow: {
+      windowSize: input.freqWindow,
+      sampleSize: Math.min(input.recentDigits.length, input.freqWindow),
+      digits,
+    },
+    equityCurve,
+    operations: orderedOps,
+  };
+}
+
+function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  if (/[",\r\n]/.test(raw)) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+/**
+ * Exporta o relatório da sessão em formato CSV compatível com Excel e Google Sheets,
+ * trazendo o bloco de metadados da sessão seguido pela tabela completa de ordens confirmadas.
+ */
+export function formatDigitsStudyReportCsv(report: DigitsSessionStudyReport): string {
+  const strategyName =
+    CASINO_STRATEGY_PROFILES.find((p) => p.id === report.config.mode)?.name ?? report.config.mode;
+
+  const lines: string[] = [
+    ['Relatorio', 'Deriv Digits — Estudo de Sessao'].map(escapeCsvCell).join(','),
+    ['Gerado em (ISO)', report.generatedAtIso].map(escapeCsvCell).join(','),
+    ['Conta', `${report.accountType.toUpperCase()}${report.accountId ? ` (${report.accountId})` : ''}`]
+      .map(escapeCsvCell)
+      .join(','),
+    ['Ativo', `${report.symbolLabel} (${report.symbol})`, 'pip_size', report.pipSize]
+      .map(escapeCsvCell)
+      .join(','),
+    [
+      'Estrategia',
+      strategyName,
+      'Direcao',
+      report.config.direction,
+      'Stake Base USD',
+      report.config.baseStakeUsd.toFixed(2),
+      'Max Gales',
+      report.config.maxMartingaleSteps,
+      'Max Alternancias',
+      report.config.maxAlternations,
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+    [
+      'Stop-Win USD',
+      report.config.stopWinUsd.toFixed(2),
+      'Stop-Loss USD',
+      report.config.stopLossUsd.toFixed(2),
+      'Trava Pico Ativa',
+      report.trailingLock.enabled ? 'SIM' : 'NAO',
+      'Trava % Pico',
+      `${Math.round(report.trailingLock.lockRatio * 100)}%`,
+      'Piso Travado USD',
+      report.trailingLock.floorPnlUsd !== null ? report.trailingLock.floorPnlUsd.toFixed(2) : '',
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+    [
+      'PnL Sessao USD',
+      report.session.sessionPnlUsd.toFixed(2),
+      'Pico PnL USD',
+      report.session.peakPnlUsd.toFixed(2),
+      'Max Drawdown USD',
+      report.session.maxDrawdownUsd.toFixed(2),
+      'Trades',
+      report.session.totalTrades,
+      'Taxa Acerto %',
+      report.session.winRatePct.toFixed(1),
+      'Volume Apostado USD',
+      report.session.totalStakedUsd.toFixed(2),
+      'ROI Giro %',
+      report.session.roiOnTurnoverPct.toFixed(2),
+      'Profit Factor',
+      report.session.profitFactor !== null ? report.session.profitFactor.toFixed(2) : '',
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+    '',
+    [
+      'Trade #',
+      'Data/Hora (ISO)',
+      'Conta',
+      'Contrato ID',
+      'Ativo',
+      'Tipo Contrato',
+      'Barreira',
+      'Estrategia/Passo',
+      'Status',
+      'Stake USD',
+      'Resultado USD',
+      'PnL Acumulado USD',
+      'Drawdown do Pico USD',
+      'Cotacao Saida',
+      'Digito Saida',
+      'Buy ACK (ms)',
+      'Liquidacao (ms)',
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+  ];
+
+  const equityByContract = new Map<string, DigitsEquityPoint>();
+  for (const pt of report.equityCurve) {
+    equityByContract.set(pt.contractId, pt);
+  }
+
+  report.operations.forEach((op, idx) => {
+    const eq = equityByContract.get(String(op.id));
+    lines.push(
+      [
+        idx + 1,
+        op.timestamp ? new Date(op.timestamp).toISOString() : '',
+        op.accountType.toUpperCase(),
+        op.id,
+        op.asset,
+        op.contractType,
+        op.barrier ?? '',
+        op.strategy ?? '',
+        op.status.toUpperCase(),
+        op.stakeUsd.toFixed(2),
+        op.status === 'pending' ? '' : op.profitUsd.toFixed(2),
+        eq ? eq.cumulativePnlUsd.toFixed(2) : '',
+        eq ? eq.drawdownFromPeakUsd.toFixed(2) : '',
+        op.exitQuote ?? '',
+        op.exitDigit ?? '',
+        op.buyAckMs ?? '',
+        op.settlementMs ?? '',
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  });
+
+  return lines.join('\n');
+}
+
+/**
+ * Formata o relatório completo da sessão em Markdown legível para copiar, arquivar ou revisar estudos.
+ */
+export function formatDigitsStudyReportMarkdown(report: DigitsSessionStudyReport): string {
+  const strategyName =
+    CASINO_STRATEGY_PROFILES.find((p) => p.id === report.config.mode)?.name ?? report.config.mode;
+  const fmtSigned = (v: number) => `${v > 0 ? '+' : v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
+  const s = report.session;
+  const eq = report.executionQuality;
+  const mcBase = report.monteCarloBaseline;
+  const mcCond = report.monteCarloConditional;
+
+  const lines: string[] = [
+    `# Relatório de Estudo — Deriv Digits`,
+    ``,
+    `- **Gerado em:** ${report.generatedAtIso}`,
+    `- **Conta:** ${report.accountType.toUpperCase()}${report.accountId ? ` (${report.accountId})` : ''}`,
+    `- **Ativo:** ${report.symbolLabel} (\`${report.symbol}\`, pip_size=${report.pipSize})`,
+    `- **Estratégia:** ${strategyName} · Direção \`${report.config.direction}\` · Stake base $${report.config.baseStakeUsd.toFixed(2)} · Duração ${report.config.durationTicks} tick(s)`,
+    `- **Payouts Deriv (${report.payouts.source} · stake $${(report.payouts.quotedStakeUsd ?? report.config.baseStakeUsd).toFixed(2)}):** 70% +${(report.payouts.payout70 * 100).toFixed(1)}% | 60% +${(report.payouts.payout60 * 100).toFixed(1)}% | 50% +${(report.payouts.payout50 * 100).toFixed(1)}% | Par/Ímpar +${((report.payouts.payoutEvenOdd ?? report.payouts.payout50) * 100).toFixed(1)}%`,
+    `- **Eficiência do Stake (G0):** Margem real da casa ${report.stakeEfficiency.actualHouseEdgePct.toFixed(2)}% (referência $10: ${report.stakeEfficiency.benchmarkHouseEdgePct.toFixed(2)}%${
+      report.stakeEfficiency.roundingPenaltyPct > 0.1
+        ? ` · penalidade de arredondamento +${report.stakeEfficiency.roundingPenaltyPct.toFixed(2)} p.p.`
+        : ''
+    })`,
+    `- **Limites:** Stop-Win +$${report.config.stopWinUsd.toFixed(2)} · Stop-Loss -$${report.config.stopLossUsd.toFixed(2)} · Máx. Gales ${report.config.maxMartingaleSteps} (exposição escada $${report.ladder.totalMaxExposureUsd.toFixed(2)}) · Máx. Alternâncias ${report.config.maxAlternations}`,
+    `- **Trava de Lucro no Pico:** ${
+      report.trailingLock.enabled
+        ? `${Math.round(report.trailingLock.lockRatio * 100)}% do pico (gatilho +$${report.trailingLock.activationThresholdUsd.toFixed(2)}) · ${
+            report.trailingLock.armed && report.trailingLock.floorPnlUsd !== null
+              ? `ARMADA (piso +$${report.trailingLock.floorPnlUsd.toFixed(2)})`
+              : 'Aguardando gatilho'
+          }`
+        : 'Desligada'
+    }`,
+    ``,
+    `## 1. Desempenho Financeiro & Risco da Sessão`,
+    `- **Resultado Líquido:** ${fmtSigned(s.sessionPnlUsd)}`,
+    `- **Pico Máximo:** +$${s.peakPnlUsd.toFixed(2)}${
+      s.profitRetentionPct !== null ? ` (Retenção do pico: ${s.profitRetentionPct.toFixed(1)}%)` : ''
+    }`,
+    `- **Drawdown Máximo:** -$${s.maxDrawdownUsd.toFixed(2)}`,
+    `- **Operações:** ${s.totalTrades} (${s.totalWins} vitórias / ${s.totalLosses} derrotas · Acerto ${s.winRatePct.toFixed(1)}%)`,
+    `- **Volume Apostado:** $${s.totalStakedUsd.toFixed(2)} · **ROI sobre Giro:** ${s.roiOnTurnoverPct.toFixed(2)}%`,
+    `- **Bruto Ganho / Perdido:** +$${s.grossProfitUsd.toFixed(2)} / -$${s.grossLossUsd.toFixed(2)} · **Profit Factor:** ${
+      s.profitFactor !== null ? (s.profitFactor >= 999 ? '∞' : s.profitFactor.toFixed(2)) : '—'
+    }`,
+    `- **Ciclos:** ${s.completedCycles} concluídos · ${s.bustedCycles} estouraram teto · ${s.alternationStops} travas de alternância`,
+    `- **Extremos:** Máx. Gale atingido G${s.maxGaleHit} · Máx. Alternâncias ${s.maxAlternationHit} · Melhor seq. vitórias ${s.bestWinStreak} · Pior seq. derrotas ${s.worstLossStreak}`,
+    `- **Status Final / Motivo de Parada:** ${s.stopReason ?? 'EM ANDAMENTO'}${
+      s.lastEventNote ? ` — ${s.lastEventNote}` : ''
+    }`,
+    ...(report.stepBreakdown.length > 0
+      ? [
+          ``,
+          `### Desempenho por Etapa do Ciclo`,
+          `| Etapa | Trades | Vitórias | Derrotas | Acerto | Payout Real | Volume | Resultado |`,
+          `|---|---:|---:|---:|---:|---:|---:|---:|`,
+          ...report.stepBreakdown.map(
+            (b) =>
+              `| ${b.stepLabel} | ${b.trades} | ${b.wins} | ${b.losses} | ${b.winRatePct.toFixed(1)}% | ${
+                b.avgRealWinPayoutPct !== null ? `+${b.avgRealWinPayoutPct.toFixed(1)}%` : '—'
+              } | $${b.totalStakedUsd.toFixed(2)} | ${fmtSigned(b.netPnlUsd)} |`
+          ),
+        ]
+      : []),
+    ``,
+    `## 2. Qualidade de Execução (Deriv WebSocket)`,
+    `- **Contratos Confirmados / Pendentes:** ${eq.confirmedContracts} / ${eq.pendingContracts}`,
+    `- **RTT WebSocket (Ping Deriv):** atual ${eq.wsRttMs !== null ? `${eq.wsRttMs}ms` : '—'} · média ${eq.avgWsRttMs !== null ? `${eq.avgWsRttMs}ms` : '—'}`,
+    `- **Latência Média Buy ACK / Liquidação:** ${eq.avgBuyAckMs !== null ? `${eq.avgBuyAckMs}ms` : '—'} / ${eq.avgSettlementMs !== null ? `${eq.avgSettlementMs}ms` : '—'}${
+      eq.maxSettlementMs !== null ? ` (máx. ${eq.maxSettlementMs}ms)` : ''
+    }`,
+    ``,
+    `## 3. Referência Estatística Monte Carlo`,
+    `- **Base (do zero, ${mcBase.sessions} sessões):** Verde ${mcBase.positiveCloseRatePct.toFixed(1)}% (Meta ${mcBase.stopWinHitRatePct.toFixed(1)}% + Trava ${mcBase.trailingLockHitRatePct.toFixed(1)}% · Trava arma em ${mcBase.trailingLockArmedRatePct.toFixed(1)}%) · Stop-Loss ${mcBase.stopLossHitRatePct.toFixed(1)}% · Mediana ${fmtSigned(mcBase.medianFinalPnlUsd)} · Média ${fmtSigned(mcBase.avgFinalPnlUsd)}`,
+    `- **Condicional (estado atual, ${mcCond.sessions} sessões):** Verde ${mcCond.positiveCloseRatePct.toFixed(1)}% (Meta ${mcCond.stopWinHitRatePct.toFixed(1)}% + Trava ${mcCond.trailingLockHitRatePct.toFixed(1)}% · Trava arma em ${mcCond.trailingLockArmedRatePct.toFixed(1)}%) · Stop-Loss ${mcCond.stopLossHitRatePct.toFixed(1)}% · Mediana ${fmtSigned(mcCond.medianFinalPnlUsd)} · Média ${fmtSigned(mcCond.avgFinalPnlUsd)}`,
+    ``,
+    `## 4. Distribuição dos Dígitos (últimos ${report.digitDistributionWindow.sampleSize} ticks)`,
+    report.digitDistributionWindow.digits
+      .map((d) => `D${d.digit}: ${d.pct.toFixed(1)}% (${d.count})`)
+      .join(' · '),
+    ``,
+    `## 5. Histórico de Operações (${report.operations.length})`,
+  ];
+
+  if (report.operations.length === 0) {
+    lines.push(`_Nenhuma operação executada nesta sessão até o momento._`);
+  } else {
+    lines.push(
+      `| # | Contrato | Tipo | Stake | Resultado | Acumulado | Dígito | Liquidação |`,
+      `|---:|---|---|---:|---:|---:|---:|---:|`
+    );
+    const equityByContract = new Map<string, DigitsEquityPoint>();
+    for (const pt of report.equityCurve) {
+      equityByContract.set(pt.contractId, pt);
+    }
+    report.operations.forEach((op, idx) => {
+      const pt = equityByContract.get(String(op.id));
+      lines.push(
+        `| ${idx + 1} | #${op.id} | ${op.contractType}${op.barrier !== undefined && op.barrier !== null ? ` (${op.barrier})` : ''} | $${op.stakeUsd.toFixed(2)} | ${
+          op.status === 'pending' ? 'Pendente' : fmtSigned(op.profitUsd)
+        } | ${pt ? fmtSigned(pt.cumulativePnlUsd) : '—'} | ${op.exitDigit ?? '—'} | ${
+          op.settlementMs !== null ? `${op.settlementMs}ms` : '—'
+        } |`
+      );
+    });
+  }
+
+  return lines.join('\n');
 }

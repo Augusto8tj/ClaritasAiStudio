@@ -139,12 +139,6 @@ export const validateAndLogContract = (
             reasoning: validation.reasoning,
         };
         console.error('🚨 DIVERGÊNCIA DETECTADA!', JSON.stringify(logPayload, null, 2));
-    } else {
-        console.log('✅ Validação OK:', {
-            contractId,
-            result: localStatus,
-            reasoning: validation.reasoning,
-        });
     }
 
     return log;
