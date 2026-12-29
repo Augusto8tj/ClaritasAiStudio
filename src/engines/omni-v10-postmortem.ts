@@ -22,6 +22,8 @@ import type {
   OmniV10ShadowVariant,
   OmniV10SignalLedgerRecord,
   OmniV10Timeframe,
+  PersistedRealPilotState,
+  RealPilotGateStatus,
   TimeframeCostRow,
   WhyNotTradedSummary,
 } from '@/types/omni-desk-v10';
@@ -84,6 +86,11 @@ export interface OmniV10PostMortemReport {
     oosSymbol: string | null;
     oosStrategy: string | null;
     demoLowerCiR: number;
+  };
+  realPilot?: {
+    state: PersistedRealPilotState;
+    gate: RealPilotGateStatus;
+    sessionConfirmed: boolean;
   };
   deepValidationResult: HunterAssetScanResult | null;
   hunterTop5: HunterAssetScanResult[];
@@ -231,6 +238,7 @@ export function buildOmniV10PostMortemReport(input: {
   sessionMetrics: OmniV10PostMortemReport['sessionMetrics'];
   governanceState: AdaptiveGovernanceState;
   realModeGate: OmniV10PostMortemReport['realModeGate'];
+  realPilot?: OmniV10PostMortemReport['realPilot'];
   deepValidationResult: HunterAssetScanResult | null;
   hunterResults: HunterAssetScanResult[];
   openPositions: OmniV10Position[];
@@ -312,6 +320,7 @@ export function buildOmniV10PostMortemReport(input: {
     sessionMetrics: input.sessionMetrics,
     governanceState: input.governanceState,
     realModeGate: input.realModeGate,
+    ...(input.realPilot ? { realPilot: input.realPilot } : {}),
     deepValidationResult: input.deepValidationResult,
     hunterTop5: input.hunterResults.slice(0, 5),
     hunterResults: input.hunterResults,

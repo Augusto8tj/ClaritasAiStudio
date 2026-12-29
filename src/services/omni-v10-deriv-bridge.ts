@@ -26,6 +26,7 @@ import {
 import type {
   DerivActiveSymbolItem,
   HunterAssetScanResult,
+  HunterCatalogAvailability,
   OmniV10AssetClass,
   OmniV10AssetSpec,
   OmniV10ConnectionState,
@@ -37,6 +38,18 @@ import type {
   OmniV10Timeframe,
   RealCostStore,
 } from '@/types/omni-desk-v10';
+
+export function isBrokerExecutionMode(mode: OmniV10ExecutionMode): boolean {
+  return (
+    mode === 'DERIV_API_DEMO' ||
+    mode === 'DERIV_API_REAL_PILOT' ||
+    mode === 'DERIV_API_REAL'
+  );
+}
+
+export function isRealAccountMode(mode: OmniV10ExecutionMode): boolean {
+  return mode === 'DERIV_API_REAL_PILOT' || mode === 'DERIV_API_REAL';
+}
 
 /** Endpoint público oficial da Deriv Options API v1 (o legado ws.derivws.com?app_id=1089 retorna HTTP 530). */
 export const PUBLIC_DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
@@ -207,11 +220,236 @@ function readStoredDerivToken(accountType: DerivAccountType): string | null {
   }
 }
 
+export interface RateLimitedQueueOptions {
+  /** Máximo de requisições simultâneas em voo (padrão: 2). */
+  concurrency?: number;
+  /** Intervalo mínimo em ms entre inícios consecutivos de tarefas (padrão: 180ms). */
+  minIntervalMs?: number;
+  signal?: AbortSignal;
+}
+
 /**
- * CAÇADOR MULTI-ATIVOS OOS v10 (FASE B + C + D):
- * Baixa histórico paginado real da Deriv no timeframe escolhido (M1/M5/M15/H1/H4),
- * usa spread p75 real (quando medido), separa AMOSTRA_INSUFICIENTE / SEM_VANTAGEM / APROVADO
- * e aplica correção de múltiplas comparações contando ativos × timeframes × estratégias.
+ * Fila assíncrona com limite estrito de concorrência e cadência mínima entre disparos
+ * para respeitar o rate limit do WebSocket Deriv em varreduras do catálogo completo.
+ */
+export async function runRateLimitedQueue<T, R>(
+  items: readonly T[],
+  worker: (item: T, index: number) => Promise<R>,
+  options?: RateLimitedQueueOptions
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const concurrency = Math.max(1, Math.floor(options?.concurrency ?? 2));
+  const minIntervalMs = Math.max(0, Math.floor(options?.minIntervalMs ?? 180));
+  const signal = options?.signal;
+
+  const results: Array<R | undefined> = new Array(items.length);
+  let cursor = 0;
+  let nextDispatchAt = 0;
+  let dispatchChain: Promise<void> = Promise.resolve();
+
+  const waitRateSlot = async (): Promise<void> => {
+    if (minIntervalMs <= 0) return;
+    const prev = dispatchChain;
+    let release!: () => void;
+    dispatchChain = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      const now = Date.now();
+      const waitMs = Math.max(0, nextDispatchAt - now);
+      if (waitMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+      }
+      nextDispatchAt = Date.now() + minIntervalMs;
+    } finally {
+      release();
+    }
+  };
+
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      if (signal?.aborted) return;
+      const idx = cursor;
+      if (idx >= items.length) return;
+      cursor += 1;
+
+      await waitRateSlot();
+      if (signal?.aborted) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  return results.filter((item): item is R => item !== undefined);
+}
+
+export interface ContractsForMultiplierProbe {
+  symbol: string;
+  status: HunterCatalogAvailability;
+  hasMultiplier: boolean;
+  supportedMultipliers: number[];
+  reason: string | null;
+}
+
+const CONTRACTS_FOR_CACHE_TTL_MS = 5 * 60_000;
+const contractsForMultiplierCache = new Map<
+  string,
+  { probe: ContractsForMultiplierProbe; cachedAt: number }
+>();
+
+export function clearContractsForMultiplierCache(): void {
+  contractsForMultiplierCache.clear();
+}
+
+/**
+ * Interpreta a resposta bruta de `contracts_for` da Deriv para identificar suporte real
+ * a contratos MULTUP/MULTDOWN, mercado fechado ou ativo sem Multiplier.
+ */
+export function parseDerivContractsForMultipliers(
+  symbol: string,
+  response: Record<string, unknown>
+): ContractsForMultiplierProbe {
+  if (response.error) {
+    const errObj = response.error as Record<string, unknown>;
+    const code = String(errObj.code ?? '').toLowerCase();
+    const message = String(errObj.message ?? '').toLowerCase();
+    if (
+      code.includes('marketisclosed') ||
+      code.includes('market_is_closed') ||
+      message.includes('closed') ||
+      message.includes('suspended') ||
+      message.includes('fechado')
+    ) {
+      return {
+        symbol,
+        status: 'MARKET_CLOSED',
+        hasMultiplier: false,
+        supportedMultipliers: [],
+        reason: 'Mercado fechado',
+      };
+    }
+    return {
+      symbol,
+      status: 'NO_MULTIPLIER',
+      hasMultiplier: false,
+      supportedMultipliers: [],
+      reason: 'Sem Multiplier',
+    };
+  }
+
+  const cf = response.contracts_for as Record<string, unknown> | undefined;
+  const available = Array.isArray(cf?.available)
+    ? (cf.available as Array<Record<string, unknown>>)
+    : [];
+
+  let hasMultUp = false;
+  let hasMultDown = false;
+  const multSet = new Set<number>();
+
+  for (const item of available) {
+    const cType = String(item.contract_type ?? '');
+    if (cType === 'MULTUP' || cType === 'MULTDOWN') {
+      if (cType === 'MULTUP') hasMultUp = true;
+      if (cType === 'MULTDOWN') hasMultDown = true;
+      const range = Array.isArray(item.multiplier_range) ? item.multiplier_range : [];
+      for (const m of range) {
+        const num = Number(m);
+        if (Number.isFinite(num) && num > 0) multSet.add(num);
+      }
+    }
+  }
+
+  const sorted = Array.from(multSet).sort((a, b) => a - b);
+  if (hasMultUp || hasMultDown) {
+    return {
+      symbol,
+      status: 'MULTIPLIER_READY',
+      hasMultiplier: true,
+      supportedMultipliers: sorted,
+      reason: null,
+    };
+  }
+
+  return {
+    symbol,
+    status: 'NO_MULTIPLIER',
+    hasMultiplier: false,
+    supportedMultipliers: [],
+    reason: 'Sem Multiplier',
+  };
+}
+
+function buildUnavailableHunterScanResult(params: {
+  spec: OmniV10AssetSpec;
+  timeframe: OmniV10Timeframe;
+  catalogStatus: 'MARKET_CLOSED' | 'NO_MULTIPLIER';
+  blockReason: string;
+  scannedAt?: number;
+}): HunterAssetScanResult {
+  const { spec, timeframe, catalogStatus, blockReason, scannedAt = Date.now() } = params;
+  return {
+    symbol: spec.symbol,
+    label: spec.label,
+    shortLabel: spec.shortLabel,
+    assetClass: spec.assetClass,
+    candlesAnalyzed: 0,
+    currentPrice: 0,
+    hurstExponent: 0.5,
+    returnEntropy: 1,
+    kaufmanEr: 0,
+    kalmanSlopeNormalized: 0,
+    atrPct: 0,
+    oosTrades: 0,
+    oosWinRate: 0,
+    oosProfitFactor: null,
+    oosProfitFactorLabel: 'N/A',
+    oosExpectancyR: 0,
+    oosTStat: 0,
+    oosMaxDrawdownR: 0,
+    oosNetR: 0,
+    bootstrapLowerCiR: 0,
+    rawBlockBootstrapLowerCiR: 0,
+    deflatedSharpeProb: 0,
+    walkForwardFolds: 0,
+    holdoutTrades: 0,
+    holdoutExpectancyR: 0,
+    holdoutLowerCiR: 0,
+    passedDeepValidation: false,
+    compositeScore: 0,
+    verdict: 'BLOQUEADO',
+    hunterStatus: 'AMOSTRA_INSUFICIENTE',
+    timeframe,
+    deliveredCandles: 0,
+    deliveredFromTs: null,
+    deliveredToTs: null,
+    deliveredSpanDays: 0,
+    totalHypothesesTested: 0,
+    spreadSource: 'ESTIMATED',
+    effectiveSpreadBps: spec.estimatedSpreadBps,
+    recommendedStrategy: 'WAIT',
+    approvedStrategies: [],
+    recommendedMultiplier: 0,
+    blockReason,
+    catalogStatus,
+    exchangeIsOpen: catalogStatus === 'NO_MULTIPLIER',
+    hasMultiplierContracts: false,
+    discoveredMultipliers: [],
+    dataSource: 'DERIV_WS',
+    scannedAt,
+  };
+}
+
+/**
+ * CAÇADOR MULTI-ATIVOS OOS v10 (CATÁLOGO COMPLETO + FILA COM RATE LIMIT):
+ * - Lista TODOS os ativos do catálogo Deriv (sem corte `.slice(0, 28)`).
+ * - Identifica ativos com mercado fechado / suspenso como `"Mercado fechado"`.
+ * - Consulta `contracts_for` via fila com limite de taxa para confirmar `MULTUP`/`MULTDOWN`,
+ *   classificando os demais como `"Sem Multiplier"`.
+ * - Baixa histórico paginado real no timeframe escolhido apenas para os ativos com Multiplier
+ *   e executa validação Walk-Forward OOS + Holdout + correção Holm/DSR.
  */
 export async function scanDerivUniverseOos(params: {
   config: OmniV10RiskConfig;
@@ -220,7 +458,17 @@ export async function scanDerivUniverseOos(params: {
   targetCandles?: number;
   timeframesTestedCount?: number;
   realCostStore?: RealCostStore;
+  /** Catálogo completo de ativos retornado por `active_symbols` da Deriv (incluindo fechados). */
+  activeSymbols?: DerivActiveSymbolItem[];
+  /** Lista explícita opcional de especificações (usada caso activeSymbols não seja fornecido). */
   customAssets?: OmniV10AssetSpec[];
+  /** Limites de taxa e concorrência da fila de `contracts_for` e `ticks_history`. */
+  rateLimitOptions?: { concurrency?: number; minIntervalMs?: number };
+  /** Injetável para testes determinísticos de `contracts_for`. */
+  contractsForFetcher?: (symbol: string) => Promise<ContractsForMultiplierProbe>;
+  /** Injetável para testes determinísticos de histórico OHLC. */
+  candlesFetcher?: (symbol: string, spec: OmniV10AssetSpec) => Promise<RawOhlcCandle[] | null>;
+  bypassContractsCache?: boolean;
   signal?: AbortSignal;
   onProgress?: (completed: number, total: number, result: HunterAssetScanResult) => void;
 }): Promise<HunterAssetScanResult[]> {
@@ -231,7 +479,12 @@ export async function scanDerivUniverseOos(params: {
     targetCandles,
     timeframesTestedCount = 1,
     realCostStore,
+    activeSymbols,
     customAssets,
+    rateLimitOptions,
+    contractsForFetcher,
+    candlesFetcher,
+    bypassContractsCache = false,
     signal,
     onProgress,
   } = params;
@@ -240,18 +493,59 @@ export async function scanDerivUniverseOos(params: {
     400,
     Math.min(6000, targetCandles ?? (timeframe === 'M1' || timeframe === 'M5' ? 3000 : 2000))
   );
+  const queueConcurrency = Math.max(1, Math.floor(rateLimitOptions?.concurrency ?? 2));
+  const queueMinIntervalMs = Math.max(0, Math.floor(rateLimitOptions?.minIntervalMs ?? 180));
 
-  const sourceUniverse = customAssets && customAssets.length > 0 ? customAssets : OMNI_V10_ASSET_UNIVERSE;
-  const assets = sourceUniverse.filter((asset) => {
+  // Constrói o catálogo completo sem truncar em 28 ativos
+  interface CatalogCandidate {
+    spec: OmniV10AssetSpec;
+    activeMeta?: DerivActiveSymbolItem;
+  }
+
+  const candidateMap = new Map<string, CatalogCandidate>();
+  const activeByCode = new Map<string, DerivActiveSymbolItem>();
+  if (activeSymbols && activeSymbols.length > 0) {
+    for (const item of activeSymbols) {
+      activeByCode.set(item.symbol, item);
+    }
+  }
+
+  if (customAssets && customAssets.length > 0) {
+    for (const asset of customAssets) {
+      candidateMap.set(asset.symbol, {
+        spec: asset,
+        activeMeta: activeByCode.get(asset.symbol),
+      });
+    }
+  } else if (activeSymbols && activeSymbols.length > 0) {
+    for (const item of activeSymbols) {
+      if (!candidateMap.has(item.symbol)) {
+        candidateMap.set(item.symbol, {
+          spec: resolveOmniV10AssetSpec(item.symbol, item),
+          activeMeta: item,
+        });
+      }
+    }
+  } else {
+    for (const asset of OMNI_V10_ASSET_UNIVERSE) {
+      candidateMap.set(asset.symbol, {
+        spec: asset,
+        activeMeta: activeByCode.get(asset.symbol),
+      });
+    }
+  }
+
+  const candidates = Array.from(candidateMap.values()).filter(({ spec }) => {
     if (filterClass === 'ALL') return true;
     if (filterClass === 'SYNTH_24X7') {
-      return asset.assetClass === 'SYNTH_1S' || asset.assetClass === 'SYNTH_CLASSIC';
+      return spec.assetClass === 'SYNTH_1S' || spec.assetClass === 'SYNTH_CLASSIC';
     }
-    return asset.assetClass === filterClass;
+    return spec.assetClass === filterClass;
   });
 
-  if (assets.length === 0) return [];
+  if (candidates.length === 0) return [];
 
+  const needsPublicWs = !contractsForFetcher || !candlesFetcher;
   let ws: WebSocket | null = null;
   let wsAvailable = false;
   let nextReqId = 100;
@@ -310,48 +604,22 @@ export async function scanDerivUniverseOos(params: {
       }
     });
 
-  const requestCandlesPage = (
-    symbol: string,
-    endParam: string | number,
-    pageSize: number
-  ): Promise<RawOhlcCandle[] | null> => {
+  const sendPublicRequest = (
+    payload: Record<string, unknown>,
+    timeoutMs = 7500
+  ): Promise<Record<string, unknown> | null> => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(null);
     const reqId = nextReqId++;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(reqId);
         resolve(null);
-      }, 7500);
+      }, timeoutMs);
 
       pending.set(reqId, {
         resolve: (msg) => {
           clearTimeout(timer);
-          if (msg.error) {
-            resolve(null);
-            return;
-          }
-          const rawList = Array.isArray(msg.candles)
-            ? (msg.candles as Array<Record<string, unknown>>)
-            : null;
-          if (!rawList || rawList.length === 0) {
-            resolve([]);
-            return;
-          }
-          const mapped: RawOhlcCandle[] = rawList
-            .map((c) => ({
-              timestamp: Number(c.epoch) * 1000,
-              open: Number(c.open),
-              high: Number(c.high),
-              low: Number(c.low),
-              close: Number(c.close),
-            }))
-            .filter(
-              (c) =>
-                Number.isFinite(c.timestamp) &&
-                Number.isFinite(c.open) &&
-                Number.isFinite(c.close)
-            );
-          resolve(mapped);
+          resolve(msg);
         },
         reject: () => {
           clearTimeout(timer);
@@ -360,23 +628,83 @@ export async function scanDerivUniverseOos(params: {
       });
 
       try {
-        ws?.send(
-          JSON.stringify({
-            ticks_history: symbol,
-            adjust_start_time: 1,
-            count: pageSize,
-            end: endParam,
-            granularity: granularitySec,
-            style: 'candles',
-            req_id: reqId,
-          })
-        );
+        ws?.send(JSON.stringify({ ...payload, req_id: reqId }));
       } catch {
         clearTimeout(timer);
         pending.delete(reqId);
         resolve(null);
       }
     });
+  };
+
+  const probeContractsForLive = async (symbol: string): Promise<ContractsForMultiplierProbe> => {
+    if (!bypassContractsCache) {
+      const cached = contractsForMultiplierCache.get(symbol);
+      if (cached && Date.now() - cached.cachedAt < CONTRACTS_FOR_CACHE_TTL_MS) {
+        return cached.probe;
+      }
+    }
+    if (!wsAvailable) {
+      return {
+        symbol,
+        status: 'MULTIPLIER_READY',
+        hasMultiplier: true,
+        supportedMultipliers: resolveOmniV10AssetSpec(symbol, activeByCode.get(symbol)).supportedMultipliers,
+        reason: null,
+      };
+    }
+    const msg = await sendPublicRequest(buildDerivContractsForRequest(symbol), 7500);
+    if (!msg) {
+      return {
+        symbol,
+        status: 'NO_MULTIPLIER',
+        hasMultiplier: false,
+        supportedMultipliers: [],
+        reason: 'Sem Multiplier (contracts_for indisponível)',
+      };
+    }
+    const probe = parseDerivContractsForMultipliers(symbol, msg);
+    if (!bypassContractsCache) {
+      contractsForMultiplierCache.set(symbol, { probe, cachedAt: Date.now() });
+    }
+    return probe;
+  };
+
+  const requestCandlesPage = async (
+    symbol: string,
+    endParam: string | number,
+    pageSize: number
+  ): Promise<RawOhlcCandle[] | null> => {
+    const msg = await sendPublicRequest(
+      {
+        ticks_history: symbol,
+        adjust_start_time: 1,
+        count: pageSize,
+        end: endParam,
+        granularity: granularitySec,
+        style: 'candles',
+      },
+      7500
+    );
+    if (!msg || msg.error) return null;
+    const rawList = Array.isArray(msg.candles)
+      ? (msg.candles as Array<Record<string, unknown>>)
+      : null;
+    if (!rawList || rawList.length === 0) return [];
+    return rawList
+      .map((c) => ({
+        timestamp: Number(c.epoch) * 1000,
+        open: Number(c.open),
+        high: Number(c.high),
+        low: Number(c.low),
+        close: Number(c.close),
+      }))
+      .filter(
+        (c) =>
+          Number.isFinite(c.timestamp) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.close)
+      );
   };
 
   /** Fase D: Baixa histórico paginado real no timeframe escolhido (até `resolvedTargetCandles`). */
@@ -413,44 +741,142 @@ export async function scanDerivUniverseOos(params: {
       .slice(-resolvedTargetCandles);
   };
 
-  wsAvailable = await openPublicWs();
+  if (needsPublicWs) {
+    wsAvailable = await openPublicWs();
+  }
 
   const results: HunterAssetScanResult[] = [];
   let completed = 0;
-  const BATCH_SIZE = 2;
+  const totalCandidates = candidates.length;
 
   try {
-    for (let i = 0; i < assets.length; i += BATCH_SIZE) {
+    // 1. Classifica imediatamente mercados fechados / suspensos sem desperdiçar chamadas
+    const openCandidates: CatalogCandidate[] = [];
+    for (const candidate of candidates) {
       if (signal?.aborted) break;
-      const batch = assets.slice(i, i + BATCH_SIZE);
-      const batchResults = await Promise.all(
-        batch.map(async (spec) => {
-          let candles: RawOhlcCandle[] | null = null;
-          let source: 'DERIV_WS' | 'FALLBACK_SIM' = 'DERIV_WS';
-          if (wsAvailable) {
-            candles = await requestPaginatedAssetCandles(spec.symbol);
-          }
-          if (!candles) {
-            candles = generateFallbackSeedCandles(spec, 160, { timeframe });
-            source = 'FALLBACK_SIM';
-          }
-          const report = runWalkForwardOosValidation({
-            rawCandles: candles,
-            spec,
-            config,
-            dataSource: source,
-            numTestedTrials: assets.length,
-            timeframe,
-            timeframesTestedCount,
-            realCostStore,
-          });
-          completed += 1;
-          onProgress?.(completed, assets.length, report);
-          return report;
-        })
-      );
-      results.push(...batchResults);
+      const meta = candidate.activeMeta;
+      if (meta && (!meta.exchangeIsOpen || meta.isTradingSuspended)) {
+        const closedRow = buildUnavailableHunterScanResult({
+          spec: candidate.spec,
+          timeframe,
+          catalogStatus: 'MARKET_CLOSED',
+          blockReason: meta.isTradingSuspended ? 'Mercado fechado (negociação suspensa)' : 'Mercado fechado',
+        });
+        results.push(closedRow);
+        completed += 1;
+        onProgress?.(completed, totalCandidates, closedRow);
+      } else {
+        openCandidates.push(candidate);
+      }
     }
+
+    // 2. Consulta `contracts_for` via fila com limite de taxa para todos os ativos abertos
+    const eligibleEntries: Array<{
+      spec: OmniV10AssetSpec;
+      discoveredMultipliers: number[];
+    }> = [];
+
+    const effectiveContractsFetcher = contractsForFetcher ?? probeContractsForLive;
+
+    await runRateLimitedQueue(
+      openCandidates,
+      async (candidate) => {
+        const probe = await effectiveContractsFetcher(candidate.spec.symbol);
+        if (probe.status === 'MARKET_CLOSED') {
+          const closedRow = buildUnavailableHunterScanResult({
+            spec: candidate.spec,
+            timeframe,
+            catalogStatus: 'MARKET_CLOSED',
+            blockReason: probe.reason ?? 'Mercado fechado',
+          });
+          results.push(closedRow);
+          completed += 1;
+          onProgress?.(completed, totalCandidates, closedRow);
+          return;
+        }
+        if (probe.status === 'NO_MULTIPLIER' || !probe.hasMultiplier) {
+          const noMultRow = buildUnavailableHunterScanResult({
+            spec: candidate.spec,
+            timeframe,
+            catalogStatus: 'NO_MULTIPLIER',
+            blockReason: probe.reason ?? 'Sem Multiplier',
+          });
+          results.push(noMultRow);
+          completed += 1;
+          onProgress?.(completed, totalCandidates, noMultRow);
+          return;
+        }
+
+        const enrichedSpec: OmniV10AssetSpec =
+          probe.supportedMultipliers.length > 0
+            ? {
+                ...candidate.spec,
+                supportedMultipliers: probe.supportedMultipliers,
+                defaultMultiplier: probe.supportedMultipliers.includes(candidate.spec.defaultMultiplier)
+                  ? candidate.spec.defaultMultiplier
+                  : probe.supportedMultipliers[0],
+              }
+            : candidate.spec;
+
+        eligibleEntries.push({
+          spec: enrichedSpec,
+          discoveredMultipliers:
+            probe.supportedMultipliers.length > 0
+              ? probe.supportedMultipliers
+              : enrichedSpec.supportedMultipliers,
+        });
+      },
+      {
+        concurrency: queueConcurrency,
+        minIntervalMs: queueMinIntervalMs,
+        signal,
+      }
+    );
+
+    // 3. Executa Walk-Forward OOS apenas nos ativos confirmados com MULTUP/MULTDOWN via fila com limite de taxa
+    const eligibleTrialsCount = Math.max(1, eligibleEntries.length);
+
+    await runRateLimitedQueue(
+      eligibleEntries,
+      async ({ spec, discoveredMultipliers }) => {
+        let candles: RawOhlcCandle[] | null = null;
+        let source: 'DERIV_WS' | 'FALLBACK_SIM' = 'DERIV_WS';
+        if (candlesFetcher) {
+          candles = await candlesFetcher(spec.symbol, spec);
+        } else if (wsAvailable) {
+          candles = await requestPaginatedAssetCandles(spec.symbol);
+        }
+        if (!candles) {
+          candles = generateFallbackSeedCandles(spec, 160, { timeframe });
+          source = 'FALLBACK_SIM';
+        }
+        const baseReport = runWalkForwardOosValidation({
+          rawCandles: candles,
+          spec,
+          config,
+          dataSource: source,
+          numTestedTrials: eligibleTrialsCount,
+          timeframe,
+          timeframesTestedCount,
+          realCostStore,
+        });
+        const report: HunterAssetScanResult = {
+          ...baseReport,
+          catalogStatus: 'MULTIPLIER_READY',
+          exchangeIsOpen: true,
+          hasMultiplierContracts: true,
+          discoveredMultipliers,
+        };
+        results.push(report);
+        completed += 1;
+        onProgress?.(completed, totalCandidates, report);
+      },
+      {
+        concurrency: queueConcurrency,
+        minIntervalMs: queueMinIntervalMs,
+        signal,
+      }
+    );
   } finally {
     try {
       const socketToClose = ws as WebSocket | null;
@@ -462,7 +888,13 @@ export async function scanDerivUniverseOos(params: {
     }
   }
 
-  // Ordena: ELITE > APROVADO > OBSERVAR > BLOQUEADO, e depois por compositeScore + oosExpectancyR
+  // Ordena: MULTIPLIER_READY primeiro (ELITE > APROVADO > OBSERVAR > BLOQUEADO, score, E(R)),
+  // depois MARKET_CLOSED e NO_MULTIPLIER em ordem alfabética para inspeção transparente do catálogo.
+  const catalogRank: Record<HunterCatalogAvailability, number> = {
+    MULTIPLIER_READY: 3,
+    MARKET_CLOSED: 2,
+    NO_MULTIPLIER: 1,
+  };
   const verdictRank: Record<HunterAssetScanResult['verdict'], number> = {
     ELITE: 4,
     APROVADO: 3,
@@ -471,10 +903,15 @@ export async function scanDerivUniverseOos(params: {
   };
 
   return results.sort((a, b) => {
+    const cDiff =
+      catalogRank[b.catalogStatus ?? 'MULTIPLIER_READY'] -
+      catalogRank[a.catalogStatus ?? 'MULTIPLIER_READY'];
+    if (cDiff !== 0) return cDiff;
     const vDiff = verdictRank[b.verdict] - verdictRank[a.verdict];
     if (vDiff !== 0) return vDiff;
     if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
-    return b.oosExpectancyR - a.oosExpectancyR;
+    if (b.oosExpectancyR !== a.oosExpectancyR) return b.oosExpectancyR - a.oosExpectancyR;
+    return a.shortLabel.localeCompare(b.shortLabel);
   });
 }
 
@@ -897,8 +1334,8 @@ export class OmniV10DerivBridge {
     let wsUrl = PUBLIC_DERIV_WS_URL;
     let activeToken: string | null = null;
 
-    if (mode === 'DERIV_API_DEMO' || mode === 'DERIV_API_REAL') {
-      const accountType: DerivAccountType = mode === 'DERIV_API_REAL' ? 'real' : 'demo';
+    if (isBrokerExecutionMode(mode)) {
+      const accountType: DerivAccountType = isRealAccountMode(mode) ? 'real' : 'demo';
       activeToken = readStoredDerivToken(accountType);
       const resolved = await resolveUnifiedDerivWsUrl({
         activeToken,
@@ -946,7 +1383,7 @@ export class OmniV10DerivBridge {
         if (this.disposed || this.ws !== socket) return;
         this.reconnectAttempts = 0;
 
-        if (this.mode === 'DERIV_API_DEMO' || this.mode === 'DERIV_API_REAL') {
+        if (isBrokerExecutionMode(this.mode)) {
           const auth = await authorizeDerivSocketIfNeeded(
             (req) => this.sendRequest(req as Record<string, unknown>),
             activeToken
@@ -976,7 +1413,7 @@ export class OmniV10DerivBridge {
           }
 
           this.callbacks.onConnectionChange(
-            this.mode === 'DERIV_API_REAL' ? 'AUTHORIZED_REAL' : 'AUTHORIZED_DEMO'
+            isRealAccountMode(this.mode) ? 'AUTHORIZED_REAL' : 'AUTHORIZED_DEMO'
           );
 
           // Fase 0.3: Reconcilia portfólio aberto na corretora ao conectar/reconectar
@@ -1131,7 +1568,7 @@ export class OmniV10DerivBridge {
   }
 
   private async subscribeSymbol(symbol: string): Promise<void> {
-    const isRealOrDemo = this.mode === 'DERIV_API_DEMO' || this.mode === 'DERIV_API_REAL';
+    const isRealOrDemo = isBrokerExecutionMode(this.mode);
 
     // Cancela assinatura anterior de ticks
     if (this.tickSubscriptionId && this.ws?.readyState === WebSocket.OPEN) {
@@ -1256,7 +1693,7 @@ export class OmniV10DerivBridge {
    */
   public async reconcileOpenPortfolio(): Promise<DerivOpenContractUpdate[]> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return [];
-    if (this.mode !== 'DERIV_API_DEMO' && this.mode !== 'DERIV_API_REAL') return [];
+    if (!isBrokerExecutionMode(this.mode)) return [];
 
     try {
       const res = await this.sendRequest({ portfolio: 1 });

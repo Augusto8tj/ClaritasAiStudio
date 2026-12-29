@@ -6,6 +6,7 @@
 export type OmniV10ExecutionMode =
   | 'DERIV_LIVE_PAPER'
   | 'DERIV_API_DEMO'
+  | 'DERIV_API_REAL_PILOT'
   | 'DERIV_API_REAL';
 
 export type OmniV10DataSource = 'DERIV_WS' | 'FALLBACK_SIM';
@@ -51,6 +52,11 @@ export type OmniV10SizingMode = 'COLETA' | 'KELLY' | 'FIXED_STAKE';
 export type OmniV10Timeframe = 'M1' | 'M5' | 'M15' | 'H1' | 'H4';
 
 export type OmniV10HunterStatus = 'AMOSTRA_INSUFICIENTE' | 'SEM_VANTAGEM' | 'APROVADO';
+
+export type HunterCatalogAvailability =
+  | 'MULTIPLIER_READY'
+  | 'MARKET_CLOSED'
+  | 'NO_MULTIPLIER';
 
 export type OmniV10HunterVerdict = 'ELITE' | 'APROVADO' | 'OBSERVAR' | 'BLOQUEADO';
 
@@ -262,6 +268,14 @@ export interface HunterAssetScanResult {
   blockReason: string | null;
   /** Contagem estruturada de bloqueios durante o backtest OOS + Holdout (por categoria e motivo). */
   backtestBlocks?: BacktestBlockDiagnostics;
+  /** Disponibilidade real no catálogo Deriv via active_symbols + contracts_for. */
+  catalogStatus?: HunterCatalogAvailability;
+  /** Status de abertura de mercado retornado por active_symbols / contracts_for. */
+  exchangeIsOpen?: boolean;
+  /** Indica se contracts_for confirmou contratos MULTUP/MULTDOWN para este ativo. */
+  hasMultiplierContracts?: boolean;
+  /** Multiplicadores confirmados via contracts_for para este ativo. */
+  discoveredMultipliers?: number[];
   dataSource: OmniV10DataSource;
   scannedAt: number;
 }
@@ -711,6 +725,111 @@ export interface BacktestBlockDiagnostics {
   totalEvaluatedBars: number;
   totalBlockedBars: number;
   totalOpenedTrades: number;
+  /** Barras pertencentes ao regime da outra estratégia (não são bloqueios da estratégia avaliada). */
+  otherStrategyRegimeBars?: number;
   byCategory: Record<OmniV10BlockCategory, number>;
   topReasons: BacktestBlockReasonCount[];
 }
+
+// ==================== MODO PILOTO REAL (PERSISTENTE, NÃO ZERA POR DIA/RECARGA/PRESET/VERSÃO) ====================
+
+export interface RealPilotConfig {
+  /** Stake do Piloto Real em USD (padrão US$ 1, mínimo US$ 1). */
+  stakeUsd: number;
+  /** Máximo de posições simultâneas no Piloto Real (padrão 1, mínimo 1). */
+  maxConcurrentPositions: number;
+}
+
+export interface RealPilotDemoExecutionError {
+  timestamp: number;
+  symbol: string;
+  stage: 'QUOTE' | 'BUY' | 'SELL' | 'CONTRACT';
+  message: string;
+}
+
+export interface PersistedRealPilotState {
+  schemaVersion: 1;
+  /** Total de trades já executados no Piloto Real (teto fixo: 30; nunca zera). */
+  pilotTradesCount: number;
+  /** PnL líquido acumulado no Piloto Real em USD (nunca zera). */
+  pilotCumulativeNetPnlUsd: number;
+  /** Perda líquida acumulada no Piloto Real em USD = max(0, -pilotCumulativeNetPnlUsd) (teto fixo: US$ 10; nunca zera). */
+  pilotCumulativeLossUsd: number;
+  /** Soma bruta de trades perdedores no Piloto Real (informativo; nunca zera). */
+  pilotGrossLossUsd: number;
+  /** IDs de trades do Piloto Real já contabilizados (idempotência). */
+  recordedPilotTradeIds: string[];
+  /** Trades AUTOMÁTICOS em DERIV_API_DEMO concluídos sem erro de execução desde o último erro (meta: 30). */
+  demoAutoCleanTradesCount: number;
+  /** Total acumulado de erros de execução em ordens automáticas Demo (nunca zera). */
+  demoAutoExecutionErrorsCount: number;
+  /** Último erro de execução em ordem automática Demo. */
+  lastDemoAutoExecutionError: RealPilotDemoExecutionError | null;
+  /** IDs de trades automáticos Demo já contabilizados (idempotência). */
+  recordedDemoAutoTradeIds: string[];
+  /** Configuração do Piloto Real escolhida pelo usuário (stake padrão $1, 1 posição). */
+  config: RealPilotConfig;
+  updatedAt: number;
+}
+
+export interface RealPilotGateStatus {
+  /** true quando completou 30 trades automáticos em Demo sem erro de execução e os tetos do piloto não foram atingidos. */
+  eligibleToConfirm: boolean;
+  /** true quando o teto de 30 trades OU o teto de US$ 10 de perda acumulada do Piloto Real foi atingido. */
+  pilotExhausted: boolean;
+  demoAutoCleanTradesCount: number;
+  demoAutoTradesRequired: number;
+  demoAutoExecutionErrorsCount: number;
+  lastDemoAutoExecutionError: RealPilotDemoExecutionError | null;
+  pilotTradesCount: number;
+  pilotMaxTrades: number;
+  pilotTradesRemaining: number;
+  pilotCumulativeLossUsd: number;
+  pilotMaxCumulativeLossUsd: number;
+  pilotRemainingLossBudgetUsd: number;
+  reason: string;
+}
+
+// ==================== RADAR SIMULTÂNEO TOP 8 ====================
+
+export type RadarSlotReadiness =
+  | 'SYNCING'
+  | 'SIGNAL_READY'
+  | 'SIGNAL_OBSERVE_ONLY'
+  | 'ARMED_WATCHING'
+  | 'BLOCKED_COST_OR_CLAMP'
+  | 'BLOCKED_NOISE'
+  | 'ERROR';
+
+export interface OmniV10RadarSlotState {
+  symbol: string;
+  label: string;
+  shortLabel: string;
+  assetClass: OmniV10AssetClass;
+  timeframe: OmniV10Timeframe;
+  status: RadarSlotReadiness;
+  dataSource: OmniV10DataSource | null;
+  closedCandlesCount: number;
+  lastBarTimestamp: number | null;
+  lastPrice: number | null;
+  lastUpdatedAt: number | null;
+  regime: OmniV10Regime;
+  regimeLabel: string;
+  recommendedStrategy: OmniV10StrategyTag | 'WAIT';
+  hurstExponent: number;
+  returnEntropy: number;
+  kaufmanEr: number;
+  estimatedCostToStopPct: number | null;
+  effectiveSpreadBps: number;
+  spreadSource: 'MEASURED_P75' | 'ESTIMATED';
+  approvedForExecution: boolean;
+  hunterStatus: OmniV10HunterStatus | null;
+  hunterScore: number | null;
+  pendingAction: 'BUY_MULTUP' | 'BUY_MULTDOWN' | 'HOLD';
+  /** Origem da última avaliação: snapshot histórico (não executa retroativo) ou fechamento de vela ao vivo. */
+  signalOrigin?: 'HISTORY' | 'LIVE_CLOSE';
+  statusReason: string;
+  lastAutoExecResult: string | null;
+  decision: OmniV10SignalDecision | null;
+}
+

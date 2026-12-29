@@ -26,6 +26,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { OmniV10Chart } from '@/components/labs/OmniV10Chart';
 import { GovernedNumberInput } from '@/components/labs/GovernedNumberInput';
+import { OmniV10RadarTop8Panel } from '@/components/labs/OmniV10RadarTop8Panel';
 import {
   closeUnifiedSimulatedPosition,
   computeBayesianKellySnapshot,
@@ -38,6 +39,7 @@ import {
   computeOmniV10Telemetry,
   computeReturnEntropy,
   computeTimeframeCostMatrix,
+  countEligibleTestedTrials,
   createInitialV10ShadowVariants,
   DEFAULT_COLLECTION_MIN_TRADES,
   DEFAULT_OMNI_V10_RISK_CONFIG,
@@ -104,9 +106,35 @@ import {
 } from '@/engines/omni-v10-diagnostics';
 import { buildOmniV10PostMortemReport } from '@/engines/omni-v10-postmortem';
 import {
+  evaluateRealPilotGate,
+  loadPersistedRealPilotState,
+  REAL_PILOT_MAX_CUMULATIVE_LOSS_USD,
+  REAL_PILOT_MAX_TRADES,
+  REAL_PILOT_REQUIRED_AUTO_DEMO_TRADES,
+  recordDemoAutoClosedTrade,
+  recordDemoAutoExecutionError,
+  recordRealPilotClosedTrade,
+  updateRealPilotConfig,
+} from '@/engines/omni-v10-real-pilot';
+import {
+  createSyncingRadarSlot,
+  DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
+  evaluateRadarExecutionGuard,
+  evaluateRadarSlotSnapshot,
+  MAX_RADAR_WATCHLIST_SLOTS,
+  selectTopPromisingRadarAssets,
+} from '@/engines/omni-v10-radar';
+import {
+  OmniV10MultiAssetRadarFeed,
+  type RadarFeedConnectionState,
+  type RadarLiveFormingBar,
+} from '@/services/omni-v10-radar-feed';
+import {
   checkClaritasDerivCredentials,
   fetchMultiTimeframeCandlesSnapshot,
   fetchPaginatedDerivCandles,
+  isBrokerExecutionMode,
+  isRealAccountMode,
   OmniV10DerivBridge,
   scanDerivUniverseOos,
   type DerivAuthCheckStatus,
@@ -129,6 +157,7 @@ import type {
   OmniV10ExecutionMode,
   OmniV10HunterStatus,
   OmniV10Position,
+  OmniV10RadarSlotState,
   OmniV10RiskConfig,
   OmniV10ShadowVariant,
   OmniV10Side,
@@ -136,11 +165,12 @@ import type {
   OmniV10SizingMode,
   OmniV10Tick,
   OmniV10Timeframe,
+  PersistedRealPilotState,
   RealCostStore,
 } from '@/types/omni-desk-v10';
 import { cn } from '@/lib/utils';
 
-export type WorkspaceTab = 'HUNTER' | 'POSITIONS' | 'ARENA' | 'GOVERNANCE' | 'LOGS';
+export type WorkspaceTab = 'HUNTER' | 'RADAR' | 'POSITIONS' | 'ARENA' | 'GOVERNANCE' | 'LOGS';
 type HunterFilterClass = 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
 
 export interface ApexOmniDeskV10Props {
@@ -152,11 +182,13 @@ export interface ApexOmniDeskV10Props {
   initialGovernanceState?: AdaptiveGovernanceState;
   initialRealCostStore?: RealCostStore;
   initialLedgerRecords?: OmniV10SignalLedgerRecord[];
+  initialRealPilotState?: PersistedRealPilotState;
 }
 
 const MAX_LOGS = 200;
 const MAX_TICKS = 90;
 const STORAGE_CONFIG_KEY = 'claritas_apex_omni_v10_config_v3';
+const STORAGE_RADAR_SYMBOLS_KEY = 'claritas_apex_omni_v10_radar_symbols_v1';
 const STORAGE_TF_BY_SYMBOL_KEY = 'claritas_apex_omni_v10_tf_by_symbol_v1';
 const LEGACY_STORAGE_KEYS = [
   'claritas_apex_omni_v10_config_v2',
@@ -278,10 +310,16 @@ export function ApexOmniDeskV10({
   initialGovernanceState,
   initialRealCostStore,
   initialLedgerRecords,
+  initialRealPilotState,
 }: ApexOmniDeskV10Props = {}) {
   // ---- Estado Principal ----
   const [executionMode, setExecutionMode] = useState<OmniV10ExecutionMode>(initialExecutionMode);
   const [realModeConfirmed, setRealModeConfirmed] = useState(false);
+  // Piloto Real: estado persistente (nunca zera por dia, recarga, preset ou versão) + confirmação explícita por sessão (nunca persistida)
+  const [realPilotState, setRealPilotState] = useState<PersistedRealPilotState>(
+    () => initialRealPilotState ?? loadPersistedRealPilotState()
+  );
+  const [realPilotConfirmed, setRealPilotConfirmed] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [timeframeBySymbol, setTimeframeBySymbol] = useState<Record<string, OmniV10Timeframe>>(() =>
     loadInitialTimeframeBySymbol()
@@ -487,16 +525,62 @@ export function ApexOmniDeskV10({
     message: string;
   } | null>(null);
 
+  // ---- Radar Simultâneo Top 8 (1 WS multiplexado + trava global atômica) ----
+  const [radarSymbols, setRadarSymbols] = useState<string[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_RADAR_SYMBOLS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            const cleaned = Array.from(
+              new Set(parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))
+            ).slice(0, MAX_RADAR_WATCHLIST_SLOTS);
+            if (cleaned.length > 0) return cleaned;
+          }
+        }
+      } catch {
+        // fallback para defaults diversificados
+      }
+    }
+    return selectTopPromisingRadarAssets({ hunterResults: [] });
+  });
+  const [radarMonitoringEnabled, setRadarMonitoringEnabled] = useState<boolean>(
+    typeof WebSocket !== 'undefined'
+  );
+  // Segurança: execução orquestrada SEMPRE inicia desligada em nova sessão
+  const [radarAutoExecute, setRadarAutoExecute] = useState<boolean>(false);
+  const [radarFeedState, setRadarFeedState] = useState<RadarFeedConnectionState>('IDLE');
+  const [radarSlotsBySymbol, setRadarSlotsBySymbol] = useState<Record<string, OmniV10RadarSlotState>>({});
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(STORAGE_RADAR_SYMBOLS_KEY, JSON.stringify(radarSymbols));
+    } catch {
+      // ignora quota de localStorage
+    }
+  }, [radarSymbols]);
+
   useEffect(() => {
     setManualOrderFeedback(null);
   }, [selectedSymbol, selectedTimeframe, executionMode]);
 
   // ---- Refs estáveis para callbacks de alta frequência ----
   const bridgeRef = useRef<OmniV10DerivBridge | null>(null);
+  const radarFeedRef = useRef<OmniV10MultiAssetRadarFeed | null>(null);
+  const radarAutoExecuteRef = useRef(radarAutoExecute);
+  const radarInFlightSymbolsRef = useRef<Set<string>>(new Set());
+  const radarInFlightClassesRef = useRef<Map<string, OmniV10AssetClass>>(new Map());
+  const lastExecutedBarBySymbolRef = useRef<Map<string, string>>(new Map());
+  const lastCloseAtBySymbolRef = useRef<Map<string, number>>(new Map());
+  const hunterResultsRef = useRef(hunterResults);
   const riskConfigRef = useRef(riskConfig);
   const governanceRef = useRef(governanceState);
   const armedRef = useRef(armed);
   const realModeConfirmedRef = useRef(realModeConfirmed);
+  const realPilotStateRef = useRef(realPilotState);
+  const realPilotConfirmedRef = useRef(realPilotConfirmed);
   const executionModeRef = useRef(executionMode);
   const selectedSymbolRef = useRef(selectedSymbol);
   const selectedTimeframeRef = useRef(selectedTimeframe);
@@ -526,10 +610,14 @@ export function ApexOmniDeskV10({
   const mtfAbortRef = useRef<AbortController | null>(null);
   const orderInFlightRef = useRef(false);
 
+  radarAutoExecuteRef.current = radarAutoExecute;
+  hunterResultsRef.current = hunterResults;
   riskConfigRef.current = riskConfig;
   governanceRef.current = governanceState;
   armedRef.current = armed;
   realModeConfirmedRef.current = realModeConfirmed;
+  realPilotStateRef.current = realPilotState;
+  realPilotConfirmedRef.current = realPilotConfirmed;
   executionModeRef.current = executionMode;
   selectedSymbolRef.current = selectedSymbol;
   selectedTimeframeRef.current = selectedTimeframe;
@@ -1029,6 +1117,7 @@ export function ApexOmniDeskV10({
 
       setPositions((prev) => prev.filter((p) => p.id !== pos.id));
       setClosedTrades((prev) => [closed, ...prev].slice(0, 200));
+      lastCloseAtBySymbolRef.current.set(pos.symbol, closedNow);
 
       // Fase 2: Atualiza desfecho real no Ledger IndexedDB
       if (pos.ledgerRecordId) {
@@ -1056,6 +1145,7 @@ export function ApexOmniDeskV10({
           nextGov.championStatus === 'DEMOTED_NO_TRADE'
         ) {
           setArmed(false);
+          setRadarAutoExecute(false);
           pushLog(
             'RISK',
             pos.symbol,
@@ -1064,6 +1154,31 @@ export function ApexOmniDeskV10({
         }
         return nextGov;
       });
+
+      // Piloto Real: contabiliza trades AUTOMÁTICOS em Demo (pré-requisito 30 sem erro) e trades do Piloto Real (tetos persistentes 30 trades / US$ 10)
+      if (
+        closed.mode === 'DERIV_API_DEMO' &&
+        closed.strategyAtEntry !== 'MANUAL' &&
+        closed.dataSource === 'DERIV_WS'
+      ) {
+        setRealPilotState((prevPilot) => {
+          const nextPilot = recordDemoAutoClosedTrade(prevPilot, closed);
+          realPilotStateRef.current = nextPilot;
+          return nextPilot;
+        });
+      } else if (closed.mode === 'DERIV_API_REAL_PILOT') {
+        setRealPilotState((prevPilot) => {
+          const nextPilot = recordRealPilotClosedTrade(prevPilot, closed);
+          realPilotStateRef.current = nextPilot;
+          const nextGate = evaluateRealPilotGate(nextPilot);
+          if (nextGate.pilotExhausted) {
+            setArmed(false);
+            setRadarAutoExecute(false);
+            pushLog('RISK', pos.symbol, nextGate.reason);
+          }
+          return nextPilot;
+        });
+      }
 
       // Fase 0.6: Calcula novo estado diário + travas + cooldown e PERSISTE por conta/dia UTC
       const nextLosses = finalPnl < -0.05 ? consecutiveLossesRef.current + 1 : finalPnl > 0.05 ? 0 : consecutiveLossesRef.current;
@@ -1174,6 +1289,9 @@ export function ApexOmniDeskV10({
   // ---- Execução de nova ordem (Manual ou Automática — Fases 0.1, 0.3, 0.5, 0.6, 1.3, 1.5) ----
   const openOrder = useCallback(
     async (params: {
+      symbol?: string;
+      dataSourceOverride?: OmniV10DataSource;
+      enforceAssetClassDiversity?: boolean;
       side: OmniV10Side;
       strategy: OmniV10Position['strategyAtEntry'];
       entryPrice: number;
@@ -1198,8 +1316,8 @@ export function ApexOmniDeskV10({
       }
       const cfg = riskConfigRef.current;
       const mode = executionModeRef.current;
-      const currentDataSource = dataSourceRef.current;
-      const sym = selectedSymbolRef.current;
+      const currentDataSource = params.dataSourceOverride ?? dataSourceRef.current;
+      const sym = params.symbol ?? selectedSymbolRef.current;
       const activeTf: OmniV10Timeframe = params.timeframe ?? selectedTimeframeRef.current;
       const catalogEntry = liveActiveSymbolsRef.current.find((item) => item.symbol === sym);
       const baseActiveSpec = resolveOmniV10AssetSpec(sym, catalogEntry, liveMultipliersRef.current[sym]);
@@ -1208,8 +1326,9 @@ export function ApexOmniDeskV10({
         realCostStoreRef.current
       ).specWithRealCosts;
 
-      // Item 1 + Item 3 + Fase A + Fase B: Em DERIV_API_REAL exige realModeGate.eligible
-      // (ativo + estratégia + timeframe validados), realModeConfirmed === true e bloqueia COLETA.
+      // Item 1 + Item 3 + Fase A + Fase B + Piloto Real:
+      // - Em DERIV_API_REAL exige realModeGate.eligible + realModeConfirmed === true e bloqueia COLETA.
+      // - Em DERIV_API_REAL_PILOT exige 30 trades automáticos Demo sem erro, confirmação na sessão, teto de 30 trades e US$ 10 perda acumulada.
       const realGateCheck = validateOrderExecutionGate({
         mode,
         symbol: activeSpec.symbol,
@@ -1218,6 +1337,12 @@ export function ApexOmniDeskV10({
         governance: governanceRef.current,
         realModeConfirmed: realModeConfirmedRef.current,
         sizingMode: params.sizingMode,
+        realPilotState: realPilotStateRef.current,
+        realPilotConfirmed: realPilotConfirmedRef.current,
+        openPositions: positionsRef.current,
+        proposedStakeUsd: params.stakeUsd,
+        proposedNewRiskUsd: params.plannedRiskUsd,
+        dataSource: currentDataSource,
       });
       if (!realGateCheck.allowed) {
         const msg = realGateCheck.reason ?? 'Ordem bloqueada pelo Gate de Conta Real.';
@@ -1258,10 +1383,25 @@ export function ApexOmniDeskV10({
         return { ok: false, message: msg };
       }
 
-      if (positionsRef.current.length >= cfg.maxConcurrentPositions) {
-        const msg = 'Ordem bloqueada: limite de posições simultâneas atingido.';
+      const effectiveMaxConcurrent =
+        mode === 'DERIV_API_REAL_PILOT'
+          ? realPilotStateRef.current.config.maxConcurrentPositions
+          : cfg.maxConcurrentPositions;
+      if (positionsRef.current.length >= effectiveMaxConcurrent) {
+        const msg = `Ordem bloqueada: limite de ${effectiveMaxConcurrent} posição(ões) simultânea(s) atingido.`;
         pushLog('GUARD', activeSpec.symbol, msg);
         return { ok: false, message: msg };
+      }
+
+      if (params.enforceAssetClassDiversity) {
+        const sameClassOpen = positionsRef.current.filter(
+          (p) => resolveOmniV10AssetSpec(p.symbol).assetClass === activeSpec.assetClass
+        ).length;
+        if (sameClassOpen >= DEFAULT_RADAR_MAX_OPEN_PER_CLASS) {
+          const msg = `Ordem bloqueada (anti-correlação): já existe ${sameClassOpen} posição aberta na classe ${activeSpec.assetClass}.`;
+          pushLog('GUARD', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
+        }
       }
 
       if (accountRef.current.balanceUsd < Math.max(1, params.stakeUsd)) {
@@ -1343,6 +1483,17 @@ export function ApexOmniDeskV10({
 
         if (!quote.ok) {
           const msg = `Cotação Deriv falhou: ${quote.error ?? 'Erro desconhecido'}`;
+          if (mode === 'DERIV_API_DEMO' && params.strategy !== 'MANUAL') {
+            setRealPilotState((prevPilot) => {
+              const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                symbol: activeSpec.symbol,
+                stage: 'QUOTE',
+                message: quote.error ?? 'Cotação Deriv falhou',
+              });
+              realPilotStateRef.current = nextPilot;
+              return nextPilot;
+            });
+          }
           pushLog('RISK', activeSpec.symbol, msg);
           return { ok: false, message: msg };
         }
@@ -1366,7 +1517,8 @@ export function ApexOmniDeskV10({
         const refSpot = quote.spot && quote.spot > 0 ? quote.spot : params.entryPrice;
         const stopPct = slDist / Math.max(refSpot, 1e-8);
         const commPct = realCommissionUsd / Math.max(params.stakeUsd * params.multiplier, 1e-6);
-        const latestTick = lastTickRef.current;
+        const latestTick =
+          lastTickRef.current?.symbol === activeSpec.symbol ? lastTickRef.current : null;
         const latestSpreadPct = latestTick
           ? Math.max(0, latestTick.ask - latestTick.bid) / Math.max(latestTick.mid, 1e-8)
           : activeSpec.estimatedSpreadBps / 10000;
@@ -1405,6 +1557,17 @@ export function ApexOmniDeskV10({
 
         if (!res.ok || !res.contractId) {
           const msg = `Deriv rejeitou ordem: ${res.error ?? 'Erro desconhecido'}`;
+          if (mode === 'DERIV_API_DEMO' && params.strategy !== 'MANUAL') {
+            setRealPilotState((prevPilot) => {
+              const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                symbol: activeSpec.symbol,
+                stage: 'BUY',
+                message: res.error ?? 'Deriv rejeitou ordem',
+              });
+              realPilotStateRef.current = nextPilot;
+              return nextPilot;
+            });
+          }
           pushLog('RISK', activeSpec.symbol, msg);
           return { ok: false, message: msg };
         }
@@ -1471,7 +1634,13 @@ export function ApexOmniDeskV10({
         };
 
         setPositions((prev) => [newPos, ...prev]);
-        const brokerMsg = `OPEN ${mode === 'DERIV_API_REAL' ? 'REAL' : 'DEMO'} [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} #${res.contractId} ${params.side} $${newPos.stakeUsd.toFixed(2)} x${params.multiplier} @ ${formatV10Price(fillPrice, activeSpec.decimals)} | SL $${coherent.stopLossUsd.toFixed(2)} | Com. $${finalComm.toFixed(2)}`;
+        const modeTag =
+          mode === 'DERIV_API_REAL'
+            ? 'REAL'
+            : mode === 'DERIV_API_REAL_PILOT'
+            ? 'PILOTO REAL'
+            : 'DEMO';
+        const brokerMsg = `OPEN ${modeTag} [${activeTf}]${params.sizingMode === 'COLETA' ? ' [COLETA]' : ''} #${res.contractId} ${params.side} $${newPos.stakeUsd.toFixed(2)} x${params.multiplier} @ ${formatV10Price(fillPrice, activeSpec.decimals)} | SL $${coherent.stopLossUsd.toFixed(2)} | Com. $${finalComm.toFixed(2)}`;
         pushLog('EXEC', activeSpec.symbol, brokerMsg, params.reason);
         return { ok: true, message: brokerMsg };
       } finally {
@@ -1484,7 +1653,7 @@ export function ApexOmniDeskV10({
   // ---- Encerrar posição manualmente ou Kill Switch (Fase 0.3: corretora é única fonte da verdade!) ----
   const closePositionManually = useCallback(
     async (pos: OmniV10Position, reason: OmniV10ClosedTrade['closeReason'] = 'MANUAL') => {
-      if ((pos.mode === 'DERIV_API_DEMO' || pos.mode === 'DERIV_API_REAL') && pos.contractId && bridgeRef.current) {
+      if (isBrokerExecutionMode(pos.mode) && pos.contractId && bridgeRef.current) {
         setPositions((prev) =>
           prev.map((p) => (p.id === pos.id ? { ...p, pendingClose: true } : p))
         );
@@ -1495,6 +1664,17 @@ export function ApexOmniDeskV10({
             prev.map((p) => (p.id === pos.id ? { ...p, pendingClose: false } : p))
           );
           const errText = sellRes.error ?? 'Deriv não confirmou fechamento';
+          if (pos.mode === 'DERIV_API_DEMO' && pos.strategyAtEntry !== 'MANUAL') {
+            setRealPilotState((prevPilot) => {
+              const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                symbol: pos.symbol,
+                stage: 'SELL',
+                message: errText,
+              });
+              realPilotStateRef.current = nextPilot;
+              return nextPilot;
+            });
+          }
           setUnclosedBrokerAlerts((prev) => [
             ...prev.filter((a) => a.contractId !== pos.contractId),
             { contractId: pos.contractId!, symbol: pos.symbol, error: errText },
@@ -1523,6 +1703,7 @@ export function ApexOmniDeskV10({
 
   const triggerKillSwitch = useCallback(async () => {
     setArmed(false);
+    setRadarAutoExecute(false);
     const openList = [...positionsRef.current];
     let failedCount = 0;
     for (const p of openList) {
@@ -1569,10 +1750,13 @@ export function ApexOmniDeskV10({
       }
       const multiplier = coherentMultiplierCheck.multiplier;
 
-      let stakeUsd = Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, riskConfig.fixedStakeUsd);
+      let stakeUsd =
+        executionMode === 'DERIV_API_REAL_PILOT'
+          ? Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, realPilotState.config.stakeUsd)
+          : Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, riskConfig.fixedStakeUsd);
       let sizingMode: OmniV10SizingMode = 'FIXED_STAKE';
-      if (riskConfig.stakeMode === 'BAYESIAN_KELLY') {
-        if (activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL') {
+      if (executionMode !== 'DERIV_API_REAL_PILOT' && riskConfig.stakeMode === 'BAYESIAN_KELLY') {
+        if (activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode)) {
           stakeUsd = activeTrioSizing.stakeUsd;
           sizingMode = 'COLETA';
         } else if (activeTrioSizing.shouldSkip || kellySnapshot.shouldSkipTrade) {
@@ -1631,6 +1815,7 @@ export function ApexOmniDeskV10({
       kellySnapshot,
       activeTrioSizing,
       executionMode,
+      realPilotState.config.stakeUsd,
       coherentMultiplierCheck,
       selectedTimeframe,
       openOrder,
@@ -1733,7 +1918,7 @@ export function ApexOmniDeskV10({
             totalFloating += pos.floatingPnlUsd;
             continue;
           }
-          const isBrokerMode = pos.mode === 'DERIV_API_DEMO' || pos.mode === 'DERIV_API_REAL';
+          const isBrokerMode = isBrokerExecutionMode(pos.mode);
           const markPrice = pos.side === 'MULTUP' ? tick.bid : tick.ask;
           const evalRes = evaluatePositionProtection({
             position: pos,
@@ -1947,29 +2132,51 @@ export function ApexOmniDeskV10({
           netRSeriesOverride: liveTrioSample.trioNetRSeries,
         }
       );
+      const activeMode = executionModeRef.current;
+      const isPilotMode = activeMode === 'DERIV_API_REAL_PILOT';
+      const pilotCfg = realPilotStateRef.current.config;
+      const effectiveSignalCfg: OmniV10RiskConfig = isPilotMode
+        ? {
+            ...cfg,
+            stakeMode: 'FIXED_STAKE',
+            fixedStakeUsd: pilotCfg.stakeUsd,
+            maxConcurrentPositions: pilotCfg.maxConcurrentPositions,
+          }
+        : cfg;
+
       const signal = evaluateOmniV10Signal({
         candles: closedBars,
         telemetry: closedTel,
         spec: activeSpec,
-        config: cfg,
+        config: effectiveSignalCfg,
         kelly: liveKelly,
         currentBid: tick.bid,
         currentAsk: tick.ask,
-        executionMode: executionModeRef.current,
+        executionMode: activeMode,
         trioSampleCount: liveTrioSample.sampleCount,
         minDerivStakeUsd: DERIV_MIN_MULTIPLIER_STAKE_USD,
         timeframe: activeTf,
       });
 
       const minPostCloseCooldownMs = getMinPostCloseCooldownMs(activeTf);
+      const effectiveMaxPos = isPilotMode ? pilotCfg.maxConcurrentPositions : cfg.maxConcurrentPositions;
+      const pilotReadyForAuto = !isPilotMode
+        ? true
+        : evaluateRealPilotGate(realPilotStateRef.current).eligibleToConfirm &&
+          realPilotConfirmedRef.current;
+      const lastClosedBarTs = closedBars[closedBars.length - 1]?.timestamp ?? bucketTs;
+      const barDedupeKey = `${activeTf}:${lastClosedBarTs}`;
       const canAutoExecute =
         armedRef.current &&
+        pilotReadyForAuto &&
         !hardLockRef.current &&
         governanceRef.current.championStatus === 'ACTIVE' &&
         !(cooldownUntilRef.current && Date.now() < cooldownUntilRef.current) &&
-        positionsRef.current.length < cfg.maxConcurrentPositions &&
+        positionsRef.current.length < effectiveMaxPos &&
         lastEntryBarRef.current !== bucketTs &&
         lastCloseBarTsRef.current !== bucketTs &&
+        lastExecutedBarBySymbolRef.current.get(activeSpec.symbol) !== barDedupeKey &&
+        !radarInFlightSymbolsRef.current.has(activeSpec.symbol) &&
         Date.now() - lastCloseAtRef.current >= minPostCloseCooldownMs;
 
       const ledgerId = `sig-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2014,7 +2221,9 @@ export function ApexOmniDeskV10({
 
       if (willExecute) {
         lastEntryBarRef.current = bucketTs;
+        lastExecutedBarBySymbolRef.current.set(activeSpec.symbol, barDedupeKey);
         void openOrder({
+          symbol: activeSpec.symbol,
           side: signal.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
           strategy: signal.strategy,
           entryPrice: signal.entryPrice,
@@ -2282,6 +2491,452 @@ export function ApexOmniDeskV10({
     };
   }, [executionMode]);
 
+  // ---- Radar Simultâneo Top 8: Feed WebSocket Único Multiplexado + Execução Orquestrada ----
+  const handleRadarHistoryLoaded = useCallback(
+    (
+      symbol: string,
+      timeframe: OmniV10Timeframe,
+      closedCandles: OmniV10Candle[],
+      formingBar: RadarLiveFormingBar | null
+    ) => {
+      if (timeframe !== selectedTimeframeRef.current) return;
+      const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === symbol);
+      const hunterMatch = hunterResultsRef.current.find(
+        (r) => r.symbol === symbol && (r.timeframe ?? 'M1') === timeframe
+      );
+      setRadarSlotsBySymbol((prev) => {
+        const prevSlot = prev[symbol];
+        const evaluated = evaluateRadarSlotSnapshot({
+          symbol,
+          timeframe,
+          closedCandles,
+          latestPrice: formingBar?.close ?? closedCandles[closedCandles.length - 1]?.close ?? null,
+          dataSource: 'DERIV_WS',
+          catalogItem,
+          liveMultipliers: liveMultipliersRef.current[symbol],
+          riskConfig: riskConfigRef.current,
+          realCostStore: realCostStoreRef.current,
+          governance: governanceRef.current,
+          closedTrades: closedTradesRef.current,
+          accountBalanceUsd: accountRef.current.balanceUsd,
+          executionMode: executionModeRef.current,
+          realModeConfirmed: realModeConfirmedRef.current,
+          realPilotState: realPilotStateRef.current,
+          realPilotConfirmed: realPilotConfirmedRef.current,
+          openPositions: positionsRef.current,
+          hunterMatch,
+          previousAutoExecResult: prevSlot?.lastAutoExecResult ?? null,
+        });
+        return {
+          ...prev,
+          [symbol]: {
+            ...evaluated,
+            signalOrigin: 'HISTORY',
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleRadarLiveBarUpdate = useCallback(
+    (bar: RadarLiveFormingBar) => {
+      if (bar.timeframe !== selectedTimeframeRef.current) return;
+      setRadarSlotsBySymbol((prev) => {
+        const existing = prev[bar.symbol];
+        if (!existing || existing.lastPrice === bar.close) return prev;
+        return {
+          ...prev,
+          [bar.symbol]: {
+            ...existing,
+            lastPrice: bar.close,
+            lastUpdatedAt: bar.epochMs,
+          },
+        };
+      });
+
+      // Atualiza mark-to-market e proteção SL/TP de posições Paper abertas em ativos não focados no gráfico principal
+      if (
+        bar.symbol !== selectedSymbolRef.current &&
+        positionsRef.current.some(
+          (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === bar.symbol
+        )
+      ) {
+        const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === bar.symbol);
+        const baseActiveSpec = resolveOmniV10AssetSpec(
+          bar.symbol,
+          catalogItem,
+          liveMultipliersRef.current[bar.symbol]
+        );
+        const activeSpec = resolveEffectiveAssetSpecWithRealCosts(
+          baseActiveSpec,
+          realCostStoreRef.current
+        ).specWithRealCosts;
+        const halfSpread = bar.close * (activeSpec.estimatedSpreadBps / 20000);
+        const cfg = riskConfigRef.current;
+
+        const stillOpen: OmniV10Position[] = [];
+        const paperToClose: Array<{
+          pos: OmniV10Position;
+          exitPrice: number;
+          reason: OmniV10ClosedTrade['closeReason'];
+        }> = [];
+        let changed = false;
+
+        for (const pos of positionsRef.current) {
+          if (closingPositionIdsRef.current.has(pos.id)) continue;
+          if (pos.mode !== 'DERIV_LIVE_PAPER' || pos.symbol !== bar.symbol) {
+            stillOpen.push(pos);
+            continue;
+          }
+          changed = true;
+          const markPrice = pos.side === 'MULTUP' ? bar.close - halfSpread : bar.close + halfSpread;
+          const estAtr = Math.max(
+            Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
+            bar.close * 1e-5
+          );
+          const evalRes = evaluatePositionProtection({
+            position: pos,
+            currentPrice: markPrice,
+            atr: estAtr,
+            config: cfg,
+          });
+          if (evalRes.shouldClose && evalRes.closeReason) {
+            closingPositionIdsRef.current.add(pos.id);
+            paperToClose.push({
+              pos: evalRes.updatedPosition,
+              exitPrice: markPrice,
+              reason: evalRes.closeReason,
+            });
+          } else {
+            stillOpen.push(evalRes.updatedPosition);
+          }
+        }
+
+        if (changed) {
+          positionsRef.current = stillOpen;
+          setPositions(stillOpen);
+          for (const item of paperToClose) {
+            finalizeClosedPosition(item.pos, item.exitPrice, item.reason);
+          }
+        }
+      }
+    },
+    [finalizeClosedPosition]
+  );
+
+  const handleRadarClosedBar = useCallback(
+    (params: {
+      symbol: string;
+      timeframe: OmniV10Timeframe;
+      closedCandles: OmniV10Candle[];
+      closedBar: OmniV10Candle;
+      latestPrice: number;
+    }) => {
+      const { symbol, timeframe, closedCandles, closedBar, latestPrice } = params;
+      if (timeframe !== selectedTimeframeRef.current) return;
+
+      const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === symbol);
+      const hunterMatch = hunterResultsRef.current.find(
+        (r) => r.symbol === symbol && (r.timeframe ?? 'M1') === timeframe
+      );
+
+      const evaluated = evaluateRadarSlotSnapshot({
+        symbol,
+        timeframe,
+        closedCandles,
+        latestPrice,
+        dataSource: 'DERIV_WS',
+        catalogItem,
+        liveMultipliers: liveMultipliersRef.current[symbol],
+        riskConfig: riskConfigRef.current,
+        realCostStore: realCostStoreRef.current,
+        governance: governanceRef.current,
+        closedTrades: closedTradesRef.current,
+        accountBalanceUsd: accountRef.current.balanceUsd,
+        executionMode: executionModeRef.current,
+        realModeConfirmed: realModeConfirmedRef.current,
+        realPilotState: realPilotStateRef.current,
+        realPilotConfirmed: realPilotConfirmedRef.current,
+        openPositions: positionsRef.current,
+        hunterMatch,
+      });
+
+      setRadarSlotsBySymbol((prev) => ({
+        ...prev,
+        [symbol]: {
+          ...evaluated,
+          signalOrigin: 'LIVE_CLOSE',
+          lastAutoExecResult: prev[symbol]?.lastAutoExecResult ?? null,
+        },
+      }));
+
+      // Avalia execução orquestrada sob trava global atômica (nunca relaxa custo/clamp/Piloto Real/Real)
+      const dec = evaluated.decision;
+      if (!dec || dec.action === 'HOLD') return;
+
+      const guard = evaluateRadarExecutionGuard({
+        slot: evaluated,
+        barTimestamp: closedBar.timestamp,
+        engineArmed: armedRef.current,
+        radarAutoExecute: radarAutoExecuteRef.current,
+        hardLock: hardLockRef.current,
+        executionMode: executionModeRef.current,
+        riskConfig: riskConfigRef.current,
+        governance: governanceRef.current,
+        realModeConfirmed: realModeConfirmedRef.current,
+        realPilotState: realPilotStateRef.current,
+        realPilotConfirmed: realPilotConfirmedRef.current,
+        realizedDailyPnlUsd: accountRef.current.realizedDailyPnlUsd,
+        openPositions: positionsRef.current,
+        inFlightSymbols: radarInFlightSymbolsRef.current,
+        inFlightAssetClasses: radarInFlightClassesRef.current,
+        orderInFlight: orderInFlightRef.current,
+        lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
+        lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
+        maxPositionsPerAssetClass: DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
+      });
+
+      if (!guard.allowed) {
+        if (radarAutoExecuteRef.current && armedRef.current && guard.reason) {
+          setRadarSlotsBySymbol((prev) => {
+            const cur = prev[symbol];
+            if (!cur) return prev;
+            return { ...prev, [symbol]: { ...cur, lastAutoExecResult: `Retido: ${guard.reason}` } };
+          });
+        }
+        return;
+      }
+
+      // Lock síncrono ANTES de qualquer await — impede corrida em fechamentos simultâneos H1/H4
+      radarInFlightSymbolsRef.current.add(symbol);
+      radarInFlightClassesRef.current.set(symbol, evaluated.assetClass);
+      lastExecutedBarBySymbolRef.current.set(symbol, guard.barKey);
+
+      const ledgerId = `radar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const ledgerRecord: OmniV10SignalLedgerRecord = {
+        id: ledgerId,
+        timestamp: Date.now(),
+        symbol,
+        timeframe,
+        mode: executionModeRef.current,
+        dataSource: 'DERIV_WS',
+        paramVersionId: governanceRef.current.championVersionId,
+        action: dec.action,
+        sizingMode: dec.sizingMode,
+        blockedBy: null,
+        strategy: dec.strategy,
+        regime: evaluated.regime,
+        hurstExponent: evaluated.hurstExponent,
+        returnEntropy: evaluated.returnEntropy,
+        kaufmanEr: evaluated.kaufmanEr,
+        kalmanSlopeNormalized: 0,
+        costToStopRatio: dec.costToStopRatio,
+        plannedRiskUsd: dec.plannedRiskUsd,
+      };
+      setRecentLedgerRecords((prev) => [ledgerRecord, ...prev].slice(0, 500));
+      void omniV10SignalLedger
+        .recordSignal(ledgerRecord)
+        .then(() => omniV10SignalLedger.count().then(setLedgerCount))
+        .catch(() => {});
+
+      void openOrder({
+        symbol,
+        dataSourceOverride: 'DERIV_WS',
+        enforceAssetClassDiversity: true,
+        side: dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
+        strategy: dec.strategy,
+        entryPrice: dec.entryPrice,
+        stopLossPrice: dec.stopLossPrice,
+        takeProfitPrice: dec.takeProfitPrice,
+        multiplier: dec.multiplier,
+        stakeUsd: dec.stakeUsd,
+        stopLossUsd: dec.stopLossUsd,
+        takeProfitUsd: dec.takeProfitUsd,
+        plannedRiskUsd: dec.plannedRiskUsd,
+        regime: dec.regime,
+        hurst: evaluated.hurstExponent,
+        entropy: evaluated.returnEntropy,
+        kalmanSlope: 0,
+        sizingMode: dec.sizingMode,
+        timeframe,
+        reason: `[Radar Top 8] ${dec.reason}`,
+        ledgerRecordId: ledgerId,
+      })
+        .then((res) => {
+          setRadarSlotsBySymbol((prev) => {
+            const cur = prev[symbol];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [symbol]: {
+                ...cur,
+                lastAutoExecResult: res.ok
+                  ? `Executado: ${dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN'} x${dec.multiplier}`
+                  : `Recusado: ${res.message ?? 'gate bloqueou ordem'}`,
+              },
+            };
+          });
+        })
+        .finally(() => {
+          radarInFlightSymbolsRef.current.delete(symbol);
+          radarInFlightClassesRef.current.delete(symbol);
+        });
+    },
+    [openOrder]
+  );
+
+  const handleRadarSymbolError = useCallback((symbol: string, message: string) => {
+    setRadarSlotsBySymbol((prev) => {
+      const existing = prev[symbol];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [symbol]: {
+          ...existing,
+          status: 'ERROR',
+          statusReason: message,
+        },
+      };
+    });
+  }, []);
+
+  // Instancia UMA ÚNICA vez o feed multiplexado do Radar (sem reconectar a cada re-render)
+  useEffect(() => {
+    const feed = new OmniV10MultiAssetRadarFeed({
+      onConnectionChange: setRadarFeedState,
+      onHistoryLoaded: handleRadarHistoryLoaded,
+      onLiveBarUpdate: handleRadarLiveBarUpdate,
+      onClosedBar: handleRadarClosedBar,
+      onSymbolError: handleRadarSymbolError,
+    });
+    radarFeedRef.current = feed;
+    return () => {
+      feed.dispose();
+      radarFeedRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    radarFeedRef.current?.updateCallbacks({
+      onConnectionChange: setRadarFeedState,
+      onHistoryLoaded: handleRadarHistoryLoaded,
+      onLiveBarUpdate: handleRadarLiveBarUpdate,
+      onClosedBar: handleRadarClosedBar,
+      onSymbolError: handleRadarSymbolError,
+    });
+  }, [
+    handleRadarHistoryLoaded,
+    handleRadarLiveBarUpdate,
+    handleRadarClosedBar,
+    handleRadarSymbolError,
+  ]);
+
+  // Atualiza assinaturas quando mudam os 8 símbolos, o timeframe ou o botão Ativar/Pausar
+  useEffect(() => {
+    setRadarSlotsBySymbol((prev) => {
+      const next: Record<string, OmniV10RadarSlotState> = {};
+      for (const sym of radarSymbols) {
+        const existing = prev[sym];
+        if (existing && existing.timeframe === selectedTimeframe) {
+          next[sym] = existing;
+        } else {
+          next[sym] = createSyncingRadarSlot({
+            symbol: sym,
+            timeframe: selectedTimeframe,
+            catalogItem: liveActiveSymbolsRef.current.find((item) => item.symbol === sym),
+            liveMultipliers: liveMultipliersRef.current[sym],
+            realCostStore: realCostStoreRef.current,
+            hunterMatch: hunterResultsRef.current.find(
+              (r) => r.symbol === sym && (r.timeframe ?? 'M1') === selectedTimeframe
+            ),
+          });
+        }
+      }
+      return next;
+    });
+
+    if (!radarMonitoringEnabled || radarSymbols.length === 0) {
+      radarFeedRef.current?.stop();
+      return;
+    }
+    radarFeedRef.current?.start(radarSymbols, selectedTimeframe);
+  }, [radarSymbols, selectedTimeframe, radarMonitoringEnabled]);
+
+  const orderedRadarSlots = useMemo<OmniV10RadarSlotState[]>(
+    () =>
+      radarSymbols.map(
+        (sym) =>
+          radarSlotsBySymbol[sym] ??
+          createSyncingRadarSlot({
+            symbol: sym,
+            timeframe: selectedTimeframe,
+            catalogItem: activeSymbolsByCode.get(sym),
+            liveMultipliers: liveMultipliersBySymbol[sym],
+            realCostStore,
+            hunterMatch: hunterResults.find(
+              (r) => r.symbol === sym && (r.timeframe ?? 'M1') === selectedTimeframe
+            ),
+          })
+      ),
+    [
+      radarSymbols,
+      radarSlotsBySymbol,
+      selectedTimeframe,
+      activeSymbolsByCode,
+      liveMultipliersBySymbol,
+      realCostStore,
+      hunterResults,
+    ]
+  );
+
+  const hunterEligibleCount = useMemo(
+    () =>
+      hunterResults.filter(
+        (r) =>
+          r.catalogStatus !== 'MARKET_CLOSED' &&
+          r.catalogStatus !== 'NO_MULTIPLIER' &&
+          r.hasMultiplierContracts !== false
+      ).length,
+    [hunterResults]
+  );
+
+  const handleLoadTop8FromHunter = useCallback(() => {
+    const picked = selectTopPromisingRadarAssets({
+      hunterResults: hunterResultsRef.current,
+      maxSlots: MAX_RADAR_WATCHLIST_SLOTS,
+    });
+    setRadarSymbols(picked);
+    setRadarMonitoringEnabled(true);
+    setActiveTab('RADAR');
+    pushLog(
+      'INFO',
+      selectedSymbolRef.current,
+      `Radar Top 8 carregado (${picked.length} ativos diversificados em ${selectedTimeframeRef.current}): ${picked.join(', ')}.`
+    );
+  }, [pushLog]);
+
+  const handleToggleSymbolInRadar = useCallback(
+    (sym: string) => {
+      setRadarSymbols((prev) => {
+        if (prev.includes(sym)) {
+          return prev.filter((s) => s !== sym);
+        }
+        if (prev.length >= MAX_RADAR_WATCHLIST_SLOTS) {
+          // Substitui o último slot mantendo no máximo 8 ativos simultâneos
+          return [...prev.slice(0, MAX_RADAR_WATCHLIST_SLOTS - 1), sym];
+        }
+        return [...prev, sym];
+      });
+    },
+    []
+  );
+
+  const handleRemoveSymbolFromRadar = useCallback((sym: string) => {
+    setRadarSymbols((prev) => prev.filter((s) => s !== sym));
+  }, []);
+
   // ---- Fase B: Atualiza matriz custo/stop nos 5 timeframes (M1, M5, M15, H1, H4) sem trocar timeframe automaticamente ----
   const refreshTimeframeMatrix = useCallback(async (sym: string) => {
     if (mtfAbortRef.current) {
@@ -2335,9 +2990,7 @@ export function ApexOmniDeskV10({
         return;
       }
 
-      const openBroker = positionsRef.current.filter(
-        (p) => p.mode === 'DERIV_API_DEMO' || p.mode === 'DERIV_API_REAL'
-      );
+      const openBroker = positionsRef.current.filter((p) => isBrokerExecutionMode(p.mode));
       if (openBroker.length > 0) {
         pushLog(
           'GUARD',
@@ -2427,34 +3080,46 @@ export function ApexOmniDeskV10({
       setHunterScanning(true);
       setHunterProgress({ done: 0, total: 0 });
 
-      const liveOpenSpecs =
+      // Catálogo completo sem truncamento: inclui TODOS os ativos Deriv (abertos, fechados e sem Multiplier)
+      // para consulta via `contracts_for` em fila com limite de taxa.
+      const fullCatalogSymbols: DerivActiveSymbolItem[] =
         liveActiveSymbolsRef.current.length > 0
-          ? liveActiveSymbolsRef.current
-              .filter((item) => item.exchangeIsOpen && !item.isTradingSuspended)
-              .map((item) => resolveOmniV10AssetSpec(item.symbol, item, liveMultipliersRef.current[item.symbol]))
+          ? (() => {
+              const seen = new Set<string>();
+              const list: DerivActiveSymbolItem[] = [];
+              for (const item of liveActiveSymbolsRef.current) {
+                if (seen.has(item.symbol)) continue;
+                seen.add(item.symbol);
+                list.push(item);
+              }
+              for (const preset of OMNI_V10_ASSET_UNIVERSE) {
+                if (seen.has(preset.symbol)) continue;
+                seen.add(preset.symbol);
+                list.push({
+                  symbol: preset.symbol,
+                  displayName: preset.label,
+                  market: preset.assetClass.toLowerCase(),
+                  submarket: '',
+                  pipSize: preset.pipSize,
+                  exchangeIsOpen: true,
+                  isTradingSuspended: false,
+                });
+              }
+              return list;
+            })()
           : [];
-      const customAssets =
-        liveOpenSpecs.length > 0
-          ? [
-              ...OMNI_V10_ASSET_UNIVERSE.map((preset) => {
-                const live = liveActiveSymbolsRef.current.find((i) => i.symbol === preset.symbol);
-                return resolveOmniV10AssetSpec(preset.symbol, live, liveMultipliersRef.current[preset.symbol]);
-              }),
-              ...liveOpenSpecs.filter((s) => !OMNI_V10_ASSET_UNIVERSE.some((p) => p.symbol === s.symbol)),
-            ].slice(0, 28)
-          : undefined;
 
       pushLog(
         'HUNTER',
         selectedSymbolRef.current,
-        `Triagem OOS iniciada (${filterToUse} · ${activeTf}) — até ${targetCandles.toLocaleString()} velas reais/ativo com correção de múltiplas comparações...`
+        `Triagem OOS do catálogo completo iniciada (${filterToUse} · ${activeTf} · ${fullCatalogSymbols.length || OMNI_V10_ASSET_UNIVERSE.length} ativos) — verificando MULTUP/MULTDOWN via contracts_for com fila limitada e baixando até ${targetCandles.toLocaleString()} velas reais/ativo...`
       );
 
       try {
         const results = await scanDerivUniverseOos({
           config: riskConfigRef.current,
           filterClass: filterToUse,
-          customAssets,
+          activeSymbols: fullCatalogSymbols.length > 0 ? fullCatalogSymbols : undefined,
           timeframe: activeTf,
           targetCandles,
           timeframesTestedCount: testedTimeframesRef.current.size,
@@ -2467,18 +3132,22 @@ export function ApexOmniDeskV10({
         if (controller.signal.aborted) return;
         setHunterResults(results);
 
-        const top = results[0];
+        const readyList = results.filter((r) => (r.catalogStatus ?? 'MULTIPLIER_READY') === 'MULTIPLIER_READY');
+        const closedCount = results.filter((r) => r.catalogStatus === 'MARKET_CLOSED').length;
+        const noMultCount = results.filter((r) => r.catalogStatus === 'NO_MULTIPLIER').length;
+        const top = readyList[0] ?? results[0];
         if (top) {
           pushLog(
             'HUNTER',
             top.symbol,
-            `Triagem OOS ${activeTf} concluída (${results.length} ativos · ${top.totalHypothesesTested ?? results.length * 6} hipóteses Holm/DSR): #1 ${top.shortLabel} [${hunterStatusLabel(top.hunterStatus)}] | ${top.deliveredCandles ?? 0} velas (${(top.deliveredSpanDays ?? 0).toFixed(1)}d) | E(R) ${top.oosExpectancyR >= 0 ? '+' : ''}${top.oosExpectancyR.toFixed(2)}R`
+            `Triagem OOS ${activeTf} concluída (${results.length} ativos no catálogo · ${readyList.length} com Multiplier · ${closedCount} mercado fechado · ${noMultCount} sem Multiplier): #1 ${top.shortLabel} [${hunterStatusLabel(top.hunterStatus)}] | ${top.deliveredCandles ?? 0} velas (${(top.deliveredSpanDays ?? 0).toFixed(1)}d) | E(R) ${top.oosExpectancyR >= 0 ? '+' : ''}${top.oosExpectancyR.toFixed(2)}R`
           );
 
           if (
             riskConfigRef.current.autoRotateToBestAsset &&
             top.dataSource === 'DERIV_WS' &&
             top.hunterStatus === 'APROVADO' &&
+            (top.catalogStatus ?? 'MULTIPLIER_READY') === 'MULTIPLIER_READY' &&
             positionsRef.current.length === 0 &&
             top.symbol !== selectedSymbolRef.current
           ) {
@@ -2540,7 +3209,7 @@ export function ApexOmniDeskV10({
         spec: activeSpec,
         config: riskConfigRef.current,
         dataSource: 'DERIV_WS',
-        numTestedTrials: Math.max(1, hunterResults.length || 16),
+        numTestedTrials: countEligibleTestedTrials(hunterResults, 16),
         timeframe: activeTf,
         timeframesTestedCount: testedTimeframesRef.current.size,
         realCostStore: realCostStoreRef.current,
@@ -2749,6 +3418,8 @@ export function ApexOmniDeskV10({
     URL.revokeObjectURL(url);
   }, []);
 
+  const realPilotGate = useMemo(() => evaluateRealPilotGate(realPilotState), [realPilotState]);
+
   // ---- Exportar Relatório Post-Mortem JSON Completo (schema omni-v10-postmortem-2.0) ----
   const exportPostMortem = useCallback(async () => {
     const idbLedger = await omniV10SignalLedger.exportRecent(500).catch(() => []);
@@ -2779,6 +3450,11 @@ export function ApexOmniDeskV10({
       sessionMetrics,
       governanceState,
       realModeGate,
+      realPilot: {
+        state: realPilotState,
+        gate: realPilotGate,
+        sessionConfirmed: realPilotConfirmed,
+      },
       deepValidationResult: deepValidation.result,
       hunterResults,
       openPositions: positions,
@@ -2822,6 +3498,9 @@ export function ApexOmniDeskV10({
     sessionMetrics,
     governanceState,
     realModeGate,
+    realPilotState,
+    realPilotGate,
+    realPilotConfirmed,
     deepValidation.result,
     hunterResults,
     positions,
@@ -2836,6 +3515,23 @@ export function ApexOmniDeskV10({
     timeframeCostMatrix,
   ]);
 
+  const hunterCatalogStats = useMemo(() => {
+    let multiplierReady = 0;
+    let marketClosed = 0;
+    let noMultiplier = 0;
+    for (const r of hunterResults) {
+      if (r.catalogStatus === 'MARKET_CLOSED') marketClosed += 1;
+      else if (r.catalogStatus === 'NO_MULTIPLIER') noMultiplier += 1;
+      else multiplierReady += 1;
+    }
+    return {
+      total: hunterResults.length,
+      multiplierReady,
+      marketClosed,
+      noMultiplier,
+    };
+  }, [hunterResults]);
+
   const filteredHunterResults = useMemo(() => {
     const q = hunterSearch.trim().toLowerCase();
     if (!q) return hunterResults;
@@ -2843,7 +3539,10 @@ export function ApexOmniDeskV10({
       (r) =>
         r.symbol.toLowerCase().includes(q) ||
         r.label.toLowerCase().includes(q) ||
-        r.verdict.toLowerCase().includes(q)
+        r.verdict.toLowerCase().includes(q) ||
+        (r.blockReason ?? '').toLowerCase().includes(q) ||
+        (r.catalogStatus === 'MARKET_CLOSED' && 'mercado fechado'.includes(q)) ||
+        (r.catalogStatus === 'NO_MULTIPLIER' && 'sem multiplier'.includes(q))
     );
   }, [hunterResults, hunterSearch]);
 
@@ -2924,7 +3623,9 @@ export function ApexOmniDeskV10({
               <span className="font-mono tabular-nums">
                 Mult x{currentRecommendedMultiplier}
                 {!coherentMultiplierCheck.coherent ? ' (incoerente)' : ''} ·{' '}
-                {riskConfig.stakeMode === 'BAYESIAN_KELLY'
+                {executionMode === 'DERIV_API_REAL_PILOT'
+                  ? `Piloto Real $${realPilotState.config.stakeUsd.toFixed(2)} (${realPilotState.pilotTradesCount}/${REAL_PILOT_MAX_TRADES}t · perda $${realPilotState.pilotCumulativeLossUsd.toFixed(2)}/$${REAL_PILOT_MAX_CUMULATIVE_LOSS_USD.toFixed(0)})`
+                  : riskConfig.stakeMode === 'BAYESIAN_KELLY'
                   ? activeTrioSizing.isCollectionMode
                     ? `Stake $${activeTrioSizing.stakeUsd.toFixed(2)} (Coleta)`
                     : activeTrioSizing.shouldSkip
@@ -2932,7 +3633,7 @@ export function ApexOmniDeskV10({
                     : `Stake $${activeTrioSizing.stakeUsd.toFixed(2)}`
                   : `Stake $${riskConfig.fixedStakeUsd.toFixed(2)} (Risco $${fixedStakeRealRiskUsd.toFixed(2)})`}
               </span>
-              {activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL' && (
+              {activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode) && (
                 <>
                   <span>·</span>
                   <span
@@ -2998,6 +3699,8 @@ export function ApexOmniDeskV10({
                 Boolean(hardLockReason) ||
                 governanceState.championStatus === 'DEMOTED_NO_TRADE' ||
                 (executionMode === 'DERIV_API_REAL' && (!realModeConfirmed || !realModeGate.eligible)) ||
+                (executionMode === 'DERIV_API_REAL_PILOT' &&
+                  (!realPilotConfirmed || !realPilotGate.eligibleToConfirm)) ||
                 dataSource !== 'DERIV_WS' ||
                 account.connectionState === 'FALLBACK_SIM' ||
                 account.connectionState === 'ERROR' ||
@@ -3148,11 +3851,12 @@ export function ApexOmniDeskV10({
         {/* Barra de Modo de Execução + Seletor Universal de Ativo Deriv + Presets de Banca */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
           <div className="flex flex-wrap items-center gap-2" data-tip="omni-v10-mode-selector">
-            <div className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 text-xs">
+            <div className="inline-flex flex-wrap rounded-md border border-border bg-muted/40 p-0.5 text-xs">
               {(
                 [
                   { id: 'DERIV_LIVE_PAPER', label: 'Deriv Ao Vivo (Paper Realista)' },
                   { id: 'DERIV_API_DEMO', label: 'Deriv API Demo' },
+                  { id: 'DERIV_API_REAL_PILOT', label: 'Piloto Real' },
                   { id: 'DERIV_API_REAL', label: 'Deriv API Real' },
                 ] as const
               ).map((m) => (
@@ -3162,6 +3866,7 @@ export function ApexOmniDeskV10({
                   onClick={() => {
                     setArmed(false);
                     setRealModeConfirmed(false);
+                    setRealPilotConfirmed(false);
                     setExecutionMode(m.id);
                     if (m.id === 'DERIV_LIVE_PAPER') {
                       setAccount((prev) => ({
@@ -3176,6 +3881,8 @@ export function ApexOmniDeskV10({
                     executionMode === m.id
                       ? m.id === 'DERIV_API_REAL'
                         ? 'bg-rose-600 text-white'
+                        : m.id === 'DERIV_API_REAL_PILOT'
+                        ? 'bg-amber-600 text-white'
                         : 'bg-background text-foreground shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
@@ -3420,18 +4127,128 @@ export function ApexOmniDeskV10({
           </div>
         )}
 
-        {/* Avisos Contextuais (Credenciais Deriv, Confirmação Real, Travas) */}
+        {/* Avisos Contextuais (Credenciais Deriv, Piloto Real, Confirmação Real, Travas) */}
         {(executionMode === 'DERIV_API_DEMO' && !credsStatus.hasDemoCreds) ||
-        (executionMode === 'DERIV_API_REAL' && !credsStatus.hasRealCreds) ? (
+        (isRealAccountMode(executionMode) && !credsStatus.hasRealCreds) ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
             <span>
-              Nenhum token Deriv ({executionMode === 'DERIV_API_REAL' ? 'REAL' : 'DEMO'}) foi encontrado nas configurações do Claritas.
+              Nenhum token Deriv ({isRealAccountMode(executionMode) ? 'REAL' : 'DEMO'}) foi encontrado nas configurações do Claritas.
             </span>
             <Link href="/settings" className="font-semibold underline whitespace-nowrap">
               Configurar conta Deriv em Configurações
             </Link>
           </div>
         ) : null}
+
+        {executionMode === 'DERIV_API_REAL_PILOT' && (
+          <div
+            data-testid="omni-v10-real-pilot-panel"
+            className={cn(
+              'flex flex-col gap-2 rounded-md border px-3 py-2.5 text-xs',
+              realPilotGate.pilotExhausted
+                ? 'border-rose-500/50 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                : realPilotConfirmed && realPilotGate.eligibleToConfirm
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-col gap-0.5">
+                <span className="font-semibold">
+                  Modo Piloto Real — Demo Automático: {realPilotGate.demoAutoCleanTradesCount}/
+                  {REAL_PILOT_REQUIRED_AUTO_DEMO_TRADES} sem erro
+                  {realPilotGate.demoAutoExecutionErrorsCount > 0
+                    ? ` (${realPilotGate.demoAutoExecutionErrorsCount} erro(s) registrados)`
+                    : ''}{' '}
+                  · Trades Piloto: {realPilotGate.pilotTradesCount}/{REAL_PILOT_MAX_TRADES} · Perda acumulada: US${' '}
+                  {realPilotGate.pilotCumulativeLossUsd.toFixed(2)} / US$ {REAL_PILOT_MAX_CUMULATIVE_LOSS_USD.toFixed(2)}
+                </span>
+                <span className="text-[11px] opacity-90">
+                  {realPilotGate.reason} Contadores persistentes (não zeram por dia, recarga, preset ou versão). Filtro de custo (≤10%), travas, Kill Switch e Gate Real normal permanecem intactos.
+                </span>
+              </div>
+
+              {!realPilotConfirmed ? (
+                <Button
+                  size="sm"
+                  variant={realPilotGate.eligibleToConfirm ? 'destructive' : 'outline'}
+                  disabled={!realPilotGate.eligibleToConfirm || !credsStatus.hasRealCreds}
+                  onClick={() => {
+                    setRealPilotConfirmed(true);
+                    pushLog(
+                      'GUARD',
+                      selectedSymbolRef.current,
+                      `Piloto Real confirmado explicitamente para esta sessão (stake US$ ${realPilotState.config.stakeUsd.toFixed(2)}, máx ${realPilotState.config.maxConcurrentPositions} posição(ões), saldo ${realPilotGate.pilotTradesRemaining}/${REAL_PILOT_MAX_TRADES} trades e US$ ${realPilotGate.pilotRemainingLossBudgetUsd.toFixed(2)} de perda).`
+                    );
+                  }}
+                  className="h-7 text-xs whitespace-nowrap"
+                >
+                  {realPilotGate.pilotExhausted
+                    ? 'Piloto Real Encerrado (Limite Atingido)'
+                    : realPilotGate.eligibleToConfirm
+                    ? 'Confirmar Piloto Real nesta Sessão'
+                    : `Bloqueado (${realPilotGate.demoAutoCleanTradesCount}/${REAL_PILOT_REQUIRED_AUTO_DEMO_TRADES} Demo Auto)`}
+                </Button>
+              ) : (
+                <span className="inline-flex items-center rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold">
+                  Sessão Piloto Real Confirmada
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 border-t border-current/15 pt-2 text-[11px]">
+              <label className="inline-flex items-center gap-1.5">
+                <span className="font-medium">Stake Piloto (US$):</span>
+                <GovernedNumberInput
+                  min={1}
+                  max={10}
+                  step={0.5}
+                  value={realPilotState.config.stakeUsd}
+                  parse={(raw) => {
+                    const n = Number(raw);
+                    return Number.isFinite(n) && n >= 1 ? Number(n.toFixed(2)) : 1;
+                  }}
+                  onCommit={(nextStake) => {
+                    setRealPilotState((prev) => {
+                      const next = updateRealPilotConfig(prev, { stakeUsd: nextStake });
+                      realPilotStateRef.current = next;
+                      return next;
+                    });
+                  }}
+                  aria-label="Stake do Piloto Real em USD"
+                  className="h-7 w-20 rounded border border-border bg-background px-2 font-mono text-xs text-foreground tabular-nums"
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-1.5">
+                <span className="font-medium">Posições simultâneas:</span>
+                <GovernedNumberInput
+                  min={1}
+                  max={5}
+                  step={1}
+                  value={realPilotState.config.maxConcurrentPositions}
+                  parse={(raw) => {
+                    const n = Math.round(Number(raw));
+                    return Number.isFinite(n) && n >= 1 ? Math.min(5, n) : 1;
+                  }}
+                  onCommit={(nextMaxPos) => {
+                    setRealPilotState((prev) => {
+                      const next = updateRealPilotConfig(prev, { maxConcurrentPositions: nextMaxPos });
+                      realPilotStateRef.current = next;
+                      return next;
+                    });
+                  }}
+                  aria-label="Posições simultâneas do Piloto Real"
+                  className="h-7 w-16 rounded border border-border bg-background px-2 font-mono text-xs text-foreground tabular-nums"
+                />
+              </label>
+
+              <span className="font-mono opacity-85">
+                Padrão: US$ 1,00 · 1 posição · teto fixo 30 trades / US$ 10,00 perda acumulada
+              </span>
+            </div>
+          </div>
+        )}
 
         {executionMode === 'DERIV_API_REAL' && credsStatus.hasRealCreds && !realModeConfirmed && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
@@ -3598,19 +4415,32 @@ export function ApexOmniDeskV10({
                 variant="outline"
                 disabled={
                   !lastTick ||
-                  positions.length >= riskConfig.maxConcurrentPositions ||
-                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
+                  positions.length >=
+                    (executionMode === 'DERIV_API_REAL_PILOT'
+                      ? realPilotState.config.maxConcurrentPositions
+                      : riskConfig.maxConcurrentPositions) ||
+                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)) ||
+                  (executionMode === 'DERIV_API_REAL_PILOT' &&
+                    (!realPilotGate.eligibleToConfirm || !realPilotConfirmed))
                 }
                 title={
                   !lastTick
                     ? 'Aguardando cotação do ativo'
-                    : positions.length >= riskConfig.maxConcurrentPositions
-                    ? `Limite de ${riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    : positions.length >=
+                      (executionMode === 'DERIV_API_REAL_PILOT'
+                        ? realPilotState.config.maxConcurrentPositions
+                        : riskConfig.maxConcurrentPositions)
+                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? realPilotState.config.maxConcurrentPositions : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
                     : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
                     ? 'Conta Real bloqueada pelo Gate de Governança'
+                    : executionMode === 'DERIV_API_REAL_PILOT' &&
+                      (!realPilotGate.eligibleToConfirm || !realPilotConfirmed)
+                    ? realPilotGate.reason
                     : !coherentMultiplierCheck.coherent
                     ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
-                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL'
+                    : executionMode === 'DERIV_API_REAL_PILOT'
+                    ? `Abrir MULTUP no Piloto Real ($${realPilotState.config.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode)
                     ? `Abrir MULTUP manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
                     : `Abrir MULTUP manual (x${currentRecommendedMultiplier})`
                 }
@@ -3625,19 +4455,32 @@ export function ApexOmniDeskV10({
                 variant="outline"
                 disabled={
                   !lastTick ||
-                  positions.length >= riskConfig.maxConcurrentPositions ||
-                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed))
+                  positions.length >=
+                    (executionMode === 'DERIV_API_REAL_PILOT'
+                      ? realPilotState.config.maxConcurrentPositions
+                      : riskConfig.maxConcurrentPositions) ||
+                  (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)) ||
+                  (executionMode === 'DERIV_API_REAL_PILOT' &&
+                    (!realPilotGate.eligibleToConfirm || !realPilotConfirmed))
                 }
                 title={
                   !lastTick
                     ? 'Aguardando cotação do ativo'
-                    : positions.length >= riskConfig.maxConcurrentPositions
-                    ? `Limite de ${riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    : positions.length >=
+                      (executionMode === 'DERIV_API_REAL_PILOT'
+                        ? realPilotState.config.maxConcurrentPositions
+                        : riskConfig.maxConcurrentPositions)
+                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? realPilotState.config.maxConcurrentPositions : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
                     : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
                     ? 'Conta Real bloqueada pelo Gate de Governança'
+                    : executionMode === 'DERIV_API_REAL_PILOT' &&
+                      (!realPilotGate.eligibleToConfirm || !realPilotConfirmed)
+                    ? realPilotGate.reason
                     : !coherentMultiplierCheck.coherent
                     ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
-                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL'
+                    : executionMode === 'DERIV_API_REAL_PILOT'
+                    ? `Abrir MULTDOWN no Piloto Real ($${realPilotState.config.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode)
                     ? `Abrir MULTDOWN manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
                     : `Abrir MULTDOWN manual (x${currentRecommendedMultiplier})`
                 }
@@ -3859,7 +4702,7 @@ export function ApexOmniDeskV10({
                   <span>·</span>
                   <span>f* {(kellySnapshot.quarterKellyFraction * 100).toFixed(1)}%</span>
                 </div>
-                {activeTrioSizing.isCollectionMode && executionMode !== 'DERIV_API_REAL' && (
+                {activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode) && (
                   <div className="mt-1 font-mono text-[10px] tabular-nums text-sky-700 dark:text-sky-300">
                     Amostra do trio: {activeTrioSizing.trioSampleCount}/{activeTrioSizing.collectionMinTrades} trades — Kelly assume após{' '}
                     {activeTrioSizing.collectionMinTrades} (indisponível em Conta Real).
@@ -3961,6 +4804,11 @@ export function ApexOmniDeskV10({
             {(
               [
                 { id: 'HUNTER', label: `Caçador OOS ${selectedTimeframe} (${hunterResults.length})`, icon: Radar },
+                {
+                  id: 'RADAR',
+                  label: `Radar Top 8 (${radarSymbols.length}/${MAX_RADAR_WATCHLIST_SLOTS}${radarAutoExecute && armed ? ' · Auto' : ''})`,
+                  icon: Radar,
+                },
                 { id: 'POSITIONS', label: `Posições & Histórico (${positions.length}/${closedTrades.length})`, icon: Layers },
                 { id: 'ARENA', label: 'Arena Shadow (3 Modelos)', icon: Trophy },
                 { id: 'GOVERNANCE', label: 'Governança & Matemática', icon: SlidersHorizontal },
@@ -4062,6 +4910,16 @@ export function ApexOmniDeskV10({
                 >
                   <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', hunterScanning && 'animate-spin')} />
                   Re-Escanear OOS
+                </Button>
+
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleLoadTop8FromHunter}
+                  className="h-8 text-xs whitespace-nowrap"
+                >
+                  <Radar className="mr-1.5 h-3.5 w-3.5" />
+                  Enviar Top 8 → Radar
                 </Button>
 
                 <Button
@@ -4170,26 +5028,67 @@ export function ApexOmniDeskV10({
                       </div>
                     )}
                     {deepValidation.result.backtestBlocks &&
-                      deepValidation.result.backtestBlocks.totalBlockedBars > 0 && (
-                        <div className="rounded border border-border/70 bg-background/60 px-2.5 py-1.5 text-[10px]">
-                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-muted-foreground">
-                            <span className="font-sans font-semibold text-foreground">
-                              Diagnóstico de bloqueios no backtest (stake unitário):
-                            </span>
-                            <span>
-                              {deepValidation.result.backtestBlocks.totalBlockedBars.toLocaleString()} /{' '}
-                              {deepValidation.result.backtestBlocks.totalEvaluatedBars.toLocaleString()} barras bloqueadas
-                            </span>
-                          </div>
-                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
-                            {deepValidation.result.backtestBlocks.topReasons.slice(0, 4).map((entry) => (
-                              <span key={`${entry.category}-${entry.reason}`}>
-                                [{entry.category}] {entry.count}x — {entry.reason}
+                      deepValidation.result.backtestBlocks.totalBlockedBars > 0 && (() => {
+                        const bb = deepValidation.result.backtestBlocks;
+                        const categorySummary = (
+                          Object.entries(bb.byCategory) as Array<[OmniV10BlockCategory, number]>
+                        )
+                          .filter(([, count]) => count > 0)
+                          .sort((a, b) => b[1] - a[1]);
+                        return (
+                          <div className="rounded border border-border/70 bg-background/60 px-2.5 py-2 text-[10px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-muted-foreground">
+                              <span className="font-sans font-semibold text-foreground">
+                                Diagnóstico de bloqueios no backtest (stake unitário):
                               </span>
-                            ))}
+                              <span>
+                                {bb.totalBlockedBars.toLocaleString()} /{' '}
+                                {bb.totalEvaluatedBars.toLocaleString()} barras bloqueadas
+                                {(bb.otherStrategyRegimeBars ?? 0) > 0 && (
+                                  <>
+                                    {' '}
+                                    · {(bb.otherStrategyRegimeBars ?? 0).toLocaleString()} de outro
+                                    regime
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                            {categorySummary.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[10px] tabular-nums">
+                                {categorySummary.map(([cat, count]) => {
+                                  const isExecVeto =
+                                    cat === 'CUSTO' || cat === 'STOP_CLAMP' || cat === 'KELLY';
+                                  const pct =
+                                    bb.totalBlockedBars > 0
+                                      ? ((count / bb.totalBlockedBars) * 100).toFixed(1)
+                                      : '0.0';
+                                  return (
+                                    <span
+                                      key={cat}
+                                      className={cn(
+                                        'rounded border px-1.5 py-0.5',
+                                        isExecVeto
+                                          ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold'
+                                          : 'border-border/70 bg-muted/40 text-muted-foreground'
+                                      )}
+                                      title={BLOCK_CATEGORY_LABELS[cat]}
+                                    >
+                                      {cat}: {count.toLocaleString()} ({pct}%)
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            <div className="mt-1.5 flex flex-col gap-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                              {bb.topReasons.slice(0, 4).map((entry) => (
+                                <span key={`${entry.category}-${entry.reason}`}>
+                                  [{entry.category}] {entry.count.toLocaleString()}x — {entry.reason}
+                                </span>
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                   </div>
                 )}
               </div>
@@ -4199,7 +5098,7 @@ export function ApexOmniDeskV10({
               <div className="mb-3 rounded-md border border-border bg-muted/30 p-3 text-xs">
                 <div className="flex items-center justify-between">
                   <span>
-                    Executando Triagem Walk-Forward Out-of-Sample em {selectedTimeframe} (download paginado Deriv + spread p75 + correção Holm/DSR completa)...
+                    Varrendo catálogo completo Deriv em {selectedTimeframe} (verificação MULTUP/MULTDOWN via contracts_for em fila limitada + download paginado + Holm/DSR)...
                   </span>
                   <span className="font-mono tabular-nums">
                     {hunterProgress.done}/{hunterProgress.total || '...'}
@@ -4217,6 +5116,28 @@ export function ApexOmniDeskV10({
                     }}
                   />
                 </div>
+              </div>
+            )}
+
+            {hunterCatalogStats.total > 0 && (
+              <div
+                data-testid="hunter-catalog-summary"
+                className="mb-2 flex flex-wrap items-center gap-3 rounded-md border border-border/70 bg-muted/20 px-3 py-1.5 font-mono text-[11px] tabular-nums text-muted-foreground"
+              >
+                <span className="font-sans font-medium text-foreground">
+                  Catálogo completo ({hunterCatalogStats.total} ativos):
+                </span>
+                <span className="text-emerald-700 dark:text-emerald-400">
+                  Com Multiplier: {hunterCatalogStats.multiplierReady}
+                </span>
+                <span>·</span>
+                <span className="text-slate-600 dark:text-slate-400">
+                  Mercado fechado: {hunterCatalogStats.marketClosed}
+                </span>
+                <span>·</span>
+                <span className="text-amber-700 dark:text-amber-400">
+                  Sem Multiplier: {hunterCatalogStats.noMultiplier}
+                </span>
               </div>
             )}
 
@@ -4242,20 +5163,24 @@ export function ApexOmniDeskV10({
                     <tr>
                       <td colSpan={11} className="py-8 text-center text-muted-foreground">
                         {hunterScanning
-                          ? `Aguardando velas ${selectedTimeframe} paginadas da Deriv...`
-                          : `Clique em "Re-Escanear OOS" para avaliar os ativos da Deriv em ${selectedTimeframe}.`}
+                          ? `Aguardando verificação contracts_for e velas ${selectedTimeframe} da Deriv...`
+                          : `Clique em "Re-Escanear OOS" para varrer todos os ativos da Deriv em ${selectedTimeframe}.`}
                       </td>
                     </tr>
                   ) : (
                     filteredHunterResults.map((row) => {
                       const isActive = row.symbol === selectedSymbol;
                       const rowTf = row.timeframe ?? selectedTimeframe;
+                      const isMarketClosed = row.catalogStatus === 'MARKET_CLOSED';
+                      const isNoMultiplier = row.catalogStatus === 'NO_MULTIPLIER';
+                      const isUnavailable = isMarketClosed || isNoMultiplier;
                       return (
                         <tr
                           key={`${row.symbol}-${rowTf}`}
                           className={cn(
                             'h-10 transition-colors hover:bg-muted/40',
-                            isActive && 'bg-primary/5'
+                            isActive && 'bg-primary/5',
+                            isUnavailable && 'opacity-75'
                           )}
                         >
                           <td className="py-2 pr-3">
@@ -4264,22 +5189,44 @@ export function ApexOmniDeskV10({
                             </div>
                             <div className="font-mono text-[10px] text-muted-foreground">
                               {row.symbol} · {row.dataSource === 'DERIV_WS' ? 'Deriv' : 'Sim'} ·{' '}
-                              {row.spreadSource === 'MEASURED_P75' ? 'p75 real' : 'spread est.'}
+                              {isMarketClosed
+                                ? 'mercado fechado'
+                                : isNoMultiplier
+                                ? 'sem Multiplier'
+                                : row.spreadSource === 'MEASURED_P75'
+                                ? 'p75 real'
+                                : 'spread est.'}
                             </div>
                           </td>
                           <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums text-foreground">
-                            {row.compositeScore}
+                            {isUnavailable ? '—' : row.compositeScore}
                           </td>
                           <td className="py-2 px-2">
-                            <span
-                              data-testid="hunter-status-badge"
-                              className={cn(
-                                'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap',
-                                hunterStatusStyle(row.hunterStatus)
-                              )}
-                            >
-                              {hunterStatusLabel(row.hunterStatus)}
-                            </span>
+                            {isMarketClosed ? (
+                              <span
+                                data-testid="hunter-status-badge"
+                                className="inline-flex items-center rounded border border-slate-500/40 bg-slate-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                              >
+                                MERCADO FECHADO
+                              </span>
+                            ) : isNoMultiplier ? (
+                              <span
+                                data-testid="hunter-status-badge"
+                                className="inline-flex items-center rounded border border-zinc-500/40 bg-zinc-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-700 dark:text-zinc-300 whitespace-nowrap"
+                              >
+                                SEM MULTIPLIER
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="hunter-status-badge"
+                                className={cn(
+                                  'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap',
+                                  hunterStatusStyle(row.hunterStatus)
+                                )}
+                              >
+                                {hunterStatusLabel(row.hunterStatus)}
+                              </span>
+                            )}
                             {row.blockReason && (
                               <div className="mt-0.5 max-w-[210px] truncate text-[10px] font-normal text-muted-foreground" title={row.blockReason}>
                                 {row.blockReason}
@@ -4287,57 +5234,102 @@ export function ApexOmniDeskV10({
                             )}
                           </td>
                           <td className="py-2 px-2 text-right font-mono text-[11px] tabular-nums text-muted-foreground">
-                            <div>{(row.deliveredCandles ?? 0).toLocaleString()} velas</div>
-                            <div className="text-[10px]">
-                              {fmtPtBr(row.deliveredSpanDays ?? 0, 1)}d · {row.totalHypothesesTested ?? 6} hip.
-                            </div>
+                            {isUnavailable ? (
+                              <span>—</span>
+                            ) : (
+                              <>
+                                <div>{(row.deliveredCandles ?? 0).toLocaleString()} velas</div>
+                                <div className="text-[10px]">
+                                  {fmtPtBr(row.deliveredSpanDays ?? 0, 1)}d · {row.totalHypothesesTested ?? 6} hip.
+                                </div>
+                              </>
+                            )}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums">
-                            <div>H {row.hurstExponent.toFixed(2)}</div>
-                            <div className="text-[10px] text-muted-foreground">ER {row.kaufmanEr.toFixed(2)}</div>
+                            {isUnavailable ? (
+                              <span className="text-muted-foreground">—</span>
+                            ) : (
+                              <>
+                                <div>H {row.hurstExponent.toFixed(2)}</div>
+                                <div className="text-[10px] text-muted-foreground">ER {row.kaufmanEr.toFixed(2)}</div>
+                              </>
+                            )}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums">
-                            {row.oosTrades}
+                            {isUnavailable ? '—' : row.oosTrades}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums">
-                            {row.oosWinRate.toFixed(0)}%
+                            {isUnavailable ? '—' : `${row.oosWinRate.toFixed(0)}%`}
                           </td>
                           <td
                             className={cn(
                               'py-2 px-2 text-right font-mono font-semibold tabular-nums',
-                              row.oosExpectancyR >= 0
+                              isUnavailable
+                                ? 'text-muted-foreground'
+                                : row.oosExpectancyR >= 0
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : 'text-rose-600 dark:text-rose-400'
                             )}
                           >
-                            <div>
-                              {row.oosExpectancyR >= 0 ? '+' : ''}
-                              {row.oosExpectancyR.toFixed(2)}R
-                            </div>
-                            <div className="text-[10px] font-normal text-muted-foreground">
-                              IC≥{row.bootstrapLowerCiR.toFixed(2)} · DSR {(row.deflatedSharpeProb * 100).toFixed(0)}%
-                            </div>
+                            {isUnavailable ? (
+                              <span>—</span>
+                            ) : (
+                              <>
+                                <div>
+                                  {row.oosExpectancyR >= 0 ? '+' : ''}
+                                  {row.oosExpectancyR.toFixed(2)}R
+                                </div>
+                                <div className="text-[10px] font-normal text-muted-foreground">
+                                  IC≥{row.bootstrapLowerCiR.toFixed(2)} · DSR {(row.deflatedSharpeProb * 100).toFixed(0)}%
+                                </div>
+                              </>
+                            )}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums">
-                            {row.oosProfitFactorLabel}
+                            {isUnavailable ? '—' : row.oosProfitFactorLabel}
                           </td>
                           <td className="py-2 px-2 text-muted-foreground">
-                            {row.recommendedStrategy === 'TREND_KALMAN_BREAKOUT'
-                              ? 'Kalman Breakout'
-                              : row.recommendedStrategy === 'MEAN_REV_KELTNER_OU'
-                              ? 'Keltner OU'
-                              : 'Não operar'}{' '}
-                            · <span className="font-mono">x{row.recommendedMultiplier}</span>
+                            {isMarketClosed ? (
+                              <span>Mercado fechado</span>
+                            ) : isNoMultiplier ? (
+                              <span>Sem Multiplier</span>
+                            ) : (
+                              <>
+                                {row.recommendedStrategy === 'TREND_KALMAN_BREAKOUT'
+                                  ? 'Kalman Breakout'
+                                  : row.recommendedStrategy === 'MEAN_REV_KELTNER_OU'
+                                  ? 'Keltner OU'
+                                  : 'Não operar'}{' '}
+                                · <span className="font-mono">x{row.recommendedMultiplier}</span>
+                              </>
+                            )}
                           </td>
                           <td className="py-2 pl-2 text-right">
-                            <Button
-                              size="sm"
-                              variant={isActive ? 'secondary' : 'outline'}
-                              onClick={() => handleSelectSymbol(row.symbol)}
-                              className="h-7 text-[11px] whitespace-nowrap"
-                            >
-                              {isActive ? 'Ativo' : 'Selecionar'}
-                            </Button>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              {!isUnavailable && (
+                                <Button
+                                  size="sm"
+                                  variant={radarSymbols.includes(row.symbol) ? 'secondary' : 'ghost'}
+                                  onClick={() => handleToggleSymbolInRadar(row.symbol)}
+                                  className="h-7 px-2 text-[10px] whitespace-nowrap"
+                                  title={
+                                    radarSymbols.includes(row.symbol)
+                                      ? 'Remover do Radar Top 8'
+                                      : 'Adicionar ao Radar Top 8 (máx 8 ativos simultâneos)'
+                                  }
+                                >
+                                  {radarSymbols.includes(row.symbol) ? 'No Radar' : '+ Radar'}
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant={isActive ? 'secondary' : 'outline'}
+                                onClick={() => handleSelectSymbol(row.symbol)}
+                                className="h-7 text-[11px] whitespace-nowrap"
+                              >
+                                {isActive ? 'Ativo' : 'Selecionar'}
+                              </Button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -4347,6 +5339,47 @@ export function ApexOmniDeskV10({
               </table>
             </div>
           </div>
+        )}
+
+        {/* ---------- ABA 1B: RADAR SIMULTÂNEO TOP 8 ---------- */}
+        {activeTab === 'RADAR' && (
+          <OmniV10RadarTop8Panel
+            slots={orderedRadarSlots}
+            selectedSymbol={selectedSymbol}
+            timeframe={selectedTimeframe}
+            feedState={radarFeedState}
+            monitoringEnabled={radarMonitoringEnabled}
+            onToggleMonitoring={() => setRadarMonitoringEnabled((v) => !v)}
+            radarAutoExecute={radarAutoExecute}
+            onToggleAutoExecute={(enabled) => {
+              setRadarAutoExecute(enabled);
+              pushLog(
+                enabled ? 'GUARD' : 'INFO',
+                selectedSymbolRef.current,
+                enabled
+                  ? `Execução Orquestrada do Radar Top 8 HABILITADA (limite global ${
+                      executionMode === 'DERIV_API_REAL_PILOT'
+                        ? realPilotState.config.maxConcurrentPositions
+                        : riskConfig.maxConcurrentPositions
+                    } pos., anti-correlação máx 1/classe, filtro custo <= 10%).`
+                  : 'Execução Orquestrada do Radar Top 8 DESATIVADA (apenas monitoramento visual).'
+              );
+            }}
+            engineArmed={armed}
+            executionMode={executionMode}
+            openPositionsCount={positions.length}
+            effectiveMaxConcurrent={
+              executionMode === 'DERIV_API_REAL_PILOT'
+                ? realPilotState.config.maxConcurrentPositions
+                : riskConfig.maxConcurrentPositions
+            }
+            hunterEligibleCount={hunterEligibleCount}
+            onLoadTop8FromHunter={handleLoadTop8FromHunter}
+            onFocusSymbol={(sym) => {
+              handleSelectSymbol(sym);
+            }}
+            onRemoveSymbol={handleRemoveSymbolFromRadar}
+          />
         )}
 
         {/* ---------- ABA 2: POSIÇÕES ABERTAS, CURVA DE CAPITAL & HISTÓRICO ---------- */}
@@ -4780,8 +5813,8 @@ export function ApexOmniDeskV10({
                   className="h-8 rounded border border-border bg-card px-2 font-mono tabular-nums"
                 />
                 <span className="font-mono text-[10px] text-muted-foreground">
-                  {executionMode === 'DERIV_API_REAL'
-                    ? 'Modo Coleta bloqueado em Conta Real — Kelly estrito obrigatório.'
+                  {isRealAccountMode(executionMode)
+                    ? 'Modo Coleta bloqueado em Conta Real / Piloto Real.'
                     : activeTrioSizing.isCollectionMode
                     ? `Coleta ativa no trio: ${activeTrioSizing.trioSampleCount}/${activeTrioSizing.collectionMinTrades} trades ($${DERIV_MIN_MULTIPLIER_STAKE_USD.toFixed(2)} fixo)`
                     : `Trio atual: ${activeTrioSizing.trioSampleCount}/${activeTrioSizing.collectionMinTrades} trades (Kelly no controle)`}

@@ -1771,7 +1771,7 @@ export function resolveTrioSizingMode(params: {
 
   if (kellySizing.shouldSkip) {
     const reason =
-      params.executionMode === 'DERIV_API_REAL'
+      params.executionMode === 'DERIV_API_REAL' || params.executionMode === 'DERIV_API_REAL_PILOT'
         ? `${kellySizing.skipReason ?? 'Kelly <= 0 — não operar'} (modo coleta indisponível em Conta Real).`
         : hasExplicitSample && sampleCount >= minTrades
         ? `Kelly assumiu após ${sampleCount}/${minTrades} trades no trio e retornou stake zero — parar de operar esse trio (${kellySizing.skipReason ?? 'f* <= 0'}).`
@@ -2649,6 +2649,66 @@ export function classifyBacktestBlockReason(
   return 'OUTROS';
 }
 
+/**
+ * Normaliza motivos dinâmicos de bloqueio (que contêm percentuais, valores em USD ou Z-scores
+ * diferentes em cada vela) para evitar fragmentação em `topReasons` e revelar o verdadeiro gargalo.
+ */
+export function normalizeBacktestBlockReason(reason: string): string {
+  const trimmed = reason.trim();
+  const lower = trimmed.toLowerCase();
+
+  if (lower.includes('filtro de custo') || lower.includes('cost_r=')) {
+    return 'Custo estimado excedeu o teto de 10.0% do stop (cost_R > 10%)';
+  }
+  if (lower.includes('spread/atr')) {
+    return 'Spread/ATR acima do teto permitido';
+  }
+  if (lower.includes('stop planejado') && lower.includes('mínimo da corretora')) {
+    return 'Stop planejado abaixo do mínimo da corretora (desvio > 5%)';
+  }
+  if (lower.includes('stop planejado') && lower.includes('limite seguro do stake')) {
+    return 'Stop planejado excede limite seguro do stake (desvio > 5%)';
+  }
+  if (lower.includes('nenhum multiplicador') && lower.includes('stop coerente')) {
+    return 'Nenhum multiplicador mantém o stop coerente (desvio > 5%)';
+  }
+  if (lower.startsWith('entropia ') && lower.includes('teto')) {
+    return 'Entropia acima do teto permitido (ruído elevado)';
+  }
+  if (lower.startsWith('spike extremo detectado')) {
+    return 'Spike extremo detectado (ATR-Z / P-Z / choque de vela)';
+  }
+  if (lower.startsWith('dentro da banda de ruído')) {
+    return 'Dentro da banda de ruído (Hurst / ER / Kalman sem direção estatística)';
+  }
+  return trimmed;
+}
+
+/**
+ * Conta quantos ativos do catálogo do Caçador foram efetivamente elegíveis e testados
+ * (com MULTUP/MULTDOWN e mercado aberto), evitando inflar as hipóteses Holm/DSR
+ * com ativos fechados ou sem Multiplier.
+ */
+export function countEligibleTestedTrials(
+  hunterResults: ReadonlyArray<{
+    catalogStatus?: 'MULTIPLIER_READY' | 'MARKET_CLOSED' | 'NO_MULTIPLIER';
+    hasMultiplierContracts?: boolean;
+  }>,
+  fallbackCount = 16
+): number {
+  if (hunterResults.length === 0) return Math.max(1, fallbackCount);
+  const eligibleCount = hunterResults.filter((r) => {
+    if (r.catalogStatus === 'MARKET_CLOSED' || r.catalogStatus === 'NO_MULTIPLIER') {
+      return false;
+    }
+    if (r.hasMultiplierContracts === false) {
+      return false;
+    }
+    return true;
+  }).length;
+  return Math.max(1, eligibleCount);
+}
+
 export function mergeBacktestBlockDiagnostics(
   items: BacktestBlockDiagnostics[]
 ): BacktestBlockDiagnostics {
@@ -2657,20 +2717,23 @@ export function mergeBacktestBlockDiagnostics(
   let totalEvaluatedBars = 0;
   let totalBlockedBars = 0;
   let totalOpenedTrades = 0;
+  let otherStrategyRegimeBars = 0;
 
   for (const item of items) {
     totalEvaluatedBars += item.totalEvaluatedBars;
     totalBlockedBars += item.totalBlockedBars;
     totalOpenedTrades += item.totalOpenedTrades;
+    otherStrategyRegimeBars += item.otherStrategyRegimeBars ?? 0;
     for (const cat of Object.keys(byCategory) as OmniV10BlockCategory[]) {
       byCategory[cat] += item.byCategory[cat] ?? 0;
     }
     for (const r of item.topReasons) {
-      const prev = reasonMap.get(r.reason);
+      const normalized = normalizeBacktestBlockReason(r.reason);
+      const prev = reasonMap.get(normalized);
       if (prev) {
         prev.count += r.count;
       } else {
-        reasonMap.set(r.reason, { category: r.category, count: r.count });
+        reasonMap.set(normalized, { category: r.category, count: r.count });
       }
     }
   }
@@ -2684,6 +2747,7 @@ export function mergeBacktestBlockDiagnostics(
     totalEvaluatedBars,
     totalBlockedBars,
     totalOpenedTrades,
+    otherStrategyRegimeBars,
     byCategory,
     topReasons,
   };
@@ -2753,16 +2817,18 @@ export function runUnifiedStrategyReplay(params: {
   let totalEvaluatedBars = 0;
   let totalBlockedBars = 0;
   let totalOpenedTrades = 0;
+  let otherStrategyRegimeBars = 0;
 
   const recordBlock = (reason: string, regime?: OmniV10Regime) => {
     totalBlockedBars += 1;
     const category = classifyBacktestBlockReason(reason, regime);
     byCategory[category] += 1;
-    const existing = reasonMap.get(reason);
+    const normalized = normalizeBacktestBlockReason(reason);
+    const existing = reasonMap.get(normalized);
     if (existing) {
       existing.count += 1;
     } else {
-      reasonMap.set(reason, { category, count: 1 });
+      reasonMap.set(normalized, { category, count: 1 });
     }
   };
 
@@ -2786,13 +2852,23 @@ export function runUnifiedStrategyReplay(params: {
 
     if (lastEntryBarTs === bar.timestamp) continue;
 
-    totalEvaluatedBars += 1;
-
     const historySlice = candles.slice(Math.max(0, i - 120), i + 1);
     const tel = computeOmniV10Telemetry(historySlice, [], spec, simConfig, {
       hurstExponent: precomputedHurst?.get(i),
       returnEntropy: precomputedEntropy?.get(i),
     });
+
+    // Barra pertencente ao regime da outra estratégia não é bloqueio da estratégia avaliada
+    if (
+      allowedStrategy &&
+      tel.recommendedStrategy !== 'WAIT' &&
+      tel.recommendedStrategy !== allowedStrategy
+    ) {
+      otherStrategyRegimeBars += 1;
+      continue;
+    }
+
+    totalEvaluatedBars += 1;
 
     if (tel.spreadBlocked) {
       recordBlock(tel.vetoReason ?? 'Spread acima do limite em relação ao ATR', tel.regime);
@@ -2800,13 +2876,6 @@ export function runUnifiedStrategyReplay(params: {
     }
     if (tel.recommendedStrategy === 'WAIT') {
       recordBlock(tel.vetoReason ?? 'Regime neutro (não operar)', tel.regime);
-      continue;
-    }
-    if (allowedStrategy && tel.recommendedStrategy !== allowedStrategy) {
-      recordBlock(
-        `Regime ativo (${tel.recommendedStrategy}) diferente da estratégia avaliada (${allowedStrategy})`,
-        tel.regime
-      );
       continue;
     }
 
@@ -2851,6 +2920,7 @@ export function runUnifiedStrategyReplay(params: {
       totalEvaluatedBars,
       totalBlockedBars,
       totalOpenedTrades,
+      otherStrategyRegimeBars,
       byCategory,
       topReasons,
     },
@@ -3403,10 +3473,20 @@ export function runWalkForwardOosValidation(params: {
     const baseBlockReason =
       summaryReport.blockReason ??
       'Nenhuma estratégia atingiu aprovação individual (>= 200 trades OOS, Holdout >= 40, CI > 0, DSR >= 95%)';
-    blockReason =
-      summaryReport.oosTrades === 0 && topBlock
-        ? `${baseBlockReason} · Principal bloqueio: ${topBlock.category} (${topBlock.count}x) — ${topBlock.reason}`
-        : baseBlockReason;
+    if (summaryReport.oosTrades === 0 && topBlock) {
+      const executionVetoes: string[] = [];
+      if (backtestBlocks.byCategory.CUSTO > 0 && topBlock.category !== 'CUSTO') {
+        executionVetoes.push(`CUSTO (${backtestBlocks.byCategory.CUSTO}x)`);
+      }
+      if (backtestBlocks.byCategory.STOP_CLAMP > 0 && topBlock.category !== 'STOP_CLAMP') {
+        executionVetoes.push(`STOP_CLAMP (${backtestBlocks.byCategory.STOP_CLAMP}x)`);
+      }
+      const vetoSuffix =
+        executionVetoes.length > 0 ? ` · Sinais vetados: ${executionVetoes.join(', ')}` : '';
+      blockReason = `${baseBlockReason} · Principal bloqueio: ${topBlock.category} (${topBlock.count}x) — ${topBlock.reason}${vetoSuffix}`;
+    } else {
+      blockReason = baseBlockReason;
+    }
   }
 
   const recommendedMultiplier = selectOptimalMultiplier(

@@ -9,21 +9,25 @@
 import type {
   AdaptiveGovernanceState,
   OmniV10ClosedTrade,
+  OmniV10DataSource,
   OmniV10DemoTrioBucket,
   OmniV10ExecutableStrategy,
   OmniV10ExecutionMode,
   OmniV10ParamVersion,
+  OmniV10Position,
   OmniV10RiskConfig,
   OmniV10SignalLedgerRecord,
   OmniV10SizingMode,
   OmniV10StrategyParamsSnapshot,
   OmniV10StrategyTag,
   OmniV10Timeframe,
+  PersistedRealPilotState,
 } from '@/types/omni-desk-v10';
 import {
   computeCircularBlockBootstrapLowerCi,
   DEFAULT_COLLECTION_MIN_TRADES,
 } from './omni-v10-quant-engine';
+import { validateRealPilotOrder } from './omni-v10-real-pilot';
 
 export const DEFAULT_DEMO_TRADES_REQUIRED_FOR_REAL = 1200;
 const GOVERNANCE_STORAGE_KEY = 'claritas_omni_v10_governance_v1';
@@ -129,7 +133,7 @@ export function getTrioSampleForSizing(params: {
     return { sampleCount, trioTrades: matchingTrades, trioNetRSeries };
   }
 
-  if (executionMode === 'DERIV_API_REAL') {
+  if (executionMode === 'DERIV_API_REAL' || executionMode === 'DERIV_API_REAL_PILOT') {
     const demoBucket = getDemoTrioStats(version, symbol, strategy, timeframe);
     const realSeries = matchingTrades.map((t) => t.rMultiple);
     const combinedSeries =
@@ -339,8 +343,48 @@ export function validateOrderExecutionGate(params: {
   governance: AdaptiveGovernanceState;
   realModeConfirmed: boolean;
   sizingMode?: OmniV10SizingMode;
+  /** Campos obrigatórios quando mode === 'DERIV_API_REAL_PILOT'. */
+  realPilotState?: PersistedRealPilotState;
+  realPilotConfirmed?: boolean;
+  openPositions?: ReadonlyArray<
+    Pick<OmniV10Position, 'mode' | 'plannedRiskUsd' | 'stopLossUsd' | 'commissionUsd' | 'stakeUsd'>
+  >;
+  proposedStakeUsd?: number;
+  proposedNewRiskUsd?: number;
+  dataSource?: OmniV10DataSource;
 }): { allowed: boolean; reason: string | null } {
   const { mode, symbol, strategy, timeframe, governance, realModeConfirmed, sizingMode } = params;
+
+  if (mode === 'DERIV_API_REAL_PILOT') {
+    if (sizingMode === 'COLETA') {
+      return {
+        allowed: false,
+        reason: 'Piloto Real bloqueado: modo coleta (COLETA) nunca é permitido em conta real.',
+      };
+    }
+    if (governance.championStatus === 'DEMOTED_NO_TRADE') {
+      return {
+        allowed: false,
+        reason: 'Piloto Real bloqueado: campeão rebaixado pelo CUSUM (não operar).',
+      };
+    }
+    if (!params.realPilotState) {
+      return {
+        allowed: false,
+        reason: 'Piloto Real bloqueado: estado persistente do piloto ausente.',
+      };
+    }
+    return validateRealPilotOrder({
+      state: params.realPilotState,
+      pilotSessionConfirmed: Boolean(params.realPilotConfirmed),
+      openPositions: params.openPositions ?? [],
+      proposedStakeUsd: params.proposedStakeUsd ?? params.realPilotState.config.stakeUsd,
+      proposedNewRiskUsd: params.proposedNewRiskUsd ?? params.realPilotState.config.stakeUsd,
+      dataSource: params.dataSource ?? 'DERIV_WS',
+      sizingMode,
+    });
+  }
+
   if (mode !== 'DERIV_API_REAL') {
     return { allowed: true, reason: null };
   }
@@ -828,7 +872,7 @@ export function recordOosValidationOnChampion(
 export function recordClosedTradeInGovernance(
   state: AdaptiveGovernanceState,
   trade: {
-    mode: 'DERIV_LIVE_PAPER' | 'DERIV_API_DEMO' | 'DERIV_API_REAL';
+    mode: OmniV10ExecutionMode;
     dataSource: 'DERIV_WS' | 'FALLBACK_SIM';
     netR: number;
     symbol?: string;
