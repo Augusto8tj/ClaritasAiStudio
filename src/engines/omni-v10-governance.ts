@@ -347,7 +347,7 @@ export function validateOrderExecutionGate(params: {
   realPilotState?: PersistedRealPilotState;
   realPilotConfirmed?: boolean;
   openPositions?: ReadonlyArray<
-    Pick<OmniV10Position, 'mode' | 'plannedRiskUsd' | 'stopLossUsd' | 'commissionUsd' | 'stakeUsd'>
+    Pick<OmniV10Position, 'mode' | 'plannedRiskUsd' | 'stopLossUsd' | 'commissionUsd' | 'stakeUsd'> & { contractId?: number | null }
   >;
   proposedStakeUsd?: number;
   proposedNewRiskUsd?: number;

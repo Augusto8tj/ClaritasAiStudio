@@ -22,10 +22,12 @@ export const REAL_PILOT_STORAGE_KEY = 'claritas_omni_v10_real_pilot_v1';
 export const REAL_PILOT_MAX_TRADES = 30;
 export const REAL_PILOT_MAX_CUMULATIVE_LOSS_USD = 10;
 export const REAL_PILOT_REQUIRED_AUTO_DEMO_TRADES = 30;
+export const REAL_PILOT_FIXED_STAKE_USD = 1;
+export const REAL_PILOT_FIXED_MAX_POSITIONS = 1;
 
 export const DEFAULT_REAL_PILOT_CONFIG: RealPilotConfig = {
-  stakeUsd: 1,
-  maxConcurrentPositions: 1,
+  stakeUsd: REAL_PILOT_FIXED_STAKE_USD,
+  maxConcurrentPositions: REAL_PILOT_FIXED_MAX_POSITIONS,
 };
 
 export interface RealPilotStorageLike {
@@ -150,6 +152,12 @@ function sanitizePersistedState(
     pilotCumulativeLossUsd,
     pilotGrossLossUsd,
     recordedPilotTradeIds,
+    pendingPilotRiskByContract: Object.fromEntries(
+      Object.entries(raw.pendingPilotRiskByContract ?? {}).filter(([, v]) => Number.isFinite(v) && v >= 0)
+    ),
+    settledPilotContractIds: Array.isArray(raw.settledPilotContractIds)
+      ? raw.settledPilotContractIds.filter((id) => Number.isFinite(id)).slice(-100)
+      : [],
     demoAutoCleanTradesCount,
     demoAutoExecutionErrorsCount,
     lastDemoAutoExecutionError,
@@ -206,8 +214,15 @@ export function savePersistedRealPilotState(
         const mergedDemoIds = Array.from(
           new Set([...existing.recordedDemoAutoTradeIds, ...safeState.recordedDemoAutoTradeIds])
         ).slice(-200);
+        const settled = Array.from(
+          new Set([...(existing.settledPilotContractIds ?? []), ...(safeState.settledPilotContractIds ?? [])])
+        ).slice(-100);
+        const pending = { ...existing.pendingPilotRiskByContract, ...safeState.pendingPilotRiskByContract };
+        for (const id of settled) delete pending[String(id)];
         safeState = {
           ...safeState,
+          pendingPilotRiskByContract: pending,
+          settledPilotContractIds: settled,
           pilotTradesCount: Math.max(existing.pilotTradesCount, safeState.pilotTradesCount),
           pilotCumulativeLossUsd: Math.max(
             existing.pilotCumulativeLossUsd,
@@ -247,6 +262,32 @@ export function updateRealPilotConfig(
     updatedAt: nowMs,
   };
   return savePersistedRealPilotState(next, storage);
+}
+
+/**
+ * Garante que o Piloto Real opere estritamente com stake fixa US$ 1 e máximo de 1 posição simultânea,
+ * sem alterar nenhum contador persistido.
+ */
+export function enforceFixedRealPilotConfig(
+  state: PersistedRealPilotState,
+  storage?: RealPilotStorageLike | null,
+  nowMs: number = Date.now()
+): PersistedRealPilotState {
+  if (
+    state.config.stakeUsd === REAL_PILOT_FIXED_STAKE_USD &&
+    state.config.maxConcurrentPositions === REAL_PILOT_FIXED_MAX_POSITIONS
+  ) {
+    return state;
+  }
+  return updateRealPilotConfig(
+    state,
+    {
+      stakeUsd: REAL_PILOT_FIXED_STAKE_USD,
+      maxConcurrentPositions: REAL_PILOT_FIXED_MAX_POSITIONS,
+    },
+    storage,
+    nowMs
+  );
 }
 
 /**
@@ -307,12 +348,33 @@ export function recordDemoAutoExecutionError(
 }
 
 /**
+ * Reserva o risco de um contrato comprado no Piloto Real imediatamente após a compra,
+ * para que a contagem de posições/trades/perda potencial sobreviva a recarga ou aba fechada.
+ */
+export function reserveRealPilotContract(
+  state: PersistedRealPilotState,
+  contractId: number,
+  riskUsd: number,
+  storage?: RealPilotStorageLike | null,
+  nowMs: number = Date.now()
+): PersistedRealPilotState {
+  return savePersistedRealPilotState(
+    {
+      ...state,
+      pendingPilotRiskByContract: { ...state.pendingPilotRiskByContract, [String(contractId)]: riskUsd },
+      updatedAt: nowMs,
+    },
+    storage
+  );
+}
+
+/**
  * Contabiliza um trade fechado no modo Piloto Real (DERIV_API_REAL_PILOT).
  * Os contadores de trades e perda acumulada são persistidos e NUNCA zeram.
  */
 export function recordRealPilotClosedTrade(
   state: PersistedRealPilotState,
-  trade: Pick<OmniV10ClosedTrade, 'id' | 'mode' | 'pnlUsd'>,
+  trade: Pick<OmniV10ClosedTrade, 'id' | 'mode' | 'pnlUsd'> & { contractId?: number | null },
   storage?: RealPilotStorageLike | null,
   nowMs: number = Date.now()
 ): PersistedRealPilotState {
@@ -333,8 +395,18 @@ export function recordRealPilotClosedTrade(
     (state.pilotGrossLossUsd + (pnl < 0 ? Math.abs(pnl) : 0)).toFixed(2)
   );
 
+  const pending = { ...state.pendingPilotRiskByContract };
+  const settled = [...(state.settledPilotContractIds ?? [])];
+  if (trade.contractId) {
+    if (settled.includes(trade.contractId)) return state;
+    delete pending[String(trade.contractId)];
+    settled.push(trade.contractId);
+  }
+
   const next: PersistedRealPilotState = {
     ...state,
+    pendingPilotRiskByContract: pending,
+    settledPilotContractIds: settled.slice(-100),
     pilotTradesCount: state.pilotTradesCount + 1,
     pilotCumulativeNetPnlUsd: nextNetPnl,
     pilotCumulativeLossUsd: nextCumulativeLoss,
@@ -343,6 +415,174 @@ export function recordRealPilotClosedTrade(
     updatedAt: nowMs,
   };
   return savePersistedRealPilotState(next, storage);
+}
+
+export interface PilotPendingContractSnapshot {
+  contractId: number;
+  symbol?: string;
+  isSold: boolean;
+  status?: string;
+  profitUsd: number;
+}
+
+/**
+ * Reconcilia na Deriv todos os contratos pendentes do Piloto Real após reconexão/recarga.
+ * - Se o contrato já liquidou (`is_sold` ou status won/lost/sold), registra o resultado real e libera a reserva.
+ * - Se ainda está aberto ou a consulta falhou, mantém a reserva intacta.
+ */
+export async function reconcilePendingRealPilotContracts(params: {
+  state: PersistedRealPilotState;
+  fetchContractStatus: (contractId: number) => Promise<PilotPendingContractSnapshot | null>;
+  storage?: RealPilotStorageLike | null;
+  nowMs?: number;
+}): Promise<{
+  nextState: PersistedRealPilotState;
+  settledContracts: Array<{ contractId: number; pnlUsd: number; symbol?: string }>;
+  stillOpenContractIds: number[];
+  unresolvedContractIds: number[];
+}> {
+  const { fetchContractStatus, storage, nowMs = Date.now() } = params;
+  let current = params.state;
+  const pendingIds = Object.keys(current.pendingPilotRiskByContract ?? {})
+    .map((k) => Number(k))
+    .filter((id) => Number.isFinite(id) && id > 0);
+
+  const settledContracts: Array<{ contractId: number; pnlUsd: number; symbol?: string }> = [];
+  const stillOpenContractIds: number[] = [];
+  const unresolvedContractIds: number[] = [];
+
+  for (const contractId of pendingIds) {
+    try {
+      const snap = await fetchContractStatus(contractId);
+      if (!snap) {
+        unresolvedContractIds.push(contractId);
+        continue;
+      }
+      const normalizedStatus = (snap.status ?? '').toLowerCase();
+      const isClosed =
+        snap.isSold ||
+        normalizedStatus === 'won' ||
+        normalizedStatus === 'lost' ||
+        normalizedStatus === 'sold';
+      if (isClosed) {
+        const pnlUsd = Number.isFinite(snap.profitUsd) ? Number(snap.profitUsd.toFixed(2)) : 0;
+        const beforeCount = current.pilotTradesCount;
+        current = recordRealPilotClosedTrade(
+          current,
+          {
+            id: `pilot-reconciled-${contractId}`,
+            contractId,
+            mode: 'DERIV_API_REAL_PILOT',
+            pnlUsd,
+          },
+          storage,
+          nowMs
+        );
+        if (current.pilotTradesCount > beforeCount) {
+          settledContracts.push({ contractId, pnlUsd, symbol: snap.symbol });
+        }
+      } else {
+        stillOpenContractIds.push(contractId);
+      }
+    } catch {
+      unresolvedContractIds.push(contractId);
+    }
+  }
+
+  return {
+    nextState: current,
+    settledContracts,
+    stillOpenContractIds,
+    unresolvedContractIds,
+  };
+}
+
+export interface UnknownBuyPortfolioVerificationPending {
+  symbol: string;
+  mode: 'DERIV_API_DEMO' | 'DERIV_API_REAL_PILOT' | 'DERIV_API_REAL';
+  plannedRiskUsd: number;
+  knownContractIdsBeforeBuy: number[];
+  reason: string;
+  triggeredAt: number;
+}
+
+export interface UnknownBuyPortfolioVerificationResult {
+  /** true somente quando a consulta `{ portfolio: 1 }` à Deriv teve sucesso e liberou a trava. */
+  verified: boolean;
+  /** Contratos recém-descobertos no portfolio que não existiam antes da compra com timeout. */
+  discoveredContractIds: number[];
+  /** Novo estado do Piloto Real (com reserva aplicada se um contrato Piloto foi encontrado). */
+  nextPilotState: PersistedRealPilotState;
+  error?: string;
+}
+
+/**
+ * Reconcilia uma compra com resposta desconhecida (timeout / queda de WS) consultando o `portfolio`
+ * na Deriv antes de liberar novas ordens.
+ * - Se a consulta de portfolio falhar, retorna `verified: false` mantendo novas ordens bloqueadas.
+ * - Se a consulta confirmar novo contrato em modo Piloto Real, reserva o risco imediatamente.
+ */
+export async function reconcileUnknownBuyOrderWithPortfolio(params: {
+  pending: UnknownBuyPortfolioVerificationPending;
+  pilotState: PersistedRealPilotState;
+  fetchPortfolio: () => Promise<{
+    ok: boolean;
+    contracts: ReadonlyArray<{ contractId: number; symbol: string; isSold: boolean }>;
+    error?: string;
+  }>;
+  storage?: RealPilotStorageLike | null;
+  nowMs?: number;
+}): Promise<UnknownBuyPortfolioVerificationResult> {
+  const { pending, fetchPortfolio, storage, nowMs = Date.now() } = params;
+  let nextPilotState = params.pilotState;
+
+  let portfolioRes: {
+    ok: boolean;
+    contracts: ReadonlyArray<{ contractId: number; symbol: string; isSold: boolean }>;
+    error?: string;
+  };
+  try {
+    portfolioRes = await fetchPortfolio();
+  } catch (err) {
+    return {
+      verified: false,
+      discoveredContractIds: [],
+      nextPilotState,
+      error: err instanceof Error ? err.message : 'Falha ao consultar portfolio Deriv.',
+    };
+  }
+
+  if (!portfolioRes.ok) {
+    return {
+      verified: false,
+      discoveredContractIds: [],
+      nextPilotState,
+      error: portfolioRes.error ?? 'Consulta de portfolio Deriv não confirmada.',
+    };
+  }
+
+  const knownSet = new Set(pending.knownContractIdsBeforeBuy);
+  const discovered = portfolioRes.contracts.filter(
+    (c) => !c.isSold && !knownSet.has(c.contractId)
+  );
+
+  if (pending.mode === 'DERIV_API_REAL_PILOT') {
+    for (const c of discovered) {
+      nextPilotState = reserveRealPilotContract(
+        nextPilotState,
+        c.contractId,
+        pending.plannedRiskUsd,
+        storage,
+        nowMs
+      );
+    }
+  }
+
+  return {
+    verified: true,
+    discoveredContractIds: discovered.map((c) => c.contractId),
+    nextPilotState,
+  };
 }
 
 /**
@@ -436,7 +676,7 @@ export function validateRealPilotOrder(params: {
   state: PersistedRealPilotState;
   pilotSessionConfirmed: boolean;
   openPositions: ReadonlyArray<
-    Pick<OmniV10Position, 'mode' | 'plannedRiskUsd' | 'stopLossUsd' | 'commissionUsd' | 'stakeUsd'>
+    Pick<OmniV10Position, 'mode' | 'plannedRiskUsd' | 'stopLossUsd' | 'commissionUsd' | 'stakeUsd'> & { contractId?: number | null }
   >;
   proposedStakeUsd: number;
   proposedNewRiskUsd: number;
@@ -480,15 +720,20 @@ export function validateRealPilotOrder(params: {
     };
   }
 
-  const openPilotPositions = openPositions.filter((p) => p.mode === 'DERIV_API_REAL_PILOT');
-  if (openPilotPositions.length >= state.config.maxConcurrentPositions) {
+  const pending = state.pendingPilotRiskByContract ?? {};
+  const pendingRisks = Object.values(pending);
+  // Posições sem reserva (as reservadas entram por pendingRisks, sem contar em dobro)
+  const openPilotPositions = openPositions.filter(
+    (p) => p.mode === 'DERIV_API_REAL_PILOT' && !(p.contractId && String(p.contractId) in pending)
+  );
+  if (openPilotPositions.length + pendingRisks.length >= state.config.maxConcurrentPositions) {
     return {
       allowed: false,
       reason: `Piloto Real bloqueado: limite de ${state.config.maxConcurrentPositions} posição(ões) simultânea(s) atingido.`,
     };
   }
 
-  if (state.pilotTradesCount + openPilotPositions.length >= REAL_PILOT_MAX_TRADES) {
+  if (state.pilotTradesCount + openPilotPositions.length + pendingRisks.length >= REAL_PILOT_MAX_TRADES) {
     return {
       allowed: false,
       reason: `Piloto Real bloqueado: ${state.pilotTradesCount} trade(s) concluído(s) + ${openPilotPositions.length} aberto(s) atingem o limite permanente de ${REAL_PILOT_MAX_TRADES} trades.`,
@@ -508,7 +753,7 @@ export function validateRealPilotOrder(params: {
         ? p.plannedRiskUsd
         : Math.max(0, (p.stopLossUsd ?? 0) + (p.commissionUsd ?? 0));
     return sum + Math.min(Math.max(p.stakeUsd, posRisk), posRisk);
-  }, 0);
+  }, pendingRisks.reduce((a, b) => a + b, 0));
 
   const newRisk = Math.max(0, Number.isFinite(proposedNewRiskUsd) ? proposedNewRiskUsd : proposedStakeUsd);
   const projectedCumulativeLoss = Number(

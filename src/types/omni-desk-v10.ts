@@ -759,6 +759,10 @@ export interface PersistedRealPilotState {
   pilotGrossLossUsd: number;
   /** IDs de trades do Piloto Real já contabilizados (idempotência). */
   recordedPilotTradeIds: string[];
+  /** Risco reservado por contrato comprado e ainda sem fechamento registrado (contractId -> US$). */
+  pendingPilotRiskByContract?: Record<string, number>;
+  /** Contratos já liquidados (impede que a mescla de armazenamento ressuscite reservas). */
+  settledPilotContractIds?: number[];
   /** Trades AUTOMÁTICOS em DERIV_API_DEMO concluídos sem erro de execução desde o último erro (meta: 30). */
   demoAutoCleanTradesCount: number;
   /** Total acumulado de erros de execução em ordens automáticas Demo (nunca zera). */

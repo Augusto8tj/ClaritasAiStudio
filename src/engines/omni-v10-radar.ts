@@ -25,6 +25,10 @@ import {
   validateOrderExecutionGate,
 } from '@/engines/omni-v10-governance';
 import { resolveEffectiveAssetSpecWithRealCosts } from '@/engines/omni-v10-real-costs';
+import {
+  REAL_PILOT_FIXED_MAX_POSITIONS,
+  REAL_PILOT_FIXED_STAKE_USD,
+} from '@/engines/omni-v10-real-pilot';
 import { evaluateDailyRiskWithOpenExposure } from '@/engines/omni-v10-risk-persistence';
 import type {
   AdaptiveGovernanceState,
@@ -309,8 +313,8 @@ export function evaluateRadarSlotSnapshot(params: {
     ? {
         ...riskConfig,
         stakeMode: 'FIXED_STAKE',
-        fixedStakeUsd: realPilotState.config.stakeUsd,
-        maxConcurrentPositions: realPilotState.config.maxConcurrentPositions,
+        fixedStakeUsd: REAL_PILOT_FIXED_STAKE_USD,
+        maxConcurrentPositions: REAL_PILOT_FIXED_MAX_POSITIONS,
       }
     : riskConfig;
 
@@ -438,6 +442,8 @@ export interface RadarExecutionGuardInput {
   /** Mapa de símbolo -> classe dos ativos em voo para garantir trava anti-correlação atômica. */
   inFlightAssetClasses?: ReadonlyMap<string, OmniV10AssetClass>;
   orderInFlight: boolean;
+  /** true quando uma compra anterior terminou em timeout/resposta desconhecida e aguarda conferência de portfolio na Deriv. */
+  pendingPortfolioVerification?: boolean;
   lastExecutedBarKeyBySymbol: ReadonlyMap<string, string>;
   lastCloseAtBySymbol: ReadonlyMap<string, number>;
   maxPositionsPerAssetClass?: number;
@@ -480,6 +486,7 @@ export function evaluateRadarExecutionGuard(
     inFlightSymbols,
     inFlightAssetClasses,
     orderInFlight,
+    pendingPortfolioVerification = false,
     lastExecutedBarKeyBySymbol,
     lastCloseAtBySymbol,
     maxPositionsPerAssetClass = DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
@@ -488,6 +495,13 @@ export function evaluateRadarExecutionGuard(
 
   const barKey = `${slot.timeframe}:${barTimestamp}`;
 
+  if (pendingPortfolioVerification) {
+    return {
+      allowed: false,
+      reason: 'Aguardando conferência do portfólio Deriv após compra com resposta desconhecida (timeout)',
+      barKey,
+    };
+  }
   if (!engineArmed) {
     return { allowed: false, reason: 'Motor principal desarmado', barKey };
   }
@@ -525,7 +539,7 @@ export function evaluateRadarExecutionGuard(
 
   const effectiveMaxConcurrent =
     executionMode === 'DERIV_API_REAL_PILOT'
-      ? realPilotState.config.maxConcurrentPositions
+      ? REAL_PILOT_FIXED_MAX_POSITIONS
       : riskConfig.maxConcurrentPositions;
 
   const totalEffectiveOpen = openPositions.length + inFlightSymbols.size;

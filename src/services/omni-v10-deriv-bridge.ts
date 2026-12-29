@@ -1687,16 +1687,60 @@ export class OmniV10DerivBridge {
   }
 
   /**
-   * Fase 0.3: Consulta `{ portfolio: 1 }` ao conectar/reconectar em Demo/Real e re-assina
-   * `proposal_open_contract` para cada contrato Multiplier aberto, garantindo a corretora
-   * como única fonte da verdade.
+   * Consulta o estado real de um contrato específico na Deriv (`proposal_open_contract`),
+   * usado para reconciliar contratos pendentes do Piloto Real ao reconectar.
    */
-  public async reconcileOpenPortfolio(): Promise<DerivOpenContractUpdate[]> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return [];
-    if (!isBrokerExecutionMode(this.mode)) return [];
+  public async fetchOpenContract(
+    contractId: number,
+    options?: { subscribe?: boolean }
+  ): Promise<DerivOpenContractUpdate | null> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+    if (!isBrokerExecutionMode(this.mode)) return null;
+    if (!Number.isFinite(contractId) || contractId <= 0) return null;
+    try {
+      const payload: Record<string, unknown> = {
+        proposal_open_contract: 1,
+        contract_id: contractId,
+      };
+      if (options?.subscribe) {
+        payload.subscribe = 1;
+      }
+      const pocRes = await this.sendRequest(payload);
+      if (pocRes.error) return null;
+      const poc = pocRes.proposal_open_contract as Record<string, unknown> | undefined;
+      if (!poc) return null;
+      return this.parseOpenContract(poc);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Consulta `{ portfolio: 1 }` retornando explicitamente se a verificação na corretora
+   * foi bem-sucedida (`ok: true`) ou falhou (`ok: false`), para liberação segura após timeout de compra.
+   */
+  public async reconcileOpenPortfolioStrict(): Promise<{
+    ok: boolean;
+    contracts: DerivOpenContractUpdate[];
+    error?: string;
+  }> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return { ok: false, contracts: [], error: 'WebSocket da Deriv não está conectado.' };
+    }
+    if (!isBrokerExecutionMode(this.mode)) {
+      return { ok: false, contracts: [], error: 'Modo atual não é conta autenticada Deriv.' };
+    }
 
     try {
       const res = await this.sendRequest({ portfolio: 1 });
+      if (res.error) {
+        const errObj = res.error as Record<string, unknown>;
+        return {
+          ok: false,
+          contracts: [],
+          error: String(errObj.message || errObj.code || 'Deriv rejeitou consulta de portfolio'),
+        };
+      }
       const portfolio = res.portfolio as Record<string, unknown> | undefined;
       const contracts = Array.isArray(portfolio?.contracts)
         ? (portfolio.contracts as Array<Record<string, unknown>>)
@@ -1729,10 +1773,24 @@ export class OmniV10DerivBridge {
       if (this.callbacks.onRecoveredPortfolio) {
         this.callbacks.onRecoveredPortfolio(recovered);
       }
-      return recovered;
-    } catch {
-      return [];
+      return { ok: true, contracts: recovered };
+    } catch (err) {
+      return {
+        ok: false,
+        contracts: [],
+        error: err instanceof Error ? err.message : 'Falha ao consultar portfolio na Deriv.',
+      };
     }
+  }
+
+  /**
+   * Fase 0.3: Consulta `{ portfolio: 1 }` ao conectar/reconectar em Demo/Real e re-assina
+   * `proposal_open_contract` para cada contrato Multiplier aberto, garantindo a corretora
+   * como única fonte da verdade.
+   */
+  public async reconcileOpenPortfolio(): Promise<DerivOpenContractUpdate[]> {
+    const res = await this.reconcileOpenPortfolioStrict();
+    return res.contracts;
   }
 
   /**
@@ -1811,12 +1869,14 @@ export class OmniV10DerivBridge {
     buyPrice?: number;
     entrySpot?: number;
     commissionUsd?: number;
+    outcomeUnknown?: boolean;
     error?: string;
   }> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return { ok: false, error: 'WebSocket da Deriv não está conectado.' };
+      return { ok: false, outcomeUnknown: false, error: 'WebSocket da Deriv não está conectado.' };
     }
 
+    let proposal: Record<string, unknown> | undefined;
     try {
       // Fase 0.2: usa `underlying_symbol` (contrato real da Deriv Options API v1)
       const proposalRes = await this.sendRequest(
@@ -1833,51 +1893,79 @@ export class OmniV10DerivBridge {
 
       if (proposalRes.error) {
         const errObj = proposalRes.error as Record<string, unknown>;
-        return { ok: false, error: String(errObj.message || 'Proposta rejeitada pela Deriv') };
+        return {
+          ok: false,
+          outcomeUnknown: false,
+          error: String(errObj.message || 'Proposta rejeitada pela Deriv'),
+        };
       }
 
-      const proposal = proposalRes.proposal as Record<string, unknown> | undefined;
+      proposal = proposalRes.proposal as Record<string, unknown> | undefined;
       if (!proposal?.id) {
-        return { ok: false, error: 'ID da proposta Multiplier ausente.' };
+        return { ok: false, outcomeUnknown: false, error: 'ID da proposta Multiplier ausente.' };
       }
-
-      const buyRes = await this.sendRequest({
-        buy: String(proposal.id),
-        price: Number(proposal.ask_price ?? params.stakeUsd),
-      });
-
-      if (buyRes.error) {
-        const errObj = buyRes.error as Record<string, unknown>;
-        return { ok: false, error: String(errObj.message || 'Execução rejeitada pela Deriv') };
-      }
-
-      const buy = buyRes.buy as Record<string, unknown> | undefined;
-      const contractId = Number(buy?.contract_id ?? 0);
-      if (!contractId) {
-        return { ok: false, error: 'Contrato Multiplier não retornou contract_id.' };
-      }
-
-      // Assina atualizações em tempo real do contrato aberto (sobrevive a trocas de símbolo)
-      this.sendRequest({
-        proposal_open_contract: 1,
-        contract_id: contractId,
-        subscribe: 1,
-      }).catch(() => {});
-
-      const realCommission = Number(proposal.commission);
-      return {
-        ok: true,
-        contractId,
-        buyPrice: Number(buy?.buy_price ?? params.stakeUsd),
-        entrySpot: Number(proposal.spot ?? this.lastMidBySymbol.get(params.symbol) ?? 0),
-        commissionUsd: Number.isFinite(realCommission) ? realCommission : undefined,
-      };
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Erro ao enviar ordem Multiplier.',
+        outcomeUnknown: false,
+        error: err instanceof Error ? err.message : 'Erro ao solicitar proposta Multiplier.',
       };
     }
+
+    // A partir daqui o `buy` é efetivamente transmitido à Deriv:
+    // timeout ou queda de WS implica desfecho DESCONHECIDO (`outcomeUnknown: true`)
+    // e exige conferência obrigatória do `portfolio` antes de liberar nova ordem.
+    let buyRes: Record<string, unknown>;
+    try {
+      buyRes = await this.sendRequest({
+        buy: String(proposal.id),
+        price: Number(proposal.ask_price ?? params.stakeUsd),
+      });
+    } catch (buyErr) {
+      return {
+        ok: false,
+        outcomeUnknown: true,
+        error:
+          buyErr instanceof Error
+            ? buyErr.message
+            : 'Timeout ou desconexão após envio de buy (desfecho desconhecido).',
+      };
+    }
+
+    if (buyRes.error) {
+      const errObj = buyRes.error as Record<string, unknown>;
+      return {
+        ok: false,
+        outcomeUnknown: false,
+        error: String(errObj.message || 'Execução rejeitada pela Deriv'),
+      };
+    }
+
+    const buy = buyRes.buy as Record<string, unknown> | undefined;
+    const contractId = Number(buy?.contract_id ?? 0);
+    if (!contractId) {
+      return {
+        ok: false,
+        outcomeUnknown: true,
+        error: 'Resposta de buy da Deriv sem contract_id (desfecho desconhecido).',
+      };
+    }
+
+    // Assina atualizações em tempo real do contrato aberto (sobrevive a trocas de símbolo)
+    this.sendRequest({
+      proposal_open_contract: 1,
+      contract_id: contractId,
+      subscribe: 1,
+    }).catch(() => {});
+
+    const realCommission = Number(proposal.commission);
+    return {
+      ok: true,
+      contractId,
+      buyPrice: Number(buy?.buy_price ?? params.stakeUsd),
+      entrySpot: Number(proposal.spot ?? this.lastMidBySymbol.get(params.symbol) ?? 0),
+      commissionUsd: Number.isFinite(realCommission) ? realCommission : undefined,
+    };
   }
 
   /**
@@ -2040,13 +2128,27 @@ export class OmniV10DerivBridge {
     const entrySpot = Number(poc.entry_spot);
     const comm = Number(poc.commission);
     const buyPrice = Number(poc.buy_price);
+    const sellPrice = Number(poc.sell_price);
+    const rawProfit = Number(poc.profit);
+    const profitUsd = Number.isFinite(rawProfit)
+      ? rawProfit
+      : Number.isFinite(sellPrice) && Number.isFinite(buyPrice)
+      ? Number((sellPrice - buyPrice).toFixed(2))
+      : 0;
+    const status = String(poc.status ?? 'open');
+    const normalizedStatus = status.toLowerCase();
+    const isSold =
+      Boolean(poc.is_sold) ||
+      normalizedStatus === 'won' ||
+      normalizedStatus === 'lost' ||
+      normalizedStatus === 'sold';
     return {
       contractId,
       symbol: String(poc.underlying ?? poc.underlying_symbol ?? this.symbol),
       currentSpot: Number(poc.current_spot ?? poc.entry_spot ?? 0),
-      profitUsd: Number(poc.profit ?? 0),
-      isSold: Boolean(poc.is_sold),
-      status: String(poc.status ?? 'open'),
+      profitUsd,
+      isSold,
+      status,
       sellSpot: poc.exit_tick ? Number(poc.exit_tick) : undefined,
       buyPrice: Number.isFinite(buyPrice) ? buyPrice : undefined,
       entrySpot: Number.isFinite(entrySpot) && entrySpot > 0 ? entrySpot : undefined,

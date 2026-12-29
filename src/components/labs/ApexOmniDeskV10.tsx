@@ -106,15 +106,21 @@ import {
 } from '@/engines/omni-v10-diagnostics';
 import { buildOmniV10PostMortemReport } from '@/engines/omni-v10-postmortem';
 import {
+  enforceFixedRealPilotConfig,
   evaluateRealPilotGate,
   loadPersistedRealPilotState,
+  REAL_PILOT_FIXED_MAX_POSITIONS,
+  REAL_PILOT_FIXED_STAKE_USD,
   REAL_PILOT_MAX_CUMULATIVE_LOSS_USD,
   REAL_PILOT_MAX_TRADES,
   REAL_PILOT_REQUIRED_AUTO_DEMO_TRADES,
+  reconcilePendingRealPilotContracts,
+  reconcileUnknownBuyOrderWithPortfolio,
   recordDemoAutoClosedTrade,
   recordDemoAutoExecutionError,
   recordRealPilotClosedTrade,
-  updateRealPilotConfig,
+  reserveRealPilotContract,
+  type UnknownBuyPortfolioVerificationPending,
 } from '@/engines/omni-v10-real-pilot';
 import {
   createSyncingRadarSlot,
@@ -316,10 +322,13 @@ export function ApexOmniDeskV10({
   const [executionMode, setExecutionMode] = useState<OmniV10ExecutionMode>(initialExecutionMode);
   const [realModeConfirmed, setRealModeConfirmed] = useState(false);
   // Piloto Real: estado persistente (nunca zera por dia, recarga, preset ou versão) + confirmação explícita por sessão (nunca persistida)
-  const [realPilotState, setRealPilotState] = useState<PersistedRealPilotState>(
-    () => initialRealPilotState ?? loadPersistedRealPilotState()
+  // Fixa stake US$ 1 e 1 posição simultânea (preservando integralmente os contadores persistidos)
+  const [realPilotState, setRealPilotState] = useState<PersistedRealPilotState>(() =>
+    enforceFixedRealPilotConfig(initialRealPilotState ?? loadPersistedRealPilotState())
   );
   const [realPilotConfirmed, setRealPilotConfirmed] = useState(false);
+  const [pendingPortfolioVerification, setPendingPortfolioVerification] =
+    useState<UnknownBuyPortfolioVerificationPending | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [timeframeBySymbol, setTimeframeBySymbol] = useState<Record<string, OmniV10Timeframe>>(() =>
     loadInitialTimeframeBySymbol()
@@ -609,6 +618,12 @@ export function ApexOmniDeskV10({
   const deepAbortRef = useRef<AbortController | null>(null);
   const mtfAbortRef = useRef<AbortController | null>(null);
   const orderInFlightRef = useRef(false);
+  const pendingPortfolioVerificationRef = useRef<UnknownBuyPortfolioVerificationPending | null>(
+    pendingPortfolioVerification
+  );
+  const reconcilingPilotContractsRef = useRef(false);
+  const verifyingUnknownBuyRef = useRef(false);
+  const verifyUnknownBuyCallbackRef = useRef<() => Promise<void>>(async () => {});
 
   radarAutoExecuteRef.current = radarAutoExecute;
   hunterResultsRef.current = hunterResults;
@@ -618,6 +633,7 @@ export function ApexOmniDeskV10({
   realModeConfirmedRef.current = realModeConfirmed;
   realPilotStateRef.current = realPilotState;
   realPilotConfirmedRef.current = realPilotConfirmed;
+  pendingPortfolioVerificationRef.current = pendingPortfolioVerification;
   executionModeRef.current = executionMode;
   selectedSymbolRef.current = selectedSymbol;
   selectedTimeframeRef.current = selectedTimeframe;
@@ -1314,6 +1330,12 @@ export function ApexOmniDeskV10({
       if (orderInFlightRef.current) {
         return { ok: false, message: 'Já existe uma ordem em envio — aguarde a confirmação da corretora.' };
       }
+      if (pendingPortfolioVerificationRef.current) {
+        const pending = pendingPortfolioVerificationRef.current;
+        const msg = `Ordem bloqueada: compra anterior em ${pending.symbol} teve resposta desconhecida (${pending.reason}) — conferindo portfólio na Deriv antes de liberar nova ordem.`;
+        pushLog('RISK', pending.symbol, msg);
+        return { ok: false, message: msg };
+      }
       const cfg = riskConfigRef.current;
       const mode = executionModeRef.current;
       const currentDataSource = params.dataSourceOverride ?? dataSourceRef.current;
@@ -1325,10 +1347,16 @@ export function ApexOmniDeskV10({
         baseActiveSpec,
         realCostStoreRef.current
       ).specWithRealCosts;
+      const effectiveStakeUsd =
+        mode === 'DERIV_API_REAL_PILOT' ? REAL_PILOT_FIXED_STAKE_USD : params.stakeUsd;
+      const effectivePilotState =
+        mode === 'DERIV_API_REAL_PILOT'
+          ? enforceFixedRealPilotConfig(realPilotStateRef.current)
+          : realPilotStateRef.current;
 
       // Item 1 + Item 3 + Fase A + Fase B + Piloto Real:
       // - Em DERIV_API_REAL exige realModeGate.eligible + realModeConfirmed === true e bloqueia COLETA.
-      // - Em DERIV_API_REAL_PILOT exige 30 trades automáticos Demo sem erro, confirmação na sessão, teto de 30 trades e US$ 10 perda acumulada.
+      // - Em DERIV_API_REAL_PILOT exige 30 trades automáticos Demo sem erro, confirmação na sessão, teto de 30 trades e US$ 10 perda acumulada (fixo em US$ 1 e 1 posição).
       const realGateCheck = validateOrderExecutionGate({
         mode,
         symbol: activeSpec.symbol,
@@ -1337,10 +1365,10 @@ export function ApexOmniDeskV10({
         governance: governanceRef.current,
         realModeConfirmed: realModeConfirmedRef.current,
         sizingMode: params.sizingMode,
-        realPilotState: realPilotStateRef.current,
+        realPilotState: effectivePilotState,
         realPilotConfirmed: realPilotConfirmedRef.current,
         openPositions: positionsRef.current,
-        proposedStakeUsd: params.stakeUsd,
+        proposedStakeUsd: effectiveStakeUsd,
         proposedNewRiskUsd: params.plannedRiskUsd,
         dataSource: currentDataSource,
       });
@@ -1385,7 +1413,7 @@ export function ApexOmniDeskV10({
 
       const effectiveMaxConcurrent =
         mode === 'DERIV_API_REAL_PILOT'
-          ? realPilotStateRef.current.config.maxConcurrentPositions
+          ? REAL_PILOT_FIXED_MAX_POSITIONS
           : cfg.maxConcurrentPositions;
       if (positionsRef.current.length >= effectiveMaxConcurrent) {
         const msg = `Ordem bloqueada: limite de ${effectiveMaxConcurrent} posição(ões) simultânea(s) atingido.`;
@@ -1404,8 +1432,8 @@ export function ApexOmniDeskV10({
         }
       }
 
-      if (accountRef.current.balanceUsd < Math.max(1, params.stakeUsd)) {
-        const msg = `Saldo insuficiente ($${accountRef.current.balanceUsd.toFixed(2)}) para stake $${params.stakeUsd.toFixed(2)}.`;
+      if (accountRef.current.balanceUsd < Math.max(1, effectiveStakeUsd)) {
+        const msg = `Saldo insuficiente ($${accountRef.current.balanceUsd.toFixed(2)}) para stake $${effectiveStakeUsd.toFixed(2)}.`;
         pushLog('RISK', activeSpec.symbol, msg);
         return { ok: false, message: msg };
       }
@@ -1475,7 +1503,7 @@ export function ApexOmniDeskV10({
         const quote = await bridgeRef.current.quoteMultiplierProposal({
           symbol: activeSpec.symbol,
           side: params.side,
-          stakeUsd: params.stakeUsd,
+          stakeUsd: effectiveStakeUsd,
           multiplier: params.multiplier,
           stopLossUsd: params.stopLossUsd,
           takeProfitUsd: params.takeProfitUsd,
@@ -1503,7 +1531,7 @@ export function ApexOmniDeskV10({
           setRealCostStore((prev) => {
             const next = recordMeasuredCommission(prev, {
               symbol: activeSpec.symbol,
-              stakeUsd: params.stakeUsd,
+              stakeUsd: effectiveStakeUsd,
               multiplier: params.multiplier,
               measuredCommissionUsd: quote.commissionUsd!,
               estimatedCommissionBps: baseActiveSpec.estimatedCommissionBps,
@@ -1516,7 +1544,7 @@ export function ApexOmniDeskV10({
         const realCommissionUsd = quote.commissionUsd ?? 0;
         const refSpot = quote.spot && quote.spot > 0 ? quote.spot : params.entryPrice;
         const stopPct = slDist / Math.max(refSpot, 1e-8);
-        const commPct = realCommissionUsd / Math.max(params.stakeUsd * params.multiplier, 1e-6);
+        const commPct = realCommissionUsd / Math.max(effectiveStakeUsd * params.multiplier, 1e-6);
         const latestTick =
           lastTickRef.current?.symbol === activeSpec.symbol ? lastTickRef.current : null;
         const latestSpreadPct = latestTick
@@ -1531,7 +1559,7 @@ export function ApexOmniDeskV10({
         }
 
         const coherent = computeCoherentMultiplierLimits({
-          stakeUsd: params.stakeUsd,
+          stakeUsd: effectiveStakeUsd,
           multiplier: params.multiplier,
           entryPrice: refSpot,
           stopDistancePts: slDist,
@@ -1546,30 +1574,60 @@ export function ApexOmniDeskV10({
           return { ok: false, message: msg };
         }
 
+        const knownContractIdsBeforeBuy = positionsRef.current
+          .map((p) => p.contractId)
+          .filter((id): id is number => typeof id === 'number' && id > 0);
+
         const res = await bridgeRef.current.executeMultiplierOrder({
           symbol: activeSpec.symbol,
           side: params.side,
-          stakeUsd: params.stakeUsd,
+          stakeUsd: effectiveStakeUsd,
           multiplier: params.multiplier,
           stopLossUsd: coherent.stopLossUsd,
           takeProfitUsd: coherent.takeProfitUsd,
         });
 
         if (!res.ok || !res.contractId) {
-          const msg = `Deriv rejeitou ordem: ${res.error ?? 'Erro desconhecido'}`;
+          const errText = res.error ?? 'Erro desconhecido';
           if (mode === 'DERIV_API_DEMO' && params.strategy !== 'MANUAL') {
             setRealPilotState((prevPilot) => {
               const nextPilot = recordDemoAutoExecutionError(prevPilot, {
                 symbol: activeSpec.symbol,
                 stage: 'BUY',
-                message: res.error ?? 'Deriv rejeitou ordem',
+                message: errText,
               });
               realPilotStateRef.current = nextPilot;
               return nextPilot;
             });
           }
+
+          if (res.outcomeUnknown && isBrokerExecutionMode(mode)) {
+            const pendingVerification: UnknownBuyPortfolioVerificationPending = {
+              symbol: activeSpec.symbol,
+              mode,
+              plannedRiskUsd: coherent.plannedRiskUsd,
+              knownContractIdsBeforeBuy,
+              reason: errText,
+              triggeredAt: Date.now(),
+            };
+            pendingPortfolioVerificationRef.current = pendingVerification;
+            setPendingPortfolioVerification(pendingVerification);
+            const msg = `Compra com resposta desconhecida (${errText}): novas ordens bloqueadas até conferir o portfólio na Deriv.`;
+            pushLog('RISK', activeSpec.symbol, msg);
+            void verifyUnknownBuyCallbackRef.current();
+            return { ok: false, message: msg };
+          }
+
+          const msg = `Deriv rejeitou ordem: ${errText}`;
           pushLog('RISK', activeSpec.symbol, msg);
           return { ok: false, message: msg };
+        }
+
+        // Piloto: reserva o risco antes de qualquer outra coisa, para sobreviver a recarga/aba fechada
+        if (mode === 'DERIV_API_REAL_PILOT') {
+          const reserved = reserveRealPilotContract(realPilotStateRef.current, res.contractId, coherent.plannedRiskUsd);
+          realPilotStateRef.current = reserved;
+          setRealPilotState(reserved);
         }
 
         const fillPrice = res.entrySpot && res.entrySpot > 0 ? res.entrySpot : refSpot;
@@ -1582,7 +1640,7 @@ export function ApexOmniDeskV10({
           setRealCostStore((prev) => {
             const next = recordMeasuredCommission(prev, {
               symbol: activeSpec.symbol,
-              stakeUsd: res.buyPrice ?? params.stakeUsd,
+              stakeUsd: res.buyPrice ?? effectiveStakeUsd,
               multiplier: params.multiplier,
               measuredCommissionUsd: res.commissionUsd!,
               estimatedCommissionBps: baseActiveSpec.estimatedCommissionBps,
@@ -1602,7 +1660,7 @@ export function ApexOmniDeskV10({
           side: params.side,
           mode,
           dataSource: currentDataSource,
-          stakeUsd: res.buyPrice ?? params.stakeUsd,
+          stakeUsd: res.buyPrice ?? effectiveStakeUsd,
           multiplier: params.multiplier,
           entryPrice: fillPrice,
           currentPrice: fillPrice,
@@ -1752,7 +1810,7 @@ export function ApexOmniDeskV10({
 
       let stakeUsd =
         executionMode === 'DERIV_API_REAL_PILOT'
-          ? Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, realPilotState.config.stakeUsd)
+          ? REAL_PILOT_FIXED_STAKE_USD
           : Math.max(DERIV_MIN_MULTIPLIER_STAKE_USD, riskConfig.fixedStakeUsd);
       let sizingMode: OmniV10SizingMode = 'FIXED_STAKE';
       if (executionMode !== 'DERIV_API_REAL_PILOT' && riskConfig.stakeMode === 'BAYESIAN_KELLY') {
@@ -1815,7 +1873,6 @@ export function ApexOmniDeskV10({
       kellySnapshot,
       activeTrioSizing,
       executionMode,
-      realPilotState.config.stakeUsd,
       coherentMultiplierCheck,
       selectedTimeframe,
       openOrder,
@@ -2134,13 +2191,12 @@ export function ApexOmniDeskV10({
       );
       const activeMode = executionModeRef.current;
       const isPilotMode = activeMode === 'DERIV_API_REAL_PILOT';
-      const pilotCfg = realPilotStateRef.current.config;
       const effectiveSignalCfg: OmniV10RiskConfig = isPilotMode
         ? {
             ...cfg,
             stakeMode: 'FIXED_STAKE',
-            fixedStakeUsd: pilotCfg.stakeUsd,
-            maxConcurrentPositions: pilotCfg.maxConcurrentPositions,
+            fixedStakeUsd: REAL_PILOT_FIXED_STAKE_USD,
+            maxConcurrentPositions: REAL_PILOT_FIXED_MAX_POSITIONS,
           }
         : cfg;
 
@@ -2159,7 +2215,7 @@ export function ApexOmniDeskV10({
       });
 
       const minPostCloseCooldownMs = getMinPostCloseCooldownMs(activeTf);
-      const effectiveMaxPos = isPilotMode ? pilotCfg.maxConcurrentPositions : cfg.maxConcurrentPositions;
+      const effectiveMaxPos = isPilotMode ? REAL_PILOT_FIXED_MAX_POSITIONS : cfg.maxConcurrentPositions;
       const pilotReadyForAuto = !isPilotMode
         ? true
         : evaluateRealPilotGate(realPilotStateRef.current).eligibleToConfirm &&
@@ -2169,6 +2225,7 @@ export function ApexOmniDeskV10({
       const canAutoExecute =
         armedRef.current &&
         pilotReadyForAuto &&
+        !pendingPortfolioVerificationRef.current &&
         !hardLockRef.current &&
         governanceRef.current.championStatus === 'ACTIVE' &&
         !(cooldownUntilRef.current && Date.now() < cooldownUntilRef.current) &&
@@ -2332,7 +2389,10 @@ export function ApexOmniDeskV10({
             contractId: c.contractId,
             symbol: c.symbol,
             side,
-            mode: executionModeRef.current,
+            mode:
+              String(c.contractId) in (realPilotStateRef.current.pendingPilotRiskByContract ?? {})
+                ? 'DERIV_API_REAL_PILOT'
+                : executionModeRef.current,
             dataSource: 'DERIV_WS',
             stakeUsd: stake,
             multiplier: mult,
@@ -2375,6 +2435,115 @@ export function ApexOmniDeskV10({
     [pushLog]
   );
 
+  // ---- Piloto Real: ao reconectar em conta Real, consulta na Deriv (`proposal_open_contract`) cada contrato pendente e registra resultado real ----
+  const reconcilePendingPilotOnReconnect = useCallback(async () => {
+    const bridge = bridgeRef.current;
+    if (!bridge || reconcilingPilotContractsRef.current) return;
+    const pendingMap = realPilotStateRef.current.pendingPilotRiskByContract ?? {};
+    if (Object.keys(pendingMap).length === 0) return;
+
+    reconcilingPilotContractsRef.current = true;
+    try {
+      const outcome = await reconcilePendingRealPilotContracts({
+        state: realPilotStateRef.current,
+        fetchContractStatus: (contractId) =>
+          bridge.fetchOpenContract(contractId, { subscribe: true }),
+      });
+
+      realPilotStateRef.current = outcome.nextState;
+      setRealPilotState(outcome.nextState);
+
+      if (outcome.settledContracts.length > 0) {
+        const settledIdSet = new Set(outcome.settledContracts.map((s) => s.contractId));
+        setPositions((prev) =>
+          prev.filter((p) => !(p.contractId !== null && settledIdSet.has(p.contractId)))
+        );
+        for (const item of outcome.settledContracts) {
+          pushLog(
+            'GUARD',
+            item.symbol ?? selectedSymbolRef.current,
+            `Piloto Real reconciliado na reconexão (#${item.contractId}): liquidado na Deriv com resultado real ${item.pnlUsd >= 0 ? '+' : ''}$${item.pnlUsd.toFixed(2)}. Reserva liberada.`
+          );
+        }
+        const nextGate = evaluateRealPilotGate(outcome.nextState);
+        if (nextGate.pilotExhausted) {
+          setArmed(false);
+          setRadarAutoExecute(false);
+          pushLog('RISK', selectedSymbolRef.current, nextGate.reason);
+        }
+      }
+
+      if (outcome.unresolvedContractIds.length > 0) {
+        pushLog(
+          'RISK',
+          selectedSymbolRef.current,
+          `Piloto Real: contrato(s) pendente(s) sem resposta da Deriv (${outcome.unresolvedContractIds.map((id) => `#${id}`).join(', ')}) — reserva mantida por segurança.`
+        );
+      }
+    } finally {
+      reconcilingPilotContractsRef.current = false;
+    }
+  }, [pushLog]);
+
+  // ---- Timeout / Resposta Desconhecida em Compra: confere `{ portfolio: 1 }` na Deriv antes de liberar nova ordem ----
+  const verifyUnknownBuyWithPortfolio = useCallback(async () => {
+    const pending = pendingPortfolioVerificationRef.current;
+    const bridge = bridgeRef.current;
+    if (!pending || !bridge || verifyingUnknownBuyRef.current) return;
+
+    verifyingUnknownBuyRef.current = true;
+    try {
+      const result = await reconcileUnknownBuyOrderWithPortfolio({
+        pending,
+        pilotState: realPilotStateRef.current,
+        fetchPortfolio: () => bridge.reconcileOpenPortfolioStrict(),
+      });
+
+      if (!result.verified) {
+        pushLog(
+          'RISK',
+          pending.symbol,
+          `Conferência de portfólio após timeout falhou (${result.error ?? 'sem conexão'}): novas ordens permanecem bloqueadas até reconectar e conferir o portfólio.`
+        );
+        return;
+      }
+
+      if (pending.mode === 'DERIV_API_REAL_PILOT') {
+        realPilotStateRef.current = result.nextPilotState;
+        setRealPilotState(result.nextPilotState);
+        if (result.discoveredContractIds.length > 0) {
+          const discoveredSet = new Set(result.discoveredContractIds);
+          setPositions((prev) =>
+            prev.map((p) =>
+              p.contractId !== null && discoveredSet.has(p.contractId)
+                ? { ...p, mode: 'DERIV_API_REAL_PILOT' }
+                : p
+            )
+          );
+        }
+      }
+
+      pendingPortfolioVerificationRef.current = null;
+      setPendingPortfolioVerification(null);
+
+      if (result.discoveredContractIds.length > 0) {
+        pushLog(
+          'GUARD',
+          pending.symbol,
+          `Portfólio Deriv conferido após timeout: contrato(s) aberto(s) encontrado(s) (${result.discoveredContractIds.map((id) => `#${id}`).join(', ')}) e reconciliado(s) antes de liberar novas ordens.`
+        );
+      } else {
+        pushLog(
+          'GUARD',
+          pending.symbol,
+          `Portfólio Deriv conferido após timeout em ${pending.symbol}: nenhuma nova posição aberta na corretora. Fila de ordens liberada.`
+        );
+      }
+    } finally {
+      verifyingUnknownBuyRef.current = false;
+    }
+  }, [pushLog]);
+
   // Refs estáveis para callbacks da ponte WebSocket — impede reconexão a cada tick ou re-render
   const onTickCallbackRef = useRef(processIncomingTick);
   onTickCallbackRef.current = processIncomingTick;
@@ -2382,6 +2551,9 @@ export function ApexOmniDeskV10({
   onContractUpdateCallbackRef.current = handleBrokerContractUpdate;
   const onRecoveredPortfolioCallbackRef = useRef(handleRecoveredPortfolio);
   onRecoveredPortfolioCallbackRef.current = handleRecoveredPortfolio;
+  const reconcilePendingPilotCallbackRef = useRef(reconcilePendingPilotOnReconnect);
+  reconcilePendingPilotCallbackRef.current = reconcilePendingPilotOnReconnect;
+  verifyUnknownBuyCallbackRef.current = verifyUnknownBuyWithPortfolio;
   const pushLogCallbackRef = useRef(pushLog);
   pushLogCallbackRef.current = pushLog;
 
@@ -2395,6 +2567,15 @@ export function ApexOmniDeskV10({
         if (state === 'FALLBACK_SIM') {
           setDataSource('FALLBACK_SIM');
           dataSourceRef.current = 'FALLBACK_SIM';
+        }
+        if (state === 'AUTHORIZED_REAL') {
+          void reconcilePendingPilotCallbackRef.current();
+        }
+        if (
+          (state === 'AUTHORIZED_REAL' || state === 'AUTHORIZED_DEMO') &&
+          pendingPortfolioVerificationRef.current
+        ) {
+          void verifyUnknownBuyCallbackRef.current();
         }
         setAccount((prev) => ({
           ...prev,
@@ -2692,6 +2873,7 @@ export function ApexOmniDeskV10({
         inFlightSymbols: radarInFlightSymbolsRef.current,
         inFlightAssetClasses: radarInFlightClassesRef.current,
         orderInFlight: orderInFlightRef.current,
+        pendingPortfolioVerification: pendingPortfolioVerificationRef.current !== null,
         lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
         lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
         maxPositionsPerAssetClass: DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
@@ -3624,7 +3806,7 @@ export function ApexOmniDeskV10({
                 Mult x{currentRecommendedMultiplier}
                 {!coherentMultiplierCheck.coherent ? ' (incoerente)' : ''} ·{' '}
                 {executionMode === 'DERIV_API_REAL_PILOT'
-                  ? `Piloto Real $${realPilotState.config.stakeUsd.toFixed(2)} (${realPilotState.pilotTradesCount}/${REAL_PILOT_MAX_TRADES}t · perda $${realPilotState.pilotCumulativeLossUsd.toFixed(2)}/$${REAL_PILOT_MAX_CUMULATIVE_LOSS_USD.toFixed(0)})`
+                  ? `Piloto Real $${REAL_PILOT_FIXED_STAKE_USD.toFixed(2)} (${realPilotState.pilotTradesCount}/${REAL_PILOT_MAX_TRADES}t · perda $${realPilotState.pilotCumulativeLossUsd.toFixed(2)}/$${REAL_PILOT_MAX_CUMULATIVE_LOSS_USD.toFixed(0)})`
                   : riskConfig.stakeMode === 'BAYESIAN_KELLY'
                   ? activeTrioSizing.isCollectionMode
                     ? `Stake $${activeTrioSizing.stakeUsd.toFixed(2)} (Coleta)`
@@ -4178,7 +4360,7 @@ export function ApexOmniDeskV10({
                     pushLog(
                       'GUARD',
                       selectedSymbolRef.current,
-                      `Piloto Real confirmado explicitamente para esta sessão (stake US$ ${realPilotState.config.stakeUsd.toFixed(2)}, máx ${realPilotState.config.maxConcurrentPositions} posição(ões), saldo ${realPilotGate.pilotTradesRemaining}/${REAL_PILOT_MAX_TRADES} trades e US$ ${realPilotGate.pilotRemainingLossBudgetUsd.toFixed(2)} de perda).`
+                      `Piloto Real confirmado explicitamente para esta sessão (stake fixa US$ ${REAL_PILOT_FIXED_STAKE_USD.toFixed(2)}, máx ${REAL_PILOT_FIXED_MAX_POSITIONS} posição fixa, saldo ${realPilotGate.pilotTradesRemaining}/${REAL_PILOT_MAX_TRADES} trades e US$ ${realPilotGate.pilotRemainingLossBudgetUsd.toFixed(2)} de perda).`
                     );
                   }}
                   className="h-7 text-xs whitespace-nowrap"
@@ -4196,57 +4378,47 @@ export function ApexOmniDeskV10({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 border-t border-current/15 pt-2 text-[11px]">
-              <label className="inline-flex items-center gap-1.5">
-                <span className="font-medium">Stake Piloto (US$):</span>
-                <GovernedNumberInput
-                  min={1}
-                  max={10}
-                  step={0.5}
-                  value={realPilotState.config.stakeUsd}
-                  parse={(raw) => {
-                    const n = Number(raw);
-                    return Number.isFinite(n) && n >= 1 ? Number(n.toFixed(2)) : 1;
-                  }}
-                  onCommit={(nextStake) => {
-                    setRealPilotState((prev) => {
-                      const next = updateRealPilotConfig(prev, { stakeUsd: nextStake });
-                      realPilotStateRef.current = next;
-                      return next;
-                    });
-                  }}
-                  aria-label="Stake do Piloto Real em USD"
-                  className="h-7 w-20 rounded border border-border bg-background px-2 font-mono text-xs text-foreground tabular-nums"
-                />
-              </label>
+            <div className="flex flex-wrap items-center gap-4 border-t border-current/15 pt-2 font-mono text-[11px]">
+              <span className="font-semibold">
+                Stake Piloto: US$ {REAL_PILOT_FIXED_STAKE_USD.toFixed(2)} (fixo)
+              </span>
+              <span className="font-semibold">
+                Posições simultâneas: {REAL_PILOT_FIXED_MAX_POSITIONS} (fixo)
+              </span>
+              <span className="opacity-85">
+                Teto permanente: {REAL_PILOT_MAX_TRADES} trades · US$ {REAL_PILOT_MAX_CUMULATIVE_LOSS_USD.toFixed(2)} perda acumulada
+              </span>
+              {Object.keys(realPilotState.pendingPilotRiskByContract ?? {}).length > 0 && (
+                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold">
+                  Contratos pendentes reservados: {Object.keys(realPilotState.pendingPilotRiskByContract ?? {}).length}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
-              <label className="inline-flex items-center gap-1.5">
-                <span className="font-medium">Posições simultâneas:</span>
-                <GovernedNumberInput
-                  min={1}
-                  max={5}
-                  step={1}
-                  value={realPilotState.config.maxConcurrentPositions}
-                  parse={(raw) => {
-                    const n = Math.round(Number(raw));
-                    return Number.isFinite(n) && n >= 1 ? Math.min(5, n) : 1;
-                  }}
-                  onCommit={(nextMaxPos) => {
-                    setRealPilotState((prev) => {
-                      const next = updateRealPilotConfig(prev, { maxConcurrentPositions: nextMaxPos });
-                      realPilotStateRef.current = next;
-                      return next;
-                    });
-                  }}
-                  aria-label="Posições simultâneas do Piloto Real"
-                  className="h-7 w-16 rounded border border-border bg-background px-2 font-mono text-xs text-foreground tabular-nums"
-                />
-              </label>
-
-              <span className="font-mono opacity-85">
-                Padrão: US$ 1,00 · 1 posição · teto fixo 30 trades / US$ 10,00 perda acumulada
+        {pendingPortfolioVerification && (
+          <div
+            data-testid="omni-v10-pending-portfolio-verification-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-200"
+          >
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              <span>
+                <strong>Novas ordens bloqueadas:</strong> compra em{' '}
+                <span className="font-mono">{pendingPortfolioVerification.symbol}</span> teve resposta
+                desconhecida ({pendingPortfolioVerification.reason}). Conferindo{' '}
+                <span className="font-mono">portfolio</span> na Deriv antes de liberar nova ordem.
               </span>
             </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void verifyUnknownBuyWithPortfolio()}
+              className="h-7 text-xs whitespace-nowrap"
+            >
+              Conferir Portfólio Agora
+            </Button>
           </div>
         )}
 
@@ -4415,22 +4587,25 @@ export function ApexOmniDeskV10({
                 variant="outline"
                 disabled={
                   !lastTick ||
+                  pendingPortfolioVerification !== null ||
                   positions.length >=
                     (executionMode === 'DERIV_API_REAL_PILOT'
-                      ? realPilotState.config.maxConcurrentPositions
+                      ? REAL_PILOT_FIXED_MAX_POSITIONS
                       : riskConfig.maxConcurrentPositions) ||
                   (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)) ||
                   (executionMode === 'DERIV_API_REAL_PILOT' &&
                     (!realPilotGate.eligibleToConfirm || !realPilotConfirmed))
                 }
                 title={
-                  !lastTick
+                  pendingPortfolioVerification
+                    ? 'Aguardando conferência do portfólio na Deriv após timeout de compra'
+                    : !lastTick
                     ? 'Aguardando cotação do ativo'
                     : positions.length >=
                       (executionMode === 'DERIV_API_REAL_PILOT'
-                        ? realPilotState.config.maxConcurrentPositions
+                        ? REAL_PILOT_FIXED_MAX_POSITIONS
                         : riskConfig.maxConcurrentPositions)
-                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? realPilotState.config.maxConcurrentPositions : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? REAL_PILOT_FIXED_MAX_POSITIONS : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
                     : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
                     ? 'Conta Real bloqueada pelo Gate de Governança'
                     : executionMode === 'DERIV_API_REAL_PILOT' &&
@@ -4439,7 +4614,7 @@ export function ApexOmniDeskV10({
                     : !coherentMultiplierCheck.coherent
                     ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
                     : executionMode === 'DERIV_API_REAL_PILOT'
-                    ? `Abrir MULTUP no Piloto Real ($${realPilotState.config.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    ? `Abrir MULTUP no Piloto Real ($${REAL_PILOT_FIXED_STAKE_USD.toFixed(2)} fixo · x${currentRecommendedMultiplier})`
                     : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode)
                     ? `Abrir MULTUP manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
                     : `Abrir MULTUP manual (x${currentRecommendedMultiplier})`
@@ -4455,22 +4630,25 @@ export function ApexOmniDeskV10({
                 variant="outline"
                 disabled={
                   !lastTick ||
+                  pendingPortfolioVerification !== null ||
                   positions.length >=
                     (executionMode === 'DERIV_API_REAL_PILOT'
-                      ? realPilotState.config.maxConcurrentPositions
+                      ? REAL_PILOT_FIXED_MAX_POSITIONS
                       : riskConfig.maxConcurrentPositions) ||
                   (executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)) ||
                   (executionMode === 'DERIV_API_REAL_PILOT' &&
                     (!realPilotGate.eligibleToConfirm || !realPilotConfirmed))
                 }
                 title={
-                  !lastTick
+                  pendingPortfolioVerification
+                    ? 'Aguardando conferência do portfólio na Deriv após timeout de compra'
+                    : !lastTick
                     ? 'Aguardando cotação do ativo'
                     : positions.length >=
                       (executionMode === 'DERIV_API_REAL_PILOT'
-                        ? realPilotState.config.maxConcurrentPositions
+                        ? REAL_PILOT_FIXED_MAX_POSITIONS
                         : riskConfig.maxConcurrentPositions)
-                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? realPilotState.config.maxConcurrentPositions : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
+                    ? `Limite de ${executionMode === 'DERIV_API_REAL_PILOT' ? REAL_PILOT_FIXED_MAX_POSITIONS : riskConfig.maxConcurrentPositions} posição(ões) simultânea(s) atingido`
                     : executionMode === 'DERIV_API_REAL' && (!realModeGate.eligible || !realModeConfirmed)
                     ? 'Conta Real bloqueada pelo Gate de Governança'
                     : executionMode === 'DERIV_API_REAL_PILOT' &&
@@ -4479,7 +4657,7 @@ export function ApexOmniDeskV10({
                     : !coherentMultiplierCheck.coherent
                     ? coherentMultiplierCheck.rejectReason ?? 'Nenhum multiplicador coerente neste timeframe'
                     : executionMode === 'DERIV_API_REAL_PILOT'
-                    ? `Abrir MULTDOWN no Piloto Real ($${realPilotState.config.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
+                    ? `Abrir MULTDOWN no Piloto Real ($${REAL_PILOT_FIXED_STAKE_USD.toFixed(2)} fixo · x${currentRecommendedMultiplier})`
                     : riskConfig.stakeMode === 'BAYESIAN_KELLY' && activeTrioSizing.isCollectionMode && !isRealAccountMode(executionMode)
                     ? `Abrir MULTDOWN manual em Modo Coleta ($${activeTrioSizing.stakeUsd.toFixed(2)} · x${currentRecommendedMultiplier})`
                     : `Abrir MULTDOWN manual (x${currentRecommendedMultiplier})`
@@ -5359,7 +5537,7 @@ export function ApexOmniDeskV10({
                 enabled
                   ? `Execução Orquestrada do Radar Top 8 HABILITADA (limite global ${
                       executionMode === 'DERIV_API_REAL_PILOT'
-                        ? realPilotState.config.maxConcurrentPositions
+                        ? REAL_PILOT_FIXED_MAX_POSITIONS
                         : riskConfig.maxConcurrentPositions
                     } pos., anti-correlação máx 1/classe, filtro custo <= 10%).`
                   : 'Execução Orquestrada do Radar Top 8 DESATIVADA (apenas monitoramento visual).'
@@ -5370,7 +5548,7 @@ export function ApexOmniDeskV10({
             openPositionsCount={positions.length}
             effectiveMaxConcurrent={
               executionMode === 'DERIV_API_REAL_PILOT'
-                ? realPilotState.config.maxConcurrentPositions
+                ? REAL_PILOT_FIXED_MAX_POSITIONS
                 : riskConfig.maxConcurrentPositions
             }
             hunterEligibleCount={hunterEligibleCount}
