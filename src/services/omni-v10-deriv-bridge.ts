@@ -63,6 +63,59 @@ export function buildDerivContractsForRequest(symbol: string): { contracts_for: 
   return { contracts_for: symbol };
 }
 
+/** Retorna true somente quando há lista real não-vazia de multiplicadores carregados via contracts_for. */
+export function hasValidLiveMultipliers(
+  multipliers?: readonly number[] | null
+): multipliers is readonly number[] {
+  return (
+    Array.isArray(multipliers) &&
+    multipliers.length > 0 &&
+    multipliers.some((m) => Number.isFinite(m) && m > 0)
+  );
+}
+
+export interface SingleFlightContractSellGuard {
+  tryClaim: (contractId: number) => boolean;
+  markSold: (contractId: number) => void;
+  releaseOnFailure: (contractId: number) => void;
+  hasPendingOrSold: (contractId: number) => boolean;
+  clear: () => void;
+}
+
+/**
+ * Guarda atômica de envio único de `sell` por `contract_id`:
+ * garante que um mesmo contrato nunca receba dois comandos `sell` concorrentes ou duplicados.
+ * Só libera o `contract_id` caso a Deriv rejeite/falhe o `sell` para permitir retry explícito.
+ */
+export function createSingleFlightContractSellGuard(): SingleFlightContractSellGuard {
+  const inFlight = new Set<number>();
+  const sold = new Set<number>();
+  return {
+    tryClaim(contractId: number): boolean {
+      if (!Number.isFinite(contractId) || contractId <= 0) return false;
+      if (inFlight.has(contractId) || sold.has(contractId)) return false;
+      inFlight.add(contractId);
+      return true;
+    },
+    markSold(contractId: number): void {
+      inFlight.delete(contractId);
+      if (Number.isFinite(contractId) && contractId > 0) {
+        sold.add(contractId);
+      }
+    },
+    releaseOnFailure(contractId: number): void {
+      inFlight.delete(contractId);
+    },
+    hasPendingOrSold(contractId: number): boolean {
+      return inFlight.has(contractId) || sold.has(contractId);
+    },
+    clear(): void {
+      inFlight.clear();
+      sold.clear();
+    },
+  };
+}
+
 export function buildDerivMultiplierProposalRequest(params: {
   symbol: string;
   side: OmniV10Side;
@@ -1656,34 +1709,61 @@ export class OmniV10DerivBridge {
     }
 
     // 3. Descobre multiplicadores reais ativos na Deriv via contracts_for (sem `currency`, conforme API Options v1)
-    void this.fetchLiveMultipliers(symbol);
+    void this.fetchMultipliersForSymbol(symbol);
   }
 
-  private async fetchLiveMultipliers(symbol: string): Promise<void> {
-    if (!this.callbacks.onLiveMultipliers || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    try {
-      const res = await this.sendRequest(buildDerivContractsForRequest(symbol));
-      const cf = res.contracts_for as Record<string, unknown> | undefined;
-      const available = Array.isArray(cf?.available)
-        ? (cf?.available as Array<Record<string, unknown>>)
-        : [];
-      const multSet = new Set<number>();
-      for (const item of available) {
-        if (item.contract_type === 'MULTUP' || item.contract_type === 'MULTDOWN') {
-          const range = Array.isArray(item.multiplier_range) ? item.multiplier_range : [];
-          for (const m of range) {
-            const num = Number(m);
-            if (Number.isFinite(num) && num > 0) multSet.add(num);
-          }
-        }
-      }
-      if (multSet.size > 0 && this.symbol === symbol) {
-        const sorted = Array.from(multSet).sort((a, b) => a - b);
-        this.callbacks.onLiveMultipliers(symbol, sorted);
-      }
-    } catch {
-      // Mantém tabela padrão de multiplicadores do ativo
+  private liveMultipliersCache = new Map<string, number[]>();
+  private inFlightMultiplierReqs = new Map<string, Promise<number[] | null>>();
+  private sellGuard: SingleFlightContractSellGuard = createSingleFlightContractSellGuard();
+
+  public getCachedMultipliers(symbol: string): number[] | undefined {
+    const clean = symbol.trim();
+    return clean ? this.liveMultipliersCache.get(clean) : undefined;
+  }
+
+  /**
+   * Carrega via `contracts_for` a lista real de multiplicadores suportados na Deriv para qualquer ativo
+   * (ativo principal do gráfico ou ativos do Radar), com cache e deduplicação em voo.
+   */
+  public async fetchMultipliersForSymbol(symbol: string): Promise<number[] | null> {
+    const cleanSymbol = symbol.trim();
+    if (!cleanSymbol) return null;
+
+    const cached = this.liveMultipliersCache.get(cleanSymbol);
+    if (hasValidLiveMultipliers(cached)) {
+      this.callbacks.onLiveMultipliers?.(cleanSymbol, [...cached!]);
+      return [...cached!];
     }
+
+    const existingPromise = this.inFlightMultiplierReqs.get(cleanSymbol);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return null;
+    }
+
+    const reqPromise = (async (): Promise<number[] | null> => {
+      try {
+        const res = await this.sendRequest(buildDerivContractsForRequest(cleanSymbol));
+        const probe = parseDerivContractsForMultipliers(cleanSymbol, res);
+        if (hasValidLiveMultipliers(probe.supportedMultipliers)) {
+          const sorted = [...probe.supportedMultipliers].sort((a, b) => a - b);
+          this.liveMultipliersCache.set(cleanSymbol, sorted);
+          this.callbacks.onLiveMultipliers?.(cleanSymbol, sorted);
+          return sorted;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        this.inFlightMultiplierReqs.delete(cleanSymbol);
+      }
+    })();
+
+    this.inFlightMultiplierReqs.set(cleanSymbol, reqPromise);
+    return reqPromise;
   }
 
   /**
@@ -1998,11 +2078,15 @@ export class OmniV10DerivBridge {
   }
 
   /**
-   * Fase 0.3: Fecha contrato Multiplier aberto na Deriv com retry (até 3 tentativas)
-   * e retorna resultado explícito (nunca assume sucesso silencioso).
+   * Fase 0.3 + Guarda single-flight: Fecha contrato Multiplier aberto na Deriv com retry (até 3 tentativas),
+   * garantindo que um mesmo `contractId` nunca receba dois comandos `sell` concorrentes ou duplicados.
    */
   public async sellMultiplierContract(contractId: number): Promise<SellWithRetryResult> {
-    return sellWithRetry(
+    if (!this.sellGuard.tryClaim(contractId)) {
+      return { ok: true, attempts: 0 };
+    }
+
+    const result = await sellWithRetry(
       async () => {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
           return { ok: false, error: 'WebSocket da Deriv fechado durante sell.' };
@@ -2027,6 +2111,13 @@ export class OmniV10DerivBridge {
       },
       { maxAttempts: 3, baseDelayMs: 350 }
     );
+
+    if (result.ok) {
+      this.sellGuard.markSold(contractId);
+    } else {
+      this.sellGuard.releaseOnFailure(contractId);
+    }
+    return result;
   }
 
   private sendRequest(payload: Record<string, unknown>): Promise<Record<string, unknown>> {

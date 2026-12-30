@@ -39,6 +39,7 @@ import {
   REAL_PILOT_FIXED_STAKE_USD,
 } from '@/engines/omni-v10-real-pilot';
 import { evaluateDailyRiskWithOpenExposure } from '@/engines/omni-v10-risk-persistence';
+import { hasValidLiveMultipliers } from '@/services/omni-v10-deriv-bridge';
 import type {
   AdaptiveGovernanceState,
   DerivActiveSymbolItem,
@@ -428,6 +429,10 @@ export function createSyncingRadarSlot(params: {
     pendingAction: 'HOLD',
     blockedBySameAssetConflict: false,
     statusReason: `Carregando histórico ${timeframe} via WebSocket Deriv...`,
+    liveMultipliersLoaded: hasValidLiveMultipliers(liveMultipliers),
+    liveMultipliers: hasValidLiveMultipliers(liveMultipliers)
+      ? [...liveMultipliers!].sort((a, b) => a - b)
+      : undefined,
     lastAutoExecResult: null,
     decision: null,
   };
@@ -666,6 +671,8 @@ export function evaluateRadarSlotSnapshot(params: {
     hunterScore: hunterMatch ? hunterMatch.compositeScore : null,
     pendingAction: decision.action,
     blockedBySameAssetConflict: Boolean(sameAssetOtherTfOpen),
+    liveMultipliersLoaded: hasValidLiveMultipliers(liveMultipliers),
+    liveMultipliers: hasValidLiveMultipliers(liveMultipliers) ? [...liveMultipliers] : undefined,
     statusReason,
     lastAutoExecResult: previousAutoExecResult,
     decision,
@@ -679,6 +686,7 @@ export type RadarGuardBlockCode =
   | 'HARD_LOCK'
   | 'CUSUM_DEMOTED'
   | 'FEED_NOT_DERIV_WS'
+  | 'MISSING_LIVE_MULTIPLIERS'
   | 'NO_SIGNAL'
   | 'COST_LIMIT'
   | 'SAME_ASSET_MULTI_TF_CONFLICT'
@@ -717,6 +725,8 @@ export interface RadarExecutionGuardInput {
   orderInFlight: boolean;
   /** true quando uma compra anterior terminou em timeout/resposta desconhecida e aguarda conferência de portfolio na Deriv. */
   pendingPortfolioVerification?: boolean;
+  /** Lista real de multiplicadores (`contracts_for`) carregada por símbolo; sem a lista real, não operar. */
+  liveMultipliersBySymbol?: Readonly<Record<string, readonly number[] | undefined>>;
   /** Deduplicação por símbolo (legado single-TF) e/ou por vaga `${symbol}::${timeframe}` (multi-TF). */
   lastExecutedBarKeyBySymbol: ReadonlyMap<string, string>;
   lastExecutedBarKeyBySlot?: ReadonlyMap<string, string>;
@@ -769,6 +779,7 @@ export function evaluateRadarExecutionGuard(
     inFlightAssetClasses,
     orderInFlight,
     pendingPortfolioVerification = false,
+    liveMultipliersBySymbol,
     lastExecutedBarKeyBySymbol,
     lastExecutedBarKeyBySlot,
     lastCloseAtBySymbol,
@@ -833,11 +844,37 @@ export function evaluateRadarExecutionGuard(
       slotKey,
     };
   }
+  const realMultipliersForSymbol = liveMultipliersBySymbol
+    ? liveMultipliersBySymbol[slot.symbol]
+    : slot.liveMultipliers;
+  const requiresLiveMultipliersCheck =
+    liveMultipliersBySymbol !== undefined || slot.liveMultipliersLoaded === false;
+  if (requiresLiveMultipliersCheck && !hasValidLiveMultipliers(realMultipliersForSymbol)) {
+    return {
+      allowed: false,
+      blockCode: 'MISSING_LIVE_MULTIPLIERS',
+      reason: `Multiplicadores reais (contracts_for) de ${slot.symbol} ainda não carregados — não operar sem a lista real da Deriv.`,
+      barKey,
+      slotKey,
+    };
+  }
   if (!slot.decision || slot.decision.action === 'HOLD') {
     return {
       allowed: false,
       blockCode: 'NO_SIGNAL',
       reason: slot.statusReason || 'Sem gatilho confirmado',
+      barKey,
+      slotKey,
+    };
+  }
+  if (
+    hasValidLiveMultipliers(realMultipliersForSymbol) &&
+    !realMultipliersForSymbol!.includes(slot.decision.multiplier)
+  ) {
+    return {
+      allowed: false,
+      blockCode: 'MISSING_LIVE_MULTIPLIERS',
+      reason: `Multiplicador x${slot.decision.multiplier} fora da lista real contracts_for de ${slot.symbol} ([${realMultipliersForSymbol!.join(', ')}]) — aguarde reavaliação.`,
       barKey,
       slotKey,
     };
@@ -1049,8 +1086,25 @@ export interface DemoRadarProtectionStepResult {
 }
 
 /**
+ * Regra 2: A proteção Demo do Radar NÃO deve rodar para o ativo atualmente focado no gráfico
+ * (evita corrida entre o tick do gráfico e o tick do Radar e previne dois `sell` no mesmo contrato).
+ */
+export function shouldRunRadarDemoProtectionForSymbol(
+  positionSymbol: string,
+  chartSymbol?: string | null
+): boolean {
+  const cleanPos = positionSymbol.trim();
+  const cleanChart = chartSymbol?.trim();
+  if (!cleanPos) return false;
+  if (cleanChart && cleanPos === cleanChart) return false;
+  return true;
+}
+
+/**
  * Avalia Break-Even e Trailing ATR para uma posição DERIV_API_DEMO a partir do tick
  * do feed do Radar do respectivo ativo.
+ * - Regra 2: NUNCA roda para o ativo focado no gráfico (`position.symbol === chartSymbol`), pois o
+ *   loop do gráfico já gerencia a proteção desse ativo (evita duplo `sell`).
  * - Regra 5: Quando `atrBySlotKey` é fornecido, resolve estritamente o ATR do timeframe da posição (`position.timeframe`).
  * - Preserva o P&L real reportado pela corretora (`proposal_open_contract`) e nunca fecha localmente.
  * - Se o novo stop ainda estiver em zona de perda, retorna `brokerStopUpdateUsd` para `contract_update`.
@@ -1081,8 +1135,13 @@ export function evaluateDemoPositionProtectionFromRadarTick(params: {
     config,
   } = params;
 
-  // Garante estritamente que conta Real e Piloto Real nunca sejam alterados por esta rotina
-  if (position.mode !== 'DERIV_API_DEMO' || !Number.isFinite(radarPrice) || radarPrice <= 0) {
+  // Garante estritamente que conta Real/Piloto Real e o ativo focado no gráfico nunca rodem proteção no Radar
+  if (
+    position.mode !== 'DERIV_API_DEMO' ||
+    !shouldRunRadarDemoProtectionForSymbol(position.symbol, chartSymbol) ||
+    !Number.isFinite(radarPrice) ||
+    radarPrice <= 0
+  ) {
     return {
       updatedPosition: position,
       stopLossMoved: false,

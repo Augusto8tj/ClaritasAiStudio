@@ -898,6 +898,10 @@ export interface OmniV10RadarSlotState {
   pendingAction: 'BUY_MULTUP' | 'BUY_MULTDOWN' | 'HOLD';
   /** Origem da última avaliação: snapshot histórico (não executa retroativo) ou fechamento de vela ao vivo. */
   signalOrigin?: 'HISTORY' | 'LIVE_CLOSE';
+  /** Indica se a lista real de multiplicadores (contracts_for) da Deriv já foi carregada para este ativo. */
+  liveMultipliersLoaded?: boolean;
+  /** Lista real de multiplicadores retornada por contracts_for para este ativo. */
+  liveMultipliers?: number[];
   /** Indica quando este slot foi retido por conflito com outro timeframe já aberto no mesmo ativo. */
   blockedBySameAssetConflict?: boolean;
   statusReason: string;

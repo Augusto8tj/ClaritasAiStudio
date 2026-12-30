@@ -10,6 +10,7 @@ import Link from 'next/link';
 import {
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   Download,
   Layers,
   Play,
@@ -27,6 +28,7 @@ import { Button } from '@/components/ui/button';
 import { OmniV10Chart } from '@/components/labs/OmniV10Chart';
 import { GovernedNumberInput } from '@/components/labs/GovernedNumberInput';
 import { OmniV10RadarTop8Panel } from '@/components/labs/OmniV10RadarTop8Panel';
+import { OmniV10BatchBacktestPanel } from '@/components/labs/OmniV10BatchBacktestPanel';
 import {
   closeUnifiedSimulatedPosition,
   computeBayesianKellySnapshot,
@@ -143,6 +145,7 @@ import {
   sanitizeMultiTfTimeframes,
   selectMultiTimeframeRadarSlots,
   selectTopPromisingRadarAssets,
+  shouldRunRadarDemoProtectionForSymbol,
 } from '@/engines/omni-v10-radar';
 import {
   OmniV10MultiAssetRadarFeed,
@@ -153,8 +156,10 @@ import {
 } from '@/services/omni-v10-radar-feed';
 import {
   checkClaritasDerivCredentials,
+  createSingleFlightContractSellGuard,
   fetchMultiTimeframeCandlesSnapshot,
   fetchPaginatedDerivCandles,
+  hasValidLiveMultipliers,
   isBrokerExecutionMode,
   isRealAccountMode,
   OmniV10DerivBridge,
@@ -193,7 +198,14 @@ import type {
 } from '@/types/omni-desk-v10';
 import { cn } from '@/lib/utils';
 
-export type WorkspaceTab = 'HUNTER' | 'RADAR' | 'POSITIONS' | 'ARENA' | 'GOVERNANCE' | 'LOGS';
+export type WorkspaceTab =
+  | 'HUNTER'
+  | 'BATCH_BACKTEST'
+  | 'RADAR'
+  | 'POSITIONS'
+  | 'ARENA'
+  | 'GOVERNANCE'
+  | 'LOGS';
 type HunterFilterClass = 'ALL' | 'SYNTH_24X7' | OmniV10AssetClass;
 
 export interface ApexOmniDeskV10Props {
@@ -730,6 +742,7 @@ export function ApexOmniDeskV10({
   const lastCloseAtRef = useRef<number>(0);
   const lastCloseBarTsRef = useRef<number>(0);
   const closingPositionIdsRef = useRef<Set<string>>(new Set());
+  const contractSellGuardRef = useRef(createSingleFlightContractSellGuard());
   const hunterAbortRef = useRef<AbortController | null>(null);
   const deepAbortRef = useRef<AbortController | null>(null);
   const mtfAbortRef = useRef<AbortController | null>(null);
@@ -1499,8 +1512,35 @@ export function ApexOmniDeskV10({
       const currentDataSource = params.dataSourceOverride ?? dataSourceRef.current;
       const sym = params.symbol ?? selectedSymbolRef.current;
       const activeTf: OmniV10Timeframe = params.timeframe ?? selectedTimeframeRef.current;
+      let liveMultsForSym = liveMultipliersRef.current[sym];
+      if (currentDataSource === 'DERIV_WS' && !hasValidLiveMultipliers(liveMultsForSym) && bridgeRef.current) {
+        const fetchedMults = await bridgeRef.current.fetchMultipliersForSymbol(sym);
+        if (hasValidLiveMultipliers(fetchedMults)) {
+          const multsCopy = [...fetchedMults];
+          liveMultsForSym = multsCopy;
+          liveMultipliersRef.current = {
+            ...liveMultipliersRef.current,
+            [sym]: multsCopy,
+          };
+          setLiveMultipliersBySymbol((prev) => ({ ...prev, [sym]: multsCopy }));
+        }
+      }
+      if (currentDataSource === 'DERIV_WS' && !hasValidLiveMultipliers(liveMultsForSym)) {
+        const msg = `Ordem bloqueada: multiplicadores reais (contracts_for) de ${sym} ainda não carregados — não operar sem a lista real da Deriv.`;
+        pushLog('RISK', sym, msg);
+        return { ok: false, message: msg };
+      }
+      if (
+        currentDataSource === 'DERIV_WS' &&
+        hasValidLiveMultipliers(liveMultsForSym) &&
+        !liveMultsForSym.includes(params.multiplier)
+      ) {
+        const msg = `Ordem bloqueada: multiplicador x${params.multiplier} não pertence à lista real contracts_for de ${sym} (${liveMultsForSym.join(', ')}).`;
+        pushLog('RISK', sym, msg);
+        return { ok: false, message: msg };
+      }
       const catalogEntry = liveActiveSymbolsRef.current.find((item) => item.symbol === sym);
-      const baseActiveSpec = resolveOmniV10AssetSpec(sym, catalogEntry, liveMultipliersRef.current[sym]);
+      const baseActiveSpec = resolveOmniV10AssetSpec(sym, catalogEntry, liveMultsForSym);
       const activeSpec = resolveEffectiveAssetSpecWithRealCosts(
         baseActiveSpec,
         realCostStoreRef.current
@@ -1899,11 +1939,15 @@ export function ApexOmniDeskV10({
   const closePositionManually = useCallback(
     async (pos: OmniV10Position, reason: OmniV10ClosedTrade['closeReason'] = 'MANUAL') => {
       if (isBrokerExecutionMode(pos.mode) && pos.contractId && bridgeRef.current) {
+        if (!contractSellGuardRef.current.tryClaim(pos.contractId)) {
+          return false;
+        }
         setPositions((prev) =>
           prev.map((p) => (p.id === pos.id ? { ...p, pendingClose: true } : p))
         );
         const sellRes = await bridgeRef.current.sellMultiplierContract(pos.contractId);
         if (!sellRes.ok) {
+          contractSellGuardRef.current.releaseOnFailure(pos.contractId);
           // Fase 0.3: NUNCA remove localmente se o sell falhou! Alerta crítico persistente.
           setPositions((prev) =>
             prev.map((p) => (p.id === pos.id ? { ...p, pendingClose: false } : p))
@@ -1931,6 +1975,7 @@ export function ApexOmniDeskV10({
           );
           return false;
         }
+        contractSellGuardRef.current.markSold(pos.contractId);
         // Sell confirmado pela corretora: aguarda `proposal_open_contract.is_sold` para P&L exato,
         // com fallback seguro caso o frame de venda já tenha chegado antes.
         pushLog(
@@ -2228,7 +2273,8 @@ export function ApexOmniDeskV10({
                 (evalRes.closeReason === 'BREAK_EVEN' || evalRes.closeReason === 'TRAILING_STOP') &&
                 pos.contractId &&
                 !pos.pendingClose &&
-                bridgeRef.current
+                bridgeRef.current &&
+                contractSellGuardRef.current.tryClaim(pos.contractId)
               ) {
                 nextPos = { ...nextPos, pendingClose: true };
                 const cId = pos.contractId;
@@ -2236,6 +2282,7 @@ export function ApexOmniDeskV10({
                 const pId = pos.id;
                 void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
                   if (!sellRes.ok) {
+                    contractSellGuardRef.current.releaseOnFailure(cId);
                     setPositions((prev) =>
                       prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
                     );
@@ -2249,6 +2296,8 @@ export function ApexOmniDeskV10({
                       pSym,
                       `FALHA NO TRAILING SELL (#${cId}): ${errText}. Posição continua aberta na Deriv!`
                     );
+                  } else {
+                    contractSellGuardRef.current.markSold(cId);
                   }
                 });
               }
@@ -2864,7 +2913,18 @@ export function ApexOmniDeskV10({
       onContractUpdate: (upd) => onContractUpdateCallbackRef.current(upd),
       onRecoveredPortfolio: (contracts) => onRecoveredPortfolioCallbackRef.current(contracts),
       onLiveMultipliers: (sym, multipliers) => {
-        setLiveMultipliersBySymbol((prev) => ({ ...prev, [sym]: multipliers }));
+        if (!hasValidLiveMultipliers(multipliers)) return;
+        liveMultipliersRef.current = {
+          ...liveMultipliersRef.current,
+          [sym]: multipliers,
+        };
+        setLiveMultipliersBySymbol((prev) => {
+          const cur = prev[sym];
+          if (cur && cur.length === multipliers.length && cur.every((v, idx) => v === multipliers[idx])) {
+            return prev;
+          }
+          return { ...prev, [sym]: multipliers };
+        });
       },
     });
 
@@ -2957,11 +3017,14 @@ export function ApexOmniDeskV10({
    */
   const handleRadarSymbolTick = useCallback(
     (tick: RadarSymbolTickEvent) => {
-      const hasPaperNonFocused =
-        tick.symbol !== selectedSymbolRef.current &&
-        positionsRef.current.some(
-          (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === tick.symbol
-        );
+      // Regra 2: A proteção do Radar (Demo e Paper) NUNCA roda para o ativo exibido no gráfico principal.
+      if (!shouldRunRadarDemoProtectionForSymbol(tick.symbol, selectedSymbolRef.current)) {
+        return;
+      }
+
+      const hasPaperNonFocused = positionsRef.current.some(
+        (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === tick.symbol
+      );
       const hasDemoForSymbol = positionsRef.current.some(
         (p) => p.mode === 'DERIV_API_DEMO' && p.symbol === tick.symbol
       );
@@ -3003,7 +3066,7 @@ export function ApexOmniDeskV10({
             chartAtr: latestChartAtrRef.current,
             config: cfg,
           });
-          const nextPos = demoStep.updatedPosition;
+          let nextPos = demoStep.updatedPosition;
           if (
             demoStep.stopLossMoved ||
             demoStep.shouldTriggerLocalSell ||
@@ -3036,37 +3099,44 @@ export function ApexOmniDeskV10({
 
           if (demoStep.shouldTriggerLocalSell && pos.contractId && bridgeRef.current) {
             const cId = pos.contractId;
-            const pSym = pos.symbol;
-            const pId = pos.id;
-            const wasAuto = pos.strategyAtEntry !== 'MANUAL';
-            void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
-              if (!sellRes.ok) {
-                setPositions((prev) =>
-                  prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
-                );
-                const errText = sellRes.error ?? 'Deriv rejeitou sell de trailing local (Radar Demo)';
-                if (wasAuto) {
-                  setRealPilotState((prevPilot) => {
-                    const nextPilot = recordDemoAutoExecutionError(prevPilot, {
-                      symbol: pSym,
-                      stage: 'SELL',
-                      message: errText,
+            if (contractSellGuardRef.current.tryClaim(cId)) {
+              const pSym = pos.symbol;
+              const pId = pos.id;
+              const wasAuto = pos.strategyAtEntry !== 'MANUAL';
+              void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
+                if (!sellRes.ok) {
+                  contractSellGuardRef.current.releaseOnFailure(cId);
+                  setPositions((prev) =>
+                    prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
+                  );
+                  const errText = sellRes.error ?? 'Deriv rejeitou sell de trailing local (Radar Demo)';
+                  if (wasAuto) {
+                    setRealPilotState((prevPilot) => {
+                      const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                        symbol: pSym,
+                        stage: 'SELL',
+                        message: errText,
+                      });
+                      realPilotStateRef.current = nextPilot;
+                      return nextPilot;
                     });
-                    realPilotStateRef.current = nextPilot;
-                    return nextPilot;
-                  });
+                  }
+                  setUnclosedBrokerAlerts((prev) => [
+                    ...prev.filter((a) => a.contractId !== cId),
+                    { contractId: cId, symbol: pSym, error: errText },
+                  ]);
+                  pushLog(
+                    'RISK',
+                    pSym,
+                    `FALHA NO TRAILING SELL [Radar Demo] (#${cId}): ${errText}. Posição continua aberta na Deriv!`
+                  );
+                } else {
+                  contractSellGuardRef.current.markSold(cId);
                 }
-                setUnclosedBrokerAlerts((prev) => [
-                  ...prev.filter((a) => a.contractId !== cId),
-                  { contractId: cId, symbol: pSym, error: errText },
-                ]);
-                pushLog(
-                  'RISK',
-                  pSym,
-                  `FALHA NO TRAILING SELL [Radar Demo] (#${cId}): ${errText}. Posição continua aberta na Deriv!`
-                );
-              }
-            });
+              });
+            } else {
+              nextPos = { ...nextPos, pendingClose: true };
+            }
           }
 
           stillOpen.push(nextPos);
@@ -3238,6 +3308,7 @@ export function ApexOmniDeskV10({
           inFlightAssetClasses: radarInFlightClassesRef.current,
           orderInFlight: orderInFlightRef.current,
           pendingPortfolioVerification: pendingPortfolioVerificationRef.current !== null,
+          liveMultipliersBySymbol: liveMultipliersRef.current,
           lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
           lastExecutedBarKeyBySlot: lastExecutedBarBySymbolRef.current,
           lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
@@ -3247,6 +3318,9 @@ export function ApexOmniDeskV10({
         });
 
         if (!guard.allowed) {
+          if (guard.blockCode === 'MISSING_LIVE_MULTIPLIERS' && bridgeRef.current) {
+            void bridgeRef.current.fetchMultipliersForSymbol(symbol);
+          }
           const blockedReason = guard.reason ?? 'Sinal bloqueado pelas travas globais do Radar';
           // Regra 3 + Auditoria: registra sempre sinais bloqueados (incluindo conflito multi-TF no mesmo ativo e limite de risco aberto)
           const blockedLedger: OmniV10SignalLedgerRecord = {
@@ -3276,6 +3350,7 @@ export function ApexOmniDeskV10({
             .catch(() => {});
 
           if (
+            guard.blockCode === 'MISSING_LIVE_MULTIPLIERS' ||
             guard.blockCode === 'SAME_ASSET_MULTI_TF_CONFLICT' ||
             guard.blockCode === 'TOTAL_OPEN_RISK_LIMIT' ||
             (radarAutoExecuteRef.current && armedRef.current)
@@ -3409,11 +3484,45 @@ export function ApexOmniDeskV10({
     []
   );
 
+  const handleRadarSymbolMultipliersLoaded = useCallback(
+    (symbol: string, multipliers: number[]) => {
+      if (!hasValidLiveMultipliers(multipliers)) return;
+      liveMultipliersRef.current = {
+        ...liveMultipliersRef.current,
+        [symbol]: multipliers,
+      };
+      setLiveMultipliersBySymbol((prev) => {
+        const cur = prev[symbol];
+        if (cur && cur.length === multipliers.length && cur.every((v, idx) => v === multipliers[idx])) {
+          return prev;
+        }
+        return { ...prev, [symbol]: multipliers };
+      });
+      setRadarSlotsByKey((prev) => {
+        const next = { ...prev };
+        let mutated = false;
+        for (const [key, slot] of Object.entries(prev)) {
+          if (slot.symbol === symbol) {
+            next[key] = {
+              ...slot,
+              liveMultipliersLoaded: true,
+              liveMultipliers: [...multipliers],
+            };
+            mutated = true;
+          }
+        }
+        return mutated ? next : prev;
+      });
+    },
+    []
+  );
+
   // Instancia UMA ÚNICA vez o feed multiplexado do Radar (sem reconectar a cada re-render)
   useEffect(() => {
     const feed = new OmniV10MultiAssetRadarFeed({
       onConnectionChange: setRadarFeedState,
       onSubscriptionStatsChange: setRadarSubscriptionStats,
+      onSymbolMultipliersLoaded: handleRadarSymbolMultipliersLoaded,
       onHistoryLoaded: handleRadarHistoryLoaded,
       onLiveBarUpdate: handleRadarLiveBarUpdate,
       onSymbolTick: handleRadarSymbolTick,
@@ -3432,6 +3541,7 @@ export function ApexOmniDeskV10({
     radarFeedRef.current?.updateCallbacks({
       onConnectionChange: setRadarFeedState,
       onSubscriptionStatsChange: setRadarSubscriptionStats,
+      onSymbolMultipliersLoaded: handleRadarSymbolMultipliersLoaded,
       onHistoryLoaded: handleRadarHistoryLoaded,
       onLiveBarUpdate: handleRadarLiveBarUpdate,
       onSymbolTick: handleRadarSymbolTick,
@@ -3439,12 +3549,26 @@ export function ApexOmniDeskV10({
       onSymbolError: handleRadarSymbolError,
     });
   }, [
+    handleRadarSymbolMultipliersLoaded,
     handleRadarHistoryLoaded,
     handleRadarLiveBarUpdate,
     handleRadarSymbolTick,
     handleRadarClosedBar,
     handleRadarSymbolError,
   ]);
+
+  // Pré-carrega multiplicadores reais (`contracts_for`) via ponte principal para o ativo focado e todos os ativos únicos do Radar
+  useEffect(() => {
+    if (dataSource !== 'DERIV_WS' || !bridgeRef.current) return;
+    const uniqueSymbols = Array.from(
+      new Set<string>([selectedSymbol, ...effectiveRadarSlotSpecs.map((s) => s.symbol)])
+    );
+    for (const sym of uniqueSymbols) {
+      if (!hasValidLiveMultipliers(liveMultipliersRef.current[sym])) {
+        void bridgeRef.current.fetchMultipliersForSymbol(sym);
+      }
+    }
+  }, [dataSource, selectedSymbol, effectiveRadarSlotSpecs]);
 
   // Atualiza assinaturas quando mudam as vagas (até 16 em Paper/Demo Multi-TF ou Top 8 em Real/Piloto) ou o botão Ativar/Pausar
   useEffect(() => {
@@ -4687,12 +4811,19 @@ export function ApexOmniDeskV10({
                       onClick={() => {
                         if (openMatch) {
                           void closePositionManually(openMatch, 'MANUAL');
-                        } else {
-                          void bridgeRef.current?.sellMultiplierContract(alert.contractId).then((res) => {
+                        } else if (
+                          bridgeRef.current &&
+                          contractSellGuardRef.current.tryClaim(alert.contractId)
+                        ) {
+                          const retryContractId = alert.contractId;
+                          void bridgeRef.current.sellMultiplierContract(retryContractId).then((res) => {
                             if (res.ok) {
+                              contractSellGuardRef.current.markSold(retryContractId);
                               setUnclosedBrokerAlerts((prev) =>
-                                prev.filter((a) => a.contractId !== alert.contractId)
+                                prev.filter((a) => a.contractId !== retryContractId)
                               );
+                            } else {
+                              contractSellGuardRef.current.releaseOnFailure(retryContractId);
                             }
                           });
                         }
@@ -5677,6 +5808,7 @@ export function ApexOmniDeskV10({
             {(
               [
                 { id: 'HUNTER', label: `Caçador OOS ${selectedTimeframe} (${hunterResults.length})`, icon: Radar },
+                { id: 'BATCH_BACKTEST', label: 'Backtest em Lote', icon: BarChart3 },
                 {
                   id: 'RADAR',
                   label: isRadarMultiTfActive
@@ -5721,6 +5853,19 @@ export function ApexOmniDeskV10({
             Exportar Post-Mortem JSON
           </Button>
         </div>
+
+        {/* ---------- ABA: BACKTEST EM LOTE (SOMENTE LEITURA · M15/H1/H4 · HOLDOUT 30%) ---------- */}
+        {activeTab === 'BATCH_BACKTEST' && (
+          <OmniV10BatchBacktestPanel
+            config={riskConfig}
+            realCostStore={realCostStore}
+            liveActiveSymbols={liveActiveSymbols}
+            onSelectSymbolAndTimeframe={(sym, tf) => {
+              handleSelectSymbol(sym);
+              handleSelectTimeframe(tf);
+            }}
+          />
+        )}
 
         {/* ---------- ABA 1: CAÇADOR MULTI-ATIVOS WALK-FORWARD OOS ---------- */}
         {activeTab === 'HUNTER' && (

@@ -19,7 +19,12 @@ import {
   MAX_RADAR_MULTI_TF_SLOTS,
   MAX_RADAR_WATCHLIST_SLOTS,
 } from '@/engines/omni-v10-radar';
-import { PUBLIC_DERIV_WS_URL } from '@/services/omni-v10-deriv-bridge';
+import {
+  buildDerivContractsForRequest,
+  hasValidLiveMultipliers,
+  parseDerivContractsForMultipliers,
+  PUBLIC_DERIV_WS_URL,
+} from '@/services/omni-v10-deriv-bridge';
 import type {
   OmniV10Candle,
   OmniV10RadarSlotSpec,
@@ -146,6 +151,7 @@ export interface OmniV10RadarFeedCallbacks {
     closedBar: OmniV10Candle;
     latestPrice: number;
   }) => void;
+  onSymbolMultipliersLoaded?: (symbol: string, multipliers: number[]) => void;
   onSymbolError?: (symbol: string, message: string, timeframe?: OmniV10Timeframe) => void;
 }
 
@@ -212,6 +218,8 @@ export class OmniV10MultiAssetRadarFeed {
     { slotKey: string; symbol: string; timeframe: OmniV10Timeframe }
   >();
   private pendingTickSubReqs = new Map<number, { symbol: string }>();
+  private pendingContractsForReqs = new Map<number, { symbol: string }>();
+  private loadedMultipliersBySymbol = new Map<string, number[]>();
 
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -437,6 +445,35 @@ export class OmniV10MultiAssetRadarFeed {
   ): void {
     let stepIndex = 0;
 
+    // 0. Carrega primeiro os multiplicadores reais (`contracts_for`) de cada ativo único do Radar
+    // (sem a lista real da Deriv, o motor recusa operar esse ativo).
+    const symbolsNeedingMultipliers = Array.from(
+      new Set([
+        ...symbolsToSubscribe,
+        ...slotsToLoad.map((slot) => slot.symbol),
+      ])
+    ).filter((symbol) => !hasValidLiveMultipliers(this.loadedMultipliersBySymbol.get(symbol)));
+
+    for (const symbol of symbolsNeedingMultipliers) {
+      const delayMs = stepIndex * RADAR_REQ_PACING_MS;
+      stepIndex += 1;
+
+      const timer = setTimeout(() => {
+        if (this.disposed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (!this.activeUniqueSymbols.includes(symbol)) return;
+        if (hasValidLiveMultipliers(this.loadedMultipliersBySymbol.get(symbol))) return;
+
+        const reqId = ++this.reqIdCounter;
+        this.pendingContractsForReqs.set(reqId, { symbol });
+        this.sendJson({
+          ...buildDerivContractsForRequest(symbol),
+          req_id: reqId,
+        });
+      }, delayMs);
+
+      this.requestQueueTimers.push(timer);
+    }
+
     // 1. Carrega históricos OHLC de cada par (ativo, timeframe)
     for (const slot of slotsToLoad) {
       const slotKey = buildRadarSlotKey(slot.symbol, slot.timeframe);
@@ -511,6 +548,11 @@ export class OmniV10MultiAssetRadarFeed {
     const errorObj = msg.error as { code?: string; message?: string } | undefined;
 
     if (errorObj) {
+      if (reqId !== null && this.pendingContractsForReqs.has(reqId)) {
+        this.pendingContractsForReqs.delete(reqId);
+        return;
+      }
+
       if (reqId !== null && this.pendingHistoryReqs.has(reqId)) {
         const pending = this.pendingHistoryReqs.get(reqId)!;
         this.pendingHistoryReqs.delete(reqId);
@@ -547,6 +589,20 @@ export class OmniV10MultiAssetRadarFeed {
     const msgType = typeof msg.msg_type === 'string' ? msg.msg_type : '';
     const subObj = msg.subscription as { id?: string } | undefined;
     const subId = typeof subObj?.id === 'string' ? subObj.id : null;
+
+    // 0. Resposta de multiplicadores reais (`contracts_for`) para um ativo do Radar
+    if (msgType === 'contracts_for' || (reqId !== null && this.pendingContractsForReqs.has(reqId))) {
+      const pending = reqId !== null ? this.pendingContractsForReqs.get(reqId) : undefined;
+      if (reqId !== null) this.pendingContractsForReqs.delete(reqId);
+      if (!pending) return;
+      const probe = parseDerivContractsForMultipliers(pending.symbol, msg);
+      if (hasValidLiveMultipliers(probe.supportedMultipliers)) {
+        const sorted = [...probe.supportedMultipliers].sort((a, b) => a - b);
+        this.loadedMultipliersBySymbol.set(pending.symbol, sorted);
+        this.callbacks.onSymbolMultipliersLoaded?.(pending.symbol, sorted);
+      }
+      return;
+    }
 
     // 1. Snapshot inicial de velas OHLC para um par (ativo, timeframe)
     if (msgType === 'candles' && Array.isArray(msg.candles)) {

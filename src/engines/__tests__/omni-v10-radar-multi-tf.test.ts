@@ -11,11 +11,18 @@ import {
   resolveEffectiveMaxOpenRiskUsd,
   resolvePositionTimeframeAtr,
   selectMultiTimeframeRadarSlots,
+  shouldRunRadarDemoProtectionForSymbol,
 } from '@/engines/omni-v10-radar';
 import {
   MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS,
   planMultiTimeframeSubscriptions,
 } from '@/services/omni-v10-radar-feed';
+import {
+  createSingleFlightContractSellGuard,
+  hasValidLiveMultipliers,
+  OmniV10DerivBridge,
+  parseDerivContractsForMultipliers,
+} from '@/services/omni-v10-deriv-bridge';
 import {
   buildLiveConstraintSnapshots,
   buildWhyNotTradedSummary,
@@ -33,6 +40,7 @@ import {
   computeOmniV10Telemetry,
   enrichOmniV10Candles,
   resolveOmniV10AssetSpec,
+  selectOptimalMultiplier,
 } from '@/engines/omni-v10-quant-engine';
 import { createInitialAdaptiveGovernanceState } from '@/engines/omni-v10-governance';
 import { createEmptyRealCostStore } from '@/engines/omni-v10-real-costs';
@@ -577,7 +585,21 @@ describe('Apex Omni-Desk v10 — Radar Multi-Timeframe (somente Paper/Demo) & Au
     expect(resolvedWithoutH1Slot.atr).toBe(20);
     expect(resolvedWithoutH1Slot.source).toBe('POSITION_ENTRY_ATR');
 
-    // Proteção Demo no tick em 1060 (+2R):
+    // Regra 2: Quando o ativo da posição É o ativo do gráfico principal (`JD100`), a proteção Demo do Radar NÃO roda!
+    const skippedOnChartSymbol = evaluateDemoPositionProtectionFromRadarTick({
+      position: posH1,
+      radarPrice: 1060,
+      estimatedSpreadBps: 0,
+      atrBySlotKey,
+      chartSymbol: 'JD100',
+      chartTimeframe: 'M5',
+      chartAtr: 2,
+      config: riskConfig,
+    });
+    expect(skippedOnChartSymbol.stopLossMoved).toBe(false);
+    expect(skippedOnChartSymbol.shouldTriggerLocalSell).toBe(false);
+
+    // Proteção Demo do Radar para ativo FORA do gráfico principal (gráfico em frxEURUSD, posição em JD100 H1) no tick 1060 (+2R):
     // Com ATR(H1)=20 e trailingAtrMult=1.2 => trailStop = 1060 - 24 = 1036.
     // Se tivesse usado erroneamente ATR(M5)=2, trailStop seria ~1057.6!
     const decision = evaluateDemoPositionProtectionFromRadarTick({
@@ -585,7 +607,7 @@ describe('Apex Omni-Desk v10 — Radar Multi-Timeframe (somente Paper/Demo) & Au
       radarPrice: 1060,
       estimatedSpreadBps: 0,
       atrBySlotKey,
-      chartSymbol: 'JD100',
+      chartSymbol: 'frxEURUSD',
       chartTimeframe: 'M5',
       chartAtr: 2,
       config: riskConfig,
@@ -871,4 +893,305 @@ describe('Apex Omni-Desk v10 — Radar Multi-Timeframe (somente Paper/Demo) & Au
     expect(report.auditStudyReport.logLevelCounts.GUARD).toBe(1);
     expect(report.auditStudyReport.liveConstraintsSnapshot.length).toBe(liveConstraints.length);
   });
+
+  it('7. exige multiplicadores reais (contracts_for) antes de qualquer ordem do Radar e seleciona x10 para JD100 com stop de 2,77%', () => {
+    const riskConfig: OmniV10RiskConfig = {
+      ...DEFAULT_OMNI_V10_RISK_CONFIG,
+      maxConcurrentPositions: 4,
+      maxTotalOpenRiskUsd: 40,
+      multiplierOverride: 'AUTO',
+    };
+    const governance = createInitialAdaptiveGovernanceState(riskConfig);
+    const realPilotState = createDefaultRealPilotState();
+
+    // 7a) Sem a lista real contracts_for carregada -> NÃO operar (bloqueio MISSING_LIVE_MULTIPLIERS)
+    const slotWithoutContractsFor = makeReadySlot('JD100', 'H1', 6, {
+      liveMultipliersLoaded: false,
+      liveMultipliers: undefined,
+    });
+    const blockedNoList = evaluateRadarExecutionGuard({
+      slot: slotWithoutContractsFor,
+      barTimestamp: 1_700_003_600_000,
+      engineArmed: true,
+      radarAutoExecute: true,
+      hardLock: null,
+      executionMode: 'DERIV_API_DEMO',
+      riskConfig,
+      governance,
+      realModeConfirmed: false,
+      realPilotState,
+      realPilotConfirmed: false,
+      realizedDailyPnlUsd: 0,
+      openPositions: [],
+      inFlightSymbols: new Set(),
+      orderInFlight: false,
+      liveMultipliersBySymbol: {},
+      lastExecutedBarKeyBySymbol: new Map(),
+      lastExecutedBarKeyBySlot: new Map(),
+      lastCloseAtBySymbol: new Map(),
+      nowMs: 1_700_003_601_000,
+    });
+    expect(blockedNoList.allowed).toBe(false);
+    expect(blockedNoList.blockCode).toBe('MISSING_LIVE_MULTIPLIERS');
+    expect(blockedNoList.reason).toContain('contracts_for');
+
+    // 7b) Snapshot do Radar marca liveMultipliersLoaded=false quando contracts_for não foi carregado
+    const h1Candles = makeTrendingCandles(120, 3_600_000, 1000, 5.0);
+    const snapWithoutList = evaluateRadarSlotSnapshot({
+      symbol: 'JD100',
+      timeframe: 'H1',
+      closedCandles: h1Candles,
+      dataSource: 'DERIV_WS',
+      liveMultipliers: undefined,
+      riskConfig,
+      realCostStore: createEmptyRealCostStore(),
+      governance,
+      closedTrades: [],
+      accountBalanceUsd: 1000,
+      executionMode: 'DERIV_API_DEMO',
+      realModeConfirmed: false,
+      realPilotState,
+      realPilotConfirmed: false,
+      openPositions: [],
+    });
+    expect(snapWithoutList.liveMultipliersLoaded).toBe(false);
+    expect(snapWithoutList.liveMultipliers).toBeUndefined();
+
+    // 7c) Carrega resposta real `contracts_for` da Deriv para JD100 -> [10, 20, 30, 50, 100]
+    const derivContractsForResponse = {
+      contracts_for: {
+        available: [
+          {
+            contract_type: 'MULTUP',
+            multiplier_range: [10, 20, 30, 50, 100],
+          },
+          {
+            contract_type: 'MULTDOWN',
+            multiplier_range: [10, 20, 30, 50, 100],
+          },
+        ],
+      },
+    };
+    const parsedProbe = parseDerivContractsForMultipliers('JD100', derivContractsForResponse);
+    expect(parsedProbe.status).toBe('MULTIPLIER_READY');
+    expect(parsedProbe.hasMultiplier).toBe(true);
+    const parsedJd100Mults = parsedProbe.supportedMultipliers;
+    expect(parsedJd100Mults).toEqual([10, 20, 30, 50, 100]);
+    expect(hasValidLiveMultipliers(parsedJd100Mults)).toBe(true);
+
+    // 7d) Teste obrigatório: JD100 com stop de 2,77% DEVE usar x10 (e nunca o fallback x20)
+    const jd100SpecWithContractsFor = resolveOmniV10AssetSpec('JD100', undefined, parsedJd100Mults);
+    expect(jd100SpecWithContractsFor.supportedMultipliers).toEqual([10, 20, 30, 50, 100]);
+
+    const entryPrice = 10000;
+    const stopDistance277Pct = entryPrice * 0.0277; // exatamente 2,77%
+    const selectedMult = selectOptimalMultiplier(
+      jd100SpecWithContractsFor,
+      entryPrice,
+      stopDistance277Pct,
+      'AUTO'
+    );
+    expect(selectedMult).toBe(10);
+
+    // 7e) Com a lista carregada e multiplicador x10 válido na lista -> guard libera; multiplicador fora da lista -> bloqueia
+    const slotWithX10 = makeReadySlot('JD100', 'H1', 6, {
+      liveMultipliersLoaded: true,
+      liveMultipliers: parsedJd100Mults,
+      decision: {
+        ...makeReadySlot('JD100', 'H1', 6).decision!,
+        multiplier: selectedMult,
+      },
+    });
+    const allowedWithRealList = evaluateRadarExecutionGuard({
+      slot: slotWithX10,
+      barTimestamp: 1_700_003_600_000,
+      engineArmed: true,
+      radarAutoExecute: true,
+      hardLock: null,
+      executionMode: 'DERIV_API_DEMO',
+      riskConfig,
+      governance,
+      realModeConfirmed: false,
+      realPilotState,
+      realPilotConfirmed: false,
+      realizedDailyPnlUsd: 0,
+      openPositions: [],
+      inFlightSymbols: new Set(),
+      orderInFlight: false,
+      liveMultipliersBySymbol: { JD100: parsedJd100Mults },
+      lastExecutedBarKeyBySymbol: new Map(),
+      lastExecutedBarKeyBySlot: new Map(),
+      lastCloseAtBySymbol: new Map(),
+      nowMs: 1_700_003_601_000,
+    });
+    expect(allowedWithRealList.allowed).toBe(true);
+
+    const slotWithInvalidMult = makeReadySlot('JD100', 'H1', 6, {
+      liveMultipliersLoaded: true,
+      liveMultipliers: parsedJd100Mults,
+      decision: {
+        ...makeReadySlot('JD100', 'H1', 6).decision!,
+        multiplier: 40, // não existe em [10, 20, 30, 50, 100]
+      },
+    });
+    const blockedInvalidMult = evaluateRadarExecutionGuard({
+      slot: slotWithInvalidMult,
+      barTimestamp: 1_700_003_600_000,
+      engineArmed: true,
+      radarAutoExecute: true,
+      hardLock: null,
+      executionMode: 'DERIV_API_DEMO',
+      riskConfig,
+      governance,
+      realModeConfirmed: false,
+      realPilotState,
+      realPilotConfirmed: false,
+      realizedDailyPnlUsd: 0,
+      openPositions: [],
+      inFlightSymbols: new Set(),
+      orderInFlight: false,
+      liveMultipliersBySymbol: { JD100: parsedJd100Mults },
+      lastExecutedBarKeyBySymbol: new Map(),
+      lastExecutedBarKeyBySlot: new Map(),
+      lastCloseAtBySymbol: new Map(),
+      nowMs: 1_700_003_601_000,
+    });
+    expect(blockedInvalidMult.allowed).toBe(false);
+    expect(blockedInvalidMult.blockCode).toBe('MISSING_LIVE_MULTIPLIERS');
+  });
+
+  it('8. nunca roda proteção Demo do Radar para o ativo do gráfico e garante que um contrato NUNCA recebe dois sell', async () => {
+    // 8a) Regra pura de ownership: ativo do gráfico pertence exclusivamente ao feed do gráfico
+    expect(shouldRunRadarDemoProtectionForSymbol('JD100', 'JD100')).toBe(false);
+    expect(shouldRunRadarDemoProtectionForSymbol('JD100', 'frxEURUSD')).toBe(true);
+
+    const riskConfig: OmniV10RiskConfig = {
+      ...DEFAULT_OMNI_V10_RISK_CONFIG,
+      breakEvenAtR: 1.0,
+      trailingActivationR: 1.5,
+      trailingAtrMult: 1.2,
+    };
+
+    // Posição Demo com break-even já armado no lucro (stopLossPrice=1025 > entryPrice=1000)
+    // Um tick em 1020 dispararia TRAILING_STOP / BREAK_EVEN local sell
+    const demoPosWithTrailingInProfit = makeOpenPosition({
+      id: 'pos-demo-single-sell',
+      contractId: 9912345,
+      symbol: 'JD100',
+      timeframe: 'H1',
+      mode: 'DERIV_API_DEMO',
+      entryPrice: 1000,
+      initialStopLossPrice: 970,
+      stopLossPrice: 1025,
+      breakEvenArmed: true,
+      trailingUpdates: 2,
+      pendingClose: false,
+      entryAtr: 20,
+    });
+
+    // Se o gráfico está em JD100, o Radar Demo NÃO dispara sell nem move stop
+    const onChartTickFromRadar = evaluateDemoPositionProtectionFromRadarTick({
+      position: demoPosWithTrailingInProfit,
+      radarPrice: 1020,
+      estimatedSpreadBps: 0,
+      atr: 20,
+      chartSymbol: 'JD100',
+      config: riskConfig,
+    });
+    expect(onChartTickFromRadar.shouldTriggerLocalSell).toBe(false);
+    expect(onChartTickFromRadar.stopLossMoved).toBe(false);
+
+    // Se o gráfico está em outro ativo (frxEURUSD), o Radar Demo dispara sell uma única vez
+    const offChartTickFromRadar = evaluateDemoPositionProtectionFromRadarTick({
+      position: demoPosWithTrailingInProfit,
+      radarPrice: 1020,
+      estimatedSpreadBps: 0,
+      atr: 20,
+      chartSymbol: 'frxEURUSD',
+      config: riskConfig,
+    });
+    expect(offChartTickFromRadar.shouldTriggerLocalSell).toBe(true);
+    expect(offChartTickFromRadar.updatedPosition.pendingClose).toBe(true);
+
+    // Um segundo tick imediato com a posição já em pendingClose=true não dispara novo sell
+    const secondTickSamePos = evaluateDemoPositionProtectionFromRadarTick({
+      position: offChartTickFromRadar.updatedPosition,
+      radarPrice: 1018,
+      estimatedSpreadBps: 0,
+      atr: 20,
+      chartSymbol: 'frxEURUSD',
+      config: riskConfig,
+    });
+    expect(secondTickSamePos.shouldTriggerLocalSell).toBe(false);
+
+    // 8b) Trava single-flight de sell no guard puro
+    const sellGuard = createSingleFlightContractSellGuard();
+    expect(sellGuard.tryClaim(9912345)).toBe(true);
+    expect(sellGuard.tryClaim(9912345)).toBe(false); // em voo -> bloqueado
+    sellGuard.markSold(9912345);
+    expect(sellGuard.tryClaim(9912345)).toBe(false); // já vendido -> nunca envia 2º sell
+
+    // Falha transitória libera para retry explícito
+    expect(sellGuard.tryClaim(9912346)).toBe(true);
+    sellGuard.releaseOnFailure(9912346);
+    expect(sellGuard.tryClaim(9912346)).toBe(true);
+
+    // 8c) Teste ponta-a-ponta na ponte Deriv: 3 chamadas simultâneas + 1 chamada posterior para o mesmo contrato enviam APENAS 1 frame `sell`
+    const bridge = new OmniV10DerivBridge({
+      onConnectionChange: () => {},
+      onAccountInfo: () => {},
+      onHistoryLoaded: () => {},
+      onTick: () => {},
+      onPing: () => {},
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: 1, // WebSocket.OPEN
+      send(raw: string) {
+        const payload = JSON.parse(raw) as Record<string, unknown>;
+        sentFrames.push(payload);
+        // Responde assincronamente como a Deriv após pequeno atraso usando o handleMessage real da ponte
+        if (typeof payload.sell === 'number' && typeof payload.req_id === 'number') {
+          const reqId = payload.req_id;
+          const contractId = payload.sell;
+          setTimeout(() => {
+            const internalBridge = bridge as unknown as {
+              handleMessage: (raw: string) => void;
+            };
+            internalBridge.handleMessage(
+              JSON.stringify({
+                msg_type: 'sell',
+                req_id: reqId,
+                sell: {
+                  contract_id: contractId,
+                  sold_for: 14.25,
+                },
+              })
+            );
+          }, 15);
+        }
+      },
+    };
+
+    // Injeta socket conectado simulado para auditar estritamente o tráfego de frames `sell`
+    const internal = bridge as unknown as { ws: unknown; isAuthorized: boolean };
+    internal.ws = fakeWs;
+    internal.isAuthorized = true;
+
+    const [r1, r2, r3] = await Promise.all([
+      bridge.sellMultiplierContract(9912345),
+      bridge.sellMultiplierContract(9912345),
+      bridge.sellMultiplierContract(9912345),
+    ]);
+    const r4AfterSettled = await bridge.sellMultiplierContract(9912345);
+
+    const sellFramesForContract = sentFrames.filter((f) => f.sell === 9912345);
+    expect(sellFramesForContract).toHaveLength(1);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r3.ok).toBe(true);
+    expect(r4AfterSettled.ok).toBe(true);
+  });
 });
+
