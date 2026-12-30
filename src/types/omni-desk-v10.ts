@@ -349,6 +349,8 @@ export interface OmniV10Position {
   ledgerRecordId?: string;
   sizingMode?: OmniV10SizingMode;
   timeframe?: OmniV10Timeframe;
+  /** ATR medido no timeframe próprio da posição no momento da abertura (fallback determinístico para BE/Trailing). */
+  entryAtr?: number;
 }
 
 export interface OmniV10ClosedTrade {
@@ -406,6 +408,8 @@ export interface OmniV10RiskConfig {
   multiplierOverride: number;
   /** Máximo de contratos simultâneos abertos. */
   maxConcurrentPositions: number;
+  /** Limite global de risco aberto total em USD somando todas as posições abertas e em voo (0/indefinido usa dailyMaxLossUsd). */
+  maxTotalOpenRiskUsd?: number;
   /** Stop diário em USD. */
   dailyMaxLossUsd: number;
   /** Meta de lucro diária em USD (0 desliga). */
@@ -688,15 +692,53 @@ export interface OmniV10MeasuredConstraint {
   isBlocking: boolean;
 }
 
+export interface WhyNotTradedNormalizedReason {
+  key: string;
+  label: string;
+  category: OmniV10BlockCategory;
+  count: number;
+  pct: number;
+  sampleRawReason: string;
+  affectedPairs: string[];
+}
+
+export interface WhyNotTradedMultiTfConflictEvent {
+  timestamp: number;
+  symbol: string;
+  blockedTimeframe: OmniV10Timeframe;
+  reason: string;
+  strategy: OmniV10StrategyTag;
+}
+
 export interface WhyNotTradedAssetTimeframeRow {
   key: string;
   symbol: string;
   timeframe: OmniV10Timeframe;
+  totalEvaluations?: number;
   totalBlocked: number;
   totalExecuted: number;
+  executionRatePct?: number;
   byFilter: Record<OmniV10BlockCategory, number>;
   topBlocker: OmniV10BlockCategory | null;
   latestDetail: string | null;
+  avgCostToStopRatio?: number | null;
+  maxCostToStopRatio?: number | null;
+  avgHurst?: number | null;
+  avgKaufmanEr?: number | null;
+  avgEntropy?: number | null;
+  sameAssetConflictCount?: number;
+  openRiskCapCount?: number;
+}
+
+export interface WhyNotTradedTimeframeRow {
+  timeframe: OmniV10Timeframe;
+  totalEvaluations: number;
+  totalBlocked: number;
+  totalExecuted: number;
+  executionRatePct: number;
+  topBlocker: OmniV10BlockCategory | null;
+  costBlockedCount: number;
+  sameAssetConflictCount: number;
 }
 
 export interface WhyNotTradedSummary {
@@ -713,6 +755,18 @@ export interface WhyNotTradedSummary {
     }
   >;
   byAssetAndTimeframe: WhyNotTradedAssetTimeframeRow[];
+  /** Agrupamento consolidado por timeframe (M1, M5, M15, H1, H4) para estudo. */
+  byTimeframe?: WhyNotTradedTimeframeRow[];
+  /** Motivos normalizados (sem variação numérica ruidosa) ordenados por frequência. */
+  normalizedReasons?: WhyNotTradedNormalizedReason[];
+  /** Conflitos multi-timeframe no mesmo ativo (2º TF bloqueado enquanto 1º já entrou). */
+  multiTfConflicts?: {
+    count: number;
+    events: WhyNotTradedMultiTfConflictEvent[];
+  };
+  /** Bloqueios por teto global de risco aberto total (USD) e limite global de posições. */
+  openRiskLimitBlocksCount?: number;
+  positionLimitBlocksCount?: number;
 }
 
 export interface BacktestBlockReasonCount {
@@ -794,7 +848,12 @@ export interface RealPilotGateStatus {
   reason: string;
 }
 
-// ==================== RADAR SIMULTÂNEO TOP 8 ====================
+// ==================== RADAR SIMULTÂNEO (TOP 8 REAL/PILOTO · ATÉ 16 VAGAS MULTI-TF PAPER/DEMO) ====================
+
+export interface OmniV10RadarSlotSpec {
+  symbol: string;
+  timeframe: OmniV10Timeframe;
+}
 
 export type RadarSlotReadiness =
   | 'SYNCING'
@@ -806,6 +865,8 @@ export type RadarSlotReadiness =
   | 'ERROR';
 
 export interface OmniV10RadarSlotState {
+  /** Chave única do par (ativo, timeframe): `${symbol}::${timeframe}`. */
+  slotKey?: string;
   symbol: string;
   label: string;
   shortLabel: string;
@@ -815,8 +876,13 @@ export interface OmniV10RadarSlotState {
   dataSource: OmniV10DataSource | null;
   closedCandlesCount: number;
   lastBarTimestamp: number | null;
+  lastClosedBarTimestamp?: number | null;
   lastPrice: number | null;
   lastUpdatedAt: number | null;
+  /** ATR atual medido nas velas fechadas deste timeframe específico. */
+  atr?: number | null;
+  /** Quantidade de trades acumulados na amostra própria deste par (versão, ativo, estratégia, timeframe). */
+  trioSampleCount?: number;
   regime: OmniV10Regime;
   regimeLabel: string;
   recommendedStrategy: OmniV10StrategyTag | 'WAIT';
@@ -832,6 +898,8 @@ export interface OmniV10RadarSlotState {
   pendingAction: 'BUY_MULTUP' | 'BUY_MULTDOWN' | 'HOLD';
   /** Origem da última avaliação: snapshot histórico (não executa retroativo) ou fechamento de vela ao vivo. */
   signalOrigin?: 'HISTORY' | 'LIVE_CLOSE';
+  /** Indica quando este slot foi retido por conflito com outro timeframe já aberto no mesmo ativo. */
+  blockedBySameAssetConflict?: boolean;
   statusReason: string;
   lastAutoExecResult: string | null;
   decision: OmniV10SignalDecision | null;

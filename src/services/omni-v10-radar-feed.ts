@@ -1,22 +1,42 @@
 /**
- * Apex Omni-Desk v10 — Feed WebSocket Multiplexado do Radar Simultâneo Top 8
+ * Apex Omni-Desk v10 — Feed WebSocket Multiplexado do Radar Simultâneo
+ * (Top 8 Single-TF em Real/Piloto · Até 16 vagas Multi-Timeframe M5/M15/H1/H4 em Paper/Demo)
  *
- * Mantém UMA ÚNICA conexão WebSocket pública oficial com a Deriv (`PUBLIC_DERIV_WS_URL`)
- * assinando até 8 ativos simultâneos com fila limitada (280ms entre requisições), buffers 100% isolados por símbolo
- * e disparo exato em fechamento de vela (`open_time > formingBar.open_time`), sem jamais misturar timeframes.
+ * Arquitetura respeitando o limite de assinaturas da Deriv:
+ * 1. Mantém UMA ÚNICA conexão WebSocket pública oficial com a Deriv (`PUBLIC_DERIV_WS_URL`).
+ * 2. Deduplica assinaturas ao vivo por SÍMBOLO ÚNICO: abre no máximo 1 stream `ticks` por ativo único
+ *    (ex.: 4 ativos × 4 TFs = 16 vagas usando apenas 4 assinaturas Deriv; 8 ativos × 2 TFs = 8 assinaturas;
+ *    teto rígido `MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS = 16`).
+ * 3. Carrega o histórico OHLC de cada par `(symbol, timeframe)` com `ticks_history` avulso (sem abrir
+ *    assinatura duplicada de `candles`), cadenciado a 280ms para respeitar rate-limit da Deriv.
+ * 4. Cada vaga `(symbol, timeframe)` possui buffer de velas fechadas, vela em formação e detecção de
+ *    fechamento 100% isolados, atualizados pelo tick oficial do ativo no instante exato da virada de barra.
  */
 
 import { getTimeframeBarDurationMs } from '@/engines/omni-v10-quant-engine';
+import {
+  buildRadarSlotKey,
+  MAX_RADAR_MULTI_TF_SLOTS,
+  MAX_RADAR_WATCHLIST_SLOTS,
+} from '@/engines/omni-v10-radar';
 import { PUBLIC_DERIV_WS_URL } from '@/services/omni-v10-deriv-bridge';
-import type { OmniV10Candle, OmniV10Timeframe } from '@/types/omni-desk-v10';
+import type {
+  OmniV10Candle,
+  OmniV10RadarSlotSpec,
+  OmniV10Timeframe,
+} from '@/types/omni-desk-v10';
 
 const RADAR_MAX_CLOSED_CANDLES = 240;
 const RADAR_INITIAL_CANDLE_COUNT = 160;
-const RADAR_SUB_PACING_MS = 280;
+const RADAR_REQ_PACING_MS = 280;
+
+/** Limite conservador de assinaturas `ticks` simultâneas na conexão pública Deriv do Radar. */
+export const MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS = 16;
 
 export type RadarFeedConnectionState = 'IDLE' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'ERROR';
 
 export interface RadarLiveFormingBar {
+  slotKey: string;
   symbol: string;
   timeframe: OmniV10Timeframe;
   openTimeMs: number;
@@ -27,8 +47,90 @@ export interface RadarLiveFormingBar {
   epochMs: number;
 }
 
+export interface RadarSymbolTickEvent {
+  symbol: string;
+  price: number;
+  epochMs: number;
+}
+
+export interface RadarFeedSubscriptionStats {
+  activeSlotsCount: number;
+  uniqueSymbolsCount: number;
+  activeLiveSubscriptionsCount: number;
+  maxDerivSubscriptions: number;
+  droppedSlotsCount: number;
+}
+
+export interface MultiTimeframeSubscriptionPlan {
+  acceptedSlots: OmniV10RadarSlotSpec[];
+  uniqueSymbols: string[];
+  droppedSlots: OmniV10RadarSlotSpec[];
+  maxSlots: number;
+  maxLiveSubscriptions: number;
+}
+
+/**
+ * Planeja as assinaturas multi-timeframe respeitando simultaneamente:
+ * - teto de vagas (`maxSlots`, até 16),
+ * - deduplicação de pares `(symbol, timeframe)`,
+ * - teto de assinaturas únicas de `ticks` na Deriv (`maxLiveSubscriptions`).
+ */
+export function planMultiTimeframeSubscriptions(params: {
+  slots: ReadonlyArray<OmniV10RadarSlotSpec>;
+  maxSlots?: number;
+  maxLiveSubscriptions?: number;
+}): MultiTimeframeSubscriptionPlan {
+  const maxSlots = Math.max(
+    1,
+    Math.min(MAX_RADAR_MULTI_TF_SLOTS, Math.floor(params.maxSlots ?? MAX_RADAR_MULTI_TF_SLOTS))
+  );
+  const maxLiveSubscriptions = Math.max(
+    1,
+    Math.min(
+      MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS,
+      Math.floor(params.maxLiveSubscriptions ?? MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS)
+    )
+  );
+
+  const acceptedSlots: OmniV10RadarSlotSpec[] = [];
+  const droppedSlots: OmniV10RadarSlotSpec[] = [];
+  const seenKeys = new Set<string>();
+  const uniqueSymbolSet = new Set<string>();
+
+  for (const raw of params.slots) {
+    const symbol = raw.symbol?.trim();
+    const timeframe = raw.timeframe;
+    if (!symbol) continue;
+    const key = buildRadarSlotKey(symbol, timeframe);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    if (acceptedSlots.length >= maxSlots) {
+      droppedSlots.push({ symbol, timeframe });
+      continue;
+    }
+
+    if (!uniqueSymbolSet.has(symbol) && uniqueSymbolSet.size >= maxLiveSubscriptions) {
+      droppedSlots.push({ symbol, timeframe });
+      continue;
+    }
+
+    uniqueSymbolSet.add(symbol);
+    acceptedSlots.push({ symbol, timeframe });
+  }
+
+  return {
+    acceptedSlots,
+    uniqueSymbols: Array.from(uniqueSymbolSet),
+    droppedSlots,
+    maxSlots,
+    maxLiveSubscriptions,
+  };
+}
+
 export interface OmniV10RadarFeedCallbacks {
   onConnectionChange?: (state: RadarFeedConnectionState) => void;
+  onSubscriptionStatsChange?: (stats: RadarFeedSubscriptionStats) => void;
   onHistoryLoaded?: (
     symbol: string,
     timeframe: OmniV10Timeframe,
@@ -36,6 +138,7 @@ export interface OmniV10RadarFeedCallbacks {
     formingBar: RadarLiveFormingBar | null
   ) => void;
   onLiveBarUpdate?: (bar: RadarLiveFormingBar) => void;
+  onSymbolTick?: (tick: RadarSymbolTickEvent) => void;
   onClosedBar?: (params: {
     symbol: string;
     timeframe: OmniV10Timeframe;
@@ -43,15 +146,23 @@ export interface OmniV10RadarFeedCallbacks {
     closedBar: OmniV10Candle;
     latestPrice: number;
   }) => void;
-  onSymbolError?: (symbol: string, message: string) => void;
+  onSymbolError?: (symbol: string, message: string, timeframe?: OmniV10Timeframe) => void;
 }
 
-interface SymbolStreamBuffer {
+interface SlotCandleBuffer {
+  slotKey: string;
   symbol: string;
   timeframe: OmniV10Timeframe;
-  subscriptionId: string | null;
+  granularityMs: number;
+  historyLoaded: boolean;
   closedCandles: OmniV10Candle[];
   formingBar: RadarLiveFormingBar | null;
+}
+
+interface SymbolTickSubscription {
+  symbol: string;
+  subscriptionId: string | null;
+  lastPrice: number | null;
 }
 
 function makeRawCandle(
@@ -85,14 +196,26 @@ function makeRawCandle(
 export class OmniV10MultiAssetRadarFeed {
   private ws: WebSocket | null = null;
   private disposed = false;
-  private activeSymbols: string[] = [];
-  private activeTimeframe: OmniV10Timeframe = 'H1';
-  private buffers = new Map<string, SymbolStreamBuffer>();
+  private activeSlots: OmniV10RadarSlotSpec[] = [];
+  private activeSlotKeys = new Set<string>();
+  private activeUniqueSymbols: string[] = [];
+  private droppedSlotsCount = 0;
+
+  /** Buffers 100% isolados por vaga `${symbol}::${timeframe}`. */
+  private slotBuffers = new Map<string, SlotCandleBuffer>();
+  /** Assinaturas ao vivo deduplicadas por símbolo único (máx 1 `ticks` por ativo). */
+  private symbolTickSubs = new Map<string, SymbolTickSubscription>();
+
   private reqIdCounter = 90_000;
-  private pendingReqMap = new Map<number, { symbol: string; timeframe: OmniV10Timeframe }>();
+  private pendingHistoryReqs = new Map<
+    number,
+    { slotKey: string; symbol: string; timeframe: OmniV10Timeframe }
+  >();
+  private pendingTickSubReqs = new Map<number, { symbol: string }>();
+
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private subscribeQueueTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private requestQueueTimers: Array<ReturnType<typeof setTimeout>> = [];
   private reconnectAttempts = 0;
   private callbacks: OmniV10RadarFeedCallbacks;
 
@@ -104,69 +227,129 @@ export class OmniV10MultiAssetRadarFeed {
     this.callbacks = callbacks;
   }
 
+  public getSubscriptionStats(): RadarFeedSubscriptionStats {
+    let activeLiveSubscriptionsCount = 0;
+    for (const sub of this.symbolTickSubs.values()) {
+      if (sub.subscriptionId) activeLiveSubscriptionsCount += 1;
+    }
+    return {
+      activeSlotsCount: this.activeSlots.length,
+      uniqueSymbolsCount: this.activeUniqueSymbols.length,
+      activeLiveSubscriptionsCount,
+      maxDerivSubscriptions: MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS,
+      droppedSlotsCount: this.droppedSlotsCount,
+    };
+  }
+
+  /** Compatibilidade legada Top 8 Single-TF (usada em Real / Piloto Real). */
   public start(symbols: string[], timeframe: OmniV10Timeframe): void {
+    const cleanSymbols = Array.from(new Set(symbols.filter(Boolean))).slice(
+      0,
+      MAX_RADAR_WATCHLIST_SLOTS
+    );
+    this.startSlots(
+      cleanSymbols.map((symbol) => ({ symbol, timeframe })),
+      MAX_RADAR_WATCHLIST_SLOTS
+    );
+  }
+
+  /** Inicia ou reconcilia até 16 vagas multi-timeframe `(symbol, timeframe)` com 1 assinatura `ticks` por ativo único. */
+  public startSlots(
+    slots: ReadonlyArray<OmniV10RadarSlotSpec>,
+    maxSlots = MAX_RADAR_MULTI_TF_SLOTS
+  ): void {
     if (this.disposed) return;
-    const cleanSymbols = Array.from(new Set(symbols.filter(Boolean))).slice(0, 8);
-    const timeframeChanged = this.activeTimeframe !== timeframe;
-    const prevSet = new Set(this.activeSymbols);
-    const nextSet = new Set(cleanSymbols);
 
-    this.activeSymbols = cleanSymbols;
-    this.activeTimeframe = timeframe;
+    const plan = planMultiTimeframeSubscriptions({
+      slots,
+      maxSlots,
+      maxLiveSubscriptions: MAX_DERIV_RADAR_LIVE_SUBSCRIPTIONS,
+    });
 
-    if (cleanSymbols.length === 0) {
+    const nextSlotKeys = new Set(
+      plan.acceptedSlots.map((s) => buildRadarSlotKey(s.symbol, s.timeframe))
+    );
+    const nextUniqueSymbolSet = new Set(plan.uniqueSymbols);
+
+    const prevSlotKeys = new Set(this.activeSlotKeys);
+    const prevUniqueSymbols = new Set(this.activeUniqueSymbols);
+
+    this.activeSlots = plan.acceptedSlots;
+    this.activeSlotKeys = nextSlotKeys;
+    this.activeUniqueSymbols = plan.uniqueSymbols;
+    this.droppedSlotsCount = plan.droppedSlots.length;
+
+    if (this.activeSlots.length === 0) {
       this.closeSocket();
-      this.buffers.clear();
+      this.slotBuffers.clear();
+      this.symbolTickSubs.clear();
+      this.pendingHistoryReqs.clear();
+      this.pendingTickSubReqs.clear();
       this.callbacks.onConnectionChange?.('IDLE');
+      this.emitStats();
       return;
     }
 
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
-      this.buffers.clear();
+    if (
+      !this.ws ||
+      this.ws.readyState === WebSocket.CLOSED ||
+      this.ws.readyState === WebSocket.CLOSING
+    ) {
+      this.slotBuffers.clear();
+      this.symbolTickSubs.clear();
+      this.pendingHistoryReqs.clear();
+      this.pendingTickSubReqs.clear();
       this.connect();
+      this.emitStats();
       return;
     }
 
     if (this.ws.readyState === WebSocket.CONNECTING) {
-      // Ao abrir, `onopen` assinará `this.activeSymbols` e `this.activeTimeframe`
-      if (timeframeChanged) this.buffers.clear();
+      // Ao abrir, `onopen` inicializará todas as vagas e símbolos únicos atuais
+      this.slotBuffers.clear();
+      this.symbolTickSubs.clear();
+      this.emitStats();
       return;
     }
 
-    // WS já está OPEN
-    if (timeframeChanged) {
-      this.clearSubscribeQueue();
-      this.pendingReqMap.clear();
-      this.buffers.clear();
-      this.sendJson({ forget_all: 'candles' });
-      this.enqueueSubscriptions(cleanSymbols, timeframe);
-      return;
-    }
-
-    // Mesma granularidade: cancela apenas símbolos removidos e assina apenas os novos
-    for (const oldSym of prevSet) {
-      if (!nextSet.has(oldSym)) {
-        const buf = this.buffers.get(oldSym);
-        if (buf?.subscriptionId) {
-          this.sendJson({ forget: buf.subscriptionId });
-        }
-        this.buffers.delete(oldSym);
+    // WS já está OPEN — reconcilia incrementalmente sem derrubar assinaturas já ativas
+    for (const oldKey of prevSlotKeys) {
+      if (!nextSlotKeys.has(oldKey)) {
+        this.slotBuffers.delete(oldKey);
       }
     }
 
-    const toSubscribe = cleanSymbols.filter((sym) => !this.buffers.has(sym));
-    if (toSubscribe.length > 0) {
-      this.enqueueSubscriptions(toSubscribe, timeframe);
+    for (const oldSym of prevUniqueSymbols) {
+      if (!nextUniqueSymbolSet.has(oldSym)) {
+        const sub = this.symbolTickSubs.get(oldSym);
+        if (sub?.subscriptionId) {
+          this.sendJson({ forget: sub.subscriptionId });
+        }
+        this.symbolTickSubs.delete(oldSym);
+      }
     }
+
+    const newSlots = this.activeSlots.filter(
+      (s) => !this.slotBuffers.has(buildRadarSlotKey(s.symbol, s.timeframe))
+    );
+    const newSymbols = this.activeUniqueSymbols.filter((sym) => !this.symbolTickSubs.has(sym));
+
+    if (newSlots.length > 0 || newSymbols.length > 0) {
+      this.enqueueSyncWork(newSlots, newSymbols);
+    }
+    this.emitStats();
   }
 
   public stop(): void {
-    this.clearSubscribeQueue();
+    this.clearRequestQueue();
     this.clearTimers();
     this.closeSocket();
-    this.buffers.clear();
-    this.pendingReqMap.clear();
+    this.slotBuffers.clear();
+    this.symbolTickSubs.clear();
+    this.pendingHistoryReqs.clear();
+    this.pendingTickSubReqs.clear();
     this.callbacks.onConnectionChange?.('IDLE');
+    this.emitStats();
   }
 
   public dispose(): void {
@@ -174,10 +357,14 @@ export class OmniV10MultiAssetRadarFeed {
     this.stop();
   }
 
+  private emitStats(): void {
+    this.callbacks.onSubscriptionStatsChange?.(this.getSubscriptionStats());
+  }
+
   private connect(): void {
     if (this.disposed || typeof WebSocket === 'undefined') return;
     this.clearTimers();
-    this.clearSubscribeQueue();
+    this.clearRequestQueue();
     this.callbacks.onConnectionChange?.(this.reconnectAttempts > 0 ? 'RECONNECTING' : 'CONNECTING');
 
     try {
@@ -189,9 +376,10 @@ export class OmniV10MultiAssetRadarFeed {
         this.reconnectAttempts = 0;
         this.callbacks.onConnectionChange?.('LIVE');
         this.startPing();
-        if (this.activeSymbols.length > 0) {
-          this.enqueueSubscriptions(this.activeSymbols, this.activeTimeframe);
+        if (this.activeSlots.length > 0) {
+          this.enqueueSyncWork(this.activeSlots, this.activeUniqueSymbols);
         }
+        this.emitStats();
       };
 
       ws.onmessage = (event) => {
@@ -212,8 +400,12 @@ export class OmniV10MultiAssetRadarFeed {
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null;
         this.clearTimers();
-        this.clearSubscribeQueue();
-        if (this.disposed || this.activeSymbols.length === 0) return;
+        this.clearRequestQueue();
+        for (const sub of this.symbolTickSubs.values()) {
+          sub.subscriptionId = null;
+        }
+        this.emitStats();
+        if (this.disposed || this.activeSlots.length === 0) return;
         this.scheduleReconnect();
       };
     } catch {
@@ -223,60 +415,131 @@ export class OmniV10MultiAssetRadarFeed {
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed || this.activeSymbols.length === 0) return;
+    if (this.disposed || this.activeSlots.length === 0) return;
     const delayMs = Math.min(15_000, 2_000 * Math.pow(2, this.reconnectAttempts));
     this.reconnectAttempts += 1;
     this.callbacks.onConnectionChange?.('RECONNECTING');
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.disposed && this.activeSymbols.length > 0) {
+      if (!this.disposed && this.activeSlots.length > 0) {
         this.connect();
       }
     }, delayMs);
   }
 
-  private enqueueSubscriptions(symbols: string[], timeframe: OmniV10Timeframe): void {
-    const granularitySec = Math.round(getTimeframeBarDurationMs(timeframe) / 1000);
-    symbols.forEach((symbol, index) => {
+  /**
+   * Cadencia requisições de histórico OHLC (1 por par ativo×TF, sem assinatura persistente)
+   * e 1 assinatura `ticks` por ativo único (respeitando o limite de assinaturas Deriv).
+   */
+  private enqueueSyncWork(
+    slotsToLoad: ReadonlyArray<OmniV10RadarSlotSpec>,
+    symbolsToSubscribe: ReadonlyArray<string>
+  ): void {
+    let stepIndex = 0;
+
+    // 1. Carrega históricos OHLC de cada par (ativo, timeframe)
+    for (const slot of slotsToLoad) {
+      const slotKey = buildRadarSlotKey(slot.symbol, slot.timeframe);
+      const granularityMs = getTimeframeBarDurationMs(slot.timeframe);
+      const granularitySec = Math.round(granularityMs / 1000);
+      const delayMs = stepIndex * RADAR_REQ_PACING_MS;
+      stepIndex += 1;
+
       const timer = setTimeout(() => {
         if (this.disposed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-        if (!this.activeSymbols.includes(symbol) || this.activeTimeframe !== timeframe) return;
+        if (!this.activeSlotKeys.has(slotKey)) return;
+
         const reqId = ++this.reqIdCounter;
-        this.pendingReqMap.set(reqId, { symbol, timeframe });
-        this.buffers.set(symbol, {
-          symbol,
-          timeframe,
-          subscriptionId: null,
+        this.pendingHistoryReqs.set(reqId, {
+          slotKey,
+          symbol: slot.symbol,
+          timeframe: slot.timeframe,
+        });
+        this.slotBuffers.set(slotKey, {
+          slotKey,
+          symbol: slot.symbol,
+          timeframe: slot.timeframe,
+          granularityMs,
+          historyLoaded: false,
           closedCandles: [],
           formingBar: null,
         });
         this.sendJson({
-          ticks_history: symbol,
+          ticks_history: slot.symbol,
           adjust_start_time: 1,
           count: RADAR_INITIAL_CANDLE_COUNT,
           end: 'latest',
           granularity: granularitySec,
           style: 'candles',
+          req_id: reqId,
+        });
+      }, delayMs);
+
+      this.requestQueueTimers.push(timer);
+    }
+
+    // 2. Assina 1 stream `ticks` por símbolo único (compartilhado por todos os timeframes desse ativo)
+    for (const symbol of symbolsToSubscribe) {
+      const delayMs = stepIndex * RADAR_REQ_PACING_MS;
+      stepIndex += 1;
+
+      const timer = setTimeout(() => {
+        if (this.disposed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (!this.activeUniqueSymbols.includes(symbol)) return;
+        if (this.symbolTickSubs.has(symbol)) return;
+
+        const reqId = ++this.reqIdCounter;
+        this.pendingTickSubReqs.set(reqId, { symbol });
+        this.symbolTickSubs.set(symbol, {
+          symbol,
+          subscriptionId: null,
+          lastPrice: null,
+        });
+        this.sendJson({
+          ticks: symbol,
           subscribe: 1,
           req_id: reqId,
         });
-      }, index * RADAR_SUB_PACING_MS);
-      this.subscribeQueueTimers.push(timer);
-    });
+      }, delayMs);
+
+      this.requestQueueTimers.push(timer);
+    }
   }
 
   private handleMessage(msg: Record<string, unknown>): void {
     const reqId = typeof msg.req_id === 'number' ? msg.req_id : null;
-    const errorObj = msg.error as { message?: string } | undefined;
+    const errorObj = msg.error as { code?: string; message?: string } | undefined;
 
     if (errorObj) {
-      const pending = reqId !== null ? this.pendingReqMap.get(reqId) : undefined;
-      if (reqId !== null) this.pendingReqMap.delete(reqId);
-      if (pending && pending.timeframe === this.activeTimeframe) {
-        this.callbacks.onSymbolError?.(
-          pending.symbol,
-          errorObj.message ?? 'Erro na assinatura de velas Deriv'
-        );
+      if (reqId !== null && this.pendingHistoryReqs.has(reqId)) {
+        const pending = this.pendingHistoryReqs.get(reqId)!;
+        this.pendingHistoryReqs.delete(reqId);
+        if (this.activeSlotKeys.has(pending.slotKey)) {
+          this.callbacks.onSymbolError?.(
+            pending.symbol,
+            errorObj.message ?? 'Erro ao carregar histórico de velas Deriv',
+            pending.timeframe
+          );
+        }
+        return;
+      }
+
+      if (reqId !== null && this.pendingTickSubReqs.has(reqId)) {
+        const pending = this.pendingTickSubReqs.get(reqId)!;
+        this.pendingTickSubReqs.delete(reqId);
+        if (errorObj.code === 'AlreadySubscribed') {
+          // Stream de ticks já está ativo nessa conexão — não marca erro
+          return;
+        }
+        this.symbolTickSubs.delete(pending.symbol);
+        this.emitStats();
+        if (this.activeUniqueSymbols.includes(pending.symbol)) {
+          this.callbacks.onSymbolError?.(
+            pending.symbol,
+            errorObj.message ?? 'Erro na assinatura de ticks Deriv'
+          );
+        }
+        return;
       }
       return;
     }
@@ -285,18 +548,16 @@ export class OmniV10MultiAssetRadarFeed {
     const subObj = msg.subscription as { id?: string } | undefined;
     const subId = typeof subObj?.id === 'string' ? subObj.id : null;
 
+    // 1. Snapshot inicial de velas OHLC para um par (ativo, timeframe)
     if (msgType === 'candles' && Array.isArray(msg.candles)) {
-      const echoReq = msg.echo_req as { ticks_history?: string } | undefined;
-      const pending = reqId !== null ? this.pendingReqMap.get(reqId) : undefined;
-      if (reqId !== null) this.pendingReqMap.delete(reqId);
-
-      const symbol = pending?.symbol ?? (typeof echoReq?.ticks_history === 'string' ? echoReq.ticks_history : null);
-      const tf = pending?.timeframe ?? this.activeTimeframe;
-      if (!symbol || tf !== this.activeTimeframe || !this.activeSymbols.includes(symbol)) {
+      const pending = reqId !== null ? this.pendingHistoryReqs.get(reqId) : undefined;
+      if (reqId !== null) this.pendingHistoryReqs.delete(reqId);
+      if (!pending || !this.activeSlotKeys.has(pending.slotKey)) {
         if (subId) this.sendJson({ forget: subId });
         return;
       }
 
+      const { slotKey, symbol, timeframe } = pending;
       const rawList = msg.candles as Array<{
         epoch?: number;
         open?: number | string;
@@ -321,16 +582,17 @@ export class OmniV10MultiAssetRadarFeed {
         ) {
           continue;
         }
-        parsed.push(makeRawCandle(epoch * 1000, open, high, low, close, tf));
+        parsed.push(makeRawCandle(epoch * 1000, open, high, low, close, timeframe));
       }
 
-      // Última vela do snapshot inicial pode ainda estar em formação
-      const closedCandles = parsed.length > 1 ? parsed.slice(0, -1).slice(-RADAR_MAX_CLOSED_CANDLES) : [];
+      const closedCandles =
+        parsed.length > 1 ? parsed.slice(0, -1).slice(-RADAR_MAX_CLOSED_CANDLES) : [];
       const lastBar = parsed.length > 0 ? parsed[parsed.length - 1] : null;
       const formingBar: RadarLiveFormingBar | null = lastBar
         ? {
+            slotKey,
             symbol,
-            timeframe: tf,
+            timeframe,
             openTimeMs: lastBar.timestamp,
             open: lastBar.open,
             high: lastBar.high,
@@ -340,117 +602,143 @@ export class OmniV10MultiAssetRadarFeed {
           }
         : null;
 
-      this.buffers.set(symbol, {
+      this.slotBuffers.set(slotKey, {
+        slotKey,
         symbol,
-        timeframe: tf,
-        subscriptionId: subId,
+        timeframe,
+        granularityMs: getTimeframeBarDurationMs(timeframe),
+        historyLoaded: true,
         closedCandles,
         formingBar,
       });
 
-      this.callbacks.onHistoryLoaded?.(symbol, tf, [...closedCandles], formingBar);
+      this.callbacks.onHistoryLoaded?.(symbol, timeframe, [...closedCandles], formingBar);
       return;
     }
 
-    if (msgType === 'ohlc' && msg.ohlc && typeof msg.ohlc === 'object') {
-      const ohlc = msg.ohlc as {
+    // 2. Tick ao vivo único por símbolo -> alimenta todas as vagas (symbol, timeframe) desse ativo
+    if (msgType === 'tick' && msg.tick && typeof msg.tick === 'object') {
+      const tick = msg.tick as {
         id?: string;
         symbol?: string;
-        open_time?: number | string;
+        quote?: number | string;
         epoch?: number | string;
-        open?: number | string;
-        high?: number | string;
-        low?: number | string;
-        close?: number | string;
-        granularity?: number | string;
       };
-      const symbol = typeof ohlc.symbol === 'string' ? ohlc.symbol : null;
-      if (!symbol) return;
+      if (reqId !== null) this.pendingTickSubReqs.delete(reqId);
 
-      const resolvedSubId = subId ?? (typeof ohlc.id === 'string' ? ohlc.id : null);
-      const buf = this.buffers.get(symbol);
-      if (!buf || buf.timeframe !== this.activeTimeframe) {
+      const symbol = typeof tick.symbol === 'string' ? tick.symbol : null;
+      const quote = Number(tick.quote);
+      const epochSec = Number(tick.epoch);
+      if (!symbol || !Number.isFinite(quote) || quote <= 0 || !Number.isFinite(epochSec)) {
+        return;
+      }
+
+      const resolvedSubId = subId ?? (typeof tick.id === 'string' ? tick.id : null);
+      const sub = this.symbolTickSubs.get(symbol);
+      if (!sub || !this.activeUniqueSymbols.includes(symbol)) {
         if (resolvedSubId) this.sendJson({ forget: resolvedSubId });
         return;
       }
-      if (resolvedSubId && !buf.subscriptionId) {
-        buf.subscriptionId = resolvedSubId;
+
+      const hadSubId = Boolean(sub.subscriptionId);
+      if (resolvedSubId && !sub.subscriptionId) {
+        sub.subscriptionId = resolvedSubId;
+        if (!hadSubId) this.emitStats();
       }
+      sub.lastPrice = quote;
 
-      const expectedGranularitySec = Math.round(getTimeframeBarDurationMs(buf.timeframe) / 1000);
-      const frameGranularity = Number(ohlc.granularity);
-      if (Number.isFinite(frameGranularity) && frameGranularity !== expectedGranularitySec) {
-        return;
-      }
+      const epochMs = epochSec * 1000;
 
-      const openTimeMs = Number(ohlc.open_time) * 1000;
-      const epochMs = Number(ohlc.epoch) * 1000;
-      const open = Number(ohlc.open);
-      const high = Number(ohlc.high);
-      const low = Number(ohlc.low);
-      const close = Number(ohlc.close);
-
-      if (
-        !Number.isFinite(openTimeMs) ||
-        !Number.isFinite(open) ||
-        !Number.isFinite(high) ||
-        !Number.isFinite(low) ||
-        !Number.isFinite(close)
-      ) {
-        return;
-      }
-
-      const prevForming = buf.formingBar;
-
-      // Detecta virada exata de vela: a vela anterior acabou de fechar!
-      if (prevForming && openTimeMs > prevForming.openTimeMs) {
-        const alreadyRecorded =
-          buf.closedCandles.length > 0 &&
-          buf.closedCandles[buf.closedCandles.length - 1].timestamp >= prevForming.openTimeMs;
-        if (!alreadyRecorded) {
-          const closedBar = makeRawCandle(
-            prevForming.openTimeMs,
-            prevForming.open,
-            prevForming.high,
-            prevForming.low,
-            prevForming.close,
-            buf.timeframe
-          );
-          buf.closedCandles = [...buf.closedCandles, closedBar].slice(-RADAR_MAX_CLOSED_CANDLES);
-
-          const nextForming: RadarLiveFormingBar = {
-            symbol,
-            timeframe: buf.timeframe,
-            openTimeMs,
-            open,
-            high,
-            low,
-            close,
-            epochMs: Number.isFinite(epochMs) ? epochMs : Date.now(),
-          };
-          buf.formingBar = nextForming;
-
-          this.callbacks.onClosedBar?.({
-            symbol,
-            timeframe: buf.timeframe,
-            closedCandles: [...buf.closedCandles],
-            closedBar,
-            latestPrice: close,
-          });
-          this.callbacks.onLiveBarUpdate?.(nextForming);
-          return;
-        }
-      }
-
-      const updatedForming: RadarLiveFormingBar = {
+      // Notifica tick consolidado do símbolo 1x (usado para Break-Even/Trailing sem duplicação por TF)
+      this.callbacks.onSymbolTick?.({
         symbol,
+        price: quote,
+        epochMs,
+      });
+
+      // Atualiza cada vaga (symbol, timeframe) deste ativo com sua própria vela e fechamento isolado
+      for (const buf of this.slotBuffers.values()) {
+        if (buf.symbol !== symbol || !buf.historyLoaded) continue;
+        this.applyTickToSlotBuffer(buf, quote, epochMs);
+      }
+    }
+  }
+
+  private applyTickToSlotBuffer(
+    buf: SlotCandleBuffer,
+    price: number,
+    epochMs: number
+  ): void {
+    const bucketOpenMs = Math.floor(epochMs / buf.granularityMs) * buf.granularityMs;
+    const prevForming = buf.formingBar;
+
+    if (!prevForming) {
+      const nextForming: RadarLiveFormingBar = {
+        slotKey: buf.slotKey,
+        symbol: buf.symbol,
         timeframe: buf.timeframe,
-        openTimeMs,
-        open,
-        high,
-        low,
-        close,
-        epochMs: Number.isFinite(epochMs) ? epochMs : Date.now(),
+        openTimeMs: bucketOpenMs,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        epochMs,
+      };
+      buf.formingBar = nextForming;
+      this.callbacks.onLiveBarUpdate?.(nextForming);
+      return;
+    }
+
+    // Virada exata de vela neste timeframe: a vela anterior acabou de fechar!
+    if (bucketOpenMs > prevForming.openTimeMs) {
+      const alreadyRecorded =
+        buf.closedCandles.length > 0 &&
+        buf.closedCandles[buf.closedCandles.length - 1].timestamp >= prevForming.openTimeMs;
+
+      const nextForming: RadarLiveFormingBar = {
+        slotKey: buf.slotKey,
+        symbol: buf.symbol,
+        timeframe: buf.timeframe,
+        openTimeMs: bucketOpenMs,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        epochMs,
+      };
+      buf.formingBar = nextForming;
+
+      if (!alreadyRecorded) {
+        const closedBar = makeRawCandle(
+          prevForming.openTimeMs,
+          prevForming.open,
+          prevForming.high,
+          prevForming.low,
+          prevForming.close,
+          buf.timeframe
+        );
+        buf.closedCandles = [...buf.closedCandles, closedBar].slice(-RADAR_MAX_CLOSED_CANDLES);
+        this.callbacks.onClosedBar?.({
+          symbol: buf.symbol,
+          timeframe: buf.timeframe,
+          closedCandles: [...buf.closedCandles],
+          closedBar,
+          latestPrice: price,
+        });
+      }
+
+      this.callbacks.onLiveBarUpdate?.(nextForming);
+      return;
+    }
+
+    // Mesmo bucket de vela: atualiza H/L/C da vela em formação deste timeframe
+    if (bucketOpenMs === prevForming.openTimeMs) {
+      const updatedForming: RadarLiveFormingBar = {
+        ...prevForming,
+        high: Math.max(prevForming.high, price),
+        low: Math.min(prevForming.low, price),
+        close: price,
+        epochMs,
       };
       buf.formingBar = updatedForming;
       this.callbacks.onLiveBarUpdate?.(updatedForming);
@@ -475,9 +763,9 @@ export class OmniV10MultiAssetRadarFeed {
     }
   }
 
-  private clearSubscribeQueue(): void {
-    for (const t of this.subscribeQueueTimers) clearTimeout(t);
-    this.subscribeQueueTimers = [];
+  private clearRequestQueue(): void {
+    for (const t of this.requestQueueTimers) clearTimeout(t);
+    this.requestQueueTimers = [];
   }
 
   private clearTimers(): void {
@@ -495,6 +783,7 @@ export class OmniV10MultiAssetRadarFeed {
     if (!this.ws) return;
     try {
       if (this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ forget_all: 'ticks' }));
         this.ws.send(JSON.stringify({ forget_all: 'candles' }));
       }
       this.ws.close();

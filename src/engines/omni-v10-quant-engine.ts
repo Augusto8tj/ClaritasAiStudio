@@ -1992,7 +1992,8 @@ export function evaluateOmniV10Signal(params: {
     ...extra,
   });
 
-  if (candles.length < 20) return hold('Aguardando 20 velas M1 fechadas para convergência Kalman/ATR');
+  const tfLabel = effectiveTimeframe ?? 'M1';
+  if (candles.length < 20) return hold(`Aguardando 20 velas ${tfLabel} fechadas para convergência Kalman/ATR`);
   if (telemetry.spreadBlocked) return hold(telemetry.vetoReason ?? 'Spread acima do limite');
   if (telemetry.regime === 'EXHAUSTION_SPIKE') return hold(telemetry.vetoReason ?? 'Spike extremo');
   if (telemetry.regime === 'ENTROPY_BLOCK') return hold(telemetry.vetoReason ?? 'Entropia elevada');
@@ -2040,18 +2041,18 @@ export function evaluateOmniV10Signal(params: {
       latest.close < prev.close &&
       latest.high >= latest.kalmanPrice - atr * 0.65;
 
-    // Item 5: Regra direcional 100% idêntica entre Backtest, Shadow e Ao Vivo (barra M1 fechada)
+    // Item 5: Regra direcional 100% idêntica entre Backtest, Shadow e Ao Vivo (barra fechada no timeframe ativo)
     const dirUpOk = latest.close >= latest.open;
     const dirDownOk = latest.close <= latest.open;
 
     if (bullishSlope && (breakoutUp || pullbackUp) && dirUpOk) {
       side = 'MULTUP';
-      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra M1 fechada compradora · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+      reason = `${breakoutUp ? 'Breakout' : 'Pullback Kalman'} Comprador (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra ${tfLabel} fechada compradora · Kalman +${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else if (bearishSlope && (breakoutDown || pullbackDown) && dirDownOk) {
       side = 'MULTDOWN';
-      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra M1 fechada vendedora · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
+      reason = `${breakoutDown ? 'Breakout' : 'Pullback Kalman'} Vendedor (ER=${telemetry.kaufmanEr.toFixed(2)}, H=${telemetry.hurstExponent.toFixed(2)}) · Barra ${tfLabel} fechada vendedora · Kalman ${telemetry.kalmanSlopeNormalized.toFixed(2)}ATR`;
     } else {
-      return hold('Tendência ativa, aguardando rompimento/pullback com barra M1 fechada na direção');
+      return hold(`Tendência ativa, aguardando rompimento/pullback com barra ${tfLabel} fechada na direção`);
     }
   } else if (telemetry.regime === 'MEAN_REVERSION') {
     strategy = 'MEAN_REV_KELTNER_OU';

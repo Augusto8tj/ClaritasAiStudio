@@ -104,7 +104,10 @@ import {
   buildWhyNotTradedSummary,
   fmtPtBr,
 } from '@/engines/omni-v10-diagnostics';
-import { buildOmniV10PostMortemReport } from '@/engines/omni-v10-postmortem';
+import {
+  buildAssetTimeframePerformanceTable,
+  buildOmniV10PostMortemReport,
+} from '@/engines/omni-v10-postmortem';
 import {
   enforceFixedRealPilotConfig,
   evaluateRealPilotGate,
@@ -123,18 +126,30 @@ import {
   type UnknownBuyPortfolioVerificationPending,
 } from '@/engines/omni-v10-real-pilot';
 import {
+  buildRadarSlotKey,
+  computeTotalOpenRiskUsd,
   createSyncingRadarSlot,
   DEFAULT_RADAR_MAX_OPEN_PER_CLASS,
+  DEFAULT_RADAR_MULTI_TF_TIMEFRAMES,
   evaluateDemoPositionProtectionFromRadarTick,
   evaluateRadarExecutionGuard,
   evaluateRadarSlotSnapshot,
+  isMultiTimeframeRadarAllowed,
+  MAX_RADAR_MULTI_TF_SLOTS,
   MAX_RADAR_WATCHLIST_SLOTS,
+  RADAR_MULTI_TF_ALLOWED_TIMEFRAMES,
+  resolveEffectiveMaxOpenRiskUsd,
+  resolvePositionTimeframeAtr,
+  sanitizeMultiTfTimeframes,
+  selectMultiTimeframeRadarSlots,
   selectTopPromisingRadarAssets,
 } from '@/engines/omni-v10-radar';
 import {
   OmniV10MultiAssetRadarFeed,
   type RadarFeedConnectionState,
+  type RadarFeedSubscriptionStats,
   type RadarLiveFormingBar,
+  type RadarSymbolTickEvent,
 } from '@/services/omni-v10-radar-feed';
 import {
   checkClaritasDerivCredentials,
@@ -164,6 +179,7 @@ import type {
   OmniV10ExecutionMode,
   OmniV10HunterStatus,
   OmniV10Position,
+  OmniV10RadarSlotSpec,
   OmniV10RadarSlotState,
   OmniV10RiskConfig,
   OmniV10ShadowVariant,
@@ -192,10 +208,12 @@ export interface ApexOmniDeskV10Props {
   initialRealPilotState?: PersistedRealPilotState;
 }
 
-const MAX_LOGS = 200;
+const MAX_LOGS = 1000;
 const MAX_TICKS = 90;
 const STORAGE_CONFIG_KEY = 'claritas_apex_omni_v10_config_v3';
 const STORAGE_RADAR_SYMBOLS_KEY = 'claritas_apex_omni_v10_radar_symbols_v1';
+const STORAGE_RADAR_MULTI_TF_TFS_KEY = 'claritas_apex_omni_v10_radar_mtf_tfs_v1';
+const STORAGE_RADAR_MULTI_TF_SLOTS_KEY = 'claritas_apex_omni_v10_radar_mtf_slots_v1';
 const STORAGE_TF_BY_SYMBOL_KEY = 'claritas_apex_omni_v10_tf_by_symbol_v1';
 const LEGACY_STORAGE_KEYS = [
   'claritas_apex_omni_v10_config_v2',
@@ -535,7 +553,7 @@ export function ApexOmniDeskV10({
     message: string;
   } | null>(null);
 
-  // ---- Radar Simultâneo Top 8 (1 WS multiplexado + trava global atômica) ----
+  // ---- Radar Simultâneo (Top 8 Single-TF em Real/Piloto · Multi-Timeframe até 16 vagas em Paper/Demo) ----
   const [radarSymbols, setRadarSymbols] = useState<string[]>(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -555,13 +573,82 @@ export function ApexOmniDeskV10({
     }
     return selectTopPromisingRadarAssets({ hunterResults: [] });
   });
+  const [radarMultiTimeframes, setRadarMultiTimeframes] = useState<OmniV10Timeframe[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_RADAR_MULTI_TF_TFS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            return sanitizeMultiTfTimeframes(parsed as OmniV10Timeframe[]);
+          }
+        }
+      } catch {
+        // fallback padrão
+      }
+    }
+    return [...DEFAULT_RADAR_MULTI_TF_TIMEFRAMES];
+  });
+  const [radarMultiTfSlots, setRadarMultiTfSlots] = useState<OmniV10RadarSlotSpec[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_RADAR_MULTI_TF_SLOTS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            const valid: OmniV10RadarSlotSpec[] = [];
+            const seen = new Set<string>();
+            for (const item of parsed) {
+              if (
+                item &&
+                typeof item === 'object' &&
+                typeof (item as { symbol?: unknown }).symbol === 'string' &&
+                RADAR_MULTI_TF_ALLOWED_TIMEFRAMES.includes(
+                  (item as { timeframe?: OmniV10Timeframe }).timeframe as OmniV10Timeframe
+                )
+              ) {
+                const sym = (item as { symbol: string }).symbol.trim();
+                const tf = (item as { timeframe: OmniV10Timeframe }).timeframe;
+                const key = buildRadarSlotKey(sym, tf);
+                if (sym && !seen.has(key)) {
+                  seen.add(key);
+                  valid.push({ symbol: sym, timeframe: tf });
+                }
+              }
+            }
+            if (valid.length > 0) return valid.slice(0, MAX_RADAR_MULTI_TF_SLOTS);
+          }
+        }
+      } catch {
+        // fallback padrão
+      }
+    }
+    return selectMultiTimeframeRadarSlots({
+      hunterResults: [],
+      timeframes: DEFAULT_RADAR_MULTI_TF_TIMEFRAMES,
+      maxSlots: MAX_RADAR_MULTI_TF_SLOTS,
+    });
+  });
   const [radarMonitoringEnabled, setRadarMonitoringEnabled] = useState<boolean>(
     typeof WebSocket !== 'undefined'
   );
   // Segurança: execução orquestrada SEMPRE inicia desligada em nova sessão
   const [radarAutoExecute, setRadarAutoExecute] = useState<boolean>(false);
   const [radarFeedState, setRadarFeedState] = useState<RadarFeedConnectionState>('IDLE');
-  const [radarSlotsBySymbol, setRadarSlotsBySymbol] = useState<Record<string, OmniV10RadarSlotState>>({});
+  const [radarSubscriptionStats, setRadarSubscriptionStats] =
+    useState<RadarFeedSubscriptionStats | null>(null);
+  const [radarSlotsByKey, setRadarSlotsByKey] = useState<Record<string, OmniV10RadarSlotState>>({});
+
+  const isRadarMultiTfActive = isMultiTimeframeRadarAllowed(executionMode);
+
+  const effectiveRadarSlotSpecs = useMemo<OmniV10RadarSlotSpec[]>(() => {
+    if (isRadarMultiTfActive) {
+      return radarMultiTfSlots.slice(0, MAX_RADAR_MULTI_TF_SLOTS);
+    }
+    return radarSymbols
+      .slice(0, MAX_RADAR_WATCHLIST_SLOTS)
+      .map((symbol) => ({ symbol, timeframe: selectedTimeframe }));
+  }, [isRadarMultiTfActive, radarMultiTfSlots, radarSymbols, selectedTimeframe]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -573,6 +660,30 @@ export function ApexOmniDeskV10({
   }, [radarSymbols]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(
+        STORAGE_RADAR_MULTI_TF_TFS_KEY,
+        JSON.stringify(radarMultiTimeframes)
+      );
+    } catch {
+      // ignora quota de localStorage
+    }
+  }, [radarMultiTimeframes]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(
+        STORAGE_RADAR_MULTI_TF_SLOTS_KEY,
+        JSON.stringify(radarMultiTfSlots)
+      );
+    } catch {
+      // ignora quota de localStorage
+    }
+  }, [radarMultiTfSlots]);
+
+  useEffect(() => {
     setManualOrderFeedback(null);
   }, [selectedSymbol, selectedTimeframe, executionMode]);
 
@@ -581,9 +692,13 @@ export function ApexOmniDeskV10({
   const radarFeedRef = useRef<OmniV10MultiAssetRadarFeed | null>(null);
   const radarAutoExecuteRef = useRef(radarAutoExecute);
   const radarInFlightSymbolsRef = useRef<Set<string>>(new Set());
+  const radarInFlightTimeframeBySymbolRef = useRef<Map<string, OmniV10Timeframe>>(new Map());
+  const radarInFlightRiskBySymbolRef = useRef<Map<string, number>>(new Map());
   const radarInFlightClassesRef = useRef<Map<string, OmniV10AssetClass>>(new Map());
   const lastExecutedBarBySymbolRef = useRef<Map<string, string>>(new Map());
   const lastCloseAtBySymbolRef = useRef<Map<string, number>>(new Map());
+  const activeRadarSlotKeysRef = useRef<Set<string>>(new Set());
+  const latestChartAtrRef = useRef<number | null>(null);
   const hunterResultsRef = useRef(hunterResults);
   const riskConfigRef = useRef(riskConfig);
   const governanceRef = useRef(governanceState);
@@ -621,7 +736,7 @@ export function ApexOmniDeskV10({
   const orderInFlightRef = useRef(false);
   // Fila do Radar: velas fecham juntas; cada sinal espera a ordem anterior em vez de ser descartado
   const radarQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const radarAtrBySymbolRef = useRef<Map<string, number>>(new Map());
+  const radarAtrBySlotRef = useRef<Map<string, number>>(new Map());
   const pendingPortfolioVerificationRef = useRef<UnknownBuyPortfolioVerificationPending | null>(
     pendingPortfolioVerification
   );
@@ -709,6 +824,17 @@ export function ApexOmniDeskV10({
 
     return groups.filter((g) => g.items.length > 0);
   }, [liveActiveSymbols, liveMultipliersBySymbol, selectedSymbol, spec]);
+
+  const availableRadarSymbols = useMemo(
+    () =>
+      groupedAssetOptions.flatMap((group) =>
+        group.items.map((item) => ({
+          symbol: item.symbol,
+          shortLabel: item.shortLabel,
+        }))
+      ),
+    [groupedAssetOptions]
+  );
 
   const enrichedCandles: OmniV10Candle[] = useMemo(
     () => enrichOmniV10Candles(rawCandles.slice(-260), 14, 20, 1.8, selectedTimeframe),
@@ -910,6 +1036,23 @@ export function ApexOmniDeskV10({
     riskConfig.paperSlippageBps,
   ]);
 
+  const openRiskSummary = useMemo(() => computeTotalOpenRiskUsd(positions), [positions]);
+  const effectiveMaxOpenRiskUsd = useMemo(
+    () => resolveEffectiveMaxOpenRiskUsd(riskConfig),
+    [riskConfig]
+  );
+  const assetTimeframePerformance = useMemo(
+    () => buildAssetTimeframePerformanceTable(closedTrades),
+    [closedTrades]
+  );
+  const openPositionTimeframeBySymbol = useMemo(() => {
+    const out: Record<string, OmniV10Timeframe> = {};
+    for (const p of positions) {
+      if (p.timeframe) out[p.symbol] = p.timeframe;
+    }
+    return out;
+  }, [positions]);
+
   // Fase E: Painel "Por que não operei" (histórico do ledger + restrições medidas ao vivo)
   const whyNotTradedSummary = useMemo(
     () => buildWhyNotTradedSummary(recentLedgerRecords, riskConfig),
@@ -929,6 +1072,13 @@ export function ApexOmniDeskV10({
         config: riskConfig,
         armed,
         championStatus: governanceState.championStatus,
+        totalOpenRiskUsd: openRiskSummary.totalOpenRiskUsd,
+        maxOpenRiskUsd: effectiveMaxOpenRiskUsd,
+        openPositionsCount: positions.length,
+        effectiveMaxPositions:
+          executionMode === 'DERIV_API_REAL_PILOT'
+            ? REAL_PILOT_FIXED_MAX_POSITIONS
+            : riskConfig.maxConcurrentPositions,
       }),
     [
       telemetry,
@@ -941,6 +1091,10 @@ export function ApexOmniDeskV10({
       riskConfig,
       armed,
       governanceState.championStatus,
+      openRiskSummary.totalOpenRiskUsd,
+      effectiveMaxOpenRiskUsd,
+      positions.length,
+      executionMode,
     ]
   );
 
@@ -1403,6 +1557,21 @@ export function ApexOmniDeskV10({
         pushLog('RISK', activeSpec.symbol, msg);
         return { ok: false, message: msg };
       }
+      // Regra 4: Limite global de risco aberto total em USD (somando todas as posições abertas + nova ordem)
+      if (
+        typeof cfg.maxTotalOpenRiskUsd === 'number' &&
+        Number.isFinite(cfg.maxTotalOpenRiskUsd) &&
+        cfg.maxTotalOpenRiskUsd > 0
+      ) {
+        const openRiskNow = computeTotalOpenRiskUsd(positionsRef.current).totalOpenRiskUsd;
+        const projectedOpenRisk = openRiskNow + params.plannedRiskUsd;
+        if (projectedOpenRisk > cfg.maxTotalOpenRiskUsd + 1e-9) {
+          const msg = `Ordem bloqueada: limite de risco aberto total excedido ($${projectedOpenRisk.toFixed(2)} > $${cfg.maxTotalOpenRiskUsd.toFixed(2)}; aberto $${openRiskNow.toFixed(2)} + nova $${params.plannedRiskUsd.toFixed(2)}).`;
+          pushLog('RISK', activeSpec.symbol, msg);
+          return { ok: false, message: msg };
+        }
+      }
+
       const dailyExposure = evaluateDailyRiskWithOpenExposure({
         realizedDailyPnlUsd: accountRef.current.realizedDailyPnlUsd,
         openPositions: positionsRef.current,
@@ -1415,8 +1584,13 @@ export function ApexOmniDeskV10({
         return { ok: false, message: msg };
       }
 
-      if (params.strategy !== 'MANUAL' && positionsRef.current.some((p) => p.symbol === sym)) {
-        return { ok: false, message: `Já existe posição aberta em ${sym}.` };
+      const existingSameAsset = positionsRef.current.find((p) => p.symbol === sym);
+      if (params.strategy !== 'MANUAL' && existingSameAsset) {
+        const msg =
+          existingSameAsset.timeframe && existingSameAsset.timeframe !== activeTf
+            ? `Conflito multi-timeframe em ${sym}: posição já aberta em ${existingSameAsset.timeframe} — sinal ${activeTf} bloqueado (máx 1 posição/ativo).`
+            : `Já existe posição aberta em ${sym}.`;
+        return { ok: false, message: msg };
       }
 
       const effectiveMaxConcurrent =
@@ -1493,6 +1667,7 @@ export function ApexOmniDeskV10({
             },
           });
           simPos.timeframe = activeTf;
+          simPos.entryAtr = slDist > 0 ? slDist / Math.max(cfg.atrStopMult, 0.5) : undefined;
           simPos.paramVersionId = governanceRef.current.championVersionId;
           simPos.ledgerRecordId = params.ledgerRecordId;
           positionsRef.current = [simPos, ...positionsRef.current];
@@ -1698,6 +1873,7 @@ export function ApexOmniDeskV10({
           kalmanSlopeAtEntry: params.kalmanSlope,
           paramVersionId: governanceRef.current.championVersionId,
           ledgerRecordId: params.ledgerRecordId,
+          entryAtr: slDist > 0 ? slDist / Math.max(cfg.atrStopMult, 0.5) : undefined,
         };
 
         positionsRef.current = [newPos, ...positionsRef.current];
@@ -1972,6 +2148,9 @@ export function ApexOmniDeskV10({
 
       const candles = enrichOmniV10Candles(nextRaw.slice(-260), 14, 20, 1.8, activeTf);
       const latestAtr = candles[candles.length - 1].atr;
+      if (Number.isFinite(latestAtr) && latestAtr > 0) {
+        latestChartAtrRef.current = latestAtr;
+      }
 
       // 1. Atualiza posições abertas (Fase 0.3 & 0.4: Broker Truth em Demo/Real; Unificado em Paper)
       if (positionsRef.current.length > 0) {
@@ -1988,10 +2167,22 @@ export function ApexOmniDeskV10({
           }
           const isBrokerMode = isBrokerExecutionMode(pos.mode);
           const markPrice = pos.side === 'MULTUP' ? tick.bid : tick.ask;
+          // Regra 5: Em Paper/Demo usa estritamente o ATR do timeframe da posição (nunca de outro timeframe do gráfico!)
+          const protectionAtr = isMultiTimeframeRadarAllowed(pos.mode)
+            ? resolvePositionTimeframeAtr({
+                position: pos,
+                atrBySlotKey: radarAtrBySlotRef.current,
+                chartSymbol: tick.symbol,
+                chartTimeframe: activeTf,
+                chartAtr: latestAtr,
+                config: cfg,
+                referencePrice: markPrice,
+              }).atr
+            : latestAtr;
           const evalRes = evaluatePositionProtection({
             position: pos,
             currentPrice: markPrice,
-            atr: latestAtr,
+            atr: protectionAtr,
             config: cfg,
           });
           let nextPos = evalRes.updatedPosition;
@@ -2233,6 +2424,7 @@ export function ApexOmniDeskV10({
           realPilotConfirmedRef.current;
       const lastClosedBarTs = closedBars[closedBars.length - 1]?.timestamp ?? bucketTs;
       const barDedupeKey = `${activeTf}:${lastClosedBarTs}`;
+      const mainSlotKey = buildRadarSlotKey(activeSpec.symbol, activeTf);
       const canAutoExecute =
         armedRef.current &&
         pilotReadyForAuto &&
@@ -2243,6 +2435,7 @@ export function ApexOmniDeskV10({
         positionsRef.current.length < effectiveMaxPos &&
         lastEntryBarRef.current !== bucketTs &&
         lastCloseBarTsRef.current !== bucketTs &&
+        lastExecutedBarBySymbolRef.current.get(mainSlotKey) !== barDedupeKey &&
         lastExecutedBarBySymbolRef.current.get(activeSpec.symbol) !== barDedupeKey &&
         !radarInFlightSymbolsRef.current.has(activeSpec.symbol) &&
         Date.now() - lastCloseAtRef.current >= minPostCloseCooldownMs;
@@ -2281,7 +2474,7 @@ export function ApexOmniDeskV10({
         plannedRiskUsd: signal.plannedRiskUsd,
       };
 
-      setRecentLedgerRecords((prev) => [ledgerRecord, ...prev].slice(0, 500));
+      setRecentLedgerRecords((prev) => [ledgerRecord, ...prev].slice(0, 2000));
       void omniV10SignalLedger
         .recordSignal(ledgerRecord)
         .then(() => omniV10SignalLedger.count().then(setLedgerCount))
@@ -2289,6 +2482,7 @@ export function ApexOmniDeskV10({
 
       if (willExecute) {
         lastEntryBarRef.current = bucketTs;
+        lastExecutedBarBySymbolRef.current.set(mainSlotKey, barDedupeKey);
         lastExecutedBarBySymbolRef.current.set(activeSpec.symbol, barDedupeKey);
         void openOrder({
           symbol: activeSpec.symbol,
@@ -2683,7 +2877,7 @@ export function ApexOmniDeskV10({
     };
   }, [executionMode]);
 
-  // ---- Radar Simultâneo Top 8: Feed WebSocket Único Multiplexado + Execução Orquestrada ----
+  // ---- Radar Simultâneo (Top 8 Real/Piloto · Multi-Timeframe até 16 vagas Paper/Demo) ----
   const handleRadarHistoryLoaded = useCallback(
     (
       symbol: string,
@@ -2691,20 +2885,21 @@ export function ApexOmniDeskV10({
       closedCandles: OmniV10Candle[],
       formingBar: RadarLiveFormingBar | null
     ) => {
-      if (timeframe !== selectedTimeframeRef.current) return;
+      const slotKey = buildRadarSlotKey(symbol, timeframe);
+      if (!activeRadarSlotKeysRef.current.has(slotKey)) return;
       if (closedCandles.length >= 22) {
         const enrichedForAtr = enrichOmniV10Candles(closedCandles, 14, 20, 1.8, timeframe);
         const latestAtr = enrichedForAtr[enrichedForAtr.length - 1]?.atr;
         if (typeof latestAtr === 'number' && Number.isFinite(latestAtr) && latestAtr > 0) {
-          radarAtrBySymbolRef.current.set(symbol, latestAtr);
+          radarAtrBySlotRef.current.set(slotKey, latestAtr);
         }
       }
       const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === symbol);
       const hunterMatch = hunterResultsRef.current.find(
         (r) => r.symbol === symbol && (r.timeframe ?? 'M1') === timeframe
       );
-      setRadarSlotsBySymbol((prev) => {
-        const prevSlot = prev[symbol];
+      setRadarSlotsByKey((prev) => {
+        const prevSlot = prev[slotKey];
         const evaluated = evaluateRadarSlotSnapshot({
           symbol,
           timeframe,
@@ -2728,7 +2923,7 @@ export function ApexOmniDeskV10({
         });
         return {
           ...prev,
-          [symbol]: {
+          [slotKey]: {
             ...evaluated,
             signalOrigin: 'HISTORY',
           },
@@ -2738,176 +2933,189 @@ export function ApexOmniDeskV10({
     []
   );
 
-  const handleRadarLiveBarUpdate = useCallback(
-    (bar: RadarLiveFormingBar) => {
-      if (bar.timeframe !== selectedTimeframeRef.current) return;
-      setRadarSlotsBySymbol((prev) => {
-        const existing = prev[bar.symbol];
-        if (!existing || existing.lastPrice === bar.close) return prev;
-        return {
-          ...prev,
-          [bar.symbol]: {
-            ...existing,
-            lastPrice: bar.close,
-            lastUpdatedAt: bar.epochMs,
-          },
-        };
-      });
+  const handleRadarLiveBarUpdate = useCallback((bar: RadarLiveFormingBar) => {
+    const slotKey = bar.slotKey || buildRadarSlotKey(bar.symbol, bar.timeframe);
+    if (!activeRadarSlotKeysRef.current.has(slotKey)) return;
+    setRadarSlotsByKey((prev) => {
+      const existing = prev[slotKey];
+      if (!existing || existing.lastPrice === bar.close) return prev;
+      return {
+        ...prev,
+        [slotKey]: {
+          ...existing,
+          lastPrice: bar.close,
+          lastUpdatedAt: bar.epochMs,
+        },
+      };
+    });
+  }, []);
 
+  /**
+   * Tick consolidado por ativo único do Radar: aplica Break-Even e Trailing ATR usando
+   * estritamente o ATR do timeframe da própria posição (`position.timeframe`), somente em Paper e Demo
+   * (sem jamais alterar Conta Real nem Piloto Real).
+   */
+  const handleRadarSymbolTick = useCallback(
+    (tick: RadarSymbolTickEvent) => {
       const hasPaperNonFocused =
-        bar.symbol !== selectedSymbolRef.current &&
+        tick.symbol !== selectedSymbolRef.current &&
         positionsRef.current.some(
-          (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === bar.symbol
+          (p) => p.mode === 'DERIV_LIVE_PAPER' && p.symbol === tick.symbol
         );
-      // Aplica break-even e trailing a TODAS as posições Demo usando os ticks do Radar de cada ativo (sem alterar Real nem Piloto)
       const hasDemoForSymbol = positionsRef.current.some(
-        (p) => p.mode === 'DERIV_API_DEMO' && p.symbol === bar.symbol
+        (p) => p.mode === 'DERIV_API_DEMO' && p.symbol === tick.symbol
       );
+      if (!hasPaperNonFocused && !hasDemoForSymbol) return;
 
-      if (hasPaperNonFocused || hasDemoForSymbol) {
-        const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === bar.symbol);
-        const baseActiveSpec = resolveOmniV10AssetSpec(
-          bar.symbol,
-          catalogItem,
-          liveMultipliersRef.current[bar.symbol]
-        );
-        const activeSpec = resolveEffectiveAssetSpecWithRealCosts(
-          baseActiveSpec,
-          realCostStoreRef.current
-        ).specWithRealCosts;
-        const halfSpread = bar.close * (activeSpec.estimatedSpreadBps / 20000);
-        const cfg = riskConfigRef.current;
-        const cachedAtr = radarAtrBySymbolRef.current.get(bar.symbol);
+      const catalogItem = liveActiveSymbolsRef.current.find((item) => item.symbol === tick.symbol);
+      const baseActiveSpec = resolveOmniV10AssetSpec(
+        tick.symbol,
+        catalogItem,
+        liveMultipliersRef.current[tick.symbol]
+      );
+      const activeSpec = resolveEffectiveAssetSpecWithRealCosts(
+        baseActiveSpec,
+        realCostStoreRef.current
+      ).specWithRealCosts;
+      const halfSpread = tick.price * (activeSpec.estimatedSpreadBps / 20000);
+      const cfg = riskConfigRef.current;
 
-        const stillOpen: OmniV10Position[] = [];
-        const paperToClose: Array<{
-          pos: OmniV10Position;
-          exitPrice: number;
-          reason: OmniV10ClosedTrade['closeReason'];
-        }> = [];
-        let changed = false;
+      const stillOpen: OmniV10Position[] = [];
+      const paperToClose: Array<{
+        pos: OmniV10Position;
+        exitPrice: number;
+        reason: OmniV10ClosedTrade['closeReason'];
+      }> = [];
+      let changed = false;
 
-        for (const pos of positionsRef.current) {
-          if (closingPositionIdsRef.current.has(pos.id)) continue;
+      for (const pos of positionsRef.current) {
+        if (closingPositionIdsRef.current.has(pos.id)) continue;
 
-          if (pos.mode === 'DERIV_API_DEMO' && pos.symbol === bar.symbol) {
-            const estAtr =
-              cachedAtr && cachedAtr > 0
-                ? cachedAtr
-                : Math.max(
-                    Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
-                    bar.close * 1e-5
-                  );
-            const demoStep = evaluateDemoPositionProtectionFromRadarTick({
-              position: pos,
-              radarPrice: bar.close,
-              estimatedSpreadBps: activeSpec.estimatedSpreadBps,
-              atr: estAtr,
-              config: cfg,
-            });
-            const nextPos = demoStep.updatedPosition;
-            if (
-              demoStep.stopLossMoved ||
-              demoStep.shouldTriggerLocalSell ||
-              nextPos.currentPrice !== pos.currentPrice ||
-              nextPos.maxFavorableR !== pos.maxFavorableR ||
-              nextPos.maxAdverseR !== pos.maxAdverseR
-            ) {
-              changed = true;
-            }
-
-            if (demoStep.stopLossMoved && demoStep.protectionEvent) {
-              pushLog('GUARD', pos.symbol, `[Radar Demo] ${demoStep.protectionEvent}`);
-              if (demoStep.brokerStopUpdateUsd !== null && pos.contractId && bridgeRef.current) {
-                void bridgeRef.current.updateMultiplierLimits({
-                  contractId: pos.contractId,
-                  stopLossUsd: demoStep.brokerStopUpdateUsd,
-                });
-              } else if (demoStep.brokerStopNotice) {
-                pushLog('GUARD', pos.symbol, `[Radar Demo] ${demoStep.brokerStopNotice}`);
-              }
-            }
-
-            if (demoStep.shouldTriggerLocalSell && pos.contractId && bridgeRef.current) {
-              const cId = pos.contractId;
-              const pSym = pos.symbol;
-              const pId = pos.id;
-              const wasAuto = pos.strategyAtEntry !== 'MANUAL';
-              void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
-                if (!sellRes.ok) {
-                  setPositions((prev) =>
-                    prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
-                  );
-                  const errText = sellRes.error ?? 'Deriv rejeitou sell de trailing local (Radar Demo)';
-                  if (wasAuto) {
-                    setRealPilotState((prevPilot) => {
-                      const nextPilot = recordDemoAutoExecutionError(prevPilot, {
-                        symbol: pSym,
-                        stage: 'SELL',
-                        message: errText,
-                      });
-                      realPilotStateRef.current = nextPilot;
-                      return nextPilot;
-                    });
-                  }
-                  setUnclosedBrokerAlerts((prev) => [
-                    ...prev.filter((a) => a.contractId !== cId),
-                    { contractId: cId, symbol: pSym, error: errText },
-                  ]);
-                  pushLog(
-                    'RISK',
-                    pSym,
-                    `FALHA NO TRAILING SELL [Radar Demo] (#${cId}): ${errText}. Posição continua aberta na Deriv!`
-                  );
-                }
-              });
-            }
-
-            stillOpen.push(nextPos);
-            continue;
-          }
-
-          if (
-            pos.mode !== 'DERIV_LIVE_PAPER' ||
-            pos.symbol !== bar.symbol ||
-            bar.symbol === selectedSymbolRef.current
-          ) {
-            stillOpen.push(pos);
-            continue;
-          }
-          changed = true;
-          const markPrice = pos.side === 'MULTUP' ? bar.close - halfSpread : bar.close + halfSpread;
-          const estAtr =
-            cachedAtr && cachedAtr > 0
-              ? cachedAtr
-              : Math.max(
-                  Math.abs(pos.entryPrice - pos.initialStopLossPrice) / Math.max(cfg.atrStopMult, 0.5),
-                  bar.close * 1e-5
-                );
-          const evalRes = evaluatePositionProtection({
+        if (pos.mode === 'DERIV_API_DEMO' && pos.symbol === tick.symbol) {
+          // Regra 5: Resolve estritamente o ATR do timeframe da posição (nunca de outro timeframe!)
+          const demoStep = evaluateDemoPositionProtectionFromRadarTick({
             position: pos,
-            currentPrice: markPrice,
-            atr: estAtr,
+            radarPrice: tick.price,
+            estimatedSpreadBps: activeSpec.estimatedSpreadBps,
+            atrBySlotKey: radarAtrBySlotRef.current,
+            chartSymbol: selectedSymbolRef.current,
+            chartTimeframe: selectedTimeframeRef.current,
+            chartAtr: latestChartAtrRef.current,
             config: cfg,
           });
-          if (evalRes.shouldClose && evalRes.closeReason) {
-            closingPositionIdsRef.current.add(pos.id);
-            paperToClose.push({
-              pos: evalRes.updatedPosition,
-              exitPrice: markPrice,
-              reason: evalRes.closeReason,
-            });
-          } else {
-            stillOpen.push(evalRes.updatedPosition);
+          const nextPos = demoStep.updatedPosition;
+          if (
+            demoStep.stopLossMoved ||
+            demoStep.shouldTriggerLocalSell ||
+            nextPos.currentPrice !== pos.currentPrice ||
+            nextPos.maxFavorableR !== pos.maxFavorableR ||
+            nextPos.maxAdverseR !== pos.maxAdverseR
+          ) {
+            changed = true;
           }
+
+          if (demoStep.stopLossMoved && demoStep.protectionEvent) {
+            pushLog(
+              'GUARD',
+              pos.symbol,
+              `[Radar Demo ${pos.timeframe ?? ''}] ${demoStep.protectionEvent}`
+            );
+            if (demoStep.brokerStopUpdateUsd !== null && pos.contractId && bridgeRef.current) {
+              void bridgeRef.current.updateMultiplierLimits({
+                contractId: pos.contractId,
+                stopLossUsd: demoStep.brokerStopUpdateUsd,
+              });
+            } else if (demoStep.brokerStopNotice) {
+              pushLog(
+                'GUARD',
+                pos.symbol,
+                `[Radar Demo ${pos.timeframe ?? ''}] ${demoStep.brokerStopNotice}`
+              );
+            }
+          }
+
+          if (demoStep.shouldTriggerLocalSell && pos.contractId && bridgeRef.current) {
+            const cId = pos.contractId;
+            const pSym = pos.symbol;
+            const pId = pos.id;
+            const wasAuto = pos.strategyAtEntry !== 'MANUAL';
+            void bridgeRef.current.sellMultiplierContract(cId).then((sellRes) => {
+              if (!sellRes.ok) {
+                setPositions((prev) =>
+                  prev.map((p) => (p.id === pId ? { ...p, pendingClose: false } : p))
+                );
+                const errText = sellRes.error ?? 'Deriv rejeitou sell de trailing local (Radar Demo)';
+                if (wasAuto) {
+                  setRealPilotState((prevPilot) => {
+                    const nextPilot = recordDemoAutoExecutionError(prevPilot, {
+                      symbol: pSym,
+                      stage: 'SELL',
+                      message: errText,
+                    });
+                    realPilotStateRef.current = nextPilot;
+                    return nextPilot;
+                  });
+                }
+                setUnclosedBrokerAlerts((prev) => [
+                  ...prev.filter((a) => a.contractId !== cId),
+                  { contractId: cId, symbol: pSym, error: errText },
+                ]);
+                pushLog(
+                  'RISK',
+                  pSym,
+                  `FALHA NO TRAILING SELL [Radar Demo] (#${cId}): ${errText}. Posição continua aberta na Deriv!`
+                );
+              }
+            });
+          }
+
+          stillOpen.push(nextPos);
+          continue;
         }
 
-        if (changed) {
-          positionsRef.current = stillOpen;
-          setPositions(stillOpen);
-          for (const item of paperToClose) {
-            finalizeClosedPosition(item.pos, item.exitPrice, item.reason);
-          }
+        if (
+          pos.mode !== 'DERIV_LIVE_PAPER' ||
+          pos.symbol !== tick.symbol ||
+          tick.symbol === selectedSymbolRef.current
+        ) {
+          stillOpen.push(pos);
+          continue;
+        }
+        changed = true;
+        const markPrice = pos.side === 'MULTUP' ? tick.price - halfSpread : tick.price + halfSpread;
+        // Regra 5: Em Paper também usa estritamente o ATR do timeframe próprio da posição
+        const posAtr = resolvePositionTimeframeAtr({
+          position: pos,
+          atrBySlotKey: radarAtrBySlotRef.current,
+          chartSymbol: selectedSymbolRef.current,
+          chartTimeframe: selectedTimeframeRef.current,
+          chartAtr: latestChartAtrRef.current,
+          config: cfg,
+          referencePrice: markPrice,
+        }).atr;
+        const evalRes = evaluatePositionProtection({
+          position: pos,
+          currentPrice: markPrice,
+          atr: posAtr,
+          config: cfg,
+        });
+        if (evalRes.shouldClose && evalRes.closeReason) {
+          closingPositionIdsRef.current.add(pos.id);
+          paperToClose.push({
+            pos: evalRes.updatedPosition,
+            exitPrice: markPrice,
+            reason: evalRes.closeReason,
+          });
+        } else {
+          stillOpen.push(evalRes.updatedPosition);
+        }
+      }
+
+      if (changed) {
+        positionsRef.current = stillOpen;
+        setPositions(stillOpen);
+        for (const item of paperToClose) {
+          finalizeClosedPosition(item.pos, item.exitPrice, item.reason);
         }
       }
     },
@@ -2923,12 +3131,14 @@ export function ApexOmniDeskV10({
       latestPrice: number;
     }) => {
       const { symbol, timeframe, closedCandles, closedBar, latestPrice } = params;
-      if (timeframe !== selectedTimeframeRef.current) return;
+      const slotKey = buildRadarSlotKey(symbol, timeframe);
+      if (!activeRadarSlotKeysRef.current.has(slotKey)) return;
+
       if (closedCandles.length >= 22) {
         const enrichedForAtr = enrichOmniV10Candles(closedCandles, 14, 20, 1.8, timeframe);
         const latestAtr = enrichedForAtr[enrichedForAtr.length - 1]?.atr;
         if (typeof latestAtr === 'number' && Number.isFinite(latestAtr) && latestAtr > 0) {
-          radarAtrBySymbolRef.current.set(symbol, latestAtr);
+          radarAtrBySlotRef.current.set(slotKey, latestAtr);
         }
       }
 
@@ -2958,162 +3168,255 @@ export function ApexOmniDeskV10({
         hunterMatch,
       });
 
-      setRadarSlotsBySymbol((prev) => ({
+      setRadarSlotsByKey((prev) => ({
         ...prev,
-        [symbol]: {
+        [slotKey]: {
           ...evaluated,
           signalOrigin: 'LIVE_CLOSE',
-          lastAutoExecResult: prev[symbol]?.lastAutoExecResult ?? null,
+          lastAutoExecResult: prev[slotKey]?.lastAutoExecResult ?? null,
         },
       }));
 
-      // Avalia execução orquestrada sob trava global atômica (nunca relaxa custo/clamp/Piloto Real/Real)
       const dec = evaluated.decision;
-      if (!dec || dec.action === 'HOLD') return;
+      const isFocusedPair =
+        symbol === selectedSymbolRef.current && timeframe === selectedTimeframeRef.current;
 
-      const runSignal = async () => {
-      for (let i = 0; i < 80 && orderInFlightRef.current; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      const guard = evaluateRadarExecutionGuard({
-        slot: evaluated,
-        barTimestamp: closedBar.timestamp,
-        engineArmed: armedRef.current,
-        radarAutoExecute: radarAutoExecuteRef.current,
-        hardLock: hardLockRef.current,
-        executionMode: executionModeRef.current,
-        riskConfig: riskConfigRef.current,
-        governance: governanceRef.current,
-        realModeConfirmed: realModeConfirmedRef.current,
-        realPilotState: realPilotStateRef.current,
-        realPilotConfirmed: realPilotConfirmedRef.current,
-        realizedDailyPnlUsd: accountRef.current.realizedDailyPnlUsd,
-        openPositions: positionsRef.current,
-        inFlightSymbols: radarInFlightSymbolsRef.current,
-        inFlightAssetClasses: radarInFlightClassesRef.current,
-        orderInFlight: orderInFlightRef.current,
-        pendingPortfolioVerification: pendingPortfolioVerificationRef.current !== null,
-        lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
-        lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
-        maxPositionsPerAssetClass: isRealAccountMode(executionModeRef.current)
-          ? DEFAULT_RADAR_MAX_OPEN_PER_CLASS
-          : riskConfigRef.current.maxConcurrentPositions,
-      });
-
-      if (!guard.allowed) {
-        if (radarAutoExecuteRef.current && armedRef.current && guard.reason) {
-          setRadarSlotsBySymbol((prev) => {
-            const cur = prev[symbol];
-            if (!cur) return prev;
-            return { ...prev, [symbol]: { ...cur, lastAutoExecResult: `Retido: ${guard.reason}` } };
-          });
+      // Auditoria completa "Por que não operei": grava avaliações HOLD do Radar (sem duplicar o par já gravado pelo gráfico principal)
+      if (!dec || dec.action === 'HOLD') {
+        if (!isFocusedPair && dec) {
+          const holdLedger: OmniV10SignalLedgerRecord = {
+            id: `radar-hold-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            symbol,
+            timeframe,
+            mode: executionModeRef.current,
+            dataSource: 'DERIV_WS',
+            paramVersionId: governanceRef.current.championVersionId,
+            action: 'HOLD',
+            sizingMode: dec.sizingMode,
+            blockedBy: dec.blockedBy ?? evaluated.statusReason ?? 'Sem gatilho confirmado',
+            strategy: dec.strategy,
+            regime: evaluated.regime,
+            hurstExponent: evaluated.hurstExponent,
+            returnEntropy: evaluated.returnEntropy,
+            kaufmanEr: evaluated.kaufmanEr,
+            kalmanSlopeNormalized: 0,
+            costToStopRatio: dec.costToStopRatio,
+            plannedRiskUsd: dec.plannedRiskUsd,
+          };
+          setRecentLedgerRecords((prev) => [holdLedger, ...prev].slice(0, 2000));
+          void omniV10SignalLedger
+            .recordSignal(holdLedger)
+            .then(() => omniV10SignalLedger.count().then(setLedgerCount))
+            .catch(() => {});
         }
         return;
       }
 
-      // Lock síncrono ANTES de qualquer await — impede corrida em fechamentos simultâneos H1/H4
-      radarInFlightSymbolsRef.current.add(symbol);
-      radarInFlightClassesRef.current.set(symbol, evaluated.assetClass);
-      lastExecutedBarBySymbolRef.current.set(symbol, guard.barKey);
-
-      const ledgerId = `radar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const ledgerRecord: OmniV10SignalLedgerRecord = {
-        id: ledgerId,
-        timestamp: Date.now(),
-        symbol,
-        timeframe,
-        mode: executionModeRef.current,
-        dataSource: 'DERIV_WS',
-        paramVersionId: governanceRef.current.championVersionId,
-        action: dec.action,
-        sizingMode: dec.sizingMode,
-        blockedBy: null,
-        strategy: dec.strategy,
-        regime: evaluated.regime,
-        hurstExponent: evaluated.hurstExponent,
-        returnEntropy: evaluated.returnEntropy,
-        kaufmanEr: evaluated.kaufmanEr,
-        kalmanSlopeNormalized: 0,
-        costToStopRatio: dec.costToStopRatio,
-        plannedRiskUsd: dec.plannedRiskUsd,
-      };
-      setRecentLedgerRecords((prev) => [ledgerRecord, ...prev].slice(0, 500));
-      void omniV10SignalLedger
-        .recordSignal(ledgerRecord)
-        .then(() => omniV10SignalLedger.count().then(setLedgerCount))
-        .catch(() => {});
-
-      await openOrder({
-        symbol,
-        dataSourceOverride: 'DERIV_WS',
-        enforceAssetClassDiversity: isRealAccountMode(executionModeRef.current),
-        side: dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
-        strategy: dec.strategy,
-        entryPrice: dec.entryPrice,
-        stopLossPrice: dec.stopLossPrice,
-        takeProfitPrice: dec.takeProfitPrice,
-        multiplier: dec.multiplier,
-        stakeUsd: dec.stakeUsd,
-        stopLossUsd: dec.stopLossUsd,
-        takeProfitUsd: dec.takeProfitUsd,
-        plannedRiskUsd: dec.plannedRiskUsd,
-        regime: dec.regime,
-        hurst: evaluated.hurstExponent,
-        entropy: evaluated.returnEntropy,
-        kalmanSlope: 0,
-        sizingMode: dec.sizingMode,
-        timeframe,
-        reason: `[Radar Top 8] ${dec.reason}`,
-        ledgerRecordId: ledgerId,
-      })
-        .then((res) => {
-          setRadarSlotsBySymbol((prev) => {
-            const cur = prev[symbol];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [symbol]: {
-                ...cur,
-                lastAutoExecResult: res.ok
-                  ? `Executado: ${dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN'} x${dec.multiplier}`
-                  : `Recusado: ${res.message ?? 'gate bloqueou ordem'}`,
-              },
-            };
-          });
-        })
-        .finally(() => {
-          radarInFlightSymbolsRef.current.delete(symbol);
-          radarInFlightClassesRef.current.delete(symbol);
+      // Avalia execução orquestrada sob trava global atômica (1 pos/ativo, limite global pos + risco aberto, filtro <=10%, Real/Piloto intactos)
+      const runSignal = async () => {
+        for (let i = 0; i < 80 && orderInFlightRef.current; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        const guard = evaluateRadarExecutionGuard({
+          slot: evaluated,
+          barTimestamp: closedBar.timestamp,
+          engineArmed: armedRef.current,
+          radarAutoExecute: radarAutoExecuteRef.current,
+          hardLock: hardLockRef.current,
+          executionMode: executionModeRef.current,
+          riskConfig: riskConfigRef.current,
+          governance: governanceRef.current,
+          realModeConfirmed: realModeConfirmedRef.current,
+          realPilotState: realPilotStateRef.current,
+          realPilotConfirmed: realPilotConfirmedRef.current,
+          realizedDailyPnlUsd: accountRef.current.realizedDailyPnlUsd,
+          openPositions: positionsRef.current,
+          inFlightSymbols: radarInFlightSymbolsRef.current,
+          inFlightTimeframeBySymbol: radarInFlightTimeframeBySymbolRef.current,
+          inFlightRiskBySymbol: radarInFlightRiskBySymbolRef.current,
+          inFlightAssetClasses: radarInFlightClassesRef.current,
+          orderInFlight: orderInFlightRef.current,
+          pendingPortfolioVerification: pendingPortfolioVerificationRef.current !== null,
+          lastExecutedBarKeyBySymbol: lastExecutedBarBySymbolRef.current,
+          lastExecutedBarKeyBySlot: lastExecutedBarBySymbolRef.current,
+          lastCloseAtBySymbol: lastCloseAtBySymbolRef.current,
+          maxPositionsPerAssetClass: isRealAccountMode(executionModeRef.current)
+            ? DEFAULT_RADAR_MAX_OPEN_PER_CLASS
+            : riskConfigRef.current.maxConcurrentPositions,
         });
+
+        if (!guard.allowed) {
+          const blockedReason = guard.reason ?? 'Sinal bloqueado pelas travas globais do Radar';
+          // Regra 3 + Auditoria: registra sempre sinais bloqueados (incluindo conflito multi-TF no mesmo ativo e limite de risco aberto)
+          const blockedLedger: OmniV10SignalLedgerRecord = {
+            id: `radar-blk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            symbol,
+            timeframe,
+            mode: executionModeRef.current,
+            dataSource: 'DERIV_WS',
+            paramVersionId: governanceRef.current.championVersionId,
+            action: dec.action,
+            sizingMode: dec.sizingMode,
+            blockedBy: blockedReason,
+            strategy: dec.strategy,
+            regime: evaluated.regime,
+            hurstExponent: evaluated.hurstExponent,
+            returnEntropy: evaluated.returnEntropy,
+            kaufmanEr: evaluated.kaufmanEr,
+            kalmanSlopeNormalized: 0,
+            costToStopRatio: dec.costToStopRatio,
+            plannedRiskUsd: dec.plannedRiskUsd,
+          };
+          setRecentLedgerRecords((prev) => [blockedLedger, ...prev].slice(0, 2000));
+          void omniV10SignalLedger
+            .recordSignal(blockedLedger)
+            .then(() => omniV10SignalLedger.count().then(setLedgerCount))
+            .catch(() => {});
+
+          if (
+            guard.blockCode === 'SAME_ASSET_MULTI_TF_CONFLICT' ||
+            guard.blockCode === 'TOTAL_OPEN_RISK_LIMIT' ||
+            (radarAutoExecuteRef.current && armedRef.current)
+          ) {
+            pushLog('GUARD', symbol, `[Radar ${timeframe}] Bloqueado: ${blockedReason}`);
+          }
+
+          if (radarAutoExecuteRef.current && armedRef.current && guard.reason) {
+            setRadarSlotsByKey((prev) => {
+              const cur = prev[slotKey];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [slotKey]: {
+                  ...cur,
+                  blockedBySameAssetConflict:
+                    guard.blockCode === 'SAME_ASSET_MULTI_TF_CONFLICT',
+                  lastAutoExecResult: `Retido: ${guard.reason}`,
+                },
+              };
+            });
+          }
+          return;
+        }
+
+        // Lock síncrono ANTES de qualquer await — garante 1 posição por ativo e soma atômica do risco em voo
+        radarInFlightSymbolsRef.current.add(symbol);
+        radarInFlightTimeframeBySymbolRef.current.set(symbol, timeframe);
+        radarInFlightRiskBySymbolRef.current.set(symbol, dec.plannedRiskUsd);
+        radarInFlightClassesRef.current.set(symbol, evaluated.assetClass);
+        lastExecutedBarBySymbolRef.current.set(slotKey, guard.barKey);
+        lastExecutedBarBySymbolRef.current.set(symbol, guard.barKey);
+
+        const ledgerId = `radar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const ledgerRecord: OmniV10SignalLedgerRecord = {
+          id: ledgerId,
+          timestamp: Date.now(),
+          symbol,
+          timeframe,
+          mode: executionModeRef.current,
+          dataSource: 'DERIV_WS',
+          paramVersionId: governanceRef.current.championVersionId,
+          action: dec.action,
+          sizingMode: dec.sizingMode,
+          blockedBy: null,
+          strategy: dec.strategy,
+          regime: evaluated.regime,
+          hurstExponent: evaluated.hurstExponent,
+          returnEntropy: evaluated.returnEntropy,
+          kaufmanEr: evaluated.kaufmanEr,
+          kalmanSlopeNormalized: 0,
+          costToStopRatio: dec.costToStopRatio,
+          plannedRiskUsd: dec.plannedRiskUsd,
+        };
+        setRecentLedgerRecords((prev) => [ledgerRecord, ...prev].slice(0, 2000));
+        void omniV10SignalLedger
+          .recordSignal(ledgerRecord)
+          .then(() => omniV10SignalLedger.count().then(setLedgerCount))
+          .catch(() => {});
+
+        await openOrder({
+          symbol,
+          dataSourceOverride: 'DERIV_WS',
+          enforceAssetClassDiversity: isRealAccountMode(executionModeRef.current),
+          side: dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN',
+          strategy: dec.strategy,
+          entryPrice: dec.entryPrice,
+          stopLossPrice: dec.stopLossPrice,
+          takeProfitPrice: dec.takeProfitPrice,
+          multiplier: dec.multiplier,
+          stakeUsd: dec.stakeUsd,
+          stopLossUsd: dec.stopLossUsd,
+          takeProfitUsd: dec.takeProfitUsd,
+          plannedRiskUsd: dec.plannedRiskUsd,
+          regime: dec.regime,
+          hurst: evaluated.hurstExponent,
+          entropy: evaluated.returnEntropy,
+          kalmanSlope: 0,
+          sizingMode: dec.sizingMode,
+          timeframe,
+          reason: `[Radar ${timeframe}] ${dec.reason}`,
+          ledgerRecordId: ledgerId,
+        })
+          .then((res) => {
+            setRadarSlotsByKey((prev) => {
+              const cur = prev[slotKey];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [slotKey]: {
+                  ...cur,
+                  lastAutoExecResult: res.ok
+                    ? `Executado (${timeframe}): ${dec.action === 'BUY_MULTUP' ? 'MULTUP' : 'MULTDOWN'} x${dec.multiplier}`
+                    : `Recusado: ${res.message ?? 'gate bloqueou ordem'}`,
+                },
+              };
+            });
+          })
+          .finally(() => {
+            radarInFlightSymbolsRef.current.delete(symbol);
+            radarInFlightTimeframeBySymbolRef.current.delete(symbol);
+            radarInFlightRiskBySymbolRef.current.delete(symbol);
+            radarInFlightClassesRef.current.delete(symbol);
+          });
       };
       radarQueueRef.current = radarQueueRef.current.then(runSignal).catch((err) => {
-        pushLog('RISK', symbol, `Radar: falha ao processar sinal (${String(err)})`);
+        pushLog('RISK', symbol, `Radar ${timeframe}: falha ao processar sinal (${String(err)})`);
       });
     },
     [openOrder, pushLog]
   );
 
-  const handleRadarSymbolError = useCallback((symbol: string, message: string) => {
-    setRadarSlotsBySymbol((prev) => {
-      const existing = prev[symbol];
-      if (!existing) return prev;
-      return {
-        ...prev,
-        [symbol]: {
-          ...existing,
-          status: 'ERROR',
-          statusReason: message,
-        },
-      };
-    });
-  }, []);
+  const handleRadarSymbolError = useCallback(
+    (symbol: string, message: string, timeframe?: OmniV10Timeframe) => {
+      setRadarSlotsByKey((prev) => {
+        const next = { ...prev };
+        let mutated = false;
+        for (const [key, slot] of Object.entries(prev)) {
+          if (slot.symbol === symbol && (!timeframe || slot.timeframe === timeframe)) {
+            next[key] = {
+              ...slot,
+              status: 'ERROR',
+              statusReason: message,
+            };
+            mutated = true;
+          }
+        }
+        return mutated ? next : prev;
+      });
+    },
+    []
+  );
 
   // Instancia UMA ÚNICA vez o feed multiplexado do Radar (sem reconectar a cada re-render)
   useEffect(() => {
     const feed = new OmniV10MultiAssetRadarFeed({
       onConnectionChange: setRadarFeedState,
+      onSubscriptionStatsChange: setRadarSubscriptionStats,
       onHistoryLoaded: handleRadarHistoryLoaded,
       onLiveBarUpdate: handleRadarLiveBarUpdate,
+      onSymbolTick: handleRadarSymbolTick,
       onClosedBar: handleRadarClosedBar,
       onSymbolError: handleRadarSymbolError,
     });
@@ -3128,35 +3431,44 @@ export function ApexOmniDeskV10({
   useEffect(() => {
     radarFeedRef.current?.updateCallbacks({
       onConnectionChange: setRadarFeedState,
+      onSubscriptionStatsChange: setRadarSubscriptionStats,
       onHistoryLoaded: handleRadarHistoryLoaded,
       onLiveBarUpdate: handleRadarLiveBarUpdate,
+      onSymbolTick: handleRadarSymbolTick,
       onClosedBar: handleRadarClosedBar,
       onSymbolError: handleRadarSymbolError,
     });
   }, [
     handleRadarHistoryLoaded,
     handleRadarLiveBarUpdate,
+    handleRadarSymbolTick,
     handleRadarClosedBar,
     handleRadarSymbolError,
   ]);
 
-  // Atualiza assinaturas quando mudam os 8 símbolos, o timeframe ou o botão Ativar/Pausar
+  // Atualiza assinaturas quando mudam as vagas (até 16 em Paper/Demo Multi-TF ou Top 8 em Real/Piloto) ou o botão Ativar/Pausar
   useEffect(() => {
-    setRadarSlotsBySymbol((prev) => {
+    const nextKeySet = new Set(
+      effectiveRadarSlotSpecs.map((s) => buildRadarSlotKey(s.symbol, s.timeframe))
+    );
+    activeRadarSlotKeysRef.current = nextKeySet;
+
+    setRadarSlotsByKey((prev) => {
       const next: Record<string, OmniV10RadarSlotState> = {};
-      for (const sym of radarSymbols) {
-        const existing = prev[sym];
-        if (existing && existing.timeframe === selectedTimeframe) {
-          next[sym] = existing;
+      for (const specItem of effectiveRadarSlotSpecs) {
+        const key = buildRadarSlotKey(specItem.symbol, specItem.timeframe);
+        const existing = prev[key];
+        if (existing && existing.timeframe === specItem.timeframe) {
+          next[key] = existing;
         } else {
-          next[sym] = createSyncingRadarSlot({
-            symbol: sym,
-            timeframe: selectedTimeframe,
-            catalogItem: liveActiveSymbolsRef.current.find((item) => item.symbol === sym),
-            liveMultipliers: liveMultipliersRef.current[sym],
+          next[key] = createSyncingRadarSlot({
+            symbol: specItem.symbol,
+            timeframe: specItem.timeframe,
+            catalogItem: liveActiveSymbolsRef.current.find((item) => item.symbol === specItem.symbol),
+            liveMultipliers: liveMultipliersRef.current[specItem.symbol],
             realCostStore: realCostStoreRef.current,
             hunterMatch: hunterResultsRef.current.find(
-              (r) => r.symbol === sym && (r.timeframe ?? 'M1') === selectedTimeframe
+              (r) => r.symbol === specItem.symbol && (r.timeframe ?? 'M1') === specItem.timeframe
             ),
           });
         }
@@ -3164,33 +3476,45 @@ export function ApexOmniDeskV10({
       return next;
     });
 
-    if (!radarMonitoringEnabled || radarSymbols.length === 0) {
+    if (!radarMonitoringEnabled || effectiveRadarSlotSpecs.length === 0) {
       radarFeedRef.current?.stop();
       return;
     }
-    radarFeedRef.current?.start(radarSymbols, selectedTimeframe);
-  }, [radarSymbols, selectedTimeframe, radarMonitoringEnabled]);
+
+    if (isRadarMultiTfActive) {
+      radarFeedRef.current?.startSlots(effectiveRadarSlotSpecs, MAX_RADAR_MULTI_TF_SLOTS);
+    } else {
+      radarFeedRef.current?.start(radarSymbols, selectedTimeframe);
+    }
+  }, [
+    effectiveRadarSlotSpecs,
+    isRadarMultiTfActive,
+    radarSymbols,
+    selectedTimeframe,
+    radarMonitoringEnabled,
+  ]);
 
   const orderedRadarSlots = useMemo<OmniV10RadarSlotState[]>(
     () =>
-      radarSymbols.map(
-        (sym) =>
-          radarSlotsBySymbol[sym] ??
+      effectiveRadarSlotSpecs.map((specItem) => {
+        const key = buildRadarSlotKey(specItem.symbol, specItem.timeframe);
+        return (
+          radarSlotsByKey[key] ??
           createSyncingRadarSlot({
-            symbol: sym,
-            timeframe: selectedTimeframe,
-            catalogItem: activeSymbolsByCode.get(sym),
-            liveMultipliers: liveMultipliersBySymbol[sym],
+            symbol: specItem.symbol,
+            timeframe: specItem.timeframe,
+            catalogItem: activeSymbolsByCode.get(specItem.symbol),
+            liveMultipliers: liveMultipliersBySymbol[specItem.symbol],
             realCostStore,
             hunterMatch: hunterResults.find(
-              (r) => r.symbol === sym && (r.timeframe ?? 'M1') === selectedTimeframe
+              (r) => r.symbol === specItem.symbol && (r.timeframe ?? 'M1') === specItem.timeframe
             ),
           })
-      ),
+        );
+      }),
     [
-      radarSymbols,
-      radarSlotsBySymbol,
-      selectedTimeframe,
+      effectiveRadarSlotSpecs,
+      radarSlotsByKey,
       activeSymbolsByCode,
       liveMultipliersBySymbol,
       realCostStore,
@@ -3210,6 +3534,24 @@ export function ApexOmniDeskV10({
   );
 
   const handleLoadTop8FromHunter = useCallback(() => {
+    if (isMultiTimeframeRadarAllowed(executionModeRef.current)) {
+      const slots = selectMultiTimeframeRadarSlots({
+        hunterResults: hunterResultsRef.current,
+        timeframes: radarMultiTimeframes,
+        maxSlots: MAX_RADAR_MULTI_TF_SLOTS,
+      });
+      setRadarMultiTfSlots(slots);
+      setRadarMonitoringEnabled(true);
+      setActiveTab('RADAR');
+      const uniqueSyms = Array.from(new Set(slots.map((s) => s.symbol)));
+      pushLog(
+        'INFO',
+        selectedSymbolRef.current,
+        `Radar Multi-TF carregado (${slots.length} vagas em ${radarMultiTimeframes.join('/')} · ${uniqueSyms.length} ativos únicos): ${uniqueSyms.join(', ')}.`
+      );
+      return;
+    }
+
     const picked = selectTopPromisingRadarAssets({
       hunterResults: hunterResultsRef.current,
       maxSlots: MAX_RADAR_WATCHLIST_SLOTS,
@@ -3222,10 +3564,82 @@ export function ApexOmniDeskV10({
       selectedSymbolRef.current,
       `Radar Top 8 carregado (${picked.length} ativos diversificados em ${selectedTimeframeRef.current}): ${picked.join(', ')}.`
     );
-  }, [pushLog]);
+  }, [pushLog, radarMultiTimeframes]);
+
+  const handleToggleMultiTimeframe = useCallback(
+    (tf: OmniV10Timeframe) => {
+      if (!isMultiTimeframeRadarAllowed(executionModeRef.current)) return;
+      setRadarMultiTimeframes((prev) => {
+        const exists = prev.includes(tf);
+        if (exists && prev.length <= 1) return prev; // mantém ao menos 1 timeframe ativo
+        const nextTfs = sanitizeMultiTfTimeframes(
+          exists ? prev.filter((item) => item !== tf) : [...prev, tf]
+        );
+        const currentUniqueSymbols = Array.from(
+          new Set(radarMultiTfSlots.map((s) => s.symbol))
+        );
+        const rebuilt = selectMultiTimeframeRadarSlots({
+          hunterResults: hunterResultsRef.current,
+          timeframes: nextTfs,
+          preferredSymbols: currentUniqueSymbols.length > 0 ? currentUniqueSymbols : undefined,
+          maxSlots: MAX_RADAR_MULTI_TF_SLOTS,
+        });
+        setRadarMultiTfSlots(rebuilt);
+        pushLog(
+          'INFO',
+          selectedSymbolRef.current,
+          `Radar Multi-TF atualizado para [${nextTfs.join(', ')}] (${rebuilt.length} vagas ativas).`
+        );
+        return nextTfs;
+      });
+    },
+    [pushLog, radarMultiTfSlots]
+  );
+
+  const handleAddRadarSlot = useCallback(
+    (sym: string, tf: OmniV10Timeframe) => {
+      if (!isMultiTimeframeRadarAllowed(executionModeRef.current)) return;
+      const cleanSym = sym.trim();
+      if (!cleanSym || !RADAR_MULTI_TF_ALLOWED_TIMEFRAMES.includes(tf)) return;
+      setRadarMultiTfSlots((prev) => {
+        const key = buildRadarSlotKey(cleanSym, tf);
+        if (prev.some((s) => buildRadarSlotKey(s.symbol, s.timeframe) === key)) {
+          return prev;
+        }
+        if (prev.length >= MAX_RADAR_MULTI_TF_SLOTS) {
+          return prev;
+        }
+        return [...prev, { symbol: cleanSym, timeframe: tf }];
+      });
+      setRadarMultiTimeframes((prev) =>
+        prev.includes(tf) ? prev : sanitizeMultiTfTimeframes([...prev, tf])
+      );
+      setRadarMonitoringEnabled(true);
+    },
+    []
+  );
 
   const handleToggleSymbolInRadar = useCallback(
     (sym: string) => {
+      if (isMultiTimeframeRadarAllowed(executionModeRef.current)) {
+        setRadarMultiTfSlots((prev) => {
+          const alreadyHas = prev.some((s) => s.symbol === sym);
+          if (alreadyHas) {
+            return prev.filter((s) => s.symbol !== sym);
+          }
+          const next = [...prev];
+          for (const tf of radarMultiTimeframes) {
+            if (next.length >= MAX_RADAR_MULTI_TF_SLOTS) break;
+            const key = buildRadarSlotKey(sym, tf);
+            if (!next.some((s) => buildRadarSlotKey(s.symbol, s.timeframe) === key)) {
+              next.push({ symbol: sym, timeframe: tf });
+            }
+          }
+          return next;
+        });
+        return;
+      }
+
       setRadarSymbols((prev) => {
         if (prev.includes(sym)) {
           return prev.filter((s) => s !== sym);
@@ -3237,11 +3651,20 @@ export function ApexOmniDeskV10({
         return [...prev, sym];
       });
     },
-    []
+    [radarMultiTimeframes]
   );
 
-  const handleRemoveSymbolFromRadar = useCallback((sym: string) => {
-    setRadarSymbols((prev) => prev.filter((s) => s !== sym));
+  const handleRemoveSymbolFromRadar = useCallback((symbolOrSlotKey: string) => {
+    if (isMultiTimeframeRadarAllowed(executionModeRef.current)) {
+      setRadarMultiTfSlots((prev) =>
+        prev.filter((s) => {
+          const key = buildRadarSlotKey(s.symbol, s.timeframe);
+          return key !== symbolOrSlotKey && s.symbol !== symbolOrSlotKey;
+        })
+      );
+      return;
+    }
+    setRadarSymbols((prev) => prev.filter((s) => s !== symbolOrSlotKey));
   }, []);
 
   // ---- Fase B: Atualiza matriz custo/stop nos 5 timeframes (M1, M5, M15, H1, H4) sem trocar timeframe automaticamente ----
@@ -3727,9 +4150,31 @@ export function ApexOmniDeskV10({
 
   const realPilotGate = useMemo(() => evaluateRealPilotGate(realPilotState), [realPilotState]);
 
+  const handleFocusRadarSlot = useCallback(
+    (sym: string, tf?: OmniV10Timeframe) => {
+      const cleanSym = sym.trim();
+      if (!cleanSym) return;
+      if (cleanSym === selectedSymbolRef.current) {
+        if (tf && tf !== selectedTimeframeRef.current) {
+          handleSelectTimeframe(tf);
+        }
+        return;
+      }
+      if (tf) {
+        timeframeBySymbolRef.current = {
+          ...timeframeBySymbolRef.current,
+          [cleanSym]: tf,
+        };
+        setTimeframeBySymbol((prev) => ({ ...prev, [cleanSym]: tf }));
+      }
+      handleSelectSymbol(cleanSym);
+    },
+    [handleSelectSymbol, handleSelectTimeframe]
+  );
+
   // ---- Exportar Relatório Post-Mortem JSON Completo (schema omni-v10-postmortem-2.0) ----
   const exportPostMortem = useCallback(async () => {
-    const idbLedger = await omniV10SignalLedger.exportRecent(500).catch(() => []);
+    const idbLedger = await omniV10SignalLedger.exportRecent(2000).catch(() => []);
     const signalLedger = idbLedger.length > 0 ? idbLedger : recentLedgerRecords;
     const payload = buildOmniV10PostMortemReport({
       exportedAtIso: new Date().toISOString(),
@@ -3774,6 +4219,10 @@ export function ApexOmniDeskV10({
       signalLedger,
       activeAssetCostProfile,
       timeframeCostMatrix,
+      liveConstraints,
+      radarSlots: orderedRadarSlots,
+      radarSubscriptionStats,
+      radarMultiTfEnabled: isRadarMultiTfActive,
     });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -3820,6 +4269,127 @@ export function ApexOmniDeskV10({
     recentLedgerRecords,
     activeAssetCostProfile,
     timeframeCostMatrix,
+    liveConstraints,
+    orderedRadarSlots,
+    radarSubscriptionStats,
+    isRadarMultiTfActive,
+  ]);
+
+  // ---- Exportar Estudo Completo "Por que não operei & Auditoria" JSON ----
+  const exportAuditStudyJson = useCallback(async () => {
+    const idbLedger = await omniV10SignalLedger.exportRecent(2000).catch(() => []);
+    const signalLedger = idbLedger.length > 0 ? idbLedger : recentLedgerRecords;
+    const fullPostMortem = buildOmniV10PostMortemReport({
+      exportedAtIso: new Date().toISOString(),
+      executionMode,
+      dataSource,
+      symbol: selectedSymbol,
+      timeframe: selectedTimeframe,
+      assetSpec: spec,
+      account,
+      riskConfig,
+      riskLocks: {
+        armed,
+        realModeConfirmed,
+        hardLockReason,
+        consecutiveLosses,
+        cooldownUntil,
+        activeUtcDay,
+        accountKey: currentAccountKey,
+        liveCostToStopRatio: Number(liveCostToStopRatio.toFixed(4)),
+        fixedStakeRealRiskUsd: Number(fixedStakeRealRiskUsd.toFixed(2)),
+        currentRecommendedMultiplier,
+      },
+      telemetry,
+      kellySnapshot,
+      sessionMetrics,
+      governanceState,
+      realModeGate,
+      realPilot: {
+        state: realPilotState,
+        gate: realPilotGate,
+        sessionConfirmed: realPilotConfirmed,
+      },
+      deepValidationResult: deepValidation.result,
+      hunterResults,
+      openPositions: positions,
+      unclosedBrokerAlerts,
+      closedTrades,
+      equityCurve,
+      shadowVariants,
+      recentCandles: enrichedCandles,
+      logs,
+      signalLedger,
+      activeAssetCostProfile,
+      timeframeCostMatrix,
+      liveConstraints,
+      radarSlots: orderedRadarSlots,
+      radarSubscriptionStats,
+      radarMultiTfEnabled: isRadarMultiTfActive,
+    });
+    const studyBundle = {
+      schemaVersion: 'omni-v10-audit-study-1.0',
+      exportedAt: fullPostMortem.exportedAt,
+      executionMode,
+      activeFocus: { symbol: selectedSymbol, timeframe: selectedTimeframe },
+      auditStudyReport: fullPostMortem.auditStudyReport,
+      blockedSignalsSummary: fullPostMortem.blockedSignalsSummary,
+      performanceBySymbol: fullPostMortem.performanceBreakdown.bySymbol,
+      performanceByTimeframe: fullPostMortem.performanceBreakdown.byTimeframe,
+      performanceByAssetAndTimeframe: fullPostMortem.performanceBreakdown.assetTimeframeTable,
+      realCostsSummary: fullPostMortem.realCostsSummary,
+      signalLedger: fullPostMortem.signalLedger,
+      logs: fullPostMortem.logs,
+    };
+    const blob = new Blob([JSON.stringify(studyBundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `apex-omni-v10-estudo-auditoria-${selectedSymbol}-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [
+    executionMode,
+    dataSource,
+    selectedSymbol,
+    selectedTimeframe,
+    spec,
+    account,
+    riskConfig,
+    armed,
+    realModeConfirmed,
+    hardLockReason,
+    consecutiveLosses,
+    cooldownUntil,
+    activeUtcDay,
+    currentAccountKey,
+    liveCostToStopRatio,
+    fixedStakeRealRiskUsd,
+    currentRecommendedMultiplier,
+    telemetry,
+    kellySnapshot,
+    sessionMetrics,
+    governanceState,
+    realModeGate,
+    realPilotState,
+    realPilotGate,
+    realPilotConfirmed,
+    deepValidation.result,
+    hunterResults,
+    positions,
+    unclosedBrokerAlerts,
+    closedTrades,
+    equityCurve,
+    shadowVariants,
+    enrichedCandles,
+    logs,
+    recentLedgerRecords,
+    activeAssetCostProfile,
+    timeframeCostMatrix,
+    liveConstraints,
+    orderedRadarSlots,
+    radarSubscriptionStats,
+    isRadarMultiTfActive,
   ]);
 
   const hunterCatalogStats = useMemo(() => {
@@ -5109,7 +5679,9 @@ export function ApexOmniDeskV10({
                 { id: 'HUNTER', label: `Caçador OOS ${selectedTimeframe} (${hunterResults.length})`, icon: Radar },
                 {
                   id: 'RADAR',
-                  label: `Radar Top 8 (${radarSymbols.length}/${MAX_RADAR_WATCHLIST_SLOTS}${radarAutoExecute && armed ? ' · Auto' : ''})`,
+                  label: isRadarMultiTfActive
+                    ? `Radar Multi-TF (${orderedRadarSlots.length}/${MAX_RADAR_MULTI_TF_SLOTS}${radarAutoExecute && armed ? ' · Auto' : ''})`
+                    : `Radar Top 8 (${radarSymbols.length}/${MAX_RADAR_WATCHLIST_SLOTS}${radarAutoExecute && armed ? ' · Auto' : ''})`,
                   icon: Radar,
                 },
                 { id: 'POSITIONS', label: `Posições & Histórico (${positions.length}/${closedTrades.length})`, icon: Layers },
@@ -5609,21 +6181,30 @@ export function ApexOmniDeskV10({
                           </td>
                           <td className="py-2 pl-2 text-right">
                             <div className="inline-flex items-center justify-end gap-1">
-                              {!isUnavailable && (
-                                <Button
-                                  size="sm"
-                                  variant={radarSymbols.includes(row.symbol) ? 'secondary' : 'ghost'}
-                                  onClick={() => handleToggleSymbolInRadar(row.symbol)}
-                                  className="h-7 px-2 text-[10px] whitespace-nowrap"
-                                  title={
-                                    radarSymbols.includes(row.symbol)
-                                      ? 'Remover do Radar Top 8'
-                                      : 'Adicionar ao Radar Top 8 (máx 8 ativos simultâneos)'
-                                  }
-                                >
-                                  {radarSymbols.includes(row.symbol) ? 'No Radar' : '+ Radar'}
-                                </Button>
-                              )}
+                              {!isUnavailable && (() => {
+                                const inRadar = effectiveRadarSlotSpecs.some(
+                                  (s) => s.symbol === row.symbol
+                                );
+                                return (
+                                  <Button
+                                    size="sm"
+                                    variant={inRadar ? 'secondary' : 'ghost'}
+                                    onClick={() => handleToggleSymbolInRadar(row.symbol)}
+                                    className="h-7 px-2 text-[10px] whitespace-nowrap"
+                                    title={
+                                      inRadar
+                                        ? isRadarMultiTfActive
+                                          ? 'Remover todas as vagas deste ativo no Radar Multi-TF'
+                                          : 'Remover do Radar Top 8'
+                                        : isRadarMultiTfActive
+                                        ? `Adicionar ${row.symbol} nos timeframes [${radarMultiTimeframes.join(', ')}] do Radar Multi-TF (máx ${MAX_RADAR_MULTI_TF_SLOTS} vagas)`
+                                        : 'Adicionar ao Radar Top 8 (máx 8 ativos simultâneos)'
+                                    }
+                                  >
+                                    {inRadar ? 'No Radar' : '+ Radar'}
+                                  </Button>
+                                );
+                              })()}
                               <Button
                                 size="sm"
                                 variant={isActive ? 'secondary' : 'outline'}
@@ -5644,22 +6225,73 @@ export function ApexOmniDeskV10({
           </div>
         )}
 
-        {/* ---------- ABA 1B: RADAR SIMULTÂNEO TOP 8 ---------- */}
+        {/* ---------- ABA 1B: RADAR MULTI-TIMEFRAME (PAPER/DEMO) / TOP 8 (REAL/PILOTO) ---------- */}
         {activeTab === 'RADAR' && (
           <>
-          <label className="mb-2 flex items-center gap-2 text-xs">
-            <span>Posições simultâneas (uma por ativo)</span>
-            <select
-              value={riskConfig.maxConcurrentPositions}
-              onChange={(e) => updateGovernedRiskConfig((prev) => ({ ...prev, maxConcurrentPositions: Number(e.target.value) }))}
-              className="h-7 rounded border border-border bg-background px-2"
-              aria-label="Máximo de posições simultâneas"
-            >
-              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-                <option key={n} value={n}>{n}</option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-wrap items-center gap-4 px-4 pt-3 text-xs">
+            <label className="flex items-center gap-2">
+              <span className="text-muted-foreground">Posições simultâneas (uma por ativo)</span>
+              <select
+                value={riskConfig.maxConcurrentPositions}
+                disabled={executionMode === 'DERIV_API_REAL_PILOT'}
+                onChange={(e) =>
+                  updateGovernedRiskConfig((prev) => ({
+                    ...prev,
+                    maxConcurrentPositions: Number(e.target.value),
+                  }))
+                }
+                className="h-7 rounded border border-border bg-background px-2 font-mono"
+                aria-label="Máximo de posições simultâneas"
+              >
+                {(isRadarMultiTfActive
+                  ? [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16]
+                  : [1, 2, 3, 4, 5, 6, 7, 8]
+                ).map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {isRadarMultiTfActive && (
+              <label className="flex items-center gap-2">
+                <span className="text-muted-foreground">Risco aberto máx. total (USD)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  step={1}
+                  value={riskConfig.maxTotalOpenRiskUsd ?? ''}
+                  placeholder={String(riskConfig.dailyMaxLossUsd)}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    if (!raw) {
+                      updateGovernedRiskConfig((prev) => ({
+                        ...prev,
+                        maxTotalOpenRiskUsd: undefined,
+                      }));
+                      return;
+                    }
+                    const parsed = Number(raw);
+                    if (Number.isFinite(parsed) && parsed > 0) {
+                      updateGovernedRiskConfig((prev) => ({
+                        ...prev,
+                        maxTotalOpenRiskUsd: parsed,
+                      }));
+                    }
+                  }}
+                  className="h-7 w-24 rounded border border-border bg-background px-2 font-mono text-xs"
+                  aria-label="Limite total de risco aberto em dólares"
+                />
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  Atual: ${fmtPtBr(openRiskSummary.totalOpenRiskUsd, 2)} / $
+                  {fmtPtBr(effectiveMaxOpenRiskUsd, 2)}
+                </span>
+              </label>
+            )}
+          </div>
+
           <OmniV10RadarTop8Panel
             slots={orderedRadarSlots}
             selectedSymbol={selectedSymbol}
@@ -5674,11 +6306,15 @@ export function ApexOmniDeskV10({
                 enabled ? 'GUARD' : 'INFO',
                 selectedSymbolRef.current,
                 enabled
-                  ? `Execução Orquestrada do Radar Top 8 HABILITADA (limite global ${
-                      executionMode === 'DERIV_API_REAL_PILOT'
-                        ? REAL_PILOT_FIXED_MAX_POSITIONS
-                        : riskConfig.maxConcurrentPositions
-                    } pos., anti-correlação máx 1/classe, filtro custo <= 10%).`
+                  ? isRadarMultiTfActive
+                    ? `Execução Orquestrada do Radar Multi-TF HABILITADA (máx ${riskConfig.maxConcurrentPositions} pos., risco aberto máx $${effectiveMaxOpenRiskUsd.toFixed(2)}, 1 pos/ativo entre TFs, filtro custo <= 10%).`
+                    : `Execução Orquestrada do Radar Top 8 HABILITADA (limite global ${
+                        executionMode === 'DERIV_API_REAL_PILOT'
+                          ? REAL_PILOT_FIXED_MAX_POSITIONS
+                          : riskConfig.maxConcurrentPositions
+                      } pos., anti-correlação máx 1/classe, filtro custo <= 10%).`
+                  : isRadarMultiTfActive
+                  ? 'Execução Orquestrada do Radar Multi-TF DESATIVADA (apenas monitoramento visual).'
                   : 'Execução Orquestrada do Radar Top 8 DESATIVADA (apenas monitoramento visual).'
               );
             }}
@@ -5690,12 +6326,19 @@ export function ApexOmniDeskV10({
                 ? REAL_PILOT_FIXED_MAX_POSITIONS
                 : riskConfig.maxConcurrentPositions
             }
+            totalOpenRiskUsd={openRiskSummary.totalOpenRiskUsd}
+            maxTotalOpenRiskUsd={effectiveMaxOpenRiskUsd}
             hunterEligibleCount={hunterEligibleCount}
             onLoadTop8FromHunter={handleLoadTop8FromHunter}
-            onFocusSymbol={(sym) => {
-              handleSelectSymbol(sym);
-            }}
+            onFocusSymbol={handleFocusRadarSlot}
             onRemoveSymbol={handleRemoveSymbolFromRadar}
+            multiTfEnabled={isRadarMultiTfActive}
+            activeMultiTimeframes={radarMultiTimeframes}
+            onToggleMultiTimeframe={handleToggleMultiTimeframe}
+            onAddSlot={handleAddRadarSlot}
+            subscriptionStats={radarSubscriptionStats}
+            availableSymbols={availableRadarSymbols}
+            openPositionTimeframeBySymbol={openPositionTimeframeBySymbol}
           />
           </>
         )}
@@ -5864,6 +6507,103 @@ export function ApexOmniDeskV10({
                 </div>
               )}
             </div>
+
+            {/* Relatório de Resultado Líquido por Ativo e Timeframe */}
+            {assetTimeframePerformance.length > 0 && (() => {
+              const totalNetUsd = assetTimeframePerformance.reduce((a, r) => a + r.netPnlUsd, 0);
+              const fmtSigned = (val: number) => `${val >= 0 ? '+' : '-'}$${fmtPtBr(Math.abs(val), 2)}`;
+              return (
+              <div
+                data-testid="omni-v10-net-result-by-asset-tf"
+                className="rounded-md border border-border bg-background/60 p-3"
+              >
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">
+                    Resultado Líquido por Ativo e Timeframe ({assetTimeframePerformance.length} pares)
+                  </h3>
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    Total líquido:{' '}
+                    <span
+                      className={cn(
+                        'font-semibold',
+                        totalNetUsd >= 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      )}
+                    >
+                      {fmtSigned(totalNetUsd)}
+                    </span>
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-border text-[11px] text-muted-foreground">
+                        <th className="py-1.5 pr-3 font-medium">Ativo / TF</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Trades (W/L)</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Win Rate</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Expectância</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Profit Factor</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Comissões</th>
+                        <th className="py-1.5 px-2 text-right font-medium">Custo R Médio</th>
+                        <th className="py-1.5 pl-2 text-right font-medium">Resultado Líquido</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70 font-mono tabular-nums">
+                      {assetTimeframePerformance.map((row) => (
+                        <tr key={row.key} className="h-8 hover:bg-muted/30">
+                          <td className="py-1.5 pr-3 font-semibold text-foreground">
+                            {row.symbol}{' '}
+                            <span className="rounded border border-primary/30 bg-primary/10 px-1 py-0.5 text-[10px] text-primary">
+                              {row.timeframe}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-muted-foreground">
+                            {row.trades} ({row.wins}/{row.losses ?? row.trades - row.wins})
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            {fmtPtBr(row.winRate * 100, 1)}%
+                          </td>
+                          <td
+                            className={cn(
+                              'py-1.5 px-2 text-right',
+                              row.expectancyR >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            )}
+                          >
+                            {row.expectancyR >= 0 ? '+' : ''}
+                            {fmtPtBr(row.expectancyR, 2)}R
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-muted-foreground">
+                            {row.profitFactorLabel}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-muted-foreground">
+                            ${fmtPtBr(row.totalCommissionUsd ?? row.avgCommissionUsd * row.trades, 2)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-muted-foreground">
+                            {row.avgCostR !== null && row.avgCostR !== undefined
+                              ? `${fmtPtBr(row.avgCostR * 100, 2)}%`
+                              : '—'}
+                          </td>
+                          <td
+                            className={cn(
+                              'py-1.5 pl-2 text-right font-semibold',
+                              row.netPnlUsd >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            )}
+                          >
+                            {fmtSigned(row.netPnlUsd)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              );
+            })()}
 
             <div>
               <h3 className="mb-2 text-xs font-semibold text-foreground">
@@ -6535,13 +7275,13 @@ export function ApexOmniDeskV10({
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
                 <div>
                   <h3 className="text-sm font-semibold text-foreground">
-                    Por que não operei ({selectedSymbol} · {selectedTimeframe})
+                    Por que não operei & Auditoria Completa ({selectedSymbol} · {selectedTimeframe})
                   </h3>
                   <p className="text-[11px] text-muted-foreground">
-                    Contagem por filtro, ativo e timeframe com valor medido ao lado do limite (também incluído no Post-Mortem JSON).
+                    Diagnóstico quantitativo completo por filtro, causa raiz normalizada, conflito multi-TF, ativo e timeframe (salvo no Post-Mortem e no Estudo JSON).
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
                   <span>Avaliações: {whyNotTradedSummary.totalEvaluations}</span>
                   <span className="text-rose-600 dark:text-rose-400">
                     Bloqueios: {whyNotTradedSummary.totalBlocked}
@@ -6549,6 +7289,21 @@ export function ApexOmniDeskV10({
                   <span className="text-emerald-600 dark:text-emerald-400">
                     Executados: {whyNotTradedSummary.totalExecuted}
                   </span>
+                  <span className="text-amber-600 dark:text-amber-400">
+                    Conflitos TF: {whyNotTradedSummary.multiTfConflicts?.count ?? 0}
+                  </span>
+                  <span className="text-rose-600 dark:text-rose-400">
+                    Teto Risco: {whyNotTradedSummary.openRiskLimitBlocksCount ?? 0}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void exportAuditStudyJson()}
+                    className="h-7 gap-1 px-2 text-[11px] font-sans"
+                  >
+                    <Download className="h-3 w-3" />
+                    Exportar Estudo JSON
+                  </Button>
                 </div>
               </div>
 
@@ -6631,19 +7386,136 @@ export function ApexOmniDeskV10({
                 </div>
               </div>
 
+              {/* 2B. Resumo Consolidado por Timeframe */}
+              {(whyNotTradedSummary.byTimeframe?.length ?? 0) > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-semibold text-foreground">
+                    Resumo Consolidado por Timeframe (Estudo Multi-TF)
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-border text-muted-foreground">
+                          <th className="py-1.5 pr-3 font-medium">TF</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Avaliações</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Bloqueios</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Executados</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Taxa Exec.</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Bloq. Custo</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Conflitos Ativo</th>
+                          <th className="py-1.5 pl-2 font-medium">Principal Bloqueio</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/70 font-mono tabular-nums">
+                        {(whyNotTradedSummary.byTimeframe ?? []).map((row) => (
+                          <tr key={row.timeframe}>
+                            <td className="py-1.5 pr-3 font-semibold text-foreground">{row.timeframe}</td>
+                            <td className="py-1.5 px-2 text-right text-muted-foreground">{row.totalEvaluations}</td>
+                            <td className="py-1.5 px-2 text-right text-rose-600 dark:text-rose-400">{row.totalBlocked}</td>
+                            <td className="py-1.5 px-2 text-right text-emerald-600 dark:text-emerald-400">{row.totalExecuted}</td>
+                            <td className="py-1.5 px-2 text-right text-muted-foreground">
+                              {fmtPtBr(row.executionRatePct, 1)}%
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-rose-600 dark:text-rose-400">
+                              {row.costBlockedCount}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-amber-600 dark:text-amber-400">
+                              {row.sameAssetConflictCount}
+                            </td>
+                            <td className="py-1.5 pl-2 font-sans text-muted-foreground">
+                              {row.topBlocker ? BLOCK_CATEGORY_LABELS[row.topBlocker] : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* 2C. Top Causas Raiz Normalizadas (Estudo) */}
+              {(whyNotTradedSummary.normalizedReasons?.length ?? 0) > 0 && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-semibold text-foreground">
+                    Principais Causas Raiz Normalizadas (Top 10 para Estudo)
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-border text-muted-foreground">
+                          <th className="py-1.5 pr-3 font-medium">Causa Normalizada</th>
+                          <th className="py-1.5 px-2 font-medium">Categoria</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Ocorrências</th>
+                          <th className="py-1.5 px-2 font-medium">Pares Afetados</th>
+                          <th className="py-1.5 pl-2 font-medium">Último Exemplo Real</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/70">
+                        {(whyNotTradedSummary.normalizedReasons ?? []).slice(0, 10).map((item) => (
+                          <tr key={`${item.category}::${item.key}`}>
+                            <td className="py-1.5 pr-3 font-sans text-[11px] text-foreground">
+                              {item.label}
+                            </td>
+                            <td className="py-1.5 px-2 text-muted-foreground whitespace-nowrap">
+                              {BLOCK_CATEGORY_LABELS[item.category]}
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                              {item.count} ({fmtPtBr(item.pct, 1)}%)
+                            </td>
+                            <td className="py-1.5 px-2 font-mono text-[10px] text-muted-foreground">
+                              {item.affectedPairs.slice(0, 3).join(', ')}
+                              {item.affectedPairs.length > 3 ? ` +${item.affectedPairs.length - 3}` : ''}
+                            </td>
+                            <td className="py-1.5 pl-2 max-w-[280px] truncate font-mono text-[10px] text-muted-foreground" title={item.sampleRawReason}>
+                              {item.sampleRawReason}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* 2D. Conflitos Multi-Timeframe no Mesmo Ativo */}
+              {(whyNotTradedSummary.multiTfConflicts?.count ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    <span>
+                      Conflitos Multi-TF no Mesmo Ativo (Regra 1 posição/ativo — {whyNotTradedSummary.multiTfConflicts?.count ?? 0} bloqueios)
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1 font-mono text-[10px] text-muted-foreground">
+                    {(whyNotTradedSummary.multiTfConflicts?.events ?? []).slice(0, 8).map((ev, idx) => (
+                      <div key={`${ev.timestamp}-${ev.symbol}-${ev.blockedTimeframe}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/15 pb-1 last:border-0 last:pb-0">
+                        <span className="text-foreground">
+                          [{formatClock(ev.timestamp)}] <strong>{ev.symbol}</strong> ·{' '}
+                          <span className="text-amber-700 dark:text-amber-300">{ev.blockedTimeframe}</span> bloqueado
+                        </span>
+                        <span className="truncate max-w-[460px]">{ev.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* 3. Agrupamento por Ativo e Timeframe */}
               {whyNotTradedSummary.byAssetAndTimeframe.length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11px] font-semibold text-foreground">
-                    Bloqueios por Ativo e Timeframe
+                    Bloqueios e Telemetria Média por Ativo e Timeframe
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full border-collapse text-left text-[11px]">
                       <thead>
                         <tr className="border-b border-border text-muted-foreground">
                           <th className="py-1.5 pr-3 font-medium">Ativo / TF</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Avaliações</th>
                           <th className="py-1.5 px-2 text-right font-medium">Bloqueios</th>
                           <th className="py-1.5 px-2 text-right font-medium">Executados</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Taxa Exec.</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Custo/Stop Méd.</th>
+                          <th className="py-1.5 px-2 text-right font-medium">Confl. TF</th>
                           <th className="py-1.5 px-2 font-medium">Principal Filtro</th>
                           <th className="py-1.5 pl-2 font-medium">Último Medido / Limite</th>
                         </tr>
@@ -6654,11 +7526,25 @@ export function ApexOmniDeskV10({
                             <td className="py-1.5 pr-3 font-semibold text-foreground">
                               {row.symbol} · {row.timeframe}
                             </td>
+                            <td className="py-1.5 px-2 text-right text-muted-foreground">
+                              {row.totalEvaluations ?? row.totalBlocked + row.totalExecuted}
+                            </td>
                             <td className="py-1.5 px-2 text-right text-rose-600 dark:text-rose-400">
                               {row.totalBlocked}
                             </td>
                             <td className="py-1.5 px-2 text-right text-emerald-600 dark:text-emerald-400">
                               {row.totalExecuted}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-muted-foreground">
+                              {fmtPtBr(row.executionRatePct ?? 0, 1)}%
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-muted-foreground">
+                              {row.avgCostToStopRatio != null
+                                ? `${fmtPtBr(row.avgCostToStopRatio * 100, 2)}%`
+                                : '—'}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-amber-600 dark:text-amber-400">
+                              {row.sameAssetConflictCount ?? 0}
                             </td>
                             <td className="py-1.5 px-2 font-sans text-muted-foreground">
                               {row.topBlocker ? BLOCK_CATEGORY_LABELS[row.topBlocker] : '—'}

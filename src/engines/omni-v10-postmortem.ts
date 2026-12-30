@@ -1,7 +1,7 @@
 // /src/engines/omni-v10-postmortem.ts
 // Construtor determinístico e completo do relatório Post-Mortem JSON do Apex Omni-Desk v10
-// para auditoria de execução, estudo estatístico de custo/slippage, diagnóstico de bloqueios
-// e calibração futura.
+// para auditoria de execução, resultado líquido por ativo e timeframe, estudo estatístico de custo/slippage,
+// dados completos do "Por que não operei & Auditoria" e calibração futura.
 
 import type {
   AdaptiveGovernanceState,
@@ -16,8 +16,10 @@ import type {
   OmniV10DecisionLog,
   OmniV10EquityPoint,
   OmniV10ExecutionMode,
+  OmniV10MeasuredConstraint,
   OmniV10Position,
   OmniV10QuantTelemetry,
+  OmniV10RadarSlotState,
   OmniV10RiskConfig,
   OmniV10ShadowVariant,
   OmniV10SignalLedgerRecord,
@@ -27,19 +29,71 @@ import type {
   TimeframeCostRow,
   WhyNotTradedSummary,
 } from '@/types/omni-desk-v10';
+import type { RadarFeedSubscriptionStats } from '@/services/omni-v10-radar-feed';
 import { formatProfitFactorLabel } from './omni-v10-quant-engine';
 import { buildWhyNotTradedSummary } from './omni-v10-diagnostics';
 
 export interface PostMortemGroupMetrics {
   trades: number;
   wins: number;
+  losses?: number;
   winRate: number;
   netPnlUsd: number;
+  grossWinUsd?: number;
+  grossLossUsd?: number;
+  totalCommissionUsd?: number;
   expectancyR: number;
   profitFactor: number | null;
   profitFactorLabel: string;
   avgCommissionUsd: number;
+  avgCostR?: number | null;
   avgHoldDurationSec: number;
+}
+
+export interface PostMortemAssetTimeframeRow extends PostMortemGroupMetrics {
+  key: string;
+  symbol: string;
+  timeframe: OmniV10Timeframe;
+}
+
+export interface PostMortemRadarSlotAuditRow {
+  slotKey: string;
+  symbol: string;
+  timeframe: OmniV10Timeframe;
+  status: OmniV10RadarSlotState['status'];
+  closedCandlesCount: number;
+  atr: number | null;
+  trioSampleCount: number;
+  estimatedCostToStopPct: number | null;
+  effectiveSpreadBps: number;
+  spreadSource: OmniV10RadarSlotState['spreadSource'];
+  regime: OmniV10RadarSlotState['regime'];
+  hurstExponent: number;
+  kaufmanEr: number;
+  returnEntropy: number;
+  pendingAction: OmniV10RadarSlotState['pendingAction'];
+  blockedBySameAssetConflict: boolean;
+  statusReason: string;
+  lastAutoExecResult: string | null;
+}
+
+export interface OmniV10AuditStudyReport {
+  generatedAt: string;
+  executionMode: OmniV10ExecutionMode;
+  totalSignalLedgerRecords: number;
+  totalAuditLogs: number;
+  logLevelCounts: Record<OmniV10DecisionLog['level'], number>;
+  liveConstraintsSnapshot: OmniV10MeasuredConstraint[];
+  whyNotTraded: WhyNotTradedSummary;
+  performanceByAssetAndTimeframe: PostMortemAssetTimeframeRow[];
+  radarMultiTimeframe: {
+    enabled: boolean;
+    activeSlotsCount: number;
+    subscriptionStats: RadarFeedSubscriptionStats | null;
+    totalOpenRiskUsd: number;
+    maxTotalOpenRiskUsd: number;
+    slots: PostMortemRadarSlotAuditRow[];
+  };
 }
 
 export interface OmniV10PostMortemReport {
@@ -64,6 +118,8 @@ export interface OmniV10PostMortemReport {
     liveCostToStopRatio: number;
     fixedStakeRealRiskUsd: number;
     currentRecommendedMultiplier: number;
+    totalOpenRiskUsd?: number;
+    maxTotalOpenRiskUsd?: number;
   };
   telemetry: OmniV10QuantTelemetry;
   kellySnapshot: BayesianKellySnapshot;
@@ -85,6 +141,7 @@ export interface OmniV10PostMortemReport {
     oosValidated: boolean;
     oosSymbol: string | null;
     oosStrategy: string | null;
+    oosTimeframe?: OmniV10Timeframe | null;
     demoLowerCiR: number;
   };
   realPilot?: {
@@ -108,6 +165,12 @@ export interface OmniV10PostMortemReport {
     byParamVersion: Record<string, PostMortemGroupMetrics>;
     bySizingMode: Record<string, PostMortemGroupMetrics>;
     byTimeframe: Record<string, PostMortemGroupMetrics>;
+    /** Resultado líquido consolidado por ativo. */
+    bySymbol: Record<string, PostMortemGroupMetrics>;
+    /** Resultado líquido consolidado por par `${symbol}::${timeframe}`. */
+    bySymbolAndTimeframe: Record<string, PostMortemGroupMetrics>;
+    /** Tabela ordenada de resultado líquido por ativo e timeframe (para UI e estudos). */
+    assetTimeframeTable: PostMortemAssetTimeframeRow[];
     costDrag: {
       totalCommissionUsd: number;
       avgCommissionUsd: number;
@@ -124,9 +187,12 @@ export interface OmniV10PostMortemReport {
     blockedSignals: number;
     byAction: Record<string, number>;
     byReason: Record<string, number>;
+    byNormalizedReason: Record<string, number>;
   };
-  /** Fase E: contagem estruturada "por que não operei" por filtro, ativo e timeframe com valor medido vs limite. */
+  /** Fase E + Multi-TF: contagem estruturada completa "Por que não operei" por filtro, motivo normalizado, ativo e timeframe. */
   whyNotTradedSummary: WhyNotTradedSummary;
+  /** Dados completos consolidados do painel "Por que não operei & Auditoria" para estudos offline. */
+  auditStudyReport: OmniV10AuditStudyReport;
   /** Fase C: custos reais medidos (spread mediano/p75 e comissão real Deriv vs estimada). */
   realCostsSummary: {
     activeAssetProfile: AssetRealCostProfile | null;
@@ -161,21 +227,29 @@ function summarizeTradeGroup(trades: OmniV10ClosedTrade[]): PostMortemGroupMetri
     return {
       trades: 0,
       wins: 0,
+      losses: 0,
       winRate: 0,
       netPnlUsd: 0,
+      grossWinUsd: 0,
+      grossLossUsd: 0,
+      totalCommissionUsd: 0,
       expectancyR: 0,
       profitFactor: null,
       profitFactorLabel: '—',
       avgCommissionUsd: 0,
+      avgCostR: null,
       avgHoldDurationSec: 0,
     };
   }
   let wins = 0;
+  let losses = 0;
   let grossWin = 0;
   let grossLoss = 0;
   let sumR = 0;
   let sumPnl = 0;
   let sumComm = 0;
+  let sumCostR = 0;
+  let costRCount = 0;
   let sumHoldSec = 0;
 
   for (const t of trades) {
@@ -183,11 +257,16 @@ function summarizeTradeGroup(trades: OmniV10ClosedTrade[]): PostMortemGroupMetri
       wins += 1;
       grossWin += t.pnlUsd;
     } else if (t.pnlUsd < 0) {
+      losses += 1;
       grossLoss += Math.abs(t.pnlUsd);
     }
     sumR += t.rMultiple;
     sumPnl += t.pnlUsd;
     sumComm += t.commissionUsd;
+    if (typeof t.costR === 'number' && Number.isFinite(t.costR)) {
+      sumCostR += t.costR;
+      costRCount += 1;
+    }
     sumHoldSec += Math.max(0, (t.closedAt - t.openedAt) / 1000);
   }
 
@@ -195,12 +274,17 @@ function summarizeTradeGroup(trades: OmniV10ClosedTrade[]): PostMortemGroupMetri
   return {
     trades: n,
     wins,
+    losses,
     winRate: Number(((wins / n) * 100).toFixed(1)),
     netPnlUsd: Number(sumPnl.toFixed(2)),
+    grossWinUsd: Number(grossWin.toFixed(2)),
+    grossLossUsd: Number(grossLoss.toFixed(2)),
+    totalCommissionUsd: Number(sumComm.toFixed(4)),
     expectancyR: Number((sumR / n).toFixed(3)),
     profitFactor: pf,
     profitFactorLabel: formatProfitFactorLabel(pf, n, grossWin),
     avgCommissionUsd: Number((sumComm / n).toFixed(4)),
+    avgCostR: costRCount > 0 ? Number((sumCostR / costRCount).toFixed(4)) : null,
     avgHoldDurationSec: Number((sumHoldSec / n).toFixed(1)),
   };
 }
@@ -221,6 +305,39 @@ function groupTrades(
     out[k] = summarizeTradeGroup(list);
   }
   return out;
+}
+
+/** Constrói tabela ordenada de resultado líquido por par `(ativo, timeframe)` para UI e Post-Mortem. */
+export function buildAssetTimeframePerformanceTable(
+  closedTrades: ReadonlyArray<OmniV10ClosedTrade>
+): PostMortemAssetTimeframeRow[] {
+  const buckets = new Map<
+    string,
+    { symbol: string; timeframe: OmniV10Timeframe; trades: OmniV10ClosedTrade[] }
+  >();
+
+  for (const trade of closedTrades) {
+    const tf: OmniV10Timeframe = trade.timeframe ?? 'M1';
+    const key = `${trade.symbol}::${tf}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.trades.push(trade);
+    } else {
+      buckets.set(key, { symbol: trade.symbol, timeframe: tf, trades: [trade] });
+    }
+  }
+
+  return Array.from(buckets.entries())
+    .map(([key, item]) => ({
+      key,
+      symbol: item.symbol,
+      timeframe: item.timeframe,
+      ...summarizeTradeGroup(item.trades),
+    }))
+    .sort((a, b) => {
+      if (b.netPnlUsd !== a.netPnlUsd) return b.netPnlUsd - a.netPnlUsd;
+      return b.trades - a.trades;
+    });
 }
 
 export function buildOmniV10PostMortemReport(input: {
@@ -251,6 +368,10 @@ export function buildOmniV10PostMortemReport(input: {
   signalLedger: OmniV10SignalLedgerRecord[];
   activeAssetCostProfile?: AssetRealCostProfile | null;
   timeframeCostMatrix?: TimeframeCostRow[];
+  liveConstraints?: OmniV10MeasuredConstraint[];
+  radarSlots?: OmniV10RadarSlotState[];
+  radarSubscriptionStats?: RadarFeedSubscriptionStats | null;
+  radarMultiTfEnabled?: boolean;
 }): OmniV10PostMortemReport {
   // Calcula Max DD cronológico, perdas seguidas e arrasto de custo (comissão/slippage)
   const chronological = [...input.closedTrades].sort((a, b) => a.closedAt - b.closedAt);
@@ -301,6 +422,63 @@ export function buildOmniV10PostMortemReport(input: {
     }
   }
 
+  const whyNotTradedSummary = buildWhyNotTradedSummary(input.signalLedger, input.riskConfig);
+  const byNormalizedReason: Record<string, number> = {};
+  for (const item of whyNotTradedSummary.normalizedReasons ?? []) {
+    byNormalizedReason[item.label] = item.count;
+  }
+
+  const assetTimeframeTable = buildAssetTimeframePerformanceTable(input.closedTrades);
+  const bySymbol = groupTrades(input.closedTrades, (t) => t.symbol);
+  const bySymbolAndTimeframe = groupTrades(
+    input.closedTrades,
+    (t) => `${t.symbol}::${t.timeframe ?? 'M1'}`
+  );
+
+  const logLevelCounts: Record<OmniV10DecisionLog['level'], number> = {
+    INFO: 0,
+    SIGNAL: 0,
+    EXEC: 0,
+    RISK: 0,
+    HUNTER: 0,
+    GUARD: 0,
+  };
+  for (const l of input.logs) {
+    logLevelCounts[l.level] = (logLevelCounts[l.level] ?? 0) + 1;
+  }
+
+  const totalOpenRiskUsd = Number(
+    input.openPositions
+      .reduce((acc, p) => acc + (Number.isFinite(p.plannedRiskUsd) ? p.plannedRiskUsd : p.stakeUsd), 0)
+      .toFixed(2)
+  );
+  const maxTotalOpenRiskUsd =
+    typeof input.riskConfig.maxTotalOpenRiskUsd === 'number' &&
+    input.riskConfig.maxTotalOpenRiskUsd > 0
+      ? input.riskConfig.maxTotalOpenRiskUsd
+      : input.riskConfig.dailyMaxLossUsd;
+
+  const radarSlotRows: PostMortemRadarSlotAuditRow[] = (input.radarSlots ?? []).map((slot) => ({
+    slotKey: slot.slotKey ?? `${slot.symbol}::${slot.timeframe}`,
+    symbol: slot.symbol,
+    timeframe: slot.timeframe,
+    status: slot.status,
+    closedCandlesCount: slot.closedCandlesCount,
+    atr: slot.atr ?? null,
+    trioSampleCount: slot.trioSampleCount ?? 0,
+    estimatedCostToStopPct: slot.estimatedCostToStopPct,
+    effectiveSpreadBps: slot.effectiveSpreadBps,
+    spreadSource: slot.spreadSource,
+    regime: slot.regime,
+    hurstExponent: slot.hurstExponent,
+    kaufmanEr: slot.kaufmanEr,
+    returnEntropy: slot.returnEntropy,
+    pendingAction: slot.pendingAction,
+    blockedBySameAssetConflict: Boolean(slot.blockedBySameAssetConflict),
+    statusReason: slot.statusReason,
+    lastAutoExecResult: slot.lastAutoExecResult,
+  }));
+
   const nTrades = chronological.length;
 
   return {
@@ -314,7 +492,11 @@ export function buildOmniV10PostMortemReport(input: {
     assetSpec: input.assetSpec,
     account: input.account,
     riskConfig: input.riskConfig,
-    riskLocks: input.riskLocks,
+    riskLocks: {
+      ...input.riskLocks,
+      totalOpenRiskUsd,
+      maxTotalOpenRiskUsd,
+    },
     telemetry: input.telemetry,
     kellySnapshot: input.kellySnapshot,
     sessionMetrics: input.sessionMetrics,
@@ -337,6 +519,9 @@ export function buildOmniV10PostMortemReport(input: {
       byParamVersion: groupTrades(input.closedTrades, (t) => t.paramVersionId ?? 'unknown'),
       bySizingMode: groupTrades(input.closedTrades, (t) => t.sizingMode ?? 'UNKNOWN'),
       byTimeframe: groupTrades(input.closedTrades, (t) => t.timeframe ?? 'M1'),
+      bySymbol,
+      bySymbolAndTimeframe,
+      assetTimeframeTable,
       costDrag: {
         totalCommissionUsd: Number(totalCommissionUsd.toFixed(4)),
         avgCommissionUsd: nTrades > 0 ? Number((totalCommissionUsd / nTrades).toFixed(4)) : 0,
@@ -353,13 +538,32 @@ export function buildOmniV10PostMortemReport(input: {
       blockedSignals,
       byAction,
       byReason,
+      byNormalizedReason,
     },
-    whyNotTradedSummary: buildWhyNotTradedSummary(input.signalLedger, input.riskConfig),
+    whyNotTradedSummary,
+    auditStudyReport: {
+      generatedAt: input.exportedAtIso,
+      executionMode: input.executionMode,
+      totalSignalLedgerRecords: input.signalLedger.length,
+      totalAuditLogs: input.logs.length,
+      logLevelCounts,
+      liveConstraintsSnapshot: input.liveConstraints ?? [],
+      whyNotTraded: whyNotTradedSummary,
+      performanceByAssetAndTimeframe: assetTimeframeTable,
+      radarMultiTimeframe: {
+        enabled: Boolean(input.radarMultiTfEnabled),
+        activeSlotsCount: radarSlotRows.length,
+        subscriptionStats: input.radarSubscriptionStats ?? null,
+        totalOpenRiskUsd,
+        maxTotalOpenRiskUsd,
+        slots: radarSlotRows,
+      },
+    },
     realCostsSummary: {
       activeAssetProfile: input.activeAssetCostProfile ?? null,
       timeframeCostMatrix: input.timeframeCostMatrix ?? [],
     },
-    signalLedger: input.signalLedger.slice(0, 500),
+    signalLedger: input.signalLedger.slice(0, 2000),
     equityCurve: input.equityCurve,
     shadowArena: input.shadowVariants.map((v) => ({
       id: v.id,
@@ -379,6 +583,6 @@ export function buildOmniV10PostMortemReport(input: {
       closedTrades: v.closedTrades.slice(0, 80),
     })),
     recentCandles: input.recentCandles.slice(-120),
-    logs: input.logs.slice(0, 200),
+    logs: input.logs.slice(0, 1000),
   };
 }
