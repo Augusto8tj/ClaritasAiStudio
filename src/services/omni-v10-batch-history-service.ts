@@ -7,8 +7,9 @@
  * 2. Baixar TODO o histórico que a Deriv entregar para cada par `(ativo, timeframe)` em M15, H1 e H4,
  *    com paginação reversa em `ticks_history`, limite de taxa conservador e retry em `RateLimit`.
  * 3. Persistir localmente em IndexedDB (com fallback em memória em ambientes sem IndexedDB) tanto as
- *    séries históricas de velas quanto os resultados de `contracts_for`, evitando redownloads repetidos.
- * 4. Nunca autenticar, nunca enviar `buy`, `sell` ou `proposal` — somente leitura pública.
+ *    séries históricas de velas quanto os resultados de `contracts_for` e comissão medida via `proposal`.
+ * 4. Nunca autenticar, nunca assinar contratos e nunca enviar `buy`/`sell` — somente leitura pública
+ *    (incluindo cotação `proposal` pontual apenas para medir a comissão real de cada ativo).
  */
 
 import {
@@ -25,8 +26,14 @@ import {
   resolveOmniV10AssetSpec,
 } from '@/engines/omni-v10-quant-engine';
 import {
+  createEmptyRealCostStore,
+  getRealCommissionStats,
+  recordMeasuredCommission,
+} from '@/engines/omni-v10-real-costs';
+import {
   buildDerivActiveSymbolsRequest,
   buildDerivContractsForRequest,
+  buildDerivMultiplierProposalRequest,
   hasValidLiveMultipliers,
   parseDerivContractsForMultipliers,
   PUBLIC_DERIV_WS_URL,
@@ -41,9 +48,10 @@ import type {
 } from '@/types/omni-desk-v10';
 
 const IDB_NAME = 'apex_omni_v10_batch_history_cache_v1';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const STORE_CANDLES = 'candle_series';
 const STORE_CONTRACTS_FOR = 'contracts_for_cache';
+const STORE_PROPOSAL_COMMISSION = 'proposal_commission_cache';
 
 /** TTL padrão do cache local: 6 horas (pode ser ignorado pelo usuário com "Forçar redownload"). */
 export const DEFAULT_BATCH_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -69,6 +77,14 @@ export interface CachedCandleSeriesRecord {
 export interface CachedContractsForRecord {
   symbol: string;
   probe: ContractsForMultiplierProbe;
+  fetchedAt: number;
+}
+
+export interface CachedProposalCommissionRecord {
+  symbol: string;
+  multiplier: number;
+  stakeUsd: number;
+  commissionUsd: number;
   fetchedAt: number;
 }
 
@@ -101,6 +117,7 @@ export interface BatchBacktestProgress {
 // Fallback em memória quando IndexedDB não está disponível (SSR / Vitest)
 const memoryCandleCache = new Map<string, CachedCandleSeriesRecord>();
 const memoryContractsCache = new Map<string, CachedContractsForRecord>();
+const memoryProposalCommissionCache = new Map<string, CachedProposalCommissionRecord>();
 
 function openBatchCacheDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -114,6 +131,9 @@ function openBatchCacheDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_CONTRACTS_FOR)) {
           db.createObjectStore(STORE_CONTRACTS_FOR, { keyPath: 'symbol' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PROPOSAL_COMMISSION)) {
+          db.createObjectStore(STORE_PROPOSAL_COMMISSION, { keyPath: 'symbol' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -239,17 +259,88 @@ export async function putCachedBatchContractsFor(
   });
 }
 
-export async function clearBatchHistoryCache(): Promise<void> {
-  memoryCandleCache.clear();
-  memoryContractsCache.clear();
+export async function getCachedBatchProposalCommission(
+  symbol: string,
+  ttlMs = DEFAULT_BATCH_CACHE_TTL_MS
+): Promise<CachedProposalCommissionRecord | null> {
+  const now = Date.now();
+  const memHit = memoryProposalCommissionCache.get(symbol);
+  if (memHit && now - memHit.fetchedAt <= ttlMs) {
+    return memHit;
+  }
+
+  const db = await openBatchCacheDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      if (!db.objectStoreNames.contains(STORE_PROPOSAL_COMMISSION)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(STORE_PROPOSAL_COMMISSION, 'readonly');
+      const req = tx.objectStore(STORE_PROPOSAL_COMMISSION).get(symbol);
+      req.onsuccess = () => {
+        const rec = req.result as CachedProposalCommissionRecord | undefined;
+        if (
+          rec &&
+          Number.isFinite(rec.commissionUsd) &&
+          rec.commissionUsd >= 0 &&
+          now - rec.fetchedAt <= ttlMs
+        ) {
+          memoryProposalCommissionCache.set(symbol, rec);
+          resolve(rec);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function putCachedBatchProposalCommission(
+  record: CachedProposalCommissionRecord
+): Promise<void> {
+  memoryProposalCommissionCache.set(record.symbol, record);
   const db = await openBatchCacheDb();
   if (!db) return;
 
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction([STORE_CANDLES, STORE_CONTRACTS_FOR], 'readwrite');
-      tx.objectStore(STORE_CANDLES).clear();
-      tx.objectStore(STORE_CONTRACTS_FOR).clear();
+      if (!db.objectStoreNames.contains(STORE_PROPOSAL_COMMISSION)) {
+        resolve();
+        return;
+      }
+      const tx = db.transaction(STORE_PROPOSAL_COMMISSION, 'readwrite');
+      tx.objectStore(STORE_PROPOSAL_COMMISSION).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function clearBatchHistoryCache(): Promise<void> {
+  memoryCandleCache.clear();
+  memoryContractsCache.clear();
+  memoryProposalCommissionCache.clear();
+  const db = await openBatchCacheDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const stores = [STORE_CANDLES, STORE_CONTRACTS_FOR];
+      if (db.objectStoreNames.contains(STORE_PROPOSAL_COMMISSION)) {
+        stores.push(STORE_PROPOSAL_COMMISSION);
+      }
+      const tx = db.transaction(stores, 'readwrite');
+      for (const s of stores) {
+        tx.objectStore(s).clear();
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -391,13 +482,14 @@ class ReadOnlyDerivBatchClient {
     signal?: AbortSignal,
     timeoutMs = 10000
   ): Promise<Record<string, unknown> | null> {
-    // Trava estrutural de segurança: esta classe JAMAIS pode enviar pedidos de ordem ou autenticação
+    // Trava estrutural de segurança: esta classe JAMAIS pode enviar ordens, autenticação ou assinaturas
+    // (permite apenas cotação `proposal` pontual somente leitura para medir comissão real por ativo).
     if (
       'buy' in payload ||
       'sell' in payload ||
       'authorize' in payload ||
-      'proposal' in payload ||
-      'contract_update' in payload
+      'contract_update' in payload ||
+      ('subscribe' in payload && Boolean(payload.subscribe))
     ) {
       throw new Error('Operação proibida: cliente de Backtest em Lote é estritamente somente leitura.');
     }
@@ -523,12 +615,24 @@ function parseRawCandlesFromResponse(msg: Record<string, unknown> | null): RawOh
     );
 }
 
+function parseProposalCommissionUsd(msg: Record<string, unknown> | null): number | null {
+  if (!msg || msg.error || !msg.proposal || typeof msg.proposal !== 'object') return null;
+  const proposal = msg.proposal as Record<string, unknown>;
+  if (!proposal.id || proposal.commission === undefined || proposal.commission === null) {
+    return null;
+  }
+  const comm = Number(proposal.commission);
+  return Number.isFinite(comm) && comm >= 0 ? comm : null;
+}
+
 /**
  * Executa o "Backtest em Lote" completo (SOMENTE LEITURA):
  * 1. Descobre todos os ativos com Multiplier via `active_symbols` + `contracts_for` (com cache + rate-limit).
- * 2. Para cada ativo com Multiplier × timeframe (`M15`, `H1`, `H4`), baixa TODO o histórico que a Deriv
+ * 2. Mede a comissão real de cada ativo via cotação `proposal` somente-leitura (com cache local);
+ *    quando indisponível, o motor marca a linha como `CUSTO_NAO_MEDIDO` e nunca a aprova.
+ * 3. Para cada ativo com Multiplier × timeframe (`M15`, `H1`, `H4`), baixa TODO o histórico que a Deriv
  *    entregar via paginação reversa (`ticks_history`), salvando no cache local IndexedDB.
- * 3. Roda o mesmo motor do ao vivo com multiplicadores reais, spread p75, comissão medida e slippage,
+ * 4. Roda o mesmo motor do ao vivo com multiplicadores reais, spread p75, comissão medida e slippage,
  *    com holdout final de 30% intocado, bootstrap por blocos e correção para múltiplos testes.
  */
 export async function runBatchBacktestOverDeriv(params: {
@@ -544,9 +648,15 @@ export async function runBatchBacktestOverDeriv(params: {
   signal?: AbortSignal;
   onProgress?: (progress: BatchBacktestProgress) => void;
   onPairEvaluated?: (rows: BatchBacktestRow[]) => void;
+  onRealCostStoreUpdated?: (store: RealCostStore) => void;
   /** Injetáveis opcionais para testes determinísticos sem rede externa. */
   activeSymbolsFetcher?: () => Promise<DerivActiveSymbolItem[]>;
   contractsForFetcher?: (symbol: string) => Promise<ContractsForMultiplierProbe>;
+  proposalCommissionFetcher?: (args: {
+    symbol: string;
+    multiplier: number;
+    stakeUsd: number;
+  }) => Promise<number | null>;
   candlesPageFetcher?: (args: {
     symbol: string;
     timeframe: BatchBacktestTimeframe;
@@ -567,8 +677,10 @@ export async function runBatchBacktestOverDeriv(params: {
     signal,
     onProgress,
     onPairEvaluated,
+    onRealCostStoreUpdated,
     activeSymbolsFetcher,
     contractsForFetcher,
+    proposalCommissionFetcher,
     candlesPageFetcher,
   } = params;
 
@@ -578,6 +690,13 @@ export async function runBatchBacktestOverDeriv(params: {
     !contractsForFetcher ||
     !candlesPageFetcher;
   const client = needsWs ? new ReadOnlyDerivBatchClient(minRequestIntervalMs) : null;
+
+  let workingRealCostStore: RealCostStore = realCostStore
+    ? {
+        spreadsBySymbol: { ...realCostStore.spreadsBySymbol },
+        commissionsBySymbol: { ...realCostStore.commissionsBySymbol },
+      }
+    : createEmptyRealCostStore();
 
   let cacheHits = 0;
   let networkDownloads = 0;
@@ -709,6 +828,79 @@ export async function runBatchBacktestOverDeriv(params: {
 
     for (const entry of multiplierAssets) {
       if (signal?.aborted) break;
+
+      // Passo 2.5: Obter comissão real do ativo via cotação `proposal` (somente leitura) caso ainda não medida.
+      // Se indisponível, o motor marca a linha como `CUSTO_NAO_MEDIDO` e impede qualquer aprovação.
+      const baseSpec = resolveOmniV10AssetSpec(entry.meta.symbol, entry.meta, entry.multipliers);
+      const existingComm = getRealCommissionStats(
+        workingRealCostStore,
+        entry.meta.symbol,
+        baseSpec.estimatedCommissionBps
+      );
+      if (!existingComm) {
+        const cachedComm = !ignoreCache
+          ? await getCachedBatchProposalCommission(entry.meta.symbol, cacheTtlMs)
+          : null;
+        if (cachedComm) {
+          workingRealCostStore = recordMeasuredCommission(workingRealCostStore, {
+            symbol: entry.meta.symbol,
+            stakeUsd: cachedComm.stakeUsd,
+            multiplier: cachedComm.multiplier,
+            measuredCommissionUsd: cachedComm.commissionUsd,
+            estimatedCommissionBps: baseSpec.estimatedCommissionBps,
+            timestamp: cachedComm.fetchedAt,
+          });
+          onRealCostStoreUpdated?.(workingRealCostStore);
+        } else {
+          const probeStakeUsd = 10;
+          const probeMultiplier = entry.multipliers[0];
+          let measuredCommissionUsd: number | null = null;
+          if (proposalCommissionFetcher) {
+            measuredCommissionUsd = await proposalCommissionFetcher({
+              symbol: entry.meta.symbol,
+              multiplier: probeMultiplier,
+              stakeUsd: probeStakeUsd,
+            });
+          } else if (client) {
+            const propRes = await client.sendReadOnlyRequest(
+              buildDerivMultiplierProposalRequest({
+                symbol: entry.meta.symbol,
+                side: 'MULTUP',
+                stakeUsd: probeStakeUsd,
+                multiplier: probeMultiplier,
+                currency: 'USD',
+              }),
+              signal
+            );
+            measuredCommissionUsd = parseProposalCommissionUsd(propRes);
+          }
+
+          if (
+            measuredCommissionUsd !== null &&
+            Number.isFinite(measuredCommissionUsd) &&
+            measuredCommissionUsd >= 0
+          ) {
+            const fetchedAt = Date.now();
+            await putCachedBatchProposalCommission({
+              symbol: entry.meta.symbol,
+              multiplier: probeMultiplier,
+              stakeUsd: probeStakeUsd,
+              commissionUsd: measuredCommissionUsd,
+              fetchedAt,
+            });
+            workingRealCostStore = recordMeasuredCommission(workingRealCostStore, {
+              symbol: entry.meta.symbol,
+              stakeUsd: probeStakeUsd,
+              multiplier: probeMultiplier,
+              measuredCommissionUsd,
+              estimatedCommissionBps: baseSpec.estimatedCommissionBps,
+              timestamp: fetchedAt,
+            });
+            onRealCostStoreUpdated?.(workingRealCostStore);
+          }
+        }
+      }
+
       for (const tf of timeframes) {
         if (signal?.aborted) break;
 
@@ -841,7 +1033,7 @@ export async function runBatchBacktestOverDeriv(params: {
           rawCandles: candles,
           realMultipliers: entry.multipliers,
           config,
-          realCostStore,
+          realCostStore: workingRealCostStore,
           activeSymbolMeta: entry.meta,
           fromCache,
           dataError,

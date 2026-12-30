@@ -73,6 +73,8 @@ function formatStatusLabel(status: BatchBacktestRowStatus): string {
       return 'Sem vantagem';
     case 'AMOSTRA_INSUFICIENTE':
       return 'Amostra insuficiente';
+    case 'CUSTO_NAO_MEDIDO':
+      return 'Custo não medido';
     case 'SEM_MULTIPLIER':
       return 'Sem Multiplier';
     case 'ERRO_DADOS':
@@ -247,9 +249,10 @@ export function OmniV10BatchBacktestPanel({
           </h3>
           <p className="text-xs text-muted-foreground">
             Modo somente leitura (nunca envia ordens, nem altera parâmetros, limite de custo de 10% ou gates).
-            Usa o motor real do ao vivo com multiplicadores contracts_for, spread p75, comissão medida, slippage de{' '}
-            <span className="font-mono tabular-nums">{config.paperSlippageBps} bps</span>, holdout final de 30% intocado,
-            bootstrap por blocos e correção Holm-Bonferroni / DSR para múltiplos testes.
+            Usa o motor real do ao vivo com multiplicadores contracts_for, spread p75, comissão real medida via proposal
+            (linhas sem comissão medida ficam bloqueadas como Custo não medido), slippage de{' '}
+            <span className="font-mono tabular-nums">{config.paperSlippageBps} bps</span>, holdout final de 30%
+            (mínimo de 200 trades no holdout), bootstrap por blocos com B proporcional a M e correção Holm-Bonferroni / DSR.
           </p>
         </div>
 
@@ -416,13 +419,13 @@ export function OmniV10BatchBacktestPanel({
               {summary.approvedRows}
             </div>
             <div className="font-mono text-[11px] tabular-nums text-muted-foreground">
-              p_Holm ≤ 0.05 & Holdout &gt; 0
+              HO ≥ 200 · p_Holm ≤ 0.05
             </div>
           </div>
           <div>
-            <div className="text-muted-foreground">Sem Vantagem / Insuf.</div>
+            <div className="text-muted-foreground">Sem Vant. / Insuf. / Custo</div>
             <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">
-              {summary.noEdgeRows} / {summary.insufficientSampleRows}
+              {summary.noEdgeRows} / {summary.insufficientSampleRows} / {summary.unmeasuredCostRows}
             </div>
             <div className="font-mono text-[11px] tabular-nums text-muted-foreground">
               Erros de dados: {summary.errorRows}
@@ -503,6 +506,7 @@ export function OmniV10BatchBacktestPanel({
                   { id: 'ALL', label: 'Todos Status' },
                   { id: 'APROVADO', label: 'Aprovados' },
                   { id: 'SEM_VANTAGEM', label: 'Sem vantagem' },
+                  { id: 'CUSTO_NAO_MEDIDO', label: 'Custo não medido' },
                   { id: 'AMOSTRA_INSUFICIENTE', label: 'Insuf.' },
                 ] as const
               ).map((st) => (
@@ -695,7 +699,7 @@ export function OmniV10BatchBacktestPanel({
                   <td className="px-2 py-2 align-top font-mono text-[11px] tabular-nums text-muted-foreground">
                     <div>
                       Sp {row.effectiveSpreadBps.toFixed(1)} ({row.spreadSource === 'MEASURED_P75' ? 'p75' : 'est'}) · Com{' '}
-                      {row.effectiveCommissionBps.toFixed(1)}
+                      {row.effectiveCommissionBps.toFixed(1)} ({row.commissionSource === 'MEASURED_DERIV' ? 'real' : 'est'})
                     </div>
                     <div className="max-w-[150px] truncate">
                       x[{row.realMultipliers.join(',')}]
@@ -709,6 +713,8 @@ export function OmniV10BatchBacktestPanel({
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : row.status === 'SEM_VANTAGEM'
                           ? 'text-amber-600 dark:text-amber-400'
+                          : row.status === 'CUSTO_NAO_MEDIDO'
+                          ? 'text-rose-600 dark:text-rose-400'
                           : 'text-muted-foreground'
                       )}
                     >

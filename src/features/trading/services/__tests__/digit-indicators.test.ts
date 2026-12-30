@@ -52,10 +52,11 @@ function generateTrendingTicks(count: number, direction: 'up' | 'down'): TickDat
 function generateChaoticTicks(count: number): TickData[] {
   const ticks: TickData[] = [];
   let epoch = Math.floor(Date.now() / 1000);
+  // Padrão determinístico de alta dispersão entre extremos (0-9) para garantir regime CHAOTIC sem flake
+  const chaoticPattern = [0, 9, 1, 8, 0, 9, 2, 9, 0, 8, 1, 9, 0, 7, 2, 9];
 
   for (let i = 0; i < count; i++) {
-    // Variação aleatória alta (dígitos 0-9)
-    const lastDigit = Math.floor(Math.random() * 10);
+    const lastDigit = chaoticPattern[i % chaoticPattern.length];
     const price = 1000.00 + (lastDigit / 100);
     ticks.push({
       epoch: epoch++,

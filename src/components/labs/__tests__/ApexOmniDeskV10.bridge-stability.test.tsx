@@ -35,6 +35,12 @@ vi.mock('@/services/omni-v10-deriv-bridge', async (importOriginal) => {
     public async switchSymbol(): Promise<void> {}
     public async switchTimeframe(): Promise<void> {}
     public async reconcileOpenPortfolio(): Promise<void> {}
+    public getCachedMultipliers(): number[] | undefined {
+      return [10, 20, 30, 50, 100];
+    }
+    public async fetchMultipliersForSymbol(): Promise<number[] | null> {
+      return [10, 20, 30, 50, 100];
+    }
   }
 
   return {

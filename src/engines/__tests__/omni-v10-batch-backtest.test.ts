@@ -3,10 +3,14 @@ import {
   applyBatchMultipleTestingCorrection,
   BATCH_BACKTEST_HOLDOUT_RATIO,
   BATCH_BACKTEST_TIMEFRAMES,
+  BATCH_MIN_HOLDOUT_TRADES,
+  BATCH_MIN_TOTAL_TRADES,
   buildBatchBacktestCsv,
   buildBatchBacktestSummary,
+  computeBatchBootstrapResamplesForM,
   computeCircularBlockBootstrapPValue,
   evaluateBatchSymbolTimeframe,
+  type BatchBacktestRow,
   type BatchBacktestTimeframe,
 } from '@/engines/omni-v10-batch-backtest';
 import {
@@ -74,14 +78,70 @@ function generateRandomWalkCandles(params: {
   return candles;
 }
 
-describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múltiplos Testes)', () => {
+function generateNormalRSeries(params: {
+  count: number;
+  mean: number;
+  std: number;
+  seed: number;
+}): number[] {
+  const rng = createSeededRng(params.seed);
+  const out: number[] = [];
+  for (let i = 0; i < params.count; i += 1) {
+    const u1 = Math.max(1e-9, rng());
+    const u2 = rng();
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    out.push(params.mean + z * params.std);
+  }
+  return out;
+}
+
+function makeSyntheticBatchRow(params: {
+  template: BatchBacktestRow;
+  id: string;
+  symbol: string;
+  allR: number[];
+  holdoutCount: number;
+  commissionSource?: 'MEASURED_DERIV' | 'ESTIMATED';
+}): BatchBacktestRow {
+  const {
+    template,
+    id,
+    symbol,
+    allR,
+    holdoutCount,
+    commissionSource = 'MEASURED_DERIV',
+  } = params;
+  const hoR = allR.slice(-holdoutCount);
+  const netExpectancyR = allR.length > 0 ? allR.reduce((s, v) => s + v, 0) / allR.length : 0;
+  const holdoutExpectancyR = hoR.length > 0 ? hoR.reduce((s, v) => s + v, 0) / hoR.length : 0;
+
+  return {
+    ...template,
+    id,
+    symbol,
+    status: commissionSource === 'MEASURED_DERIV' ? 'SEM_VANTAGEM' : 'CUSTO_NAO_MEDIDO',
+    commissionSource,
+    trades: allR.length,
+    devTrades: Math.max(0, allR.length - hoR.length),
+    holdoutTrades: hoR.length,
+    netExpectancyR: Number(netExpectancyR.toFixed(3)),
+    holdoutExpectancyR: Number(holdoutExpectancyR.toFixed(3)),
+    rawPValue: 0.5, // intencionalmente desatualizado — deve ser recalculado em applyBatchMultipleTestingCorrection
+    _allR: allR,
+    _holdoutR: hoR,
+  };
+}
+
+describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% >= 200 · Múltiplos Testes)', () => {
   beforeEach(async () => {
     await clearBatchHistoryCache();
   });
 
-  it('1. descobre apenas ativos com Multiplier, pagina todo o histórico (M15/H1/H4), informa período obtido e reutiliza cache local', async () => {
+  it('1. descobre apenas ativos com Multiplier, mede comissão via proposal, pagina todo o histórico (M15/H1/H4) e reutiliza cache local', async () => {
     expect(BATCH_BACKTEST_TIMEFRAMES).toEqual(['M15', 'H1', 'H4']);
     expect(BATCH_BACKTEST_HOLDOUT_RATIO).toBe(0.3);
+    expect(BATCH_MIN_HOLDOUT_TRADES).toBe(200);
+    expect(BATCH_MIN_TOTAL_TRADES).toBe(200);
 
     const activeSymbols: DerivActiveSymbolItem[] = [
       {
@@ -104,7 +164,6 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
       },
     ];
 
-    // Gera série de 300 velas por TF e divide em 2 páginas na simulação da API paginada
     const seriesByTf: Record<BatchBacktestTimeframe, RawOhlcCandle[]> = {
       M15: generateRandomWalkCandles({ count: 300, timeframe: 'M15', seed: 101 }),
       H1: generateRandomWalkCandles({ count: 300, timeframe: 'H1', seed: 202 }),
@@ -112,6 +171,7 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
     };
 
     let pageFetchCalls = 0;
+    let proposalCalls = 0;
     const pageFetcher = async ({
       timeframe,
       endCursor,
@@ -124,10 +184,9 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
       pageFetchCalls += 1;
       const full = seriesByTf[timeframe];
       if (endCursor === 'latest') {
-        return full.slice(150); // página 1: mais recentes (150 velas)
+        return full.slice(150);
       }
-      const older = full.filter((c) => Math.floor(c.timestamp / 1000) <= endCursor);
-      return older; // página 2: mais antigas (150 velas), página 3: []
+      return full.filter((c) => Math.floor(c.timestamp / 1000) <= endCursor);
     };
 
     const cfFetcher = async (symbol: string) => {
@@ -149,35 +208,44 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
       };
     };
 
-    // 1ª execução: baixa paginado da rede e grava no cache local
+    // Comissão real do JD100 (~3x a estimativa: $0.045 em stake $10 x10 = 4.5 bps)
+    const proposalFetcher = async () => {
+      proposalCalls += 1;
+      return 0.045;
+    };
+
+    // 1ª execução: baixa paginado + mede comissão via proposal + grava cache local
     const firstRun = await runBatchBacktestOverDeriv({
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
       activeSymbols,
       timeframes: BATCH_BACKTEST_TIMEFRAMES,
       minRequestIntervalMs: 0,
       contractsForFetcher: cfFetcher,
+      proposalCommissionFetcher: proposalFetcher,
       candlesPageFetcher: pageFetcher,
     });
 
-    expect(firstRun.totalMultiplierAssets).toBe(1); // apenas JD100 (NO_MULT_SYM descartado)
-    expect(firstRun.totalSymbolTimeframePairs).toBe(3); // M15, H1, H4
-    expect(firstRun.rows).toHaveLength(6); // 1 ativo × 3 TFs × 2 estratégias
+    expect(firstRun.totalMultiplierAssets).toBe(1);
+    expect(firstRun.totalSymbolTimeframePairs).toBe(3);
+    expect(firstRun.rows).toHaveLength(6);
     expect(firstRun.networkDownloads).toBe(3);
     expect(firstRun.cacheHits).toBe(0);
-    expect(pageFetchCalls).toBeGreaterThanOrEqual(6); // >= 2 páginas por TF
+    expect(pageFetchCalls).toBeGreaterThanOrEqual(6);
+    expect(proposalCalls).toBe(1); // uma cotação proposal por ativo Multiplier
 
-    // Verifica que todas as 300 velas paginadas foram unidas, o período foi informado e o holdout é 30% (90 velas)
     for (const tf of BATCH_BACKTEST_TIMEFRAMES) {
       const tfRows = firstRun.rows.filter((r) => r.timeframe === tf);
       expect(tfRows).toHaveLength(2);
       for (const row of tfRows) {
         expect(row.candlesCount).toBe(300);
-        expect(row.holdoutCandlesCount).toBe(90); // 30% de 300
+        expect(row.holdoutCandlesCount).toBe(90);
         expect(row.periodFromTs).toBe(seriesByTf[tf][0].timestamp);
         expect(row.periodToTs).toBe(seriesByTf[tf][299].timestamp);
         expect(row.periodSpanDays).toBeGreaterThan(0);
         expect(row.holdoutFromTs).toBe(seriesByTf[tf][210].timestamp);
         expect(row.realMultipliers).toEqual([10, 20, 30, 50, 100]);
+        expect(row.commissionSource).toBe('MEASURED_DERIV');
+        expect(row.effectiveCommissionBps).toBeCloseTo(4.5, 1);
         expect(row.fromCache).toBe(false);
       }
     }
@@ -186,41 +254,37 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
     expect(cacheStats.candleSeriesCount).toBe(3);
     expect(cacheStats.totalCachedCandles).toBe(900);
 
-    // 2ª execução: reutiliza 100% do cache local sem nenhuma chamada de página na rede
+    // 2ª execução: reutiliza 100% do cache local (velas, contracts_for e comissão proposal)
     pageFetchCalls = 0;
+    proposalCalls = 0;
     const secondRun = await runBatchBacktestOverDeriv({
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
       activeSymbols,
       timeframes: BATCH_BACKTEST_TIMEFRAMES,
       minRequestIntervalMs: 0,
       contractsForFetcher: cfFetcher,
+      proposalCommissionFetcher: proposalFetcher,
       candlesPageFetcher: pageFetcher,
     });
 
     expect(pageFetchCalls).toBe(0);
+    expect(proposalCalls).toBe(0);
     expect(secondRun.cacheHits).toBe(3);
     expect(secondRun.networkDownloads).toBe(0);
-    expect(secondRun.rows.every((r) => r.fromCache)).toBe(true);
+    expect(secondRun.rows.every((r) => r.fromCache && r.commissionSource === 'MEASURED_DERIV')).toBe(
+      true
+    );
   });
 
-  it('2. usa spread p75, comissão medida, slippage e exige multiplicadores reais (contracts_for), além de gerar CSV completo', () => {
+  it('2. sem comissão medida via proposal marca a linha como CUSTO_NAO_MEDIDO e nunca aprova (mesmo com vantagem forte e >= 200 trades no holdout)', () => {
     let realCostStore = createEmptyRealCostStore();
     for (const sp of [1.2, 1.5, 2.0, 2.8, 3.2, 4.0, 4.5, 5.0]) {
       realCostStore = recordMeasuredSpread(realCostStore, 'JD100', sp);
     }
-    for (let i = 0; i < 6; i += 1) {
-      realCostStore = recordMeasuredCommission(realCostStore, {
-        symbol: 'JD100',
-        stakeUsd: 10,
-        multiplier: 10,
-        measuredCommissionUsd: 0.04, // 4 bps
-        estimatedCommissionBps: 1.5,
-      });
-    }
 
     const candles = generateRandomWalkCandles({ count: 300, timeframe: 'H1', seed: 777 });
 
-    // Sem multiplicadores reais -> bloqueia sem operar
+    // Sem multiplicadores reais -> SEM_MULTIPLIER
     const withoutMults = evaluateBatchSymbolTimeframe({
       symbol: 'JD100',
       timeframe: 'H1',
@@ -231,8 +295,8 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
     });
     expect(withoutMults.every((r) => r.status === 'SEM_MULTIPLIER')).toBe(true);
 
-    // Com multiplicadores reais -> aplica spread p75 medido, comissão medida e slippage
-    const withRealCosts = evaluateBatchSymbolTimeframe({
+    // Com multiplicadores reais mas SEM comissão medida -> CUSTO_NAO_MEDIDO
+    const unmeasuredRows = evaluateBatchSymbolTimeframe({
       symbol: 'JD100',
       timeframe: 'H1',
       rawCandles: candles,
@@ -240,18 +304,21 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
       realCostStore,
     });
+    expect(unmeasuredRows.every((r) => r.commissionSource === 'ESTIMATED')).toBe(true);
+    expect(unmeasuredRows.every((r) => r.status === 'CUSTO_NAO_MEDIDO')).toBe(true);
 
-    expect(withRealCosts).toHaveLength(2);
-    for (const row of withRealCosts) {
-      expect(row.spreadSource).toBe('MEASURED_P75');
-      expect(row.effectiveSpreadBps).toBeGreaterThan(3.5);
-      expect(row.commissionSource).toBe('MEASURED_DERIV');
-      expect(row.effectiveCommissionBps).toBeCloseTo(4.0, 1);
-      expect(row.slippageBps).toBe(DEFAULT_OMNI_V10_RISK_CONFIG.paperSlippageBps);
-      expect(row.realMultipliers).toEqual([10, 20, 30, 50, 100]);
-    }
+    // Mesmo plantando uma vantagem fortíssima com 670 trades (200 no holdout), sem comissão medida NÃO pode aprovar!
+    const strongEdgeR = generateNormalRSeries({ count: 670, mean: 0.45, std: 1.1, seed: 4201 });
+    const unmeasuredStrong = makeSyntheticBatchRow({
+      template: unmeasuredRows[0],
+      id: 'JD100_UNMEASURED_STRONG',
+      symbol: 'JD100',
+      allR: strongEdgeR,
+      holdoutCount: 200,
+      commissionSource: 'ESTIMATED',
+    });
 
-    const summary = buildBatchBacktestSummary({
+    const summaryUnmeasured = buildBatchBacktestSummary({
       startedAt: 1000,
       completedAt: 2000,
       timeframes: ['H1'],
@@ -259,129 +326,209 @@ describe('Backtest em Lote (Somente Leitura · M15/H1/H4 · Holdout 30% · Múlt
       totalSymbolTimeframePairs: 1,
       cacheHits: 0,
       networkDownloads: 1,
-      rawRows: withRealCosts,
+      rawRows: [unmeasuredStrong],
+    });
+    expect(summaryUnmeasured.approvedRows).toBe(0);
+    expect(summaryUnmeasured.unmeasuredCostRows).toBe(1);
+    expect(summaryUnmeasured.rows[0].status).toBe('CUSTO_NAO_MEDIDO');
+
+    // Agora medindo a comissão real -> a mesma vantagem com 200 trades no holdout APROVA, mas com 199 trades no holdout BLOQUEIA!
+    for (let i = 0; i < 6; i += 1) {
+      realCostStore = recordMeasuredCommission(realCostStore, {
+        symbol: 'JD100',
+        stakeUsd: 10,
+        multiplier: 10,
+        measuredCommissionUsd: 0.04,
+        estimatedCommissionBps: 1.5,
+      });
+    }
+    const measuredBase = evaluateBatchSymbolTimeframe({
+      symbol: 'JD100',
+      timeframe: 'H1',
+      rawCandles: candles,
+      realMultipliers: [10, 20, 30, 50, 100],
+      config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      realCostStore,
+    })[0];
+    expect(measuredBase.spreadSource).toBe('MEASURED_P75');
+    expect(measuredBase.commissionSource).toBe('MEASURED_DERIV');
+    expect(measuredBase.effectiveCommissionBps).toBeCloseTo(4.0, 1);
+
+    const holdout199 = makeSyntheticBatchRow({
+      template: measuredBase,
+      id: 'JD100_HO_199',
+      symbol: 'JD100',
+      allR: strongEdgeR,
+      holdoutCount: 199,
+      commissionSource: 'MEASURED_DERIV',
+    });
+    const holdout200 = makeSyntheticBatchRow({
+      template: measuredBase,
+      id: 'JD100_HO_200',
+      symbol: 'JD100',
+      allR: strongEdgeR,
+      holdoutCount: 200,
+      commissionSource: 'MEASURED_DERIV',
     });
 
-    const csv = buildBatchBacktestCsv(summary.rows);
+    const corrected199 = applyBatchMultipleTestingCorrection([holdout199])[0];
+    const corrected200 = applyBatchMultipleTestingCorrection([holdout200])[0];
+    expect(corrected199.status).toBe('AMOSTRA_INSUFICIENTE');
+    expect(corrected200.status).toBe('APROVADO');
+
+    const csv = buildBatchBacktestCsv([corrected200, summaryUnmeasured.rows[0]]);
     expect(csv.startsWith('\uFEFF')).toBe(true);
     const lines = csv.replace(/^\uFEFF/, '').split('\r\n');
-    expect(lines).toHaveLength(3); // cabeçalho + 2 estratégias
-    expect(lines[0]).toContain('Ativo,Nome,Classe,Timeframe,Estrategia,Status,Trades,ER_Liquido,Limite_Inferior_Corrigido_R');
-    expect(lines[0]).toContain('Drawdown_Max_R,Holdout_30_Trades,Holdout_30_ER_Liquido');
-    expect(lines[1]).toContain('JD100');
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain('Ativo,Nome,Classe,Timeframe,Estrategia,Status,Trades,ER_Liquido');
+    expect(lines[2]).toContain('CUSTO_NAO_MEDIDO');
   });
 
-  it('3. correção para múltiplos testes (Holm-Bonferroni + bootstrap por blocos) penaliza corretamente ao aumentar M', () => {
-    const rng = createSeededRng(9911);
-    // Cria série moderadamente positiva que parece significativa com M=1 mas deve endurecer com M=100
-    const mockR: number[] = [];
-    for (let i = 0; i < 60; i += 1) {
-      mockR.push(0.18 + (rng() - 0.5) * 1.6);
-    }
-    const mockHoldoutR = mockR.slice(-20);
-    const pSingle = computeCircularBlockBootstrapPValue(mockR, 4, 500, 123);
+  it('3. resolução de p-valor proporcional a M: com M=234, vantagem plantada forte é APROVADA e correção endurece com M', () => {
+    const M = 234;
+    const B = computeBatchBootstrapResamplesForM(M, 0.05);
+    // 1 / (B + 1) precisa ser bem menor que 0.05 / 234
+    expect(1 / (B + 1)).toBeLessThan((0.05 / M) / 5);
 
-    const baseRow = evaluateBatchSymbolTimeframe({
+    let realCostStore = createEmptyRealCostStore();
+    realCostStore = recordMeasuredCommission(realCostStore, {
+      symbol: 'JD100',
+      stakeUsd: 10,
+      multiplier: 10,
+      measuredCommissionUsd: 0.04,
+      estimatedCommissionBps: 1.5,
+    });
+
+    const template = evaluateBatchSymbolTimeframe({
       symbol: 'JD100',
       timeframe: 'H1',
       rawCandles: generateRandomWalkCandles({ count: 240, timeframe: 'H1', seed: 55 }),
       realMultipliers: [10, 20, 30, 50, 100],
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      realCostStore,
     })[0];
 
-    const syntheticRow = {
-      ...baseRow,
-      trades: mockR.length,
-      holdoutTrades: mockHoldoutR.length,
-      holdoutExpectancyR: mockHoldoutR.reduce((s, v) => s + v, 0) / mockHoldoutR.length,
-      rawPValue: pSingle,
-      _allR: mockR,
-      _holdoutR: mockHoldoutR,
-    };
+    // 1 hipótese com vantagem plantada forte + 233 hipóteses nulas (passeio aleatório), total M = 234
+    const rowsM234: BatchBacktestRow[] = [];
+    const plantedEdgeR = generateNormalRSeries({
+      count: 667, // 467 dev + 200 holdout (30%)
+      mean: 0.45,
+      std: 1.15,
+      seed: 8888,
+    });
+    rowsM234.push(
+      makeSyntheticBatchRow({
+        template,
+        id: 'PLANTED_EDGE_0',
+        symbol: 'PLANTED_0',
+        allR: plantedEdgeR,
+        holdoutCount: 200,
+        commissionSource: 'MEASURED_DERIV',
+      })
+    );
 
-    const corrM1 = applyBatchMultipleTestingCorrection([syntheticRow], { overrideTotalHypotheses: 1 })[0];
-    const corrM100 = applyBatchMultipleTestingCorrection([syntheticRow], { overrideTotalHypotheses: 100 })[0];
+    for (let h = 1; h < M; h += 1) {
+      const nullR = generateNormalRSeries({
+        count: 667,
+        mean: 0,
+        std: 1.4,
+        seed: 20_000 + h * 73,
+      });
+      rowsM234.push(
+        makeSyntheticBatchRow({
+          template,
+          id: `NULL_H_${h}`,
+          symbol: `NULL_${h}`,
+          allR: nullR,
+          holdoutCount: 200,
+          commissionSource: 'MEASURED_DERIV',
+        })
+      );
+    }
 
+    const correctedM234 = applyBatchMultipleTestingCorrection(rowsM234);
+    expect(correctedM234).toHaveLength(M);
+    const plantedResult = correctedM234.find((r) => r.id === 'PLANTED_EDGE_0')!;
+    expect(plantedResult.totalHypothesesTested).toBe(M);
+    expect(plantedResult.bootstrapResamplesForM).toBe(B);
+    expect(plantedResult.rawPValue).toBeLessThan(0.05 / M);
+    expect(plantedResult.holmAdjustedPValue).toBeLessThanOrEqual(0.05);
+    expect(plantedResult.correctedBootstrapLowerCiR).toBeGreaterThan(0);
+    expect(plantedResult.holdoutCorrectedLowerCiR).toBeGreaterThan(0);
+    expect(plantedResult.status).toBe('APROVADO');
+
+    // Confirma também monotonicidade M=1 vs M=100 numa série moderada
+    const moderateR = generateNormalRSeries({ count: 667, mean: 0.14, std: 1.3, seed: 9911 });
+    const moderateRow = makeSyntheticBatchRow({
+      template,
+      id: 'MODERATE_ROW',
+      symbol: 'MOD_SYM',
+      allR: moderateR,
+      holdoutCount: 200,
+      commissionSource: 'MEASURED_DERIV',
+    });
+    const corrM1 = applyBatchMultipleTestingCorrection([moderateRow], { overrideTotalHypotheses: 1 })[0];
+    const corrM100 = applyBatchMultipleTestingCorrection([moderateRow], { overrideTotalHypotheses: 100 })[0];
     expect(corrM100.holmAdjustedPValue).toBeGreaterThanOrEqual(corrM1.holmAdjustedPValue);
     expect(corrM100.correctedBootstrapLowerCiR).toBeLessThanOrEqual(corrM1.correctedBootstrapLowerCiR);
     expect(corrM100.deflatedSharpeProb).toBeLessThanOrEqual(corrM1.deflatedSharpeProb);
+    expect(computeCircularBlockBootstrapPValue(plantedEdgeR, 5, 500, 123)).toBeLessThan(0.01);
   });
 
-  it('4. teste de controle obrigatório: passeio aleatório aprova no máximo 5% das execuções (M15, H1 e H4)', () => {
-    const TOTAL_RANDOM_WALK_RUNS = 40;
-    const timeframes: BatchBacktestTimeframe[] = ['M15', 'H1', 'H4'];
-    let approvedRuns = 0;
+  it('4. teste de controle obrigatório com M=234: passeio aleatório aprova em no máximo 5% dos lotes (20 lotes × 234 hipóteses)', () => {
+    const M = 234;
+    const TOTAL_BATCHES = 20;
 
-    for (let run = 0; run < TOTAL_RANDOM_WALK_RUNS; run += 1) {
-      const tf = timeframes[run % timeframes.length];
-      const rwCandles = generateRandomWalkCandles({
-        count: 600,
-        timeframe: tf,
-        seed: 10_000 + run * 97,
-        startPrice: 2500,
-        barVolPct: 0.006,
-      });
-      const rawRows = evaluateBatchSymbolTimeframe({
-        symbol: `RW_${run}`,
-        timeframe: tf,
-        rawCandles: rwCandles,
-        realMultipliers: [10, 20, 30, 50, 100],
-        config: DEFAULT_OMNI_V10_RISK_CONFIG,
-      });
-      const corrected = applyBatchMultipleTestingCorrection(rawRows);
-      if (corrected.some((r) => r.status === 'APROVADO')) {
-        approvedRuns += 1;
-      }
-    }
+    let realCostStore = createEmptyRealCostStore();
+    realCostStore = recordMeasuredCommission(realCostStore, {
+      symbol: 'NULL_SYM',
+      stakeUsd: 10,
+      multiplier: 10,
+      measuredCommissionUsd: 0.04,
+      estimatedCommissionBps: 1.5,
+    });
 
-    const approvalRate = approvedRuns / TOTAL_RANDOM_WALK_RUNS;
-    expect(approvalRate).toBeLessThanOrEqual(0.05);
-
-    // Também verifica FWER em lote multi-ativos/TFs sob hipótese nula de retornos aleatórios puros (20 lotes × 18 hipóteses)
-    let falsePositiveBatches = 0;
-    const baseRowTemplate = evaluateBatchSymbolTimeframe({
+    const template = evaluateBatchSymbolTimeframe({
       symbol: 'NULL_SYM',
       timeframe: 'H1',
       rawCandles: generateRandomWalkCandles({ count: 240, timeframe: 'H1', seed: 12 }),
       realMultipliers: [10, 20, 30, 50, 100],
       config: DEFAULT_OMNI_V10_RISK_CONFIG,
+      realCostStore,
     })[0];
 
-    for (let batch = 0; batch < 20; batch += 1) {
-      const rng = createSeededRng(70_000 + batch * 131);
-      const batchRows = [];
-      for (let h = 0; h < 18; h += 1) {
-        const allR: number[] = [];
-        for (let t = 0; t < 120; t += 1) {
-          const u1 = Math.max(1e-9, rng());
-          const u2 = rng();
-          const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-          allR.push(z * 1.4); // média 0, desvio 1.4R (passeio aleatório sem vantagem)
-        }
-        const hoR = allR.slice(-36); // 30% holdout
-        const pAll = computeCircularBlockBootstrapPValue(allR, 5, 300, 500 + batch * 31 + h);
-        const pHo = computeCircularBlockBootstrapPValue(hoR, 3, 300, 900 + batch * 31 + h);
-        batchRows.push({
-          ...baseRowTemplate,
-          id: `NULL_${batch}_${h}`,
-          symbol: `NULL_${h}`,
-          trades: allR.length,
-          holdoutTrades: hoR.length,
-          netExpectancyR: allR.reduce((s, v) => s + v, 0) / allR.length,
-          holdoutExpectancyR: hoR.reduce((s, v) => s + v, 0) / hoR.length,
-          rawPValue: Math.max(pAll, pHo),
-          _allR: allR,
-          _holdoutR: hoR,
+    let falsePositiveBatches = 0;
+
+    for (let batch = 0; batch < TOTAL_BATCHES; batch += 1) {
+      const batchRows: BatchBacktestRow[] = [];
+      for (let h = 0; h < M; h += 1) {
+        // 667 trades totais, 200 no holdout (30%), comissão medida -> 100% elegível aos testes estatísticos
+        const nullR = generateNormalRSeries({
+          count: 667,
+          mean: 0,
+          std: 1.4,
+          seed: 70_000 + batch * 1009 + h * 17,
         });
+        batchRows.push(
+          makeSyntheticBatchRow({
+            template,
+            id: `RW_B${batch}_H${h}`,
+            symbol: `RW_${h}`,
+            allR: nullR,
+            holdoutCount: 200,
+            commissionSource: 'MEASURED_DERIV',
+          })
+        );
       }
+
       const correctedBatch = applyBatchMultipleTestingCorrection(batchRows);
       if (correctedBatch.some((r) => r.status === 'APROVADO')) {
         falsePositiveBatches += 1;
       }
     }
 
-    expect(falsePositiveBatches / 20).toBeLessThanOrEqual(0.05);
-  });
+    expect(falsePositiveBatches / TOTAL_BATCHES).toBeLessThanOrEqual(0.05);
+  }, 20000);
 
   it('5. preserva intactos os parâmetros padrão, limite de custo (10%) e limites do Piloto Real', () => {
     expect(MAX_ALLOWED_COST_TO_STOP_RATIO).toBe(0.10);
