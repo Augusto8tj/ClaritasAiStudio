@@ -60,6 +60,7 @@ import {
   HISTORIAN_HYPOTHESIS_CATALOG,
   MARKOV_MODEL_RULE_ID,
   analyzeMultiHorizonDigits,
+  createHistorianApprovalSnapshot,
   createInitialArenaScoreboard,
   evaluateAdaptiveHistorianPulse,
   evaluateHistorianArenaRound,
@@ -68,6 +69,8 @@ import {
   runHistorianAudit,
   runHistorianControlTest,
   updateArenaScoreboardWithTick,
+  validateHistorianApproval,
+  type HistorianApprovalSnapshot,
   type HistorianArenaDecision,
   type HistorianArenaScoreboard,
   type HistorianAuditReport,
@@ -219,6 +222,9 @@ export function DigitsCasinoSuite() {
   const [copiedReport, setCopiedReport] = useState(false);
   const [showReportPreview, setShowReportPreview] = useState(false);
   const [historianAuditReport, setHistorianAuditReport] = useState<HistorianAuditReport | null>(null);
+  const [historianApprovalSnapshot, setHistorianApprovalSnapshot] =
+    useState<HistorianApprovalSnapshot | null>(null);
+  const [approvalClockMs, setApprovalClockMs] = useState<number>(() => Date.now());
   const [historianControlResult, setHistorianControlResult] =
     useState<HistorianControlTestResult | null>(null);
   const [historianAutoStatus, setHistorianAutoStatus] = useState<
@@ -236,6 +242,24 @@ export function DigitsCasinoSuite() {
   );
   const autoCalibratedKeyRef = useRef<string | null>(null);
   const autoCalibratingRef = useRef<boolean>(false);
+  const historianAuditReportRef = useRef<HistorianAuditReport | null>(null);
+  historianAuditReportRef.current = historianAuditReport;
+  const historianApprovalSnapshotRef = useRef<HistorianApprovalSnapshot | null>(null);
+  historianApprovalSnapshotRef.current = historianApprovalSnapshot;
+  const activeSymbolRef = useRef<string | null>(activeSymbol);
+  activeSymbolRef.current = activeSymbol;
+  const accountTypeRef = useRef<'demo' | 'real'>(accountType);
+  accountTypeRef.current = accountType;
+
+  // Relógio leve (5s) para expirar automaticamente a aprovação de 10 minutos da Historiadora na UI e no piloto
+  useEffect(() => {
+    if (config.mode !== 'HISTORIADORA_25' || !historianApprovalSnapshot) return;
+    setApprovalClockMs(Date.now());
+    const id = setInterval(() => {
+      setApprovalClockMs(Date.now());
+    }, 5000);
+    return () => clearInterval(id);
+  }, [config.mode, historianApprovalSnapshot]);
 
   // Auto-cancela confirmação de Reset Total após 5s para evitar clique acidental tardio
   useEffect(() => {
@@ -306,6 +330,9 @@ export function DigitsCasinoSuite() {
   useEffect(() => {
     setIsAutopilotOn(false);
     setRealAccountConfirmed(false);
+    setHistorianApprovalSnapshot(null);
+    historianApprovalSnapshotRef.current = null;
+    autoCalibratedKeyRef.current = null;
     const loaded = loadPersistedDigitsState(accountType);
     setConfig(loaded.config);
     setDebouncedSimConfig(loaded.config);
@@ -418,7 +445,8 @@ export function DigitsCasinoSuite() {
           exitDigit,
           contractId: cid,
         },
-        livePayoutsRef.current
+        livePayoutsRef.current,
+        { accountType }
       );
 
       if (updated !== nextState) {
@@ -486,9 +514,15 @@ export function DigitsCasinoSuite() {
     [recentDigits, freqWindow]
   );
 
+  const isRealHistorianLocked = accountType === 'real' && config.mode === 'HISTORIADORA_25';
+
   const ladderPreview = useMemo(
-    () => previewRecoveryLadder(config, livePayouts),
-    [config, livePayouts]
+    () =>
+      previewRecoveryLadder(
+        isRealHistorianLocked ? { ...config, maxMartingaleSteps: 0 } : config,
+        livePayouts
+      ),
+    [config, isRealHistorianLocked, livePayouts]
   );
 
   const stakeEfficiency = useMemo(
@@ -506,6 +540,31 @@ export function DigitsCasinoSuite() {
     if (!historianAuditReport || !activeSymbol) return null;
     return historianAuditReport.symbol === activeSymbol ? historianAuditReport : null;
   }, [activeSymbol, historianAuditReport]);
+
+  // Validação estrita de aprovação (expira em 10 min ou ao mudar ativo, conta, stake base ou payout)
+  const historianApprovalStatus = useMemo(
+    () =>
+      validateHistorianApproval({
+        report: historianAuditReport,
+        snapshot: historianApprovalSnapshot,
+        currentSymbol: activeSymbol,
+        currentAccountType: accountType,
+        currentBaseStakeUsd: config.baseStakeUsd,
+        currentPayouts: livePayouts,
+        nowMs: approvalClockMs,
+      }),
+    [
+      accountType,
+      activeSymbol,
+      approvalClockMs,
+      config.baseStakeUsd,
+      historianApprovalSnapshot,
+      historianAuditReport,
+      livePayouts,
+    ]
+  );
+
+  const approvedAuditForExecution = historianApprovalStatus.valid ? activeAuditForSymbol : null;
 
   // Monitoramento Multi-Horizonte (10/25/50/100) + Blocos de 25 + Gaps + Markov ao vivo
   const multiHorizon = useMemo(
@@ -560,16 +619,21 @@ export function DigitsCasinoSuite() {
         totalPages: Math.ceil(targetCount / 5000),
       });
 
+      const calibrationSymbol = activeSymbol;
+      const calibrationAccountType = accountType;
+      const calibrationStakeUsd = configRef.current.baseStakeUsd;
+
       try {
         // Garante payouts ao vivo atualizados para todos os 6 contratos Deriv no stake atual
         const freshPayouts = await refreshLivePayouts(
-          activeSymbol,
+          calibrationSymbol,
           configRef.current.durationTicks,
-          configRef.current.baseStakeUsd
+          calibrationStakeUsd
         );
+        const usedPayouts = freshPayouts ?? livePayoutsRef.current;
 
         const { ticks, fromCache } = await fetchPaginatedDigitTicksHistory({
-          symbol: activeSymbol,
+          symbol: calibrationSymbol,
           targetCount,
           forceRefresh,
           onProgress: (p) => setHistorianAutoProgress(p),
@@ -582,12 +646,28 @@ export function DigitsCasinoSuite() {
 
         setHistorianLastFromCache(fromCache);
         const report = runHistorianAudit({
-          symbol: activeSymbol,
+          symbol: calibrationSymbol,
           ticks,
-          payouts: freshPayouts ?? livePayoutsRef.current,
+          payouts: usedPayouts,
           minHoldoutTrades: Math.min(100, Math.max(40, Math.floor(ticks.length * 0.01))),
         });
         setHistorianAuditReport(report);
+        if (report.honestyGatePassed && report.approvedResults.length > 0) {
+          const nowMs = Date.now();
+          const snap = createHistorianApprovalSnapshot({
+            symbol: calibrationSymbol,
+            accountType: calibrationAccountType,
+            baseStakeUsd: calibrationStakeUsd,
+            payouts: usedPayouts,
+            approvedAtMs: nowMs,
+          });
+          setHistorianApprovalSnapshot(snap);
+          historianApprovalSnapshotRef.current = snap;
+          setApprovalClockMs(nowMs);
+        } else {
+          setHistorianApprovalSnapshot(null);
+          historianApprovalSnapshotRef.current = null;
+        }
 
         // Seleciona automaticamente o modelo estatístico mais promissor
         const autoBestId =
@@ -604,10 +684,10 @@ export function DigitsCasinoSuite() {
         const ctrl = runHistorianControlTest({
           trials: 20,
           sampleSizePerTrial: 3000,
-          payouts: freshPayouts ?? livePayoutsRef.current,
+          payouts: usedPayouts,
         });
         setHistorianControlResult(ctrl);
-        autoCalibratedKeyRef.current = `${activeSymbol}:${targetCount}`;
+        autoCalibratedKeyRef.current = `${calibrationSymbol}:${calibrationAccountType}:${targetCount}`;
         setHistorianAutoStatus('ready');
 
         if (!opts?.silent) {
@@ -624,17 +704,18 @@ export function DigitsCasinoSuite() {
         autoCalibratingRef.current = false;
       }
     },
-    [activeSymbol, fetchPaginatedDigitTicksHistory, isConnected, refreshLivePayouts, toast]
+    [accountType, activeSymbol, fetchPaginatedDigitTicksHistory, isConnected, refreshLivePayouts, toast]
   );
 
   // Dispara auto-calibração imediatamente assim que HISTORIADORA_25 for selecionada
   useEffect(() => {
     if (config.mode !== 'HISTORIADORA_25') return;
     if (!isConnected || !activeSymbol) return;
-    const key = `${activeSymbol}:10000`;
+    const key = `${activeSymbol}:${accountType}:10000`;
     if (autoCalibratedKeyRef.current === key && activeAuditForSymbol) return;
     void triggerHistorianAutoCalibration({ targetTicks: 10000, forceRefresh: false, silent: true });
   }, [
+    accountType,
     activeAuditForSymbol,
     activeSymbol,
     config.mode,
@@ -649,11 +730,19 @@ export function DigitsCasinoSuite() {
         recentDigits,
         payouts: livePayouts,
         accountType,
-        auditReport: activeAuditForSymbol,
+        auditReport: accountType === 'real' ? approvedAuditForExecution : activeAuditForSymbol,
         multiHorizon,
         scoreboard: arenaScoreboard,
       }),
-    [accountType, activeAuditForSymbol, arenaScoreboard, livePayouts, multiHorizon, recentDigits]
+    [
+      accountType,
+      activeAuditForSymbol,
+      approvedAuditForExecution,
+      arenaScoreboard,
+      livePayouts,
+      multiHorizon,
+      recentDigits,
+    ]
   );
 
   // Atualiza automaticamente o placar real em sombra dos 3 competidores a cada novo tick oficial da Deriv
@@ -681,11 +770,23 @@ export function DigitsCasinoSuite() {
   }, [latestTick]);
 
   // Entrada da estratégia HISTORIADORA_25 (v2):
-  // - Padrão: AUTO_TOURNAMENT (os 3 perfis competem automaticamente a cada rodada sobre todos os 40 contratos Deriv).
-  // - Conta Real: SEMPRE respeita a Trava Científica (exige aprovação no Holdout Cego 30% + BH).
+  // - Padrão em Demo: AUTO_TOURNAMENT (os 3 perfis competem automaticamente a cada rodada sobre todos os 40 contratos Deriv).
+  // - Conta Real: SEMPRE impõe Trava Científica (aprovação válida <= 10 min no ativo/conta/stake/payout atual),
+  //   stake fixo, sem G1+ e somente o contrato do modelo aprovado.
   const historianOrderInput = useMemo<HistorianOrderInput>(() => {
     const requestedProfile: HistorianExecutionProfile =
       config.historianProfile ?? 'AUTO_TOURNAMENT';
+
+    if (accountType === 'real' && !historianApprovalStatus.valid) {
+      return {
+        gateOpen: false,
+        gateMessage: historianApprovalStatus.message,
+        ruleName: 'Trava de Conta Real',
+        liveSignal: null,
+        accountType: 'real',
+        strictRealAccountLock: true,
+      };
+    }
 
     if (requestedProfile === 'AUTO_TOURNAMENT') {
       const winner = arenaDecision.winner;
@@ -696,6 +797,8 @@ export function DigitsCasinoSuite() {
           ? `Arena · ${winner.shortLabel} (${winner.finalScore.toFixed(0)} pts)`
           : 'Arena Autônoma (3 Perfis)',
         liveSignal: arenaDecision.liveSignal,
+        accountType,
+        strictRealAccountLock: accountType === 'real',
       };
     }
 
@@ -727,6 +830,8 @@ export function DigitsCasinoSuite() {
         gateMessage: '',
         ruleName: `Pulso Adaptativo (${config.historianSensitivity ?? 'BALANCED'})`,
         liveSignal: adaptivePulse.shouldFire && adaptivePulse.selected ? adaptivePulse.selected.signal : null,
+        accountType: 'demo',
+        strictRealAccountLock: false,
       };
     }
 
@@ -736,20 +841,23 @@ export function DigitsCasinoSuite() {
         gateMessage: '',
         ruleName: ruleShortName,
         liveSignal: evaluateRuleLive(),
+        accountType: 'demo',
+        strictRealAccountLock: false,
       };
     }
 
     // STRICT_SCIENTIFIC (obrigatório em Conta Real)
-    const approvedIds = activeAuditForSymbol?.approvedResults.map((r) => r.id) ?? [];
+    const validAudit = approvedAuditForExecution;
+    const approvedIds = validAudit?.approvedResults.map((r) => r.id) ?? [];
     const targetApprovedId = approvedIds.includes(ruleId) ? ruleId : approvedIds[0] ?? null;
-    const gateOpen = targetApprovedId !== null;
+    const gateOpen = historianApprovalStatus.valid && targetApprovedId !== null;
 
     let liveSignal = null;
-    if (gateOpen) {
+    if (gateOpen && targetApprovedId) {
       if (targetApprovedId === MARKOV_MODEL_RULE_ID) {
         liveSignal = evaluateLearnedMarkovPolicySignal(
           recentDigits.slice(-40),
-          activeAuditForSymbol?.learnedMarkovPolicy
+          validAudit?.learnedMarkovPolicy
         );
       } else {
         const def = getHistorianHypothesisById(targetApprovedId);
@@ -757,12 +865,14 @@ export function DigitsCasinoSuite() {
       }
     }
 
-    const gateMessage = !activeAuditForSymbol
+    const gateMessage = !historianApprovalStatus.valid
+      ? historianApprovalStatus.message
+      : !validAudit
       ? accountType === 'real'
         ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento — aguarde validação EV > 0 no holdout cego de 30%.'
         : 'Trava de Honestidade ativa no modo Científico Estrito: ative a Arena Autônoma (3 Perfis) para operar imediatamente em Demo.'
       : accountType === 'real'
-      ? `Trava de Honestidade (Conta Real): nenhum modelo superou a margem da Deriv no Holdout Cego de 30% (${activeAuditForSymbol.hypothesesTested} testados). Execução real bloqueada.`
+      ? `Trava de Honestidade (Conta Real): nenhum modelo superou a margem da Deriv no Holdout Cego de 30% (${validAudit.hypothesesTested} testados). Execução real bloqueada.`
       : `Trava de Honestidade ativa: nenhum modelo passou no Holdout Cego de 30%. Volte para a Arena Autônoma (3 Perfis) para operar ao vivo em Demo.`;
 
     return {
@@ -770,20 +880,82 @@ export function DigitsCasinoSuite() {
       gateMessage,
       ruleName: ruleShortName,
       liveSignal,
+      accountType,
+      strictRealAccountLock: accountType === 'real',
     };
   }, [
     accountType,
     activeAuditForSymbol,
     adaptivePulse,
+    approvedAuditForExecution,
     arenaDecision,
     config.historianProfile,
     config.historianRuleId,
     config.historianSensitivity,
+    historianApprovalStatus,
     recentDigits,
   ]);
 
   const historianOrderInputRef = useRef<HistorianOrderInput>(historianOrderInput);
   historianOrderInputRef.current = historianOrderInput;
+
+  // Re-valida aprovação com relógio síncrono (Date.now()) no instante exato do disparo (Piloto ou Manual)
+  const getLiveHistorianOrderInput = useCallback((nowMs: number = Date.now()): HistorianOrderInput => {
+    const baseInput = historianOrderInputRef.current;
+    const currAccount = accountTypeRef.current;
+    const currProfile: HistorianExecutionProfile =
+      configRef.current.historianProfile ?? 'AUTO_TOURNAMENT';
+    const requiresScientificApproval =
+      currAccount === 'real' || currProfile === 'STRICT_SCIENTIFIC';
+
+    if (!requiresScientificApproval) {
+      return {
+        ...baseInput,
+        accountType: currAccount,
+        strictRealAccountLock: false,
+      };
+    }
+
+    const liveValidation = validateHistorianApproval({
+      report: historianAuditReportRef.current,
+      snapshot: historianApprovalSnapshotRef.current,
+      currentSymbol: activeSymbolRef.current,
+      currentAccountType: currAccount,
+      currentBaseStakeUsd: configRef.current.baseStakeUsd,
+      currentPayouts: livePayoutsRef.current,
+      nowMs,
+    });
+
+    if (!liveValidation.valid) {
+      return {
+        ...baseInput,
+        gateOpen: false,
+        gateMessage: liveValidation.message,
+        liveSignal: null,
+        accountType: currAccount,
+        strictRealAccountLock: currAccount === 'real',
+      };
+    }
+
+    return {
+      ...baseInput,
+      accountType: currAccount,
+      strictRealAccountLock: currAccount === 'real',
+    };
+  }, []);
+
+  // Pausa imediatamente o piloto em Conta Real se a aprovação expirar ou for invalidada (ativo/stake/payout/conta)
+  useEffect(() => {
+    if (
+      isAutopilotOn &&
+      config.mode === 'HISTORIADORA_25' &&
+      accountType === 'real' &&
+      !historianApprovalStatus.valid
+    ) {
+      setIsAutopilotOn(false);
+      setLastExecutionBanner(historianApprovalStatus.message);
+    }
+  }, [accountType, config.mode, historianApprovalStatus, isAutopilotOn]);
 
   const nextPlan = useMemo(
     () =>
@@ -934,13 +1106,18 @@ export function DigitsCasinoSuite() {
         return;
       }
 
+      const liveHistorianInput =
+        configRef.current.mode === 'HISTORIADORA_25'
+          ? getLiveHistorianOrderInput(Date.now())
+          : null;
+
       const plan = computeNextCasinoOrder(
         sessionStateRef.current,
         configRef.current,
         livePayoutsRef.current,
         recentDigitsRef.current,
         availableBalanceRef.current,
-        configRef.current.mode === 'HISTORIADORA_25' ? historianOrderInputRef.current : null
+        liveHistorianInput
       );
 
       if (plan.historianGateBlocked) {
@@ -976,9 +1153,21 @@ export function DigitsCasinoSuite() {
         return;
       }
 
-      // Em disparo manual, ignora filtro virtual para responder ao clique imediatamente
-      if (!plan.shouldTrade && initiator === 'Piloto') {
-        return;
+      // Em HISTORIADORA_25, nunca dispara (nem no Manual) sem sinal válido do modelo;
+      // nos demais modos, o Disparo Manual ignora apenas o filtro virtual de ritmo.
+      if (!plan.shouldTrade) {
+        if (initiator === 'Manual' && configRef.current.mode === 'HISTORIADORA_25') {
+          setLastExecutionBanner(plan.reason);
+          toast({
+            title: 'Ordem bloqueada (Historiadora)',
+            description: plan.reason,
+            variant: 'destructive',
+          });
+          return;
+        }
+        if (initiator === 'Piloto') {
+          return;
+        }
       }
 
       if (sessionStartedAtMs === null) {
@@ -1031,7 +1220,8 @@ export function DigitsCasinoSuite() {
             exitDigit: res.exitDigit ?? 0,
             contractId: res.contractId,
           },
-          livePayoutsRef.current
+          livePayoutsRef.current,
+          { accountType }
         );
 
         sessionStateRef.current = nextState;
@@ -1068,6 +1258,7 @@ export function DigitsCasinoSuite() {
       accountType,
       activeSymbol,
       executeAndAwaitDigitTrade,
+      getLiveHistorianOrderInput,
       isConnected,
       realAccountConfirmed,
       sessionStartedAtMs,
@@ -1131,21 +1322,20 @@ export function DigitsCasinoSuite() {
       });
       return;
     }
-    if (
-      config.mode === 'HISTORIADORA_25' &&
-      sessionState.cycleStep === 0 &&
-      !historianOrderInput.gateOpen
-    ) {
-      setLastExecutionBanner(historianOrderInput.gateMessage);
-      toast({
-        title: 'Trava de Honestidade (Historiadora)',
-        description: historianOrderInput.gateMessage,
-        variant: 'destructive',
-      });
-      document
-        .getElementById('digits-historian-lab')
-        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      return;
+    if (config.mode === 'HISTORIADORA_25') {
+      const liveHistorianInput = getLiveHistorianOrderInput(Date.now());
+      if (!liveHistorianInput.gateOpen) {
+        setLastExecutionBanner(liveHistorianInput.gateMessage);
+        toast({
+          title: 'Trava de Honestidade (Historiadora)',
+          description: liveHistorianInput.gateMessage,
+          variant: 'destructive',
+        });
+        document
+          .getElementById('digits-historian-lab')
+          ?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        return;
+      }
     }
     if (sessionState.stopReason) {
       // Limpa stopReason anterior ao iniciar nova sessão
@@ -1182,6 +1372,8 @@ export function DigitsCasinoSuite() {
     setConfirmResetAll(false);
     setIsAutopilotOn(false);
     setRealAccountConfirmed(false);
+    setHistorianApprovalSnapshot(null);
+    historianApprovalSnapshotRef.current = null;
     snapshotPreSessionContractIds();
     const freshConfig: DigitsCasinoConfig = { ...DEFAULT_DIGITS_CASINO_CONFIG };
     const freshState = createInitialCasinoSessionState();
@@ -2471,6 +2663,26 @@ export function DigitsCasinoSuite() {
                     <p className="font-medium text-foreground">
                       Conta REAL selecionada — dígitos são aleatórios com margem da corretora.
                     </p>
+                    {isRealHistorianLocked && (
+                      <div
+                        data-testid="real-historian-lock-summary"
+                        className="rounded border border-amber-500/30 bg-background/60 px-2.5 py-1.5 text-[11px] leading-snug text-foreground space-y-1"
+                      >
+                        <p>
+                          <strong>Trava de Conta Real (Historiadora):</strong> stake fixo (
+                          <span className="font-mono">${config.baseStakeUsd.toFixed(2)}</span>), sem recuperação G1+,
+                          somente o contrato do modelo aprovado. Aprovação expira em 10 min ou ao mudar ativo, stake,
+                          payout ou conta.
+                        </p>
+                        {(sessionState.cycleDebtUsd > 0.005 || sessionState.cycleStep > 0) && (
+                          <p className="text-amber-700 dark:text-amber-300">
+                            Dívida de ciclo anterior detectada ($
+                            {sessionState.cycleDebtUsd.toFixed(2)} / G{sessionState.cycleStep}) — ignorada em Conta
+                            Real (nenhuma ordem de recuperação será enviada).
+                          </p>
+                        )}
+                      </div>
+                    )}
                     <label className="flex cursor-pointer items-start gap-2 text-muted-foreground">
                       <input
                         type="checkbox"
@@ -2483,7 +2695,7 @@ export function DigitsCasinoSuite() {
                         <strong className="font-mono text-foreground">
                           ${ladderPreview.totalMaxExposureUsd.toFixed(2)}
                         </strong>{' '}
-                        por ciclo e Stop-Loss de{' '}
+                        {isRealHistorianLocked ? 'por operação (stake fixo)' : 'por ciclo'} e Stop-Loss de{' '}
                         <strong className="font-mono text-foreground">
                           ${config.stopLossUsd.toFixed(2)}
                         </strong>.
@@ -2601,7 +2813,10 @@ export function DigitsCasinoSuite() {
                     hasBlockingExecutionState ||
                     symbolSupportsDigits === false ||
                     Boolean(nextPlan.insufficientBalance) ||
-                    (accountType === 'real' && !realAccountConfirmed)
+                    (accountType === 'real' && !realAccountConfirmed) ||
+                    (config.mode === 'HISTORIADORA_25' &&
+                      (Boolean(nextPlan.historianGateBlocked) ||
+                        (accountType === 'real' && !nextPlan.shouldTrade)))
                   }
                   onClick={() => void executeSingleStep('Manual')}
                   className="text-xs whitespace-nowrap"

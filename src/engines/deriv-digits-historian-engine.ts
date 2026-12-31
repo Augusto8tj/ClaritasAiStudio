@@ -2788,6 +2788,211 @@ export function evaluateHistorianArenaRound(params: {
 }
 
 // ============================================================================
+// VALIDADE & EXPIRAÇÃO DA APROVAÇÃO CIENTÍFICA (FASE 1 — TRAVA DE CONTA REAL)
+// ============================================================================
+
+/** Validade máxima de uma aprovação científica antes de exigir nova auditoria: 10 minutos. */
+export const HISTORIAN_APPROVAL_TTL_MS = 10 * 60 * 1000;
+
+export interface HistorianApprovalSnapshot {
+  symbol: string;
+  accountType: 'demo' | 'real';
+  baseStakeUsd: number;
+  payoutFingerprint: string;
+  approvedAtMs: number;
+}
+
+export type HistorianApprovalReasonCode =
+  | 'VALID'
+  | 'NO_AUDIT'
+  | 'NO_APPROVED_MODEL'
+  | 'NO_SNAPSHOT'
+  | 'EXPIRED'
+  | 'SYMBOL_CHANGED'
+  | 'ACCOUNT_CHANGED'
+  | 'STAKE_CHANGED'
+  | 'PAYOUT_CHANGED';
+
+export interface HistorianApprovalValidationResult {
+  valid: boolean;
+  reasonCode: HistorianApprovalReasonCode;
+  message: string;
+  remainingMs: number;
+  expiresAtMs: number | null;
+}
+
+function fmtPayoutKey(val: number | undefined): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(4) : 'na';
+}
+
+/**
+ * Gera uma impressão digital determinística de todos os payouts relevantes da Deriv.
+ * Qualquer mudança de payout (ou troca entre FALLBACK e DERIV_LIVE) altera o fingerprint.
+ */
+export function computeHistorianPayoutFingerprint(payouts: LiveDigitPayoutMap): string {
+  return [
+    payouts.source,
+    `s=${fmtPayoutKey(payouts.quotedStakeUsd)}`,
+    `80=${fmtPayoutKey(payouts.payout80)}`,
+    `70=${fmtPayoutKey(payouts.payout70)}`,
+    `60=${fmtPayoutKey(payouts.payout60)}`,
+    `50=${fmtPayoutKey(payouts.payout50)}`,
+    `eo=${fmtPayoutKey(payouts.payoutEvenOdd)}`,
+    `df=${fmtPayoutKey(payouts.payoutDiff)}`,
+    `mt=${fmtPayoutKey(payouts.payoutMatch)}`,
+    `b80=${fmtPayoutKey(payouts.benchmarkPayout80)}`,
+    `b70=${fmtPayoutKey(payouts.benchmarkPayout70)}`,
+    `b60=${fmtPayoutKey(payouts.benchmarkPayout60)}`,
+    `b50=${fmtPayoutKey(payouts.benchmarkPayout50)}`,
+    `beo=${fmtPayoutKey(payouts.benchmarkPayoutEvenOdd)}`,
+    `bdf=${fmtPayoutKey(payouts.benchmarkPayoutDiff)}`,
+    `bmt=${fmtPayoutKey(payouts.benchmarkPayoutMatch)}`,
+  ].join('|');
+}
+
+export function createHistorianApprovalSnapshot(params: {
+  symbol: string;
+  accountType: 'demo' | 'real';
+  baseStakeUsd: number;
+  payouts: LiveDigitPayoutMap;
+  approvedAtMs?: number;
+}): HistorianApprovalSnapshot {
+  return {
+    symbol: params.symbol,
+    accountType: params.accountType,
+    baseStakeUsd: Number(Number(params.baseStakeUsd).toFixed(4)),
+    payoutFingerprint: computeHistorianPayoutFingerprint(params.payouts),
+    approvedAtMs: params.approvedAtMs ?? Date.now(),
+  };
+}
+
+/**
+ * Valida se uma aprovação científica da Historiadora continua válida no instante atual.
+ * Invalida imediatamente após 10 minutos ou se mudar ativo, conta, stake base ou qualquer payout.
+ */
+export function validateHistorianApproval(params: {
+  report: HistorianAuditReport | null;
+  snapshot: HistorianApprovalSnapshot | null;
+  currentSymbol: string | null;
+  currentAccountType: 'demo' | 'real';
+  currentBaseStakeUsd: number;
+  currentPayouts: LiveDigitPayoutMap;
+  nowMs?: number;
+  ttlMs?: number;
+}): HistorianApprovalValidationResult {
+  const {
+    report,
+    snapshot,
+    currentSymbol,
+    currentAccountType,
+    currentBaseStakeUsd,
+    currentPayouts,
+    nowMs = Date.now(),
+    ttlMs = HISTORIAN_APPROVAL_TTL_MS,
+  } = params;
+
+  if (!report) {
+    return {
+      valid: false,
+      reasonCode: 'NO_AUDIT',
+      message:
+        currentAccountType === 'real'
+          ? 'Trava de Conta Real (Historiadora): nenhuma auditoria científica válida encontrada. Execute a auditoria no ativo, stake e payouts atuais.'
+          : 'Trava de Honestidade: nenhuma auditoria científica concluída para o ativo atual.',
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  if (!report.honestyGatePassed || report.approvedResults.length === 0) {
+    return {
+      valid: false,
+      reasonCode: 'NO_APPROVED_MODEL',
+      message:
+        currentAccountType === 'real'
+          ? `Trava de Conta Real (Historiadora): nenhum dos ${report.hypothesesTested} modelos superou a margem da Deriv no Holdout Cego de 30%. Execução real bloqueada.`
+          : `Trava de Honestidade: nenhum dos ${report.hypothesesTested} modelos passou no Holdout Cego de 30%.`,
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  if (!snapshot) {
+    return {
+      valid: false,
+      reasonCode: 'NO_SNAPSHOT',
+      message:
+        'Trava de Conta Real (Historiadora): aprovação sem contexto auditado (ativo/conta/stake/payout). Recalibre antes de operar.',
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  if (!currentSymbol || report.symbol !== currentSymbol || snapshot.symbol !== currentSymbol) {
+    return {
+      valid: false,
+      reasonCode: 'SYMBOL_CHANGED',
+      message: `Aprovação invalidada: o ativo mudou (${snapshot.symbol} → ${currentSymbol ?? 'indefinido'}). Nova auditoria obrigatória antes de operar.`,
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  if (snapshot.accountType !== currentAccountType) {
+    return {
+      valid: false,
+      reasonCode: 'ACCOUNT_CHANGED',
+      message: `Aprovação invalidada: a conta mudou (${snapshot.accountType.toUpperCase()} → ${currentAccountType.toUpperCase()}). Nova auditoria obrigatória antes de operar.`,
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  if (Math.abs(Number(snapshot.baseStakeUsd) - Number(currentBaseStakeUsd)) > 0.0001) {
+    return {
+      valid: false,
+      reasonCode: 'STAKE_CHANGED',
+      message: `Aprovação invalidada: o stake base mudou ($${snapshot.baseStakeUsd.toFixed(2)} → $${Number(currentBaseStakeUsd).toFixed(2)}). Recalibre para validar no novo stake.`,
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  const currentFingerprint = computeHistorianPayoutFingerprint(currentPayouts);
+  if (snapshot.payoutFingerprint !== currentFingerprint) {
+    return {
+      valid: false,
+      reasonCode: 'PAYOUT_CHANGED',
+      message:
+        'Aprovação invalidada: os payouts da Deriv mudaram desde a auditoria. Recalibre com os payouts atuais antes de operar.',
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  const elapsedMs = nowMs - snapshot.approvedAtMs;
+  const expiresAtMs = snapshot.approvedAtMs + ttlMs;
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= ttlMs) {
+    return {
+      valid: false,
+      reasonCode: 'EXPIRED',
+      message:
+        'Aprovação expirada (limite de 10 minutos excedido). Execute uma nova auditoria antes de enviar ordens.',
+      remainingMs: 0,
+      expiresAtMs,
+    };
+  }
+
+  return {
+    valid: true,
+    reasonCode: 'VALID',
+    message: '',
+    remainingMs: Math.max(0, expiresAtMs - nowMs),
+    expiresAtMs,
+  };
+}
+
+// ============================================================================
 // EXPORTAÇÃO CSV
 // ============================================================================
 

@@ -203,12 +203,16 @@ export interface HistorianOrderSignal {
 export interface HistorianOrderInput {
   /** Verdadeiro se a hipótese foi APROVADA no holdout 30% + BH ou liberada explicitamente em Demo exploratório. */
   gateOpen: boolean;
-  /** Mensagem explicativa quando a Trava de Honestidade bloqueia a entrada G0. */
+  /** Mensagem explicativa quando a Trava de Honestidade bloqueia a ordem. */
   gateMessage: string;
   /** Nome curto da hipótese ativa. */
   ruleName?: string;
   /** Sinal vivo calculado no bloco atual dos últimos 25 dígitos (null = aguardando gatilho). */
   liveSignal: HistorianOrderSignal | null;
+  /** Conta ativa ('real' impõe trava rígida: stake fixo, sem G1+, só contrato do modelo aprovado). */
+  accountType?: 'demo' | 'real';
+  /** Quando verdadeiro (ou accountType === 'real'), proíbe G1+ e exige aprovação em TODA ordem. */
+  strictRealAccountLock?: boolean;
 }
 
 export interface NextCasinoOrderPlan {
@@ -1033,6 +1037,10 @@ export function computeNextCasinoOrder(
   historianInput?: HistorianOrderInput | null
 ): NextCasinoOrderPlan {
   const baseStake = clampStake(config.baseStakeUsd);
+  const isHistorianRealLocked =
+    config.mode === 'HISTORIADORA_25' &&
+    (historianInput?.accountType === 'real' || historianInput?.strictRealAccountLock === true);
+
   const g0Spec = resolveStepContractSpec(
     config.mode,
     config.direction,
@@ -1042,7 +1050,10 @@ export function computeNextCasinoOrder(
     state.lockedCycleSide
   );
   const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
-  const stepIndex = Math.max(0, Math.min(config.maxMartingaleSteps, state.cycleStep));
+  // Em Conta Real na HISTORIADORA_25: proibido G1+ mesmo se houver cycleStep/dívida salvos de antes
+  const stepIndex = isHistorianRealLocked
+    ? 0
+    : Math.max(0, Math.min(config.maxMartingaleSteps, state.cycleStep));
   let spec = resolveStepContractSpec(
     config.mode,
     config.direction,
@@ -1052,10 +1063,10 @@ export function computeNextCasinoOrder(
     state.lockedCycleSide
   );
 
-  // No modo HISTORIADORA_25 na entrada G0, sobrescreve o contrato pelo sinal vivo da hipótese nos últimos 25 dígitos
+  // No modo HISTORIADORA_25, sobrescreve o contrato pelo sinal vivo da hipótese (em Real, SEMPRE somente o modelo aprovado)
   if (
     config.mode === 'HISTORIADORA_25' &&
-    stepIndex === 0 &&
+    (isHistorianRealLocked || stepIndex === 0) &&
     historianInput?.gateOpen &&
     historianInput.liveSignal
   ) {
@@ -1150,10 +1161,51 @@ export function computeNextCasinoOrder(
     };
   }
 
-  // 2. Calcula stake exato para o passo atual
+  // 1b. Trava de Conta Real na HISTORIADORA_25: verifica aprovação em TODA ordem (nunca depende de stepIndex === 0)
+  // e impede que qualquer dívida/passo salvo anteriormente dispare ordem ou recuperação G1+.
+  if (isHistorianRealLocked) {
+    if (!historianInput?.gateOpen) {
+      return {
+        shouldTrade: false,
+        reason:
+          historianInput?.gateMessage ||
+          'Trava de Conta Real (Historiadora): aprovação científica inválida ou expirada.',
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd: baseStake,
+        stepIndex: 0,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+        historianGateBlocked: true,
+      };
+    }
+    if (!historianInput.liveSignal) {
+      return {
+        shouldTrade: false,
+        reason: `Conta Real (Historiadora · Stake Fixo $${baseStake.toFixed(2)}): aguardando sinal do modelo aprovado "${historianInput.ruleName || 'selecionado'}" — sem recuperação G1+.`,
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd: baseStake,
+        stepIndex: 0,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+      };
+    }
+  }
+
+  // 2. Calcula stake exato para o passo atual (em Conta Real na HISTORIADORA_25: SEMPRE stake fixo, ignora dívida salva)
   let stakeUsd = baseStake;
   let cycleExposureCapped = false;
-  if (state.cycleDebtUsd > 0.005) {
+  const hasEffectiveCycleDebt = !isHistorianRealLocked && state.cycleDebtUsd > 0.005;
+  if (hasEffectiveCycleDebt) {
     const targetProfit = state.cycleTargetProfitUsd > 0 ? state.cycleTargetProfitUsd : baseTargetProfit;
     const desiredGain =
       spec.recoveryFraction < 1
@@ -1222,7 +1274,7 @@ export function computeNextCasinoOrder(
       return {
         shouldTrade: false,
         reason:
-          state.cycleDebtUsd > 0.005
+          hasEffectiveCycleDebt
             ? `Orçamento restante do Stop-Loss ($${Math.max(0, remainingBudget).toFixed(2)}) insuficiente para G${stepIndex} ($${stakeUsd.toFixed(2)}) — sessão encerrada para proteger a banca.`
             : `Orçamento restante do Stop-Loss ($${Math.max(0, remainingBudget).toFixed(2)}) menor que o stake inicial ($${stakeUsd.toFixed(2)}).`,
         contractType: spec.contractType,
@@ -1330,7 +1382,9 @@ export function computeNextCasinoOrder(
   }
 
   const entryReason =
-    config.mode === 'HISTORIADORA_25' && stepIndex === 0 && historianInput?.liveSignal
+    config.mode === 'HISTORIADORA_25' && isHistorianRealLocked && historianInput?.liveSignal
+      ? `Historiadora Real (Stake Fixo $${stakeUsd.toFixed(2)}) · ${historianInput.liveSignal.reason}`
+      : config.mode === 'HISTORIADORA_25' && stepIndex === 0 && historianInput?.liveSignal
       ? `Historiadora G0 · ${historianInput.liveSignal.reason}`
       : stepIndex === 0
       ? `Entrada G0 · ${contractLabel} (${Math.round(spec.winProb * 100)}%)`
@@ -1353,6 +1407,13 @@ export function computeNextCasinoOrder(
   };
 }
 
+export interface ApplySettledTradeOptions {
+  /** Conta ativa: em Conta Real no modo HISTORIADORA_25 impõe stake fixo e desativa completamente G1+ / dívida de ciclo. */
+  accountType?: 'demo' | 'real';
+  /** Desativa explicitamente qualquer recuperação de ciclo (G1+ e acúmulo de cycleDebtUsd). */
+  disableCycleRecovery?: boolean;
+}
+
 /**
  * Aplica o resultado CONFIRMADO pela Deriv ao estado do ciclo de recuperação,
  * atualizando déficit, alternâncias W/L, drawdown e travas de segurança.
@@ -1361,7 +1422,8 @@ export function applySettledTradeToCasinoState(
   prev: CasinoSessionState,
   config: DigitsCasinoConfig,
   settled: SettledDigitTradeInput,
-  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
+  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS,
+  options?: ApplySettledTradeOptions
 ): CasinoSessionState {
   const contractId =
     settled.contractId !== undefined && Number.isFinite(Number(settled.contractId))
@@ -1375,6 +1437,10 @@ export function applySettledTradeToCasinoState(
   const baseStake = clampStake(config.baseStakeUsd);
   const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
   const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
+  const disableCycleRecovery = Boolean(
+    options?.disableCycleRecovery ||
+      (config.mode === 'HISTORIADORA_25' && options?.accountType === 'real')
+  );
 
   const deltaPnl = roundCents(settled.profitUsd);
   const sessionPnlUsd = roundCents(prev.sessionPnlUsd + deltaPnl);
@@ -1404,47 +1470,83 @@ export function applySettledTradeToCasinoState(
   let stopReason: CasinoSessionState['stopReason'] = prev.stopReason;
   let lastEventNote: string | null = null;
 
-  const outcome: 'won' | 'lost' = settled.won ? 'won' : 'lost';
-  const wasInRecovery = prev.cycleDebtUsd > 0.005 || prev.cycleStep > 0;
-  const ladderCap = buildRecoveryLadderCore(config, payouts).totalMaxExposureUsd;
-
-  if (wasInRecovery && lastOutcomeInCycle && lastOutcomeInCycle !== outcome) {
-    alternationCount += 1;
-    maxAlternationHit = Math.max(maxAlternationHit, alternationCount);
-  }
-
-  if (settled.won) {
-    const newDebt = roundCents(cycleDebtUsd - deltaPnl);
-    if (newDebt <= 0.005) {
-      // Ciclo fechado no positivo (ou empate zero)! Reset limpo para G0
-      cycleStep = 0;
-      cycleDebtUsd = 0;
-      cycleTargetProfitUsd = baseTargetProfit;
-      lockedCycleSide = null;
-      alternationCount = 0;
-      lastOutcomeInCycle = null;
+  if (disableCycleRecovery) {
+    // Em Conta Real na HISTORIADORA_25: stake fixo, sem G1+, limpa qualquer dívida residual de ciclo
+    cycleStep = 0;
+    cycleDebtUsd = 0;
+    cycleTargetProfitUsd = baseTargetProfit;
+    lockedCycleSide = null;
+    alternationCount = 0;
+    lastOutcomeInCycle = null;
+    if (settled.won) {
       completedCycles += 1;
-      lastEventNote = `Ciclo #${completedCycles} fechado com sucesso (+$${deltaPnl.toFixed(2)}).`;
+      lastEventNote = `Stake fixo (Conta Real): operação liquidada com ganho (+$${deltaPnl.toFixed(2)}).`;
     } else {
-      // Vitória parcial (ex.: modo Amortizado 70% em 2 vitórias): déficit encolheu!
-      cycleDebtUsd = newDebt;
-      cycleStep = Math.max(1, cycleStep - 1);
-      lastOutcomeInCycle = 'won';
-      lastEventNote = `Amortização parcial (+$${deltaPnl.toFixed(2)}) · déficit restante $${newDebt.toFixed(2)}.`;
+      lastEventNote = `Stake fixo (Conta Real): perda de -$${Math.abs(deltaPnl).toFixed(2)} — sem recuperação G1+.`;
     }
   } else {
-    // Perda confirmada
-    cycleDebtUsd = roundCents(cycleDebtUsd + Math.abs(deltaPnl));
-    if (!lockedCycleSide && config.direction === 'AUTO_BALANCE') {
-      lockedCycleSide = g0Spec.side;
-    }
-    const nextStep = cycleStep + 1;
-    maxGaleHit = Math.max(maxGaleHit, Math.min(nextStep, config.maxMartingaleSteps));
-    lastOutcomeInCycle = 'lost';
+    const outcome: 'won' | 'lost' = settled.won ? 'won' : 'lost';
+    const wasInRecovery = prev.cycleDebtUsd > 0.005 || prev.cycleStep > 0;
+    const ladderCap = buildRecoveryLadderCore(config, payouts).totalMaxExposureUsd;
 
-    if (nextStep > config.maxMartingaleSteps || cycleDebtUsd >= roundCents(ladderCap - 0.02)) {
-      // Teto de martingales ou teto de exposição do ciclo atingido -> corta risco imediatamente!
-      bustedCycles += 1;
+    if (wasInRecovery && lastOutcomeInCycle && lastOutcomeInCycle !== outcome) {
+      alternationCount += 1;
+      maxAlternationHit = Math.max(maxAlternationHit, alternationCount);
+    }
+
+    if (settled.won) {
+      const newDebt = roundCents(cycleDebtUsd - deltaPnl);
+      if (newDebt <= 0.005) {
+        // Ciclo fechado no positivo (ou empate zero)! Reset limpo para G0
+        cycleStep = 0;
+        cycleDebtUsd = 0;
+        cycleTargetProfitUsd = baseTargetProfit;
+        lockedCycleSide = null;
+        alternationCount = 0;
+        lastOutcomeInCycle = null;
+        completedCycles += 1;
+        lastEventNote = `Ciclo #${completedCycles} fechado com sucesso (+$${deltaPnl.toFixed(2)}).`;
+      } else {
+        // Vitória parcial (ex.: modo Amortizado 70% em 2 vitórias): déficit encolheu!
+        cycleDebtUsd = newDebt;
+        cycleStep = Math.max(1, cycleStep - 1);
+        lastOutcomeInCycle = 'won';
+        lastEventNote = `Amortização parcial (+$${deltaPnl.toFixed(2)}) · déficit restante $${newDebt.toFixed(2)}.`;
+      }
+    } else {
+      // Perda confirmada
+      cycleDebtUsd = roundCents(cycleDebtUsd + Math.abs(deltaPnl));
+      if (!lockedCycleSide && config.direction === 'AUTO_BALANCE') {
+        lockedCycleSide = g0Spec.side;
+      }
+      const nextStep = cycleStep + 1;
+      maxGaleHit = Math.max(maxGaleHit, Math.min(nextStep, config.maxMartingaleSteps));
+      lastOutcomeInCycle = 'lost';
+
+      if (nextStep > config.maxMartingaleSteps || cycleDebtUsd >= roundCents(ladderCap - 0.02)) {
+        // Teto de martingales ou teto de exposição do ciclo atingido -> corta risco imediatamente!
+        bustedCycles += 1;
+        cycleStep = 0;
+        cycleDebtUsd = 0;
+        cycleTargetProfitUsd = baseTargetProfit;
+        lockedCycleSide = null;
+        alternationCount = 0;
+        lastOutcomeInCycle = null;
+        if (config.onMaxGaleReached === 'PAUSE_SESSION') {
+          stopReason = 'MAX_GALE_PAUSE';
+          lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales / exposição ($${ladderCap.toFixed(2)}) atingido — sessão pausada.`;
+        } else {
+          lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales atingido — ciclo resetado para $${baseStake.toFixed(2)} (proteção de banca).`;
+        }
+      } else {
+        cycleStep = nextStep;
+        lastEventNote = `G${cycleStep} armado · déficit $${cycleDebtUsd.toFixed(2)}.`;
+      }
+    }
+
+    // Trava de alternância (máximo 3 transições W/L sem liquidar o ciclo)
+    if (!stopReason && cycleDebtUsd > 0.005 && alternationCount >= config.maxAlternations) {
+      alternationStops += 1;
       cycleStep = 0;
       cycleDebtUsd = 0;
       cycleTargetProfitUsd = baseTargetProfit;
@@ -1452,31 +1554,11 @@ export function applySettledTradeToCasinoState(
       alternationCount = 0;
       lastOutcomeInCycle = null;
       if (config.onMaxGaleReached === 'PAUSE_SESSION') {
-        stopReason = 'MAX_GALE_PAUSE';
-        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales / exposição ($${ladderCap.toFixed(2)}) atingido — sessão pausada.`;
+        stopReason = 'MAX_ALTERNATION_PAUSE';
+        lastEventNote = `Trava de alternância (${config.maxAlternations}x W/L) acionada — sessão pausada.`;
       } else {
-        lastEventNote = `Teto de ${config.maxMartingaleSteps} martingales atingido — ciclo resetado para $${baseStake.toFixed(2)} (proteção de banca).`;
+        lastEventNote = `Trava de alternância (${config.maxAlternations}x W/L) acionada — ciclo reiniciado em G0.`;
       }
-    } else {
-      cycleStep = nextStep;
-      lastEventNote = `G${cycleStep} armado · déficit $${cycleDebtUsd.toFixed(2)}.`;
-    }
-  }
-
-  // Trava de alternância (máximo 3 transições W/L sem liquidar o ciclo)
-  if (!stopReason && cycleDebtUsd > 0.005 && alternationCount >= config.maxAlternations) {
-    alternationStops += 1;
-    cycleStep = 0;
-    cycleDebtUsd = 0;
-    cycleTargetProfitUsd = baseTargetProfit;
-    lockedCycleSide = null;
-    alternationCount = 0;
-    lastOutcomeInCycle = null;
-    if (config.onMaxGaleReached === 'PAUSE_SESSION') {
-      stopReason = 'MAX_ALTERNATION_PAUSE';
-      lastEventNote = `Trava de alternância (${config.maxAlternations}x W/L) acionada — sessão pausada.`;
-    } else {
-      lastEventNote = `Trava de alternância (${config.maxAlternations}x W/L) acionada — ciclo reiniciado em G0.`;
     }
   }
 
