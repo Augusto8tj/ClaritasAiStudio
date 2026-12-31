@@ -114,6 +114,56 @@ export interface SettledDigitExecutionResult {
     buyAckMs?: number;
     settlementMs?: number;
     verifiedByDeriv?: boolean;
+    executionState?: 'settled' | 'rejected' | 'unknown';
+    unknownState?: boolean;
+}
+
+/**
+ * Classifica rejeições explícitas de validação da Deriv onde é seguro tentar o fallback `proposal -> buy`
+ * (ou troca de `underlying_symbol` -> `symbol`), pois a corretora confirmou que NÃO executou a compra.
+ */
+export function isExplicitBuyValidationRejection(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const code = String((error as { code?: unknown }).code ?? '').trim();
+    return /^(InputValidationFailed|ContractBuyValidationError)$/i.test(code);
+}
+
+/**
+ * Classifica erros de transporte/timeout em que a ordem `buy` pode ter sido executada na Deriv
+ * sem confirmação recebida pelo cliente. Nunca deve reenviar `buy` ou `proposal`.
+ */
+export function isUncertainBuyTransportError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const err = error as { code?: unknown; message?: unknown };
+    const code = String(err.code ?? '').trim();
+    const message = String(err.message ?? '').trim();
+    if (/^Timeout$/i.test(code)) return true;
+    if (!code) return true;
+    return /timeout|closed|disconnect|network|socket|fechado|expirou/i.test(message);
+}
+
+interface PendingUnknownBuyOrder {
+    symbol: string;
+    contractType: DigitContractType;
+    stakeUsd: number;
+    sentAtEpoch: number;
+    duration: number;
+    durationUnit: DurationUnit;
+    initiator: OperationInitiator;
+    barrier?: number;
+    strategy?: string;
+}
+
+function inferDigitContractTypeFromShortcode(shortcode?: string): DigitContractType | undefined {
+    const sc = String(shortcode || '').toUpperCase();
+    const match = sc.match(/^(DIGITOVER|DIGITUNDER|DIGITEVEN|DIGITODD|DIGITMATCH|DIGITDIFF)_/);
+    return match ? (match[1] as DigitContractType) : undefined;
+}
+
+function inferSymbolFromShortcode(shortcode?: string): string | undefined {
+    const sc = String(shortcode || '').toUpperCase();
+    const match = sc.match(/^DIGIT(?:OVER|UNDER|EVEN|ODD|MATCH|DIFF)_([A-Z0-9]+)_/);
+    return match ? match[1] : undefined;
 }
 
 export interface DerivApiContextTypeDigits {
@@ -171,13 +221,25 @@ export interface DerivApiContextTypeDigits {
     livePayouts: LiveDigitPayoutMap;
     symbolSupportsDigits: boolean | null;
     refreshLivePayouts: (symbol?: string, durationTicks?: number, baseStakeUsd?: number) => Promise<LiveDigitPayoutMap>;
-    reconcilePendingContracts: () => Promise<number>;
+    reconcilePendingContracts: (options?: { forceFullCheck?: boolean }) => Promise<number>;
+    hasUnknownOrderState: boolean;
+    unknownOrderMessage: string | null;
     executionTelemetry: DigitsExecutionTelemetry;
     sellContract: (contractId: number) => Promise<TradeResult>;
     tradeAnnotations: TradeAnnotation[];
     durationLimits: DurationLimits | null;
     clearActiveContracts: () => void;
     getHistoricalData: (symbol: string, style: 'ticks' | 'candles', count: number, period?: TimePeriod) => Promise<any[]>;
+    fetchPaginatedDigitTicksHistory?: (params: {
+        symbol: string;
+        targetCount: number;
+        forceRefresh?: boolean;
+        onProgress?: (progress: { fetched: number; target: number; page: number; totalPages: number }) => void;
+    }) => Promise<{
+        ticks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }>;
+        fromCache: boolean;
+        pipSize: number;
+    }>;
     connectionEvents: ConnectionEvent[];
 }
 
@@ -290,6 +352,11 @@ export function useDerivApiDigitsState() {
     const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const allowAutoReconnectRef = useRef(true);
     const reconnectInProgressRef = useRef(false);
+    const [hasUnknownOrderState, setHasUnknownOrderState] = useState(false);
+    const hasUnknownOrderStateRef = useRef(false);
+    hasUnknownOrderStateRef.current = hasUnknownOrderState;
+    const [unknownOrderMessage, setUnknownOrderMessage] = useState<string | null>(null);
+    const pendingUnknownOrdersRef = useRef<PendingUnknownBuyOrder[]>([]);
 
     // Mantém activeSymbolRef e livePipSizeRef sempre sincronizados (corrige bug onde trocar de ativo parava os ticks)
     useEffect(() => {
@@ -333,6 +400,9 @@ export function useDerivApiDigitsState() {
         setAndPersistOperationsLog([]);
         setTradeAnnotations([]);
         settledResultsCacheRef.current.clear();
+        pendingUnknownOrdersRef.current = [];
+        setHasUnknownOrderState(false);
+        setUnknownOrderMessage(null);
         buyAckSamplesRef.current = [];
         settlementSamplesRef.current = [];
         setExecutionTelemetry(prev => ({
@@ -418,7 +488,13 @@ export function useDerivApiDigitsState() {
         }
     }, [makeRequest, recordWsRtt]);
 
-    const settleContractFromDeriv = useCallback((contract: any) => {
+    const settleContractFromDeriv = useCallback((
+        contract: any,
+        options?: {
+            insertIfMissing?: boolean;
+            fallbackMeta?: Partial<Operation & { last_digit_prediction?: number; accountType?: AccountType }>;
+        }
+    ) => {
         if (!contract || !contract.contract_id) return;
         const contractId = Number(contract.contract_id);
         const isSold = contract.is_sold === 1 || contract.status === 'won' || contract.status === 'lost';
@@ -465,8 +541,8 @@ export function useDerivApiDigitsState() {
             : { quoteStr: '', lastDigit: -1 };
 
         const exitPriceNum = exitDisplayRaw !== undefined ? parseFloat(exitDisplayRaw) : NaN;
-        const buyPriceUsd = Number(contract.buy_price ?? 0);
-        const payoutUsd = Number(contract.payout ?? 0);
+        const buyPriceUsd = Number(contract.buy_price ?? options?.fallbackMeta?.stake ?? 0);
+        const payoutUsd = Number(contract.payout ?? contract.sell_price ?? 0);
         const rawProfit = Number(contract.profit);
         const apiWon = contract.status === 'won' || (Number.isFinite(rawProfit) && rawProfit > 0);
         const apiStatus: 'won' | 'lost' = apiWon ? 'won' : 'lost';
@@ -499,6 +575,8 @@ export function useDerivApiDigitsState() {
             buyAckMs: waiter?.buyAckMs,
             settlementMs,
             verifiedByDeriv: true,
+            executionState: 'settled',
+            unknownState: false,
         };
 
         settledResultsCacheRef.current.set(contractId, settledPayload);
@@ -543,7 +621,81 @@ export function useDerivApiDigitsState() {
         // Atualiza histórico de operações preservando 100% o resultado oficial da Deriv
         setAndPersistOperationsLog(prevLog => {
             const existingOpIndex = prevLog.findIndex(op => op.id === contractId);
-            if (existingOpIndex === -1) return prevLog;
+            if (existingOpIndex === -1) {
+                const shouldInsert = Boolean(options?.insertIfMissing) || pendingUnknownOrdersRef.current.length > 0;
+                if (!shouldInsert) return prevLog;
+
+                const contractTypeStr = String(
+                    contract.contract_type ||
+                    options?.fallbackMeta?.contractType ||
+                    inferDigitContractTypeFromShortcode(contract.shortcode) ||
+                    ''
+                );
+                if (contractTypeStr && !contractTypeStr.startsWith('DIGIT')) return prevLog;
+
+                const assetStr = String(
+                    contract.underlying ||
+                    contract.underlying_symbol ||
+                    options?.fallbackMeta?.asset ||
+                    inferSymbolFromShortcode(contract.shortcode) ||
+                    activeSymbolRef.current ||
+                    '1HZ10V'
+                );
+                const barrier = options?.fallbackMeta?.last_digit_prediction !== undefined
+                    ? Number(options.fallbackMeta.last_digit_prediction)
+                    : contract.barrier !== undefined && contract.barrier !== null && Number.isFinite(Number(contract.barrier))
+                        ? Number(contract.barrier)
+                        : undefined;
+                const purchaseEpoch = Number(contract.date_start || contract.purchase_time || exitEpoch);
+                const direction = (contractTypeStr.includes('MATCH') || contractTypeStr.includes('EVEN') || contractTypeStr.includes('OVER')) ? 'rise' : 'fall';
+                const validationLog = Number.isFinite(exitPriceNum)
+                    ? validateAndLogContract(
+                        contractId,
+                        contractTypeStr || 'DIGITUNDER',
+                        barrier,
+                        exitPriceNum,
+                        exitEpoch,
+                        apiStatus,
+                        livePipSizeRef.current
+                    )
+                    : undefined;
+
+                const insertedOp: Operation & { last_digit_prediction?: number; accountType?: AccountType } = {
+                    id: contractId,
+                    asset: assetStr,
+                    direction,
+                    stake: buyPriceUsd > 0 ? buyPriceUsd : MIN_DERIV_DIGIT_STAKE_USD,
+                    status: apiStatus,
+                    apiStatus,
+                    result: profitUsd,
+                    timestamp: new Date(purchaseEpoch * 1000).toISOString(),
+                    exitTimestamp,
+                    duration: options?.fallbackMeta?.duration ?? 1,
+                    durationUnit: options?.fallbackMeta?.durationUnit ?? 't',
+                    initiator: options?.fallbackMeta?.initiator ?? 'Piloto',
+                    entryPrice: entryDisplayRaw ? parseFloat(entryDisplayRaw) : 0,
+                    exitPrice: Number.isFinite(exitPriceNum) ? exitPriceNum : undefined,
+                    isSellable: false,
+                    expirationTime: exitEpoch * 1000,
+                    contractType: (contractTypeStr || 'DIGITUNDER') as DigitContractType,
+                    strategy: options?.fallbackMeta?.strategy ?? 'Reconciliado (Deriv)',
+                    executionLatency: settlementMs,
+                    last_digit_prediction: barrier,
+                    accountType: options?.fallbackMeta?.accountType ?? accountTypeRef.current,
+                    validationLog: {
+                        ...validationLog,
+                        entryTickDisplay: entryDisplayRaw,
+                        exitTickDisplay: parsedExit.quoteStr || exitDisplayRaw,
+                        exitDigit: parsedExit.lastDigit >= 0 ? parsedExit.lastDigit : undefined,
+                        buyAckMs: waiter?.buyAckMs,
+                        settlementMs,
+                        verifiedByDeriv: true,
+                        barrier,
+                    },
+                    resolvedBy: 'api',
+                };
+                return [insertedOp, ...prevLog];
+            }
             const op = prevLog[existingOpIndex]!;
             if (op.status !== 'pending') return prevLog;
 
@@ -641,6 +793,117 @@ export function useDerivApiDigitsState() {
         }
     }, [makeRequest]);
 
+    const paginatedTicksCacheRef = useRef<
+        Map<string, { fetchedAtMs: number; pipSize: number; ticks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }> }>
+    >(new Map());
+
+    const fetchPaginatedDigitTicksHistory = useCallback(async (params: {
+        symbol: string;
+        targetCount: number;
+        forceRefresh?: boolean;
+        onProgress?: (progress: { fetched: number; target: number; page: number; totalPages: number }) => void;
+    }): Promise<{
+        ticks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }>;
+        fromCache: boolean;
+        pipSize: number;
+    }> => {
+        const sym = params.symbol || activeSymbolRef.current;
+        const targetCount = Math.max(1000, Math.min(30000, Math.round(params.targetCount || 10000)));
+        if (!sym) throw new Error('Selecione um ativo elegível para Dígitos antes de baixar ticks.');
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+            throw new Error('WebSocket da Deriv desconectado. Conecte antes de baixar o histórico de ticks.');
+        }
+
+        const cacheKey = `${sym}:${targetCount}`;
+        const cached = paginatedTicksCacheRef.current.get(cacheKey);
+        const CACHE_TTL_MS = 10 * 60 * 1000;
+        if (!params.forceRefresh && cached && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS && cached.ticks.length >= targetCount * 0.9) {
+            params.onProgress?.({ fetched: cached.ticks.length, target: targetCount, page: 1, totalPages: 1 });
+            return { ticks: cached.ticks, fromCache: true, pipSize: cached.pipSize };
+        }
+
+        const PAGE_SIZE = 5000;
+        const totalPages = Math.ceil(targetCount / PAGE_SIZE);
+        let endCursor: string | number = 'latest';
+        let resolvedPip = livePipSizeRef.current;
+        const collected: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }> = [];
+        const seenEpochPrice = new Set<string>();
+
+        for (let page = 1; page <= totalPages; page += 1) {
+            const remaining = targetCount - collected.length;
+            if (remaining <= 0) break;
+            const count = Math.min(PAGE_SIZE, remaining);
+
+            const req: Record<string, any> = {
+                ticks_history: sym,
+                end: endCursor,
+                count,
+                adjust_start_time: 1,
+                style: 'ticks',
+            };
+            const response: any = await makeRequest(req, 15000);
+            if (response?.error) {
+                throw new Error(response.error.message || 'Erro ao baixar ticks históricos da Deriv.');
+            }
+            if (typeof response?.pip_size === 'number' && Number.isFinite(response.pip_size)) {
+                resolvedPip = resolveDerivDecimalPlaces(response.pip_size, resolvedPip);
+                livePipSizeRef.current = resolvedPip;
+                setLivePipSize(resolvedPip);
+            }
+
+            const times: number[] = Array.isArray(response?.history?.times) ? response.history.times : [];
+            const prices: any[] = Array.isArray(response?.history?.prices) ? response.history.prices : [];
+            if (times.length === 0 || prices.length === 0) break;
+
+            const pageTicks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }> = [];
+            for (let i = 0; i < times.length; i += 1) {
+                const epoch = Number(times[i]);
+                const rawPrice = prices[i];
+                const price = Number(rawPrice);
+                if (!Number.isFinite(epoch) || !Number.isFinite(price)) continue;
+                const { quoteStr, lastDigit } = extractOfficialLastDigit(
+                    typeof rawPrice === 'string' ? rawPrice : price,
+                    resolvedPip
+                );
+                const key = `${epoch}|${quoteStr}`;
+                if (seenEpochPrice.has(key)) continue;
+                seenEpochPrice.add(key);
+                pageTicks.push({ epoch, price, quoteStr, lastDigit });
+            }
+
+            if (pageTicks.length === 0) break;
+            // Cada página retorna ordem cronológica crescente; como paginamos para trás, prefixamos antes do já coletado
+            collected.unshift(...pageTicks);
+            params.onProgress?.({
+                fetched: Math.min(targetCount, collected.length),
+                target: targetCount,
+                page,
+                totalPages,
+            });
+
+            const oldestEpoch = Number(times[0]);
+            if (!Number.isFinite(oldestEpoch) || times.length < Math.min(count, 200)) break;
+            endCursor = oldestEpoch - 1;
+
+            // Respeita limite de taxa da Deriv entre páginas
+            if (page < totalPages && collected.length < targetCount) {
+                await new Promise((r) => setTimeout(r, 320));
+            }
+        }
+
+        // Garante ordem cronológica estrita e recorta ao limite pedido
+        collected.sort((a, b) => a.epoch - b.epoch);
+        const finalTicks = collected.length > targetCount ? collected.slice(-targetCount) : collected;
+
+        paginatedTicksCacheRef.current.set(cacheKey, {
+            fetchedAtMs: Date.now(),
+            pipSize: resolvedPip,
+            ticks: finalTicks,
+        });
+
+        return { ticks: finalTicks, fromCache: false, pipSize: resolvedPip };
+    }, [makeRequest]);
+
     const refreshLivePayouts = useCallback(async (
         symbolOverride?: string,
         durationTicks: number = 1,
@@ -685,20 +948,24 @@ export function useDerivApiDigitsState() {
 
         try {
             const needBenchmark = quotedStake < 5;
-            const [r70, r80, r60, r50, rEven, b70, b80, b60, b50, bEven] = await Promise.all([
+            const [r70, r80, r60, r50, rEven, rMatch, rDiff, b70, b80, b60, b50, bEven, bMatch, bDiff] = await Promise.all([
                 fetchRatio('DIGITUNDER', quotedStake, 7),
                 fetchRatio('DIGITUNDER', quotedStake, 8),
                 fetchRatio('DIGITUNDER', quotedStake, 6),
                 fetchRatio('DIGITUNDER', quotedStake, 5),
                 fetchRatio('DIGITEVEN', quotedStake),
+                fetchRatio('DIGITMATCH', quotedStake, 0),
+                fetchRatio('DIGITDIFF', quotedStake, 0),
                 needBenchmark ? fetchRatio('DIGITUNDER', 10, 7) : Promise.resolve(null),
                 needBenchmark ? fetchRatio('DIGITUNDER', 10, 8) : Promise.resolve(null),
                 needBenchmark ? fetchRatio('DIGITUNDER', 10, 6) : Promise.resolve(null),
                 needBenchmark ? fetchRatio('DIGITUNDER', 10, 5) : Promise.resolve(null),
                 needBenchmark ? fetchRatio('DIGITEVEN', 10) : Promise.resolve(null),
+                needBenchmark ? fetchRatio('DIGITMATCH', 10, 0) : Promise.resolve(null),
+                needBenchmark ? fetchRatio('DIGITDIFF', 10, 0) : Promise.resolve(null),
             ]);
 
-            const supported = Boolean(r70 || r50 || r60 || r80 || rEven);
+            const supported = Boolean(r70 || r50 || r60 || r80 || rEven || rMatch || rDiff);
             setSymbolSupportsDigits(supported);
             const current = livePayoutsRef.current;
             const nextPayouts: LiveDigitPayoutMap = {
@@ -707,6 +974,8 @@ export function useDerivApiDigitsState() {
                 payout60: r60 ?? current.payout60,
                 payout50: r50 ?? current.payout50,
                 payoutEvenOdd: rEven ?? r50 ?? current.payoutEvenOdd ?? current.payout50,
+                payoutMatch: rMatch ?? current.payoutMatch ?? 7.9,
+                payoutDiff: rDiff ?? current.payoutDiff ?? 0.09,
                 quotedStakeUsd: quotedStake,
                 benchmarkPayout70: (needBenchmark ? b70 : r70) ?? current.benchmarkPayout70 ?? r70 ?? current.payout70,
                 benchmarkPayout80: (needBenchmark ? b80 : r80) ?? current.benchmarkPayout80 ?? r80 ?? current.payout80,
@@ -718,6 +987,8 @@ export function useDerivApiDigitsState() {
                     rEven ??
                     current.payoutEvenOdd ??
                     current.payout50,
+                benchmarkPayoutMatch: (needBenchmark ? bMatch : rMatch) ?? current.benchmarkPayoutMatch ?? rMatch ?? current.payoutMatch ?? 7.9,
+                benchmarkPayoutDiff: (needBenchmark ? bDiff : rDiff) ?? current.benchmarkPayoutDiff ?? rDiff ?? current.payoutDiff ?? 0.09,
                 source: supported ? 'DERIV_LIVE_PROPOSAL' : current.source,
                 updatedAtMs: Date.now(),
             };
@@ -729,28 +1000,194 @@ export function useDerivApiDigitsState() {
         }
     }, [makeRequest]);
 
-    const reconcilePendingContracts = useCallback(async (): Promise<number> => {
+    const reconcilePendingContracts = useCallback(async (options?: { forceFullCheck?: boolean }): Promise<number> => {
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return 0;
         const activeAcc = accountTypeRef.current;
         const pendingOps = operationsLogRef.current.filter((op: any) => {
             if (op.status !== 'pending' || !op.id) return false;
             return !op.accountType || op.accountType === activeAcc;
         });
-        if (pendingOps.length === 0) return 0;
+        const hasUnknown = hasUnknownOrderStateRef.current || pendingUnknownOrdersRef.current.length > 0;
+        const shouldQueryBrokerTables = hasUnknown || pendingOps.length > 0 || Boolean(options?.forceFullCheck);
+
+        if (!shouldQueryBrokerTables) return 0;
 
         let reconciled = 0;
+        const unrecoverableGhostIds = new Set<number>();
+
+        // 1) Consulta direta aos contratos pendentes já conhecidos
         for (const op of pendingOps.slice(0, 10)) {
             const res: any = await makeRequest({ proposal_open_contract: 1, contract_id: op.id }, 6000);
             if (res?.proposal_open_contract) {
                 const poc = res.proposal_open_contract;
-                if (poc.is_sold === 1 || poc.status === 'won' || poc.status === 'lost') {
+                if (poc.is_sold === 1 || poc.is_expired === 1 || poc.status === 'won' || poc.status === 'lost') {
                     settleContractFromDeriv(poc);
                     reconciled += 1;
                 }
+            } else if (res?.error) {
+                const errCode = String(res.error.code || '');
+                const errMsg = String(res.error.message || '');
+                if (/InvalidContractID|ContractNotFound|NotFound|NoSuchContract|PermissionDenied/i.test(`${errCode} ${errMsg}`)) {
+                    unrecoverableGhostIds.add(op.id);
+                }
             }
         }
+
+        // 2) Consulta portfolio (contratos abertos) e profit_table (liquidados) para recuperar compras em estado desconhecido
+        const [portfolioRes, profitTableRes]: [any, any] = await Promise.all([
+            makeRequest({ portfolio: 1 }, 8000),
+            makeRequest({ profit_table: 1, description: 1, limit: 50 }, 8000),
+        ]);
+
+        const unknownOrders = [...pendingUnknownOrdersRef.current];
+        const earliestUnknownEpoch = unknownOrders.length > 0
+            ? Math.min(...unknownOrders.map(o => o.sentAtEpoch))
+            : null;
+
+        // 2a) Contratos ainda abertos no portfolio da Deriv
+        const openPortfolioIds = new Set<number>();
+        if (!portfolioRes?.error && Array.isArray(portfolioRes?.portfolio?.contracts)) {
+            for (const c of portfolioRes.portfolio.contracts) {
+                const cid = Number(c?.contract_id);
+                if (Number.isFinite(cid)) openPortfolioIds.add(cid);
+            }
+            const openDigitContracts = portfolioRes.portfolio.contracts.filter((c: any) =>
+                String(c?.contract_type || inferDigitContractTypeFromShortcode(c?.shortcode) || '').startsWith('DIGIT')
+            );
+            for (const c of openDigitContracts) {
+                const cid = Number(c.contract_id);
+                if (!Number.isFinite(cid)) continue;
+                const alreadyKnown = operationsLogRef.current.some(op => op.id === cid);
+                if (!alreadyKnown) {
+                    const cType = (String(c.contract_type || inferDigitContractTypeFromShortcode(c.shortcode) || 'DIGITUNDER')) as DigitContractType;
+                    const sym = String(c.symbol || c.underlying || inferSymbolFromShortcode(c.shortcode) || activeSymbolRef.current || '1HZ10V');
+                    const matchedUnknown = unknownOrders.find(u => u.symbol === sym && u.contractType === cType) ?? unknownOrders[0];
+                    const purchaseEpoch = Number(c.date_start || c.purchase_time || Math.floor(Date.now() / 1000));
+                    const expiryEpoch = Number(c.expiry_time || purchaseEpoch + 2);
+                    const direction = (cType.includes('MATCH') || cType.includes('EVEN') || cType.includes('OVER')) ? 'rise' : 'fall';
+                    const pendingOp: Operation & { last_digit_prediction?: number; accountType?: AccountType } = {
+                        id: cid,
+                        asset: sym,
+                        direction,
+                        stake: Number(c.buy_price ?? matchedUnknown?.stakeUsd ?? MIN_DERIV_DIGIT_STAKE_USD),
+                        status: 'pending',
+                        timestamp: new Date(purchaseEpoch * 1000).toISOString(),
+                        duration: matchedUnknown?.duration ?? 1,
+                        durationUnit: matchedUnknown?.durationUnit ?? 't',
+                        initiator: matchedUnknown?.initiator ?? 'Piloto',
+                        entryPrice: 0,
+                        isSellable: false,
+                        expirationTime: expiryEpoch * 1000,
+                        contractType: cType,
+                        strategy: matchedUnknown?.strategy ?? 'Reconciliado (Portfolio)',
+                        last_digit_prediction: matchedUnknown?.barrier,
+                        accountType: activeAcc,
+                    };
+                    setAndPersistOperationsLog(prevLog => [pendingOp, ...prevLog]);
+                }
+                const pocRes: any = await makeRequest({ proposal_open_contract: 1, contract_id: cid }, 6000);
+                if (pocRes?.proposal_open_contract) {
+                    const poc = pocRes.proposal_open_contract;
+                    if (poc.is_sold === 1 || poc.status === 'won' || poc.status === 'lost') {
+                        settleContractFromDeriv(poc, { insertIfMissing: true });
+                        reconciled += 1;
+                    }
+                }
+            }
+        }
+
+        // 2b) Contratos já liquidados na profit_table da Deriv
+        if (!profitTableRes?.error && Array.isArray(profitTableRes?.profit_table?.transactions)) {
+            for (const tx of profitTableRes.profit_table.transactions) {
+                const cid = Number(tx?.contract_id);
+                if (!Number.isFinite(cid)) continue;
+
+                const existing = operationsLogRef.current.find(op => op.id === cid);
+                if (existing && existing.status !== 'pending') continue;
+
+                const txType = inferDigitContractTypeFromShortcode(tx.shortcode);
+                const txSym = inferSymbolFromShortcode(tx.shortcode);
+                const purchaseTime = Number(tx.purchase_time || 0);
+                const matchesUnknown =
+                    earliestUnknownEpoch !== null &&
+                    purchaseTime >= earliestUnknownEpoch - 15 &&
+                    Boolean(txType || String(tx.shortcode || '').toUpperCase().includes('DIGIT'));
+
+                if (!existing && !matchesUnknown) continue;
+
+                const matchedUnknown = unknownOrders.find(
+                    u => (!txSym || u.symbol === txSym) && (!txType || u.contractType === txType)
+                ) ?? unknownOrders[0];
+
+                const buyPrice = Number(tx.buy_price ?? existing?.stake ?? matchedUnknown?.stakeUsd ?? 0);
+                const sellPrice = Number(tx.sell_price ?? 0);
+                const profit = Number((sellPrice - buyPrice).toFixed(2));
+                const won = sellPrice > buyPrice || profit > 0;
+
+                settleContractFromDeriv(
+                    {
+                        contract_id: cid,
+                        is_sold: 1,
+                        status: won ? 'won' : 'lost',
+                        buy_price: buyPrice,
+                        payout: sellPrice,
+                        sell_price: sellPrice,
+                        profit,
+                        purchase_time: purchaseTime || Math.floor(Date.now() / 1000),
+                        sell_time: Number(tx.sell_time || purchaseTime || Math.floor(Date.now() / 1000)),
+                        contract_type: existing?.contractType || txType || matchedUnknown?.contractType || 'DIGITUNDER',
+                        underlying: existing?.asset || txSym || matchedUnknown?.symbol || activeSymbolRef.current,
+                        shortcode: tx.shortcode,
+                    },
+                    {
+                        insertIfMissing: true,
+                        fallbackMeta: {
+                            asset: existing?.asset || txSym || matchedUnknown?.symbol || activeSymbolRef.current || '1HZ10V',
+                            contractType: (existing?.contractType || txType || matchedUnknown?.contractType || 'DIGITUNDER') as DigitContractType,
+                            stake: buyPrice > 0 ? buyPrice : matchedUnknown?.stakeUsd,
+                            duration: matchedUnknown?.duration ?? 1,
+                            durationUnit: matchedUnknown?.durationUnit ?? 't',
+                            initiator: matchedUnknown?.initiator ?? 'Piloto',
+                            strategy: existing?.strategy || matchedUnknown?.strategy || 'Reconciliado (Profit Table)',
+                            last_digit_prediction: (existing as any)?.last_digit_prediction ?? matchedUnknown?.barrier,
+                            accountType: activeAcc,
+                        },
+                    }
+                );
+                reconciled += 1;
+            }
+        }
+
+        // 2c) Remove pendências fantasma (ex.: contrato antigo/de outra conta rejeitado por InvalidContractID e ausente do portfolio)
+        if (!portfolioRes?.error && unrecoverableGhostIds.size > 0) {
+            const ghostToRemove = Array.from(unrecoverableGhostIds).filter((id) => !openPortfolioIds.has(id));
+            if (ghostToRemove.length > 0) {
+                const ghostSet = new Set(ghostToRemove);
+                setAndPersistOperationsLog(prevLog =>
+                    prevLog.filter(op => !(op.status === 'pending' && ghostSet.has(op.id)))
+                );
+                addEvent(
+                    `${ghostToRemove.length} pendência(s) antiga(s) inválida(s) removida(s) após confirmação da Deriv.`,
+                    'info'
+                );
+            }
+        }
+
+        // Só libera o bloqueio de "estado desconhecido" quando portfolio e profit_table responderam sem erro
+        if (hasUnknown && !portfolioRes?.error && !profitTableRes?.error) {
+            pendingUnknownOrdersRef.current = [];
+            setHasUnknownOrderState(false);
+            setUnknownOrderMessage(null);
+            addEvent(
+                reconciled > 0
+                    ? `Reconciliação concluída: ${reconciled} contrato(s) confirmado(s) via portfolio/profit_table.`
+                    : 'Reconciliação portfolio/profit_table concluída: nenhuma ordem órfã encontrada.',
+                'info'
+            );
+        }
+
         return reconciled;
-    }, [makeRequest, settleContractFromDeriv]);
+    }, [addEvent, makeRequest, setAndPersistOperationsLog, settleContractFromDeriv]);
 
     const startConnectionMonitor = useCallback(() => {
         if (pingIntervalRef.current) clearInterval(pingIntervalRef.current);
@@ -1040,6 +1477,8 @@ export function useDerivApiDigitsState() {
                             message: `Conexão perdida durante o contrato #${contractId} — reconciliação automática ao reconectar.`,
                             buyAckMs: waiter.buyAckMs,
                             verifiedByDeriv: false,
+                            executionState: 'unknown',
+                            unknownState: true,
                         });
                     });
                     settlementWaitersRef.current.clear();
@@ -1095,13 +1534,22 @@ export function useDerivApiDigitsState() {
         buyAckMs?: number;
         buySentAtMs: number;
         sanitizedStake: number;
+        executionState?: 'settled' | 'rejected' | 'unknown';
+        unknownState?: boolean;
     }> => {
         const buySentAtMs = Date.now();
         const sanitizedStake = Math.max(MIN_DERIV_DIGIT_STAKE_USD, parseFloat(params.stake.toFixed(2)));
         const sanitizedDuration = Math.max(1, Math.round(params.duration));
 
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-            return { ok: false, message: "A conexão WebSocket com a Deriv não está ativa.", buySentAtMs, sanitizedStake };
+            return {
+                ok: false,
+                message: "A conexão WebSocket com a Deriv não está ativa.",
+                buySentAtMs,
+                sanitizedStake,
+                executionState: 'rejected',
+                unknownState: false,
+            };
         }
 
         if (['DIGITMATCH', 'DIGITDIFF', 'DIGITOVER', 'DIGITUNDER'].includes(params.contractType)) {
@@ -1111,6 +1559,8 @@ export function useDerivApiDigitsState() {
                     message: `O dígito (barreira) é obrigatório para o contrato ${params.contractType}.`,
                     buySentAtMs,
                     sanitizedStake,
+                    executionState: 'rejected',
+                    unknownState: false,
                 };
             }
         }
@@ -1128,6 +1578,40 @@ export function useDerivApiDigitsState() {
             commonParams.barrier = String(params.barrier);
         }
 
+        const markUnknownBuyState = (rawErrorMessage?: string) => {
+            const detail =
+                `Estado desconhecido após envio do buy (${rawErrorMessage || 'timeout ou queda de conexão'}). ` +
+                `Nenhuma segunda compra foi enviada — conferindo portfolio e profit_table antes de operar novamente.`;
+            pendingUnknownOrdersRef.current = [
+                ...pendingUnknownOrdersRef.current,
+                {
+                    symbol: params.symbol,
+                    contractType: params.contractType,
+                    stakeUsd: sanitizedStake,
+                    sentAtEpoch: Math.floor(buySentAtMs / 1000),
+                    duration: sanitizedDuration,
+                    durationUnit: params.durationUnit,
+                    initiator: params.initiator,
+                    barrier: params.barrier,
+                    strategy: params.strategy,
+                },
+            ];
+            setHasUnknownOrderState(true);
+            setUnknownOrderMessage(detail);
+            addEvent(detail, 'warning');
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+                void reconcilePendingContracts({ forceFullCheck: true });
+            }
+            return {
+                ok: false,
+                message: detail,
+                buySentAtMs,
+                sanitizedStake,
+                executionState: 'unknown' as const,
+                unknownState: true,
+            };
+        };
+
         // 1) Tenta execução direta em 1 RTT (menor lag possível) com `underlying_symbol` (OTP v3)
         let buyResponse: any = await makeRequest({
             buy: 1,
@@ -1135,23 +1619,43 @@ export function useDerivApiDigitsState() {
             parameters: { ...commonParams, underlying_symbol: params.symbol },
         }, 15000);
 
-        // 2) Fallback para `symbol` se o endpoint clássico rejeitar `underlying_symbol`
-        if (buyResponse?.error && /underlying_symbol|InputValidationFailed/i.test(String(buyResponse.error.message || buyResponse.error.code || ''))) {
+        if (buyResponse?.error && isUncertainBuyTransportError(buyResponse.error)) {
+            return markUnknownBuyState(buyResponse.error.message);
+        }
+
+        // 2) Fallback para `symbol` SOMENTE em rejeição explícita de validação sobre `underlying_symbol`
+        if (
+            buyResponse?.error &&
+            isExplicitBuyValidationRejection(buyResponse.error) &&
+            /underlying_symbol|InputValidationFailed/i.test(String(buyResponse.error.message || buyResponse.error.code || ''))
+        ) {
             buyResponse = await makeRequest({
                 buy: 1,
                 price: sanitizedStake,
                 parameters: { ...commonParams, symbol: params.symbol },
             }, 15000);
+
+            if (buyResponse?.error && isUncertainBuyTransportError(buyResponse.error)) {
+                return markUnknownBuyState(buyResponse.error.message);
+            }
         }
 
-        // 3) Fallback seguro proposal -> buy caso o contrato exija cotação prévia
-        if (buyResponse?.error && !['InsufficientBalance', 'MarketIsClosed', 'RateLimit', 'AuthorizationRequired', 'DisabledClient'].includes(String(buyResponse.error.code || ''))) {
+        // 3) Fallback proposal -> buy SOMENTE quando a Deriv rejeitar explicitamente por validação
+        //    (InputValidationFailed | ContractBuyValidationError). Nunca reenvia em timeout/queda.
+        if (buyResponse?.error && isExplicitBuyValidationRejection(buyResponse.error)) {
             let propRes: any = await makeRequest({ proposal: 1, ...commonParams, underlying_symbol: params.symbol }, 12000);
-            if (propRes?.error && /underlying_symbol|InputValidationFailed/i.test(String(propRes.error.message || propRes.error.code || ''))) {
+            if (
+                propRes?.error &&
+                isExplicitBuyValidationRejection(propRes.error) &&
+                /underlying_symbol|InputValidationFailed/i.test(String(propRes.error.message || propRes.error.code || ''))
+            ) {
                 propRes = await makeRequest({ proposal: 1, ...commonParams, symbol: params.symbol }, 12000);
             }
             if (!propRes?.error && propRes?.proposal?.id) {
                 buyResponse = await makeRequest({ buy: propRes.proposal.id, price: propRes.proposal.ask_price }, 12000);
+                if (buyResponse?.error && isUncertainBuyTransportError(buyResponse.error)) {
+                    return markUnknownBuyState(buyResponse.error.message);
+                }
             }
         }
 
@@ -1161,13 +1665,15 @@ export function useDerivApiDigitsState() {
                 message: buyResponse.error.message || 'Erro ao executar compra na Deriv.',
                 buySentAtMs,
                 sanitizedStake,
+                executionState: 'rejected',
+                unknownState: false,
             };
         }
 
         const buyResult = buyResponse?.buy;
         const contractId = Number(buyResult?.contract_id);
         if (!contractId || !Number.isFinite(contractId)) {
-            return { ok: false, message: 'Deriv não retornou contract_id na compra.', buySentAtMs, sanitizedStake };
+            return markUnknownBuyState('Deriv não retornou contract_id na resposta da compra.');
         }
 
         const buyAckMs = Math.max(1, Date.now() - buySentAtMs);
@@ -1240,8 +1746,10 @@ export function useDerivApiDigitsState() {
             buyAckMs,
             buySentAtMs,
             sanitizedStake: Number(buyResult.buy_price ?? sanitizedStake),
+            executionState: 'settled',
+            unknownState: false,
         };
-    }, [makeRequest, recordBuyAck, setAndPersistOperationsLog]);
+    }, [addEvent, makeRequest, reconcilePendingContracts, recordBuyAck, setAndPersistOperationsLog]);
 
     const executeTrade = useCallback(async (
         contractType: DigitContractType,
@@ -1300,6 +1808,8 @@ export function useDerivApiDigitsState() {
                 success: false,
                 message: buyRes.message,
                 verifiedByDeriv: false,
+                executionState: buyRes.executionState ?? 'rejected',
+                unknownState: Boolean(buyRes.unknownState),
             };
         }
 
@@ -1372,6 +1882,8 @@ export function useDerivApiDigitsState() {
                         message: `Timeout aguardando confirmação final da Deriv para #${contractId}. Verifique o histórico antes de continuar.`,
                         buyAckMs: buyRes.buyAckMs,
                         verifiedByDeriv: false,
+                        executionState: 'unknown',
+                        unknownState: true,
                     });
                 }
             }, Math.max(14000, durationTicks * 2200 + 10000));
@@ -1534,6 +2046,8 @@ export function useDerivApiDigitsState() {
         symbolSupportsDigits,
         refreshLivePayouts,
         reconcilePendingContracts,
+        hasUnknownOrderState,
+        unknownOrderMessage,
         executionTelemetry,
         sellContract,
         clearActiveContracts,
@@ -1548,15 +2062,16 @@ export function useDerivApiDigitsState() {
         tradeAnnotations,
         durationLimits,
         getHistoricalData,
+        fetchPaginatedDigitTicksHistory,
         connectionEvents,
     }), [
         isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, resolvedAccountId,
         accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, activeAsset, livePipSize,
         priceTicks, liveDigitTicks, setAccountType, setTokens, disconnect, reconnect, executeTrade,
         executeAndAwaitDigitTrade, livePayouts, symbolSupportsDigits, refreshLivePayouts, reconcilePendingContracts,
-        executionTelemetry, sellContract, clearActiveContracts,
+        hasUnknownOrderState, unknownOrderMessage, executionTelemetry, sellContract, clearActiveContracts,
         chartData, isChartLoading, chartError, chartType, timePeriod, dataVersion, tradeAnnotations,
-        durationLimits, getHistoricalData, connectionEvents,
+        durationLimits, getHistoricalData, fetchPaginatedDigitTicksHistory, connectionEvents,
     ]);
 
     return contextValue;

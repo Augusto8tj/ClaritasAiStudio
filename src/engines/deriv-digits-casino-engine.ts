@@ -25,7 +25,8 @@ export type CasinoRecoveryMode =
   | 'AMORTIZED_70_SPLIT'
   | 'CLASSIC_70_TURBO'
   | 'SNIPER_80_TO_60'
-  | 'EVEN_ODD_50';
+  | 'EVEN_ODD_50'
+  | 'HISTORIADORA_25';
 
 export type CasinoDirectionMode = 'UNDER_7' | 'OVER_2' | 'AUTO_BALANCE';
 
@@ -42,6 +43,10 @@ export interface LiveDigitPayoutMap {
   payout50: number;
   /** Retorno líquido por $1 apostado em contrato Par/Ímpar (DIGITEVEN / DIGITODD) no stake base atual. Ex: 0.95 = +95%. */
   payoutEvenOdd?: number;
+  /** Retorno líquido por $1 apostado em contrato Combina (DIGITMATCH, 10% teórico). Ex: 7.90 = +790%. */
+  payoutMatch?: number;
+  /** Retorno líquido por $1 apostado em contrato Difere (DIGITDIFF, 90% teórico). Ex: 0.09 = +9%. */
+  payoutDiff?: number;
   /** Stake USD usado na cotação ao vivo dos contratos de entrada (captura arredondamento de centavos da Deriv). */
   quotedStakeUsd?: number;
   /** Payouts de referência em stake maior ($10) sem distorção de arredondamento de centavos (usados em passos de recuperação e diagnóstico). */
@@ -50,6 +55,8 @@ export interface LiveDigitPayoutMap {
   benchmarkPayout60?: number;
   benchmarkPayout50?: number;
   benchmarkPayoutEvenOdd?: number;
+  benchmarkPayoutMatch?: number;
+  benchmarkPayoutDiff?: number;
   /** Origem da calibração: cotação ao vivo da Deriv ou estimativa padrão inicial. */
   source: 'DERIV_LIVE_PROPOSAL' | 'DEFAULT_ESTIMATE';
   updatedAtMs: number | null;
@@ -61,12 +68,16 @@ export const DEFAULT_LIVE_DIGIT_PAYOUTS: LiveDigitPayoutMap = {
   payout60: 0.62,
   payout50: 0.95,
   payoutEvenOdd: 0.95,
+  payoutMatch: 7.9,
+  payoutDiff: 0.09,
   quotedStakeUsd: 1.0,
   benchmarkPayout70: 0.39,
   benchmarkPayout80: 0.22,
   benchmarkPayout60: 0.62,
   benchmarkPayout50: 0.95,
   benchmarkPayoutEvenOdd: 0.95,
+  benchmarkPayoutMatch: 7.9,
+  benchmarkPayoutDiff: 0.09,
   source: 'DEFAULT_ESTIMATE',
   updatedAtMs: null,
 };
@@ -89,6 +100,16 @@ export interface DigitsCasinoConfig {
   trailingProfitLockRatio?: number;
   /** Gatilho mínimo de ativação como fração do Stop-Win (padrão 0.40 = 40% do Stop-Win, respeitando folga para G0). */
   trailingProfitActivationPct?: number;
+  /** ID da hipótese ativa na estratégia Historiadora (ou MARKOV_TRAINED_10X10). */
+  historianRuleId?: string | null;
+  /** Perfil de operação da Historiadora v2 (AUTO_TOURNAMENT coloca os 3 perfis em concorrência automática; Conta Real sempre respeita a Trava Científica). */
+  historianProfile?: 'AUTO_TOURNAMENT' | 'STRICT_SCIENTIFIC' | 'ADAPTIVE_PULSE_DEMO' | 'RULE_REPLAY_DEMO';
+  /** Sensibilidade do Pulso Adaptativo Multi-Contrato em Demo (CONSERVATIVE | BALANCED | ACTIVE). */
+  historianSensitivity?: 'CONSERVATIVE' | 'BALANCED' | 'ACTIVE';
+  /** Famílias de contrato habilitadas no Pulso Adaptativo Multi-Contrato (todo o leque Deriv.com). */
+  historianEnabledBuckets?: Array<'EVEN_ODD' | 'OU_50' | 'OU_60' | 'OU_70' | 'OU_80' | 'DIFF' | 'MATCH'>;
+  /** Retrocompatibilidade: libera modo exploratório em Demo (espelhado com historianProfile). */
+  historianAllowDemoOverride?: boolean;
 }
 
 export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
@@ -105,6 +126,11 @@ export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
   trailingProfitLockEnabled: true,
   trailingProfitLockRatio: 0.7,
   trailingProfitActivationPct: 0.4,
+  historianRuleId: 'MARKOV_TRAINED_10X10',
+  historianProfile: 'AUTO_TOURNAMENT',
+  historianSensitivity: 'BALANCED',
+  historianEnabledBuckets: ['EVEN_ODD', 'OU_50', 'OU_60', 'OU_70', 'OU_80', 'DIFF', 'MATCH'],
+  historianAllowDemoOverride: true,
 };
 
 export interface CasinoSessionState {
@@ -137,6 +163,8 @@ export interface CasinoSessionState {
     | 'MAX_ALTERNATION_PAUSE'
     | null;
   lastEventNote: string | null;
+  /** IDs de contratos já aplicados ao estado da sessão (garante idempotência na reconciliação). */
+  appliedContractIds?: number[];
 }
 
 export interface TrailingProfitLockStatus {
@@ -161,6 +189,26 @@ export interface RecoveryLadderRow {
   cumulativeRiskUsd: number;
   netProfitIfWinUsd: number;
   remainingDebtIfWinUsd: number;
+  /** Verdadeiro quando o risco acumulado do ciclo ultrapassa o Stop-Loss configurado (degrau nunca enviado a partir de PnL $0). */
+  blockedByStopLoss: boolean;
+}
+
+export interface HistorianOrderSignal {
+  contractType: DigitContractCode;
+  barrier?: number;
+  contractLabel: string;
+  reason: string;
+}
+
+export interface HistorianOrderInput {
+  /** Verdadeiro se a hipótese foi APROVADA no holdout 30% + BH ou liberada explicitamente em Demo exploratório. */
+  gateOpen: boolean;
+  /** Mensagem explicativa quando a Trava de Honestidade bloqueia a entrada G0. */
+  gateMessage: string;
+  /** Nome curto da hipótese ativa. */
+  ruleName?: string;
+  /** Sinal vivo calculado no bloco atual dos últimos 25 dígitos (null = aguardando gatilho). */
+  liveSignal: HistorianOrderSignal | null;
 }
 
 export interface NextCasinoOrderPlan {
@@ -178,6 +226,7 @@ export interface NextCasinoOrderPlan {
   stopTriggered: CasinoSessionState['stopReason'];
   insufficientBalance?: boolean;
   cycleExposureCapped?: boolean;
+  historianGateBlocked?: boolean;
 }
 
 export interface SettledDigitTradeInput {
@@ -206,7 +255,15 @@ export interface MonteCarloSimulationResult {
   stopLossHitRatePct: number;
   timeoutRatePct: number;
   positiveCloseRatePct: number;
+  positiveCloseCi95LowPct: number;
+  positiveCloseCi95HighPct: number;
   avgFinalPnlUsd: number;
+  expectedValueUsd: number;
+  evCi95LowUsd: number;
+  evCi95HighUsd: number;
+  avgVolumeStakedUsd: number;
+  expectedRoiOnVolumePct: number;
+  cvar5Usd: number;
   medianFinalPnlUsd: number;
   p10PnlUsd: number;
   p90PnlUsd: number;
@@ -269,8 +326,8 @@ export const CASINO_STRATEGY_PROFILES: StrategyProfileMeta[] = [
     entryWinProbPct: 70,
     recoveryWinProbPct: 70,
     summary:
-      'Mantém 70% de probabilidade em TODOS os ticks (chance de 4 erros seguidos de apenas 0,81%), dividindo a recuperação do déficit em 2 acertos suaves sem explodir o stake.',
-    highlight: '70% em todo tick · 99,19% sobrevivência',
+      'Mantém 70% de chance em todos os ticks, dividindo a recuperação do déficit em 2 acertos menores. Como vitórias parciais alongam o ciclo, o risco real de estouro é maior que 4 perdas seguidas puras (ex.: ~1,5% em vez de 0,81%).',
+    highlight: '70% em todo tick · Recuperação em 2 acertos (~98,5% ciclo)',
   },
   {
     id: 'SNIPER_80_TO_60',
@@ -301,6 +358,16 @@ export const CASINO_STRATEGY_PROFILES: StrategyProfileMeta[] = [
     summary:
       'Recupera 100% do ciclo em 1 único acerto mantendo 70% (Over 2 / Under 7). Maior retorno por ciclo, porém exige banca maior para sustentar até G3 (~$22).',
     highlight: 'Recuperação em 1 tiro · Exige banca maior',
+  },
+  {
+    id: 'HISTORIADORA_25',
+    name: 'Historiadora Quant v2 — Arena Autônoma (3 Perfis · 40 Contratos)',
+    shortName: 'Historiadora v2',
+    entryWinProbPct: 50,
+    recoveryWinProbPct: 50,
+    summary:
+      'Totalmente autônoma: ao selecionar, calibra automaticamente 10.000 ticks reais, Markov 10×10, controle aleatório e coloca os 3 perfis (Científico, Pulso Adaptativo e Modelo Estatístico) em concorrência a cada rodada sobre todos os 40 contratos de dígitos da Deriv.com. Basta clicar em Iniciar Piloto.',
+    highlight: 'Arena 3 Perfis · Auto-Calibração · 40 Contratos Deriv',
   },
 ];
 
@@ -510,7 +577,7 @@ function resolveStepContractSpec(
     payouts.benchmarkPayoutEvenOdd ?? payouts.payoutEvenOdd ?? payouts.benchmarkPayout50 ?? payouts.payout50
   );
 
-  if (mode === 'EVEN_ODD_50') {
+  if (mode === 'EVEN_ODD_50' || mode === 'HISTORIADORA_25') {
     const payoutRatio = stepIndex === 0 ? pEvenOddEntry : pEvenOddRec;
     return side === 'UNDER'
       ? {
@@ -651,6 +718,7 @@ export function createInitialCasinoSessionState(): CasinoSessionState {
     worstLossStreak: 0,
     stopReason: null,
     lastEventNote: null,
+    appliedContractIds: [],
   };
 }
 
@@ -695,18 +763,16 @@ export function computeTrailingProfitLockStatus(
   };
 }
 
-/**
- * Calcula exatamente a escada completa (G0 até Gmax) para exibição transparente na interface
- * e análise de exposição máxima antes de arriscar qualquer centavo.
- */
-export function previewRecoveryLadder(
+function buildRecoveryLadderCore(
   config: DigitsCasinoConfig,
   payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
 ): {
   rows: RecoveryLadderRow[];
   totalMaxExposureUsd: number;
-  cycleSurvivalPct: number;
-  bustProbabilityPct: number;
+  effectiveMaxReachableStep: number;
+  effectiveMaxExposureUsd: number;
+  hasStopLossBlockedSteps: boolean;
+  consecutiveLossProb: number;
 } {
   const baseStake = clampStake(config.baseStakeUsd);
   const maxSteps = Math.max(0, Math.min(5, Math.round(config.maxMartingaleSteps)));
@@ -734,6 +800,7 @@ export function previewRecoveryLadder(
 
     cumulativeRisk = roundCents(cumulativeRisk + stakeUsd);
     consecutiveLossProb *= 1 - spec.winProb;
+    const blockedByStopLoss = config.stopLossUsd > 0 && cumulativeRisk > config.stopLossUsd + 0.005;
 
     rows.push({
       step,
@@ -747,30 +814,223 @@ export function previewRecoveryLadder(
       cumulativeRiskUsd: cumulativeRisk,
       netProfitIfWinUsd: netAfterDebt,
       remainingDebtIfWinUsd,
+      blockedByStopLoss,
     });
   }
 
-  const bustProbabilityPct = Number((consecutiveLossProb * 100).toFixed(2));
-  const cycleSurvivalPct = Number(((1 - consecutiveLossProb) * 100).toFixed(2));
+  const reachableRows = rows.filter((r) => !r.blockedByStopLoss);
+  const effectiveMaxReachableStep =
+    reachableRows.length > 0 ? reachableRows[reachableRows.length - 1]!.step : -1;
+  const effectiveMaxExposureUsd =
+    reachableRows.length > 0 ? reachableRows[reachableRows.length - 1]!.cumulativeRiskUsd : 0;
+  const hasStopLossBlockedSteps = rows.some((r) => r.blockedByStopLoss);
 
   return {
     rows,
     totalMaxExposureUsd: cumulativeRisk,
-    cycleSurvivalPct,
-    bustProbabilityPct,
+    effectiveMaxReachableStep,
+    effectiveMaxExposureUsd,
+    hasStopLossBlockedSteps,
+    consecutiveLossProb,
   };
 }
 
 /**
+ * Calcula a probabilidade EXATA de estouro de um ciclo individual considerando vitórias parciais,
+ * recuo de degrau (`cycleStep - 1`), teto de martingales, teto de exposição e trava de alternâncias W/L.
+ * Para modos sem amortização parcial, reduz-se exatamente ao produto das probabilidades de perda consecutiva.
+ */
+function computeExactSingleCycleOutcomeProbabilities(
+  config: DigitsCasinoConfig,
+  payouts: LiveDigitPayoutMap,
+  ladderCap: number,
+  naiveConsecutiveLossProb: number
+): { bustProb: number; alternationStopProb: number } {
+  if (config.mode !== 'AMORTIZED_70_SPLIT') {
+    return { bustProb: naiveConsecutiveLossProb, alternationStopProb: 0 };
+  }
+
+  const baseStake = clampStake(config.baseStakeUsd);
+  const maxSteps = Math.max(0, Math.min(5, Math.round(config.maxMartingaleSteps)));
+  const maxAlternations = Math.max(1, Math.round(config.maxAlternations));
+  const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
+  const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
+
+  const memo = new Map<string, { bustProb: number; altProb: number }>();
+  const MAX_DEPTH = 32;
+
+  const solve = (
+    cycleStep: number,
+    debtCents: number,
+    altCount: number,
+    lastOutcome: 'won' | 'lost' | null,
+    depth: number
+  ): { bustProb: number; altProb: number } => {
+    if (debtCents <= 0 && depth > 0) return { bustProb: 0, altProb: 0 };
+    if (depth >= MAX_DEPTH) return { bustProb: 0, altProb: 0 };
+
+    const key = `${cycleStep}|${debtCents}|${altCount}|${lastOutcome ?? 'n'}|${depth}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    const cycleDebtUsd = debtCents / 100;
+    const stepIndex = Math.max(0, Math.min(maxSteps, cycleStep));
+    const spec = resolveStepContractSpec(config.mode, config.direction, stepIndex, payouts, []);
+
+    let stakeUsd = baseStake;
+    if (cycleDebtUsd > 0.005) {
+      const desiredGain =
+        spec.recoveryFraction < 1
+          ? cycleDebtUsd * spec.recoveryFraction + baseTargetProfit * 0.65
+          : cycleDebtUsd + baseTargetProfit;
+      stakeUsd = clampStake(desiredGain / spec.payoutRatio);
+      const maxAllowedCycleRisk = roundCents(ladderCap + 0.05);
+      if (roundCents(cycleDebtUsd + stakeUsd) > maxAllowedCycleRisk) {
+        if (config.onMaxGaleReached === 'PAUSE_SESSION') {
+          const hit = { bustProb: 1, altProb: 0 };
+          memo.set(key, hit);
+          return hit;
+        }
+        const remainingRoom = roundCents(ladderCap - cycleDebtUsd);
+        stakeUsd = remainingRoom >= MIN_DERIV_DIGIT_STAKE_USD ? clampStake(remainingRoom) : baseStake;
+      }
+    }
+
+    const pWin = spec.winProb;
+    const pLoss = 1 - pWin;
+    const wasInRecovery = cycleDebtUsd > 0.005 || cycleStep > 0;
+
+    // Ramo de vitória
+    const winAltCount =
+      wasInRecovery && lastOutcome === 'lost' ? altCount + 1 : altCount;
+    const winProfit = roundCents(stakeUsd * spec.payoutRatio);
+    const debtAfterWin = roundCents(cycleDebtUsd - winProfit);
+    let winRes = { bustProb: 0, altProb: 0 };
+    if (debtAfterWin > 0.005) {
+      if (winAltCount >= maxAlternations) {
+        // Trava de alternância encerra o ciclo sem estourar a escada (alternationStops)
+        winRes = { bustProb: 0, altProb: 1 };
+      } else {
+        winRes = solve(
+          Math.max(1, cycleStep - 1),
+          Math.round(debtAfterWin * 100),
+          winAltCount,
+          'won',
+          depth + 1
+        );
+      }
+    }
+
+    // Ramo de derrota
+    const lossAltCount =
+      wasInRecovery && lastOutcome === 'won' ? altCount + 1 : altCount;
+    const debtAfterLoss = roundCents(cycleDebtUsd + stakeUsd);
+    const nextStep = cycleStep + 1;
+    let lossRes = { bustProb: 0, altProb: 0 };
+    if (nextStep > maxSteps || debtAfterLoss >= roundCents(ladderCap - 0.02)) {
+      // Estouro real do ciclo (bustedCycles: maxMartingaleSteps ou ladderCap)
+      lossRes = { bustProb: 1, altProb: 0 };
+    } else if (lossAltCount >= maxAlternations) {
+      lossRes = { bustProb: 0, altProb: 1 };
+    } else {
+      lossRes = solve(
+        nextStep,
+        Math.round(debtAfterLoss * 100),
+        lossAltCount,
+        'lost',
+        depth + 1
+      );
+    }
+
+    const result = {
+      bustProb: pWin * winRes.bustProb + pLoss * lossRes.bustProb,
+      altProb: pWin * winRes.altProb + pLoss * lossRes.altProb,
+    };
+    memo.set(key, result);
+    return result;
+  };
+
+  const out = solve(0, 0, 0, null, 0);
+  return { bustProb: out.bustProb, alternationStopProb: out.altProb };
+}
+
+/**
+ * Calcula exatamente a escada completa (G0 até Gmax) para exibição transparente na interface
+ * e análise de exposição máxima antes de arriscar qualquer centavo.
+ */
+export function previewRecoveryLadder(
+  config: DigitsCasinoConfig,
+  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
+): {
+  rows: RecoveryLadderRow[];
+  totalMaxExposureUsd: number;
+  effectiveMaxReachableStep: number;
+  effectiveMaxExposureUsd: number;
+  hasStopLossBlockedSteps: boolean;
+  cycleSurvivalPct: number;
+  bustProbabilityPct: number;
+  naiveConsecutiveBustPct: number;
+  alternationStopProbPct: number;
+} {
+  const core = buildRecoveryLadderCore(config, payouts);
+  const { bustProb, alternationStopProb } = computeExactSingleCycleOutcomeProbabilities(
+    config,
+    payouts,
+    core.totalMaxExposureUsd,
+    core.consecutiveLossProb
+  );
+  const bustProbabilityPct = Number((bustProb * 100).toFixed(2));
+  const cycleSurvivalPct = Number(((1 - bustProb) * 100).toFixed(2));
+  const naiveConsecutiveBustPct = Number((core.consecutiveLossProb * 100).toFixed(2));
+  const alternationStopProbPct = Number((alternationStopProb * 100).toFixed(2));
+
+  return {
+    rows: core.rows,
+    totalMaxExposureUsd: core.totalMaxExposureUsd,
+    effectiveMaxReachableStep: core.effectiveMaxReachableStep,
+    effectiveMaxExposureUsd: core.effectiveMaxExposureUsd,
+    hasStopLossBlockedSteps: core.hasStopLossBlockedSteps,
+    cycleSurvivalPct,
+    bustProbabilityPct,
+    naiveConsecutiveBustPct,
+    alternationStopProbPct,
+  };
+}
+
+function resolveDynamicContractPayout(
+  contractType: DigitContractCode,
+  barrier: number | undefined,
+  payouts: LiveDigitPayoutMap
+): number {
+  const { winProb } = getWinLossDigitsForContract(contractType, barrier);
+  if (contractType === 'DIGITEVEN' || contractType === 'DIGITODD') {
+    return Math.max(0.75, payouts.payoutEvenOdd ?? payouts.payout50 ?? 0.95);
+  }
+  if (contractType === 'DIGITMATCH') {
+    return Math.max(5.0, payouts.payoutMatch ?? payouts.benchmarkPayoutMatch ?? 7.9);
+  }
+  if (contractType === 'DIGITDIFF') {
+    return Math.max(0.05, payouts.payoutDiff ?? payouts.benchmarkPayoutDiff ?? 0.09);
+  }
+  const bucket = Math.round(winProb * 10);
+  if (bucket === 8) return Math.max(0.12, payouts.payout80);
+  if (bucket === 7) return Math.max(0.25, payouts.payout70);
+  if (bucket === 6) return Math.max(0.45, payouts.payout60);
+  if (bucket === 5) return Math.max(0.75, payouts.payout50);
+  return Math.max(0.05, Number(((1 - 0.025) / Math.max(0.1, winProb) - 1).toFixed(4)));
+}
+
+/**
  * Calcula a próxima ordem exata respeitando Stop-Win, Stop-Loss (incluindo risco da próxima aposta),
- * teto de Martingale, trava de alternância e filtro opcional de ritmo (virtual opposite filter).
+ * teto de Martingale, trava de alternância, Trava de Honestidade da Historiadora e filtro opcional de ritmo.
  */
 export function computeNextCasinoOrder(
   state: CasinoSessionState,
   config: DigitsCasinoConfig,
   payouts: LiveDigitPayoutMap,
   recentDigits: readonly number[],
-  availableBalanceUsd?: number | null
+  availableBalanceUsd?: number | null,
+  historianInput?: HistorianOrderInput | null
 ): NextCasinoOrderPlan {
   const baseStake = clampStake(config.baseStakeUsd);
   const g0Spec = resolveStepContractSpec(
@@ -783,7 +1043,7 @@ export function computeNextCasinoOrder(
   );
   const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
   const stepIndex = Math.max(0, Math.min(config.maxMartingaleSteps, state.cycleStep));
-  const spec = resolveStepContractSpec(
+  let spec = resolveStepContractSpec(
     config.mode,
     config.direction,
     stepIndex,
@@ -791,6 +1051,27 @@ export function computeNextCasinoOrder(
     recentDigits,
     state.lockedCycleSide
   );
+
+  // No modo HISTORIADORA_25 na entrada G0, sobrescreve o contrato pelo sinal vivo da hipótese nos últimos 25 dígitos
+  if (
+    config.mode === 'HISTORIADORA_25' &&
+    stepIndex === 0 &&
+    historianInput?.gateOpen &&
+    historianInput.liveSignal
+  ) {
+    const sig = historianInput.liveSignal;
+    const dynInfo = getWinLossDigitsForContract(sig.contractType, sig.barrier);
+    const dynPayout = resolveDynamicContractPayout(sig.contractType, sig.barrier, payouts);
+    spec = {
+      ...spec,
+      contractType: sig.contractType,
+      barrier: sig.barrier,
+      payoutRatio: dynPayout,
+      benchmarkPayoutRatio: dynPayout,
+      winProb: dynInfo.winProb,
+    };
+  }
+
   const { winDigits, lossDigits } = getWinLossDigitsForContract(spec.contractType, spec.barrier);
   const contractLabel = formatDigitContractLabel(spec.contractType, spec.barrier);
 
@@ -881,7 +1162,7 @@ export function computeNextCasinoOrder(
     stakeUsd = clampStake(desiredGain / spec.payoutRatio);
 
     // Teto rígido de exposição por ciclo (protege contra escalada em zigue-zague W/L no modo Amortizado)
-    const ladder = previewRecoveryLadder(config, payouts);
+    const ladder = buildRecoveryLadderCore(config, payouts);
     const maxAllowedCycleRisk = roundCents(ladder.totalMaxExposureUsd + 0.05);
     if (roundCents(state.cycleDebtUsd + stakeUsd) > maxAllowedCycleRisk) {
       cycleExposureCapped = true;
@@ -984,9 +1265,48 @@ export function computeNextCasinoOrder(
     };
   }
 
+  // 4b. Trava de Honestidade e gatilho de bloco de 25 dígitos para a estratégia HISTORIADORA_25 (apenas entrada G0)
+  if (config.mode === 'HISTORIADORA_25' && stepIndex === 0 && historianInput) {
+    if (!historianInput.gateOpen) {
+      return {
+        shouldTrade: false,
+        reason: historianInput.gateMessage,
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd,
+        stepIndex,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+        cycleExposureCapped,
+        historianGateBlocked: true,
+      };
+    }
+    if (!historianInput.liveSignal) {
+      return {
+        shouldTrade: false,
+        reason: `Historiadora (Bloco 25): aguardando gatilho da hipótese "${historianInput.ruleName || 'selecionada'}" nos últimos 25 dígitos.`,
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd,
+        stepIndex,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+        cycleExposureCapped,
+      };
+    }
+  }
+
   // 5. Filtro opcional de ritmo / virtual opposite filter (só aplicado na entrada G0 para não travar recuperação)
   const filterTicks = Math.max(0, Math.min(3, Math.round(config.virtualOppositeFilter)));
-  if (stepIndex === 0 && filterTicks > 0) {
+  if (stepIndex === 0 && filterTicks > 0 && config.mode !== 'HISTORIADORA_25') {
     const tail = recentDigits.slice(-filterTicks);
     const allOpposite =
       tail.length === filterTicks && tail.every((d) => lossDigits.includes(d));
@@ -1009,12 +1329,16 @@ export function computeNextCasinoOrder(
     }
   }
 
+  const entryReason =
+    config.mode === 'HISTORIADORA_25' && stepIndex === 0 && historianInput?.liveSignal
+      ? `Historiadora G0 · ${historianInput.liveSignal.reason}`
+      : stepIndex === 0
+      ? `Entrada G0 · ${contractLabel} (${Math.round(spec.winProb * 100)}%)`
+      : `Recuperação G${stepIndex} · ${contractLabel} (déficit $${state.cycleDebtUsd.toFixed(2)})`;
+
   return {
     shouldTrade: true,
-    reason:
-      stepIndex === 0
-        ? `Entrada G0 · ${contractLabel} (${Math.round(spec.winProb * 100)}%)`
-        : `Recuperação G${stepIndex} · ${contractLabel} (déficit $${state.cycleDebtUsd.toFixed(2)})`,
+    reason: entryReason,
     contractType: spec.contractType,
     barrier: spec.barrier,
     contractLabel,
@@ -1039,6 +1363,15 @@ export function applySettledTradeToCasinoState(
   settled: SettledDigitTradeInput,
   payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
 ): CasinoSessionState {
+  const contractId =
+    settled.contractId !== undefined && Number.isFinite(Number(settled.contractId))
+      ? Number(settled.contractId)
+      : null;
+  const prevAppliedIds = Array.isArray(prev.appliedContractIds) ? prev.appliedContractIds : [];
+  if (contractId !== null && prevAppliedIds.includes(contractId)) {
+    return prev;
+  }
+
   const baseStake = clampStake(config.baseStakeUsd);
   const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
   const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
@@ -1073,7 +1406,7 @@ export function applySettledTradeToCasinoState(
 
   const outcome: 'won' | 'lost' = settled.won ? 'won' : 'lost';
   const wasInRecovery = prev.cycleDebtUsd > 0.005 || prev.cycleStep > 0;
-  const ladderCap = previewRecoveryLadder(config, payouts).totalMaxExposureUsd;
+  const ladderCap = buildRecoveryLadderCore(config, payouts).totalMaxExposureUsd;
 
   if (wasInRecovery && lastOutcomeInCycle && lastOutcomeInCycle !== outcome) {
     alternationCount += 1;
@@ -1188,6 +1521,8 @@ export function applySettledTradeToCasinoState(
     worstLossStreak,
     stopReason,
     lastEventNote,
+    appliedContractIds:
+      contractId !== null ? [...prevAppliedIds, contractId].slice(-2000) : prevAppliedIds,
   };
 }
 
@@ -1238,6 +1573,7 @@ export function runDigitsMonteCarloSimulation(
   let totalTradesSum = 0;
   let totalWinsSum = 0;
   let totalExecutedTradesSum = 0;
+  let totalVolumeStakedSum = 0;
   let maxDrawdownSum = 0;
   let worstDrawdownUsd = 0;
   let within3Gales = 0;
@@ -1258,6 +1594,7 @@ export function runDigitsMonteCarloSimulation(
     }
 
     let ticksBudget = maxTradesPerSession * Math.max(1, config.virtualOppositeFilter + 2);
+    let sessionVolumeStakedUsd = 0;
 
     while (
       state.totalTrades - startingTrades < maxTradesPerSession &&
@@ -1278,6 +1615,8 @@ export function runDigitsMonteCarloSimulation(
       if (!plan.shouldTrade) {
         continue;
       }
+
+      sessionVolumeStakedUsd += plan.stakeUsd;
 
       const won = plan.winDigits.includes(nextDigit);
       const profitUsd = won
@@ -1307,6 +1646,7 @@ export function runDigitsMonteCarloSimulation(
     totalTradesSum += state.totalTrades - startingTrades;
     totalWinsSum += state.totalWins;
     totalExecutedTradesSum += state.totalTrades;
+    totalVolumeStakedSum += sessionVolumeStakedUsd;
     maxDrawdownSum += state.maxDrawdownUsd;
     if (state.maxDrawdownUsd > worstDrawdownUsd) worstDrawdownUsd = state.maxDrawdownUsd;
     if (state.maxGaleHit <= 3 && state.bustedCycles === 0) within3Gales += 1;
@@ -1315,7 +1655,31 @@ export function runDigitsMonteCarloSimulation(
 
   finalPnls.sort((a, b) => a - b);
   peakPnls.sort((a, b) => a - b);
-  const avgFinalPnlUsd = roundCents(finalPnls.reduce((acc, v) => acc + v, 0) / sessions);
+  const rawMeanPnl = finalPnls.reduce((acc, v) => acc + v, 0) / sessions;
+  const avgFinalPnlUsd = roundCents(rawMeanPnl);
+  const expectedValueUsd = Number(rawMeanPnl.toFixed(3));
+  const variancePnl =
+    sessions > 1
+      ? finalPnls.reduce((acc, v) => acc + (v - rawMeanPnl) ** 2, 0) / (sessions - 1)
+      : 0;
+  const stdErrPnl = Math.sqrt(Math.max(0, variancePnl) / sessions);
+  const evCi95LowUsd = Number((rawMeanPnl - 1.96 * stdErrPnl).toFixed(3));
+  const evCi95HighUsd = Number((rawMeanPnl + 1.96 * stdErrPnl).toFixed(3));
+
+  const avgVolumeStakedUsd = roundCents(totalVolumeStakedSum / sessions);
+  const expectedRoiOnVolumePct =
+    avgVolumeStakedUsd > 0 ? Number(((rawMeanPnl / avgVolumeStakedUsd) * 100).toFixed(2)) : 0;
+
+  const tailCount = Math.max(1, Math.ceil(sessions * 0.05));
+  const cvar5Usd = roundCents(
+    finalPnls.slice(0, tailCount).reduce((acc, v) => acc + v, 0) / tailCount
+  );
+
+  const pPos = positiveCloses / sessions;
+  const sePos = Math.sqrt(Math.max(0, pPos * (1 - pPos)) / sessions);
+  const positiveCloseCi95LowPct = Number((Math.max(0, pPos - 1.96 * sePos) * 100).toFixed(1));
+  const positiveCloseCi95HighPct = Number((Math.min(1, pPos + 1.96 * sePos) * 100).toFixed(1));
+
   const medianFinalPnlUsd = finalPnls[Math.floor(sessions * 0.5)] ?? 0;
   const p10PnlUsd = finalPnls[Math.floor(sessions * 0.1)] ?? 0;
   const p90PnlUsd = finalPnls[Math.floor(sessions * 0.9)] ?? 0;
@@ -1331,7 +1695,15 @@ export function runDigitsMonteCarloSimulation(
     stopLossHitRatePct: Number(((stopLossHits / sessions) * 100).toFixed(1)),
     timeoutRatePct: Number(((timeouts / sessions) * 100).toFixed(1)),
     positiveCloseRatePct: Number(((positiveCloses / sessions) * 100).toFixed(1)),
+    positiveCloseCi95LowPct,
+    positiveCloseCi95HighPct,
     avgFinalPnlUsd,
+    expectedValueUsd,
+    evCi95LowUsd,
+    evCi95HighUsd,
+    avgVolumeStakedUsd,
+    expectedRoiOnVolumePct,
+    cvar5Usd,
     medianFinalPnlUsd,
     p10PnlUsd,
     p90PnlUsd,
@@ -1931,8 +2303,8 @@ export function formatDigitsStudyReportMarkdown(report: DigitsSessionStudyReport
     }`,
     ``,
     `## 3. Referência Estatística Monte Carlo`,
-    `- **Base (do zero, ${mcBase.sessions} sessões):** Verde ${mcBase.positiveCloseRatePct.toFixed(1)}% (Meta ${mcBase.stopWinHitRatePct.toFixed(1)}% + Trava ${mcBase.trailingLockHitRatePct.toFixed(1)}% · Trava arma em ${mcBase.trailingLockArmedRatePct.toFixed(1)}%) · Stop-Loss ${mcBase.stopLossHitRatePct.toFixed(1)}% · Mediana ${fmtSigned(mcBase.medianFinalPnlUsd)} · Média ${fmtSigned(mcBase.avgFinalPnlUsd)}`,
-    `- **Condicional (estado atual, ${mcCond.sessions} sessões):** Verde ${mcCond.positiveCloseRatePct.toFixed(1)}% (Meta ${mcCond.stopWinHitRatePct.toFixed(1)}% + Trava ${mcCond.trailingLockHitRatePct.toFixed(1)}% · Trava arma em ${mcCond.trailingLockArmedRatePct.toFixed(1)}%) · Stop-Loss ${mcCond.stopLossHitRatePct.toFixed(1)}% · Mediana ${fmtSigned(mcCond.medianFinalPnlUsd)} · Média ${fmtSigned(mcCond.avgFinalPnlUsd)}`,
+    `- **Base (do zero, ${mcBase.sessions} sessões):** Verde ${mcBase.positiveCloseRatePct.toFixed(1)}% (IC95% ${mcBase.positiveCloseCi95LowPct.toFixed(1)}%–${mcBase.positiveCloseCi95HighPct.toFixed(1)}% · Meta ${mcBase.stopWinHitRatePct.toFixed(1)}% + Trava ${mcBase.trailingLockHitRatePct.toFixed(1)}%) · Stop-Loss ${mcBase.stopLossHitRatePct.toFixed(1)}% · EV ${fmtSigned(mcBase.expectedValueUsd)} (IC95% ${fmtSigned(mcBase.evCi95LowUsd)} a ${fmtSigned(mcBase.evCi95HighUsd)}) · Volume médio $${mcBase.avgVolumeStakedUsd.toFixed(2)} (${mcBase.expectedRoiOnVolumePct.toFixed(2)}%) · CVaR 5% ${fmtSigned(mcBase.cvar5Usd)} · Mediana ${fmtSigned(mcBase.medianFinalPnlUsd)}`,
+    `- **Condicional (estado atual, ${mcCond.sessions} sessões):** Verde ${mcCond.positiveCloseRatePct.toFixed(1)}% (IC95% ${mcCond.positiveCloseCi95LowPct.toFixed(1)}%–${mcCond.positiveCloseCi95HighPct.toFixed(1)}% · Meta ${mcCond.stopWinHitRatePct.toFixed(1)}% + Trava ${mcCond.trailingLockHitRatePct.toFixed(1)}%) · Stop-Loss ${mcCond.stopLossHitRatePct.toFixed(1)}% · EV ${fmtSigned(mcCond.expectedValueUsd)} (IC95% ${fmtSigned(mcCond.evCi95LowUsd)} a ${fmtSigned(mcCond.evCi95HighUsd)}) · Volume médio $${mcCond.avgVolumeStakedUsd.toFixed(2)} (${mcCond.expectedRoiOnVolumePct.toFixed(2)}%) · CVaR 5% ${fmtSigned(mcCond.cvar5Usd)} · Mediana ${fmtSigned(mcCond.medianFinalPnlUsd)}`,
     ``,
     `## 4. Distribuição dos Dígitos (últimos ${report.digitDistributionWindow.sampleSize} ticks)`,
     report.digitDistributionWindow.digits

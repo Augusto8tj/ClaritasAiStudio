@@ -32,6 +32,7 @@ import { useToast } from '@/hooks/use-toast';
 import { cn } from '@/lib/utils';
 import { useDerivApiDigits } from '@/features/trading/hooks/use-deriv-api-digits';
 import { AssetSelectorDigits } from '@/features/trading/components/deriv-trader/asset-selector-digits';
+import { DigitsHistorianPanel } from '@/features/trading/components/deriv-trader/DigitsHistorianPanel';
 import {
   analyzeStakeEfficiency,
   applySettledTradeToCasinoState,
@@ -52,7 +53,29 @@ import {
   type CasinoSessionState,
   type DigitsCasinoConfig,
   type DigitsSessionStudyOperation,
+  type HistorianOrderInput,
 } from '@/engines/deriv-digits-casino-engine';
+import {
+  ALL_HISTORIAN_CONTRACT_BUCKETS,
+  HISTORIAN_HYPOTHESIS_CATALOG,
+  MARKOV_MODEL_RULE_ID,
+  analyzeMultiHorizonDigits,
+  createInitialArenaScoreboard,
+  evaluateAdaptiveHistorianPulse,
+  evaluateHistorianArenaRound,
+  evaluateLearnedMarkovPolicySignal,
+  getHistorianHypothesisById,
+  runHistorianAudit,
+  runHistorianControlTest,
+  updateArenaScoreboardWithTick,
+  type HistorianArenaDecision,
+  type HistorianArenaScoreboard,
+  type HistorianAuditReport,
+  type HistorianContractBucket,
+  type HistorianControlTestResult,
+  type HistorianExecutionProfile,
+  type HistorianSensitivity,
+} from '@/engines/deriv-digits-historian-engine';
 
 const QUICK_SYNTHETIC_SYMBOLS = [
   { symbol: '1HZ10V', label: 'V10 (1s)' },
@@ -122,6 +145,11 @@ function loadPersistedDigitsState(accountType: 'demo' | 'real'): {
     const sessionState: CasinoSessionState = {
       ...createInitialCasinoSessionState(),
       ...(parsed?.sessionState || {}),
+      appliedContractIds: Array.isArray(parsed?.sessionState?.appliedContractIds)
+        ? parsed.sessionState.appliedContractIds
+            .map((id: unknown) => Number(id))
+            .filter((id: number) => Number.isFinite(id))
+        : [],
     };
     const sessionStartedAtMs =
       typeof parsed?.sessionStartedAtMs === 'number' && Number.isFinite(parsed.sessionStartedAtMs)
@@ -162,8 +190,11 @@ export function DigitsCasinoSuite() {
     symbolSupportsDigits,
     refreshLivePayouts,
     reconcilePendingContracts,
+    hasUnknownOrderState,
+    unknownOrderMessage,
     executionTelemetry,
     isChartLoading,
+    fetchPaginatedDigitTicksHistory,
   } = useDerivApiDigits();
 
   const [config, setConfig] = useState<DigitsCasinoConfig>(DEFAULT_DIGITS_CASINO_CONFIG);
@@ -187,6 +218,24 @@ export function DigitsCasinoSuite() {
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [copiedReport, setCopiedReport] = useState(false);
   const [showReportPreview, setShowReportPreview] = useState(false);
+  const [historianAuditReport, setHistorianAuditReport] = useState<HistorianAuditReport | null>(null);
+  const [historianControlResult, setHistorianControlResult] =
+    useState<HistorianControlTestResult | null>(null);
+  const [historianAutoStatus, setHistorianAutoStatus] = useState<
+    'idle' | 'calibrating_ticks' | 'calibrating_control' | 'ready' | 'error'
+  >('idle');
+  const [historianAutoProgress, setHistorianAutoProgress] = useState<{
+    fetched: number;
+    target: number;
+    page: number;
+    totalPages: number;
+  } | null>(null);
+  const [historianLastFromCache, setHistorianLastFromCache] = useState<boolean>(false);
+  const [arenaScoreboard, setArenaScoreboard] = useState<HistorianArenaScoreboard>(() =>
+    createInitialArenaScoreboard()
+  );
+  const autoCalibratedKeyRef = useRef<string | null>(null);
+  const autoCalibratingRef = useRef<boolean>(false);
 
   // Auto-cancela confirmação de Reset Total após 5s para evitar clique acidental tardio
   useEffect(() => {
@@ -218,8 +267,42 @@ export function DigitsCasinoSuite() {
   availableBalanceRef.current = accountBalance.balance;
   const orderInFlightRef = useRef(false);
   const lastProcessedEpochRef = useRef<number>(0);
+  const mountedAtMsRef = useRef<number>(Date.now());
+  const seenPendingContractIdsRef = useRef<Set<number>>(new Set());
+  const ignoredPreSessionIdsRef = useRef<Set<number>>(new Set());
 
-  // Carrega estado persistido (ciclo, déficit, Stop-Loss/Stop-Win) separado por conta Demo vs Real
+  const pendingSessionOps = useMemo(() => {
+    return operationsLog.filter((op: any) => {
+      if (op.status !== 'pending' || !op.id) return false;
+      if (op.accountType && op.accountType !== accountType) return false;
+      return true;
+    });
+  }, [accountType, operationsLog]);
+
+  const pendingContractsCount = Math.max(
+    pendingSessionOps.length,
+    executionTelemetry.pendingContracts
+  );
+  // Uma ordem em voo iniciada agora (`isOrderInFlight`) fica normalmente `pending` por ~1–2s até o tick liquidar;
+  // ela NÃO é pendência órfã e não deve derrubar o piloto automático.
+  const unmanagedPendingCount = Math.max(0, pendingContractsCount - (isOrderInFlight ? 1 : 0));
+  const hasBlockingExecutionState = hasUnknownOrderState || unmanagedPendingCount > 0;
+  const hasBlockingExecutionStateRef = useRef(hasBlockingExecutionState);
+  hasBlockingExecutionStateRef.current = hasBlockingExecutionState;
+  const pendingContractsCountRef = useRef(unmanagedPendingCount);
+  pendingContractsCountRef.current = unmanagedPendingCount;
+  const hasUnknownOrderStateRef = useRef(hasUnknownOrderState);
+  hasUnknownOrderStateRef.current = hasUnknownOrderState;
+
+  // Registra contratos vistos como pendentes nesta sessão para garantir reconciliação mesmo com desvio de relógio
+  useEffect(() => {
+    for (const op of pendingSessionOps) {
+      const cid = Number(op.id);
+      if (Number.isFinite(cid)) seenPendingContractIdsRef.current.add(cid);
+    }
+  }, [pendingSessionOps]);
+
+  // Carrega estado persistido (ciclo, déficit, Stop-Loss/Stop-Win e appliedContractIds) separado por conta Demo vs Real
   useEffect(() => {
     setIsAutopilotOn(false);
     setRealAccountConfirmed(false);
@@ -230,10 +313,12 @@ export function DigitsCasinoSuite() {
     setSessionStartedAtMs(loaded.sessionStartedAtMs);
     sessionStateRef.current = loaded.sessionState;
     configRef.current = loaded.config;
+    seenPendingContractIdsRef.current.clear();
+    ignoredPreSessionIdsRef.current.clear();
     setHasHydratedAccount(accountType);
   }, [accountType]);
 
-  // Persiste estado da sessão e configuração sempre que mudar (nunca perde ciclo/Stop-Loss no F5)
+  // Persiste estado da sessão e configuração sempre que mudar (nunca perde ciclo/Stop-Loss/appliedContractIds no F5)
   useEffect(() => {
     if (hasHydratedAccount !== accountType) return;
     try {
@@ -245,6 +330,136 @@ export function DigitsCasinoSuite() {
       // ignore storage quota errors
     }
   }, [accountType, config, hasHydratedAccount, sessionStartedAtMs, sessionState]);
+
+  // Bloqueia/pausa imediatamente o piloto sempre que houver contrato pendente órfão ou compra em estado desconhecido
+  useEffect(() => {
+    if (hasBlockingExecutionState && isAutopilotOn) {
+      setIsAutopilotOn(false);
+      setLastExecutionBanner(
+        hasUnknownOrderState
+          ? unknownOrderMessage ||
+              'Piloto bloqueado: compra em estado desconhecido — reconcilie portfolio/profit_table antes de continuar.'
+          : `Piloto bloqueado: ${unmanagedPendingCount} contrato(s) pendente(s) aguardando confirmação oficial da Deriv.`
+      );
+    }
+  }, [
+    hasBlockingExecutionState,
+    hasUnknownOrderState,
+    isAutopilotOn,
+    unmanagedPendingCount,
+    unknownOrderMessage,
+  ]);
+
+  // Reconciliação idempotente: aplica ao CasinoSessionState TODO contrato liquidado (inclusive reconciliados
+  // via proposal_open_contract / portfolio / profit_table) exatamente UMA VEZ por contract_id.
+  useEffect(() => {
+    if (hasHydratedAccount !== accountType) return;
+    if (operationsLog.length === 0) return;
+
+    const current = sessionStateRef.current;
+    const alreadyApplied = new Set<number>(
+      Array.isArray(current.appliedContractIds) ? current.appliedContractIds : []
+    );
+    const boundaryMs = sessionStartedAtMs ?? mountedAtMsRef.current;
+
+    const settledCandidates = operationsLog
+      .filter((op: any) => {
+        if (!op || (op.status !== 'won' && op.status !== 'lost')) return false;
+        const cid = Number(op.id);
+        if (!Number.isFinite(cid)) return false;
+        if (alreadyApplied.has(cid)) return false;
+        if (ignoredPreSessionIdsRef.current.has(cid)) return false;
+        if (op.accountType && op.accountType !== accountType) return false;
+        if (seenPendingContractIdsRef.current.has(cid)) return true;
+        const ts =
+          parseOperationTimestampMs(op.timestamp) ?? parseOperationTimestampMs(op.exitTimestamp);
+        if (ts !== null && ts < boundaryMs - 15000) return false;
+        return true;
+      })
+      .sort((a: any, b: any) => {
+        const ta = parseOperationTimestampMs(a.timestamp) ?? parseOperationTimestampMs(a.exitTimestamp) ?? 0;
+        const tb = parseOperationTimestampMs(b.timestamp) ?? parseOperationTimestampMs(b.exitTimestamp) ?? 0;
+        if (ta !== tb) return ta - tb;
+        return Number(a.id) - Number(b.id);
+      });
+
+    if (settledCandidates.length === 0) return;
+
+    let nextState = current;
+    let appliedCount = 0;
+    let hadLoss = false;
+    let lastAppliedId: number | null = null;
+
+    for (const op of settledCandidates as any[]) {
+      const cid = Number(op.id);
+      const stakeUsd = Number.isFinite(Number(op.stake))
+        ? Number(op.stake)
+        : configRef.current.baseStakeUsd;
+      const won = op.status === 'won';
+      const profitUsd =
+        typeof op.result === 'number' && Number.isFinite(op.result)
+          ? op.result
+          : won
+          ? stakeUsd * livePayoutsRef.current.payout70
+          : -stakeUsd;
+      const vlog = op.validationLog as any;
+      const exitDigit =
+        typeof vlog?.exitDigit === 'number' && Number.isFinite(vlog.exitDigit)
+          ? vlog.exitDigit
+          : 0;
+
+      const updated = applySettledTradeToCasinoState(
+        nextState,
+        configRef.current,
+        {
+          won,
+          stakeUsd,
+          profitUsd,
+          exitDigit,
+          contractId: cid,
+        },
+        livePayoutsRef.current
+      );
+
+      if (updated !== nextState) {
+        nextState = updated;
+        appliedCount += 1;
+        lastAppliedId = cid;
+        if (!won) hadLoss = true;
+        seenPendingContractIdsRef.current.delete(cid);
+      }
+    }
+
+    if (appliedCount === 0) return;
+
+    sessionStateRef.current = nextState;
+    setSessionState(nextState);
+    if (hadLoss) {
+      setLossResampleOffset((prev) => prev + 97);
+    }
+
+    setLastExecutionBanner(
+      appliedCount === 1
+        ? `Contrato #${lastAppliedId} reconciliado e aplicado ao estado da sessão (PnL ${formatUsd(nextState.sessionPnlUsd)}).`
+        : `${appliedCount} contratos reconciliados e aplicados ao estado da sessão (PnL ${formatUsd(nextState.sessionPnlUsd)}).`
+    );
+
+    if (nextState.stopReason) {
+      setIsAutopilotOn(false);
+      const isPositiveStop =
+        nextState.stopReason === 'STOP_WIN' || nextState.stopReason === 'TRAILING_PROFIT_LOCK';
+      toast({
+        title:
+          nextState.stopReason === 'STOP_WIN'
+            ? 'Meta de lucro atingida (reconciliação)'
+            : nextState.stopReason === 'TRAILING_PROFIT_LOCK'
+            ? 'Lucro travado após reconciliação'
+            : 'Sessão pausada por proteção após reconciliação',
+        description: nextState.lastEventNote || `PnL atualizado: ${formatUsd(nextState.sessionPnlUsd)}.`,
+        variant: isPositiveStop ? 'default' : 'destructive',
+      });
+    }
+  }, [accountType, hasHydratedAccount, operationsLog, sessionStartedAtMs, toast]);
 
   // Recalibra payouts automaticamente na Deriv no stake REAL escolhido quando mudar ativo, duração ou stake base
   useEffect(() => {
@@ -286,6 +501,290 @@ export function DigitsCasinoSuite() {
     [config, sessionState]
   );
 
+  // Descarta auditoria Historiadora de outro ativo ao trocar de símbolo
+  const activeAuditForSymbol = useMemo(() => {
+    if (!historianAuditReport || !activeSymbol) return null;
+    return historianAuditReport.symbol === activeSymbol ? historianAuditReport : null;
+  }, [activeSymbol, historianAuditReport]);
+
+  // Monitoramento Multi-Horizonte (10/25/50/100) + Blocos de 25 + Gaps + Markov ao vivo
+  const multiHorizon = useMemo(
+    () => analyzeMultiHorizonDigits(recentDigits, 8),
+    [recentDigits]
+  );
+
+  // Motor de Pulso Adaptativo Multi-Contrato (score 0–100 atualizado a cada tick)
+  const adaptivePulse = useMemo(
+    () =>
+      evaluateAdaptiveHistorianPulse({
+        recentDigits,
+        payouts: livePayouts,
+        sensitivity: (config.historianSensitivity ?? 'BALANCED') as HistorianSensitivity,
+        enabledBuckets:
+          config.historianEnabledBuckets && config.historianEnabledBuckets.length > 0
+            ? (config.historianEnabledBuckets as HistorianContractBucket[])
+            : [...ALL_HISTORIAN_CONTRACT_BUCKETS],
+        referenceMarkov: activeAuditForSymbol?.markovFullMatrix ?? null,
+      }),
+    [
+      activeAuditForSymbol,
+      config.historianEnabledBuckets,
+      config.historianSensitivity,
+      livePayouts,
+      recentDigits,
+    ]
+  );
+
+  // Reseta placar da Arena ao trocar de ativo
+  useEffect(() => {
+    setArenaScoreboard(createInitialArenaScoreboard());
+    autoCalibratedKeyRef.current = null;
+  }, [activeSymbol]);
+
+  // Orquestrador Zero-Toque da Historiadora v2: ao selecionar HISTORIADORA_25 (ou trocar de ativo),
+  // baixa automaticamente 10.000 ticks reais da Deriv, treina Markov 10×10, valida os 19 modelos
+  // no holdout cego de 30% e calibra o Controle Aleatório CSPRNG sem nenhum clique manual.
+  const triggerHistorianAutoCalibration = useCallback(
+    async (opts?: { targetTicks?: number; forceRefresh?: boolean; silent?: boolean }) => {
+      if (!activeSymbol || !isConnected || !fetchPaginatedDigitTicksHistory) return;
+      if (autoCalibratingRef.current) return;
+
+      const targetCount = opts?.targetTicks ?? 10000;
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      autoCalibratingRef.current = true;
+      setHistorianAutoStatus('calibrating_ticks');
+      setHistorianAutoProgress({
+        fetched: 0,
+        target: targetCount,
+        page: 0,
+        totalPages: Math.ceil(targetCount / 5000),
+      });
+
+      try {
+        // Garante payouts ao vivo atualizados para todos os 6 contratos Deriv no stake atual
+        const freshPayouts = await refreshLivePayouts(
+          activeSymbol,
+          configRef.current.durationTicks,
+          configRef.current.baseStakeUsd
+        );
+
+        const { ticks, fromCache } = await fetchPaginatedDigitTicksHistory({
+          symbol: activeSymbol,
+          targetCount,
+          forceRefresh,
+          onProgress: (p) => setHistorianAutoProgress(p),
+        });
+
+        if (ticks.length < 500) {
+          setHistorianAutoStatus('error');
+          return;
+        }
+
+        setHistorianLastFromCache(fromCache);
+        const report = runHistorianAudit({
+          symbol: activeSymbol,
+          ticks,
+          payouts: freshPayouts ?? livePayoutsRef.current,
+          minHoldoutTrades: Math.min(100, Math.max(40, Math.floor(ticks.length * 0.01))),
+        });
+        setHistorianAuditReport(report);
+
+        // Seleciona automaticamente o modelo estatístico mais promissor
+        const autoBestId =
+          report.approvedResults[0]?.id ?? report.bestByHoldoutEv?.id ?? MARKOV_MODEL_RULE_ID;
+        setConfig((prev) => ({
+          ...prev,
+          historianRuleId: autoBestId,
+          historianEnabledBuckets: [...ALL_HISTORIAN_CONTRACT_BUCKETS],
+        }));
+
+        // Calibra automaticamente o Teste de Controle CSPRNG em seguida (sem travar a UI)
+        setHistorianAutoStatus('calibrating_control');
+        await new Promise((r) => setTimeout(r, 25));
+        const ctrl = runHistorianControlTest({
+          trials: 20,
+          sampleSizePerTrial: 3000,
+          payouts: freshPayouts ?? livePayoutsRef.current,
+        });
+        setHistorianControlResult(ctrl);
+        autoCalibratedKeyRef.current = `${activeSymbol}:${targetCount}`;
+        setHistorianAutoStatus('ready');
+
+        if (!opts?.silent) {
+          toast({
+            title: report.honestyGatePassed
+              ? `Historiadora auto-calibrada: ${report.approvedResults.length} modelo(s) aprovado(s)`
+              : 'Historiadora v2 auto-calibrada — Arena pronta',
+            description: `${report.totalTicks.toLocaleString('pt-BR')} ticks auditados · Markov 10×10 + 18 arquétipos + Controle ${ctrl.falsePositiveRatePct}% · 40 contratos Deriv ativos.`,
+          });
+        }
+      } catch {
+        setHistorianAutoStatus('error');
+      } finally {
+        autoCalibratingRef.current = false;
+      }
+    },
+    [activeSymbol, fetchPaginatedDigitTicksHistory, isConnected, refreshLivePayouts, toast]
+  );
+
+  // Dispara auto-calibração imediatamente assim que HISTORIADORA_25 for selecionada
+  useEffect(() => {
+    if (config.mode !== 'HISTORIADORA_25') return;
+    if (!isConnected || !activeSymbol) return;
+    const key = `${activeSymbol}:10000`;
+    if (autoCalibratedKeyRef.current === key && activeAuditForSymbol) return;
+    void triggerHistorianAutoCalibration({ targetTicks: 10000, forceRefresh: false, silent: true });
+  }, [
+    activeAuditForSymbol,
+    activeSymbol,
+    config.mode,
+    isConnected,
+    triggerHistorianAutoCalibration,
+  ]);
+
+  // Arena Autônoma: coloca os 3 perfis em concorrência simultânea em tempo real sobre os 40 contratos Deriv
+  const arenaDecision = useMemo<HistorianArenaDecision>(
+    () =>
+      evaluateHistorianArenaRound({
+        recentDigits,
+        payouts: livePayouts,
+        accountType,
+        auditReport: activeAuditForSymbol,
+        multiHorizon,
+        scoreboard: arenaScoreboard,
+      }),
+    [accountType, activeAuditForSymbol, arenaScoreboard, livePayouts, multiHorizon, recentDigits]
+  );
+
+  // Atualiza automaticamente o placar real em sombra dos 3 competidores a cada novo tick oficial da Deriv
+  const arenaDecisionRef = useRef<HistorianArenaDecision>(arenaDecision);
+  arenaDecisionRef.current = arenaDecision;
+  useEffect(() => {
+    if (!latestTick) return;
+    if (configRef.current.mode !== 'HISTORIADORA_25') return;
+    const currComps = arenaDecisionRef.current.competitors;
+    const nextSignals: Partial<
+      Record<'STRICT_SCIENTIFIC' | 'ADAPTIVE_PULSE_DEMO' | 'RULE_REPLAY_DEMO', typeof arenaDecision.liveSignal>
+    > = {};
+    for (const c of currComps) {
+      nextSignals[c.profileId] = c.signal;
+    }
+    setArenaScoreboard((prev) =>
+      updateArenaScoreboardWithTick(
+        prev,
+        latestTick.lastDigit,
+        latestTick.epoch,
+        livePayoutsRef.current,
+        nextSignals
+      )
+    );
+  }, [latestTick]);
+
+  // Entrada da estratégia HISTORIADORA_25 (v2):
+  // - Padrão: AUTO_TOURNAMENT (os 3 perfis competem automaticamente a cada rodada sobre todos os 40 contratos Deriv).
+  // - Conta Real: SEMPRE respeita a Trava Científica (exige aprovação no Holdout Cego 30% + BH).
+  const historianOrderInput = useMemo<HistorianOrderInput>(() => {
+    const requestedProfile: HistorianExecutionProfile =
+      config.historianProfile ?? 'AUTO_TOURNAMENT';
+
+    if (requestedProfile === 'AUTO_TOURNAMENT') {
+      const winner = arenaDecision.winner;
+      return {
+        gateOpen: arenaDecision.gateOpen,
+        gateMessage: arenaDecision.gateMessage,
+        ruleName: winner
+          ? `Arena · ${winner.shortLabel} (${winner.finalScore.toFixed(0)} pts)`
+          : 'Arena Autônoma (3 Perfis)',
+        liveSignal: arenaDecision.liveSignal,
+      };
+    }
+
+    const effectiveProfile: HistorianExecutionProfile =
+      accountType === 'real' ? 'STRICT_SCIENTIFIC' : requestedProfile;
+
+    const ruleId = config.historianRuleId || MARKOV_MODEL_RULE_ID;
+    const isMarkovRule = ruleId === MARKOV_MODEL_RULE_ID;
+    const selectedDef = isMarkovRule
+      ? null
+      : getHistorianHypothesisById(ruleId) ?? HISTORIAN_HYPOTHESIS_CATALOG[0]!;
+    const ruleShortName = isMarkovRule
+      ? 'Markov 10×10 Treinado'
+      : selectedDef?.shortName ?? 'Historiadora';
+
+    const evaluateRuleLive = () => {
+      if (isMarkovRule) {
+        return evaluateLearnedMarkovPolicySignal(
+          recentDigits.slice(-40),
+          activeAuditForSymbol?.learnedMarkovPolicy
+        );
+      }
+      return selectedDef ? selectedDef.evaluate(recentDigits.slice(-40)) : null;
+    };
+
+    if (effectiveProfile === 'ADAPTIVE_PULSE_DEMO') {
+      return {
+        gateOpen: true,
+        gateMessage: '',
+        ruleName: `Pulso Adaptativo (${config.historianSensitivity ?? 'BALANCED'})`,
+        liveSignal: adaptivePulse.shouldFire && adaptivePulse.selected ? adaptivePulse.selected.signal : null,
+      };
+    }
+
+    if (effectiveProfile === 'RULE_REPLAY_DEMO') {
+      return {
+        gateOpen: true,
+        gateMessage: '',
+        ruleName: ruleShortName,
+        liveSignal: evaluateRuleLive(),
+      };
+    }
+
+    // STRICT_SCIENTIFIC (obrigatório em Conta Real)
+    const approvedIds = activeAuditForSymbol?.approvedResults.map((r) => r.id) ?? [];
+    const targetApprovedId = approvedIds.includes(ruleId) ? ruleId : approvedIds[0] ?? null;
+    const gateOpen = targetApprovedId !== null;
+
+    let liveSignal = null;
+    if (gateOpen) {
+      if (targetApprovedId === MARKOV_MODEL_RULE_ID) {
+        liveSignal = evaluateLearnedMarkovPolicySignal(
+          recentDigits.slice(-40),
+          activeAuditForSymbol?.learnedMarkovPolicy
+        );
+      } else {
+        const def = getHistorianHypothesisById(targetApprovedId);
+        liveSignal = def ? def.evaluate(recentDigits.slice(-40)) : null;
+      }
+    }
+
+    const gateMessage = !activeAuditForSymbol
+      ? accountType === 'real'
+        ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento — aguarde validação EV > 0 no holdout cego de 30%.'
+        : 'Trava de Honestidade ativa no modo Científico Estrito: ative a Arena Autônoma (3 Perfis) para operar imediatamente em Demo.'
+      : accountType === 'real'
+      ? `Trava de Honestidade (Conta Real): nenhum modelo superou a margem da Deriv no Holdout Cego de 30% (${activeAuditForSymbol.hypothesesTested} testados). Execução real bloqueada.`
+      : `Trava de Honestidade ativa: nenhum modelo passou no Holdout Cego de 30%. Volte para a Arena Autônoma (3 Perfis) para operar ao vivo em Demo.`;
+
+    return {
+      gateOpen,
+      gateMessage,
+      ruleName: ruleShortName,
+      liveSignal,
+    };
+  }, [
+    accountType,
+    activeAuditForSymbol,
+    adaptivePulse,
+    arenaDecision,
+    config.historianProfile,
+    config.historianRuleId,
+    config.historianSensitivity,
+    recentDigits,
+  ]);
+
+  const historianOrderInputRef = useRef<HistorianOrderInput>(historianOrderInput);
+  historianOrderInputRef.current = historianOrderInput;
+
   const nextPlan = useMemo(
     () =>
       computeNextCasinoOrder(
@@ -293,9 +792,17 @@ export function DigitsCasinoSuite() {
         config,
         livePayouts,
         recentDigits,
-        accountBalance.balance
+        accountBalance.balance,
+        config.mode === 'HISTORIADORA_25' ? historianOrderInput : null
       ),
-    [accountBalance.balance, config, livePayouts, recentDigits, sessionState]
+    [
+      accountBalance.balance,
+      config,
+      historianOrderInput,
+      livePayouts,
+      recentDigits,
+      sessionState,
+    ]
   );
 
   const baselineMonteCarlo = useMemo(
@@ -349,20 +856,56 @@ export function DigitsCasinoSuite() {
       return {
         profile,
         maxExposureUsd: lad.totalMaxExposureUsd,
+        effectiveMaxExposureUsd: lad.effectiveMaxExposureUsd,
+        effectiveMaxReachableStep: lad.effectiveMaxReachableStep,
+        hasStopLossBlockedSteps: lad.hasStopLossBlockedSteps,
         cycleSurvivalPct: lad.cycleSurvivalPct,
         stopWinHitRatePct: mc.stopWinHitRatePct,
         trailingLockHitRatePct: mc.trailingLockHitRatePct,
         positiveCloseRatePct: mc.positiveCloseRatePct,
         stopLossHitRatePct: mc.stopLossHitRatePct,
         avgFinalPnlUsd: mc.avgFinalPnlUsd,
+        expectedValueUsd: mc.expectedValueUsd,
+        avgVolumeStakedUsd: mc.avgVolumeStakedUsd,
+        cvar5Usd: mc.cvar5Usd,
         worstDrawdownUsd: mc.worstDrawdownUsd,
       };
     });
   }, [baselineMonteCarlo, deferredSimConfig, livePayouts, simSeed]);
 
+  const handleManualReconcile = useCallback(async () => {
+    setIsReconciling(true);
+    try {
+      const reconciled = await reconcilePendingContracts({ forceFullCheck: true });
+      toast({
+        title: 'Reconciliação concluída',
+        description:
+          reconciled > 0
+            ? `${reconciled} contrato(s) confirmado(s) via portfolio/profit_table e aplicados à sessão.`
+            : 'Nenhum contrato órfão pendente na Deriv para esta conta.',
+      });
+    } finally {
+      setIsReconciling(false);
+    }
+  }, [reconcilePendingContracts, toast]);
+
   const executeSingleStep = useCallback(
     async (initiator: 'Manual' | 'Piloto') => {
       if (orderInFlightRef.current) return;
+      if (hasBlockingExecutionStateRef.current) {
+        setIsAutopilotOn(false);
+        const blockMsg = hasUnknownOrderStateRef.current
+          ? unknownOrderMessage ||
+            'Execução bloqueada: existe compra em estado desconhecido. Reconcilie portfolio/profit_table antes de operar.'
+          : `Execução bloqueada: existem ${pendingContractsCountRef.current} contrato(s) pendente(s) sem liquidação confirmada.`;
+        setLastExecutionBanner(blockMsg);
+        toast({
+          title: 'Execução bloqueada por pendência',
+          description: blockMsg,
+          variant: 'destructive',
+        });
+        return;
+      }
       if (!isConnected || !activeSymbol) {
         toast({
           title: 'Sem conexão com a Deriv',
@@ -396,8 +939,20 @@ export function DigitsCasinoSuite() {
         configRef.current,
         livePayoutsRef.current,
         recentDigitsRef.current,
-        availableBalanceRef.current
+        availableBalanceRef.current,
+        configRef.current.mode === 'HISTORIADORA_25' ? historianOrderInputRef.current : null
       );
+
+      if (plan.historianGateBlocked) {
+        setIsAutopilotOn(false);
+        setLastExecutionBanner(plan.reason);
+        toast({
+          title: 'Trava de Honestidade (Historiadora)',
+          description: plan.reason,
+          variant: 'destructive',
+        });
+        return;
+      }
 
       if (plan.insufficientBalance) {
         setIsAutopilotOn(false);
@@ -426,6 +981,10 @@ export function DigitsCasinoSuite() {
         return;
       }
 
+      if (sessionStartedAtMs === null) {
+        setSessionStartedAtMs(Date.now());
+      }
+
       orderInFlightRef.current = true;
       setIsOrderInFlight(true);
       setLastExecutionBanner(
@@ -446,9 +1005,16 @@ export function DigitsCasinoSuite() {
 
         if (!res.success || !res.verifiedByDeriv) {
           setIsAutopilotOn(false);
-          setLastExecutionBanner(`Execução pausada: ${res.message}`);
+          const isUnknown = Boolean(res.unknownState || res.executionState === 'unknown');
+          setLastExecutionBanner(
+            isUnknown
+              ? `Estado desconhecido — piloto bloqueado: ${res.message}`
+              : `Execução pausada: ${res.message}`
+          );
           toast({
-            title: 'Ordem não confirmada pela Deriv',
+            title: isUnknown
+              ? 'Estado desconhecido — reconciliação obrigatória'
+              : 'Ordem não confirmada pela Deriv',
             description: res.message,
             variant: 'destructive',
           });
@@ -504,25 +1070,49 @@ export function DigitsCasinoSuite() {
       executeAndAwaitDigitTrade,
       isConnected,
       realAccountConfirmed,
+      sessionStartedAtMs,
       symbolSupportsDigits,
       toast,
+      unknownOrderMessage,
     ]
   );
 
   // Motor do Piloto Automático sincronizado estritamente a cada NOVO tick real recebido da Deriv
   useEffect(() => {
     if (!isAutopilotOn || !isConnected || !latestTick) return;
-    if (orderInFlightRef.current) return;
+    if (orderInFlightRef.current || hasBlockingExecutionState) return;
     if (latestTick.epoch <= lastProcessedEpochRef.current) return;
 
     lastProcessedEpochRef.current = latestTick.epoch;
     void executeSingleStep('Piloto');
-  }, [isAutopilotOn, isConnected, latestTick, executeSingleStep]);
+  }, [isAutopilotOn, isConnected, latestTick, hasBlockingExecutionState, executeSingleStep]);
+
+  const snapshotPreSessionContractIds = useCallback(() => {
+    const nextIgnored = new Set<number>();
+    for (const op of operationsLog as any[]) {
+      if ((op.status === 'won' || op.status === 'lost') && op.id) {
+        const cid = Number(op.id);
+        if (Number.isFinite(cid)) nextIgnored.add(cid);
+      }
+    }
+    ignoredPreSessionIdsRef.current = nextIgnored;
+    seenPendingContractIdsRef.current.clear();
+  }, [operationsLog]);
 
   const handleToggleAutopilot = () => {
     if (isAutopilotOn) {
       setIsAutopilotOn(false);
       setLastExecutionBanner('Piloto pausado manualmente.');
+      return;
+    }
+    if (hasBlockingExecutionState) {
+      toast({
+        title: 'Piloto bloqueado por pendência',
+        description: hasUnknownOrderState
+          ? 'Reconcilie portfolio/profit_table antes de religar o piloto.'
+          : `Aguarde ou reconcilie os ${unmanagedPendingCount} contrato(s) pendente(s) antes de operar.`,
+        variant: 'destructive',
+      });
       return;
     }
     if (!isConnected) {
@@ -541,13 +1131,32 @@ export function DigitsCasinoSuite() {
       });
       return;
     }
+    if (
+      config.mode === 'HISTORIADORA_25' &&
+      sessionState.cycleStep === 0 &&
+      !historianOrderInput.gateOpen
+    ) {
+      setLastExecutionBanner(historianOrderInput.gateMessage);
+      toast({
+        title: 'Trava de Honestidade (Historiadora)',
+        description: historianOrderInput.gateMessage,
+        variant: 'destructive',
+      });
+      document
+        .getElementById('digits-historian-lab')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
     if (sessionState.stopReason) {
       // Limpa stopReason anterior ao iniciar nova sessão
+      snapshotPreSessionContractIds();
       const fresh = createInitialCasinoSessionState();
       sessionStateRef.current = fresh;
       setSessionState(fresh);
       setSessionStartedAtMs(Date.now());
       setLossResampleOffset(0);
+    } else if (sessionStartedAtMs === null) {
+      setSessionStartedAtMs(Date.now());
     }
     lastProcessedEpochRef.current = latestTick?.epoch ?? 0;
     setIsAutopilotOn(true);
@@ -556,6 +1165,7 @@ export function DigitsCasinoSuite() {
 
   const handleResetSession = () => {
     setIsAutopilotOn(false);
+    snapshotPreSessionContractIds();
     const fresh = createInitialCasinoSessionState();
     sessionStateRef.current = fresh;
     setSessionState(fresh);
@@ -572,6 +1182,7 @@ export function DigitsCasinoSuite() {
     setConfirmResetAll(false);
     setIsAutopilotOn(false);
     setRealAccountConfirmed(false);
+    snapshotPreSessionContractIds();
     const freshConfig: DigitsCasinoConfig = { ...DEFAULT_DIGITS_CASINO_CONFIG };
     const freshState = createInitialCasinoSessionState();
     configRef.current = freshConfig;
@@ -1170,22 +1781,39 @@ export function DigitsCasinoSuite() {
           {/* Escada de Recuperação Exata (G0 -> Gmax) */}
           <div className="rounded-xl border border-border bg-card p-5">
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-              <div>
+              <div className="space-y-1">
                 <h2 className="text-sm font-semibold text-foreground">
                   Escada de Recuperação Calibrada ({CASINO_STRATEGY_PROFILES.find((p) => p.id === config.mode)?.name})
                 </h2>
                 <p className="text-xs text-muted-foreground">
-                  Sobrevivência em {config.maxMartingaleSteps} martingales:{' '}
+                  Sobrevivência real do ciclo ({config.maxMartingaleSteps} gales):{' '}
                   <strong className="font-mono tabular-nums text-foreground">
                     {ladderPreview.cycleSurvivalPct.toFixed(2)}%
                   </strong>
-                  {' · '}Risco máximo do ciclo:{' '}
+                  {' · '}Risco da escada:{' '}
                   <strong className="font-mono tabular-nums text-foreground">
                     ${ladderPreview.totalMaxExposureUsd.toFixed(2)}
                   </strong>
-                  {' · '}Chance de estourar ciclo:{' '}
+                  {' · '}Estouro real:{' '}
                   <span className="font-mono tabular-nums">{ladderPreview.bustProbabilityPct.toFixed(2)}%</span>
+                  {config.mode === 'AMORTIZED_70_SPLIT' &&
+                    ladderPreview.bustProbabilityPct > ladderPreview.naiveConsecutiveBustPct && (
+                      <span className="ml-1 text-[11px] text-muted-foreground">
+                        (inclui alongamento por vitórias parciais; {config.maxMartingaleSteps + 1} perdas seguidas puras = {ladderPreview.naiveConsecutiveBustPct.toFixed(2)}%)
+                      </span>
+                    )}
                 </p>
+                {ladderPreview.hasStopLossBlockedSteps && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    Stop-Loss atual (<strong className="font-mono">-${config.stopLossUsd.toFixed(2)}</strong>) limita a escada efetiva até{' '}
+                    <strong className="font-mono">
+                      {ladderPreview.effectiveMaxReachableStep >= 0
+                        ? `G${ladderPreview.effectiveMaxReachableStep} ($${ladderPreview.effectiveMaxExposureUsd.toFixed(2)})`
+                        : 'nenhum degrau'}
+                    </strong>
+                    {' — '}degraus acima nunca serão enviados a partir de PnL $0.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1210,11 +1838,21 @@ export function DigitsCasinoSuite() {
                         key={row.step}
                         className={cn(
                           'transition-colors',
-                          isActiveStep && 'bg-amber-500/10 font-semibold'
+                          row.blockedByStopLoss
+                            ? 'bg-red-500/[0.04] text-muted-foreground opacity-65'
+                            : isActiveStep && 'bg-amber-500/10 font-semibold'
                         )}
                       >
                         <td className="py-2.5 pr-3 font-sans text-foreground">
-                          {row.label} {isActiveStep ? '← ativo' : ''}
+                          <span className={cn(row.blockedByStopLoss && 'line-through text-muted-foreground')}>
+                            {row.label}
+                          </span>
+                          {isActiveStep && !row.blockedByStopLoss ? ' ← ativo' : ''}
+                          {row.blockedByStopLoss && (
+                            <span className="ml-1.5 text-[11px] font-medium text-red-600 dark:text-red-400">
+                              Bloqueado pelo Stop-Loss
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 pr-3 font-sans text-muted-foreground">
                           {row.contractLabel}
@@ -1226,18 +1864,29 @@ export function DigitsCasinoSuite() {
                         <td className="py-2.5 pr-3 text-right font-semibold text-foreground">
                           ${row.stakeUsd.toFixed(2)}
                         </td>
-                        <td className="py-2.5 pr-3 text-right text-muted-foreground">
+                        <td
+                          className={cn(
+                            'py-2.5 pr-3 text-right',
+                            row.blockedByStopLoss
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-muted-foreground'
+                          )}
+                        >
                           ${row.cumulativeRiskUsd.toFixed(2)}
                         </td>
                         <td
                           className={cn(
                             'py-2.5 text-right',
-                            row.netProfitIfWinUsd >= 0
+                            row.blockedByStopLoss
+                              ? 'font-sans text-red-600 dark:text-red-400'
+                              : row.netProfitIfWinUsd >= 0
                               ? 'text-emerald-600 dark:text-emerald-400'
                               : 'text-amber-600 dark:text-amber-400'
                           )}
                         >
-                          {row.netProfitIfWinUsd >= 0
+                          {row.blockedByStopLoss
+                            ? `Excede -$${config.stopLossUsd.toFixed(2)}`
+                            : row.netProfitIfWinUsd >= 0
                             ? `+$${row.netProfitIfWinUsd.toFixed(2)}`
                             : `Amortiza (resta $${row.remainingDebtIfWinUsd.toFixed(2)})`}
                         </td>
@@ -1263,29 +1912,49 @@ export function DigitsCasinoSuite() {
               </span>
             </div>
 
-            {/* Seleção das 5 arquiteturas matemáticas */}
+            {/* Seleção das 6 arquiteturas matemáticas */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {CASINO_STRATEGY_PROFILES.map((profile, idx) => {
                 const selected = config.mode === profile.id;
                 const spanFull = idx === CASINO_STRATEGY_PROFILES.length - 1 && CASINO_STRATEGY_PROFILES.length % 2 === 1;
+                const isHistorianBtn = profile.id === 'HISTORIADORA_25';
                 return (
                   <button
                     key={profile.id}
                     type="button"
                     disabled={isAutopilotOn}
-                    onClick={() =>
-                      setConfig((prev) => ({ ...prev, mode: profile.id as CasinoRecoveryMode }))
-                    }
+                    onClick={() => {
+                      if (isHistorianBtn) {
+                        setConfig((prev) => ({
+                          ...prev,
+                          mode: 'HISTORIADORA_25',
+                          historianProfile: 'AUTO_TOURNAMENT',
+                          historianEnabledBuckets: [...ALL_HISTORIAN_CONTRACT_BUCKETS],
+                          historianAllowDemoOverride: accountType === 'demo',
+                        }));
+                      } else {
+                        setConfig((prev) => ({ ...prev, mode: profile.id as CasinoRecoveryMode }));
+                      }
+                    }}
                     className={cn(
                       'rounded-lg border p-3 text-left transition-colors disabled:opacity-60',
                       spanFull && 'sm:col-span-2',
                       selected
-                        ? 'border-amber-500/70 bg-amber-500/[0.08]'
+                        ? isHistorianBtn
+                          ? 'border-indigo-500/80 bg-indigo-500/[0.10]'
+                          : 'border-amber-500/70 bg-amber-500/[0.08]'
                         : 'border-border bg-background/50 hover:border-foreground/30'
                     )}
                   >
-                    <div className="text-xs font-semibold text-foreground">
-                      {profile.shortName}
+                    <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-foreground">
+                      <span>{profile.shortName}</span>
+                      {isHistorianBtn && selected && (
+                        <span className="font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                          {historianAutoStatus === 'calibrating_ticks' || historianAutoStatus === 'calibrating_control'
+                            ? 'Calibrando...'
+                            : 'Arena 3× Auto'}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 text-[11px] leading-snug text-muted-foreground">
                       {profile.highlight}
@@ -1298,6 +1967,69 @@ export function DigitsCasinoSuite() {
             <p className="text-xs leading-relaxed text-muted-foreground">
               {CASINO_STRATEGY_PROFILES.find((p) => p.id === config.mode)?.summary}
             </p>
+
+            {/* Painel compacto da Arena Autônoma (3 perfis em concorrência) direto no console */}
+            {config.mode === 'HISTORIADORA_25' && (
+              <div
+                data-testid="historian-cockpit-arena-strip"
+                className="rounded-lg border border-indigo-500/35 bg-indigo-500/[0.06] p-3 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">
+                    Arena Autônoma · {arenaDecision.totalDerivContractsScanned} Contratos Deriv
+                  </span>
+                  <span className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400">
+                    {historianAutoStatus === 'calibrating_ticks' && historianAutoProgress
+                      ? `Calibrando ${historianAutoProgress.fetched.toLocaleString('pt-BR')}/${historianAutoProgress.target.toLocaleString('pt-BR')} ticks...`
+                      : historianAutoStatus === 'calibrating_control'
+                      ? 'Calibrando controle CSPRNG...'
+                      : activeAuditForSymbol
+                      ? `Auto-calibrada (${activeAuditForSymbol.totalTicks.toLocaleString('pt-BR')}t)`
+                      : 'Calibração automática'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                  {arenaDecision.competitors.map((comp) => (
+                    <div
+                      key={comp.profileId}
+                      className={cn(
+                        'rounded border px-2 py-1.5 transition-colors',
+                        comp.isWinner
+                          ? 'border-emerald-500/60 bg-emerald-500/15 text-foreground'
+                          : 'border-border/60 bg-background/60 text-muted-foreground'
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1 font-sans font-semibold text-[10px]">
+                        <span className="truncate">{comp.shortLabel}</span>
+                        <span className="font-mono tabular-nums">{comp.finalScore.toFixed(0)}</span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[9px] opacity-85">
+                        {comp.signal ? comp.signal.contractLabel : 'Sem sinal'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate text-foreground">
+                    {arenaDecision.winner && arenaDecision.liveSignal ? (
+                      <>
+                        Eleito: <strong className="text-emerald-600 dark:text-emerald-400">{arenaDecision.liveSignal.contractLabel}</strong>{' '}
+                        <span className="text-muted-foreground">({arenaDecision.winner.shortLabel})</span>
+                      </>
+                    ) : (
+                      <span className="text-muted-foreground">{arenaDecision.roundSummary}</span>
+                    )}
+                  </span>
+                  {arenaDecision.gateOpen && !isAutopilotOn && (
+                    <span className="shrink-0 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      Pronto p/ Piloto
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Parâmetros numéricos */}
             <div className="space-y-4 border-t border-border/60 pt-4">
@@ -1394,7 +2126,11 @@ export function DigitsCasinoSuite() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <Label className="mb-1.5 block text-xs font-medium">
-                    {config.mode === 'EVEN_ODD_50' ? 'Paridade Alvo' : 'Direção Alvo'}
+                    {config.mode === 'EVEN_ODD_50'
+                      ? 'Paridade Alvo'
+                      : config.mode === 'HISTORIADORA_25'
+                      ? 'Paridade (Recuperação)'
+                      : 'Direção Alvo'}
                   </Label>
                   <select
                     disabled={isAutopilotOn}
@@ -1404,7 +2140,7 @@ export function DigitsCasinoSuite() {
                     }
                     className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
                   >
-                    {config.mode === 'EVEN_ODD_50' ? (
+                    {config.mode === 'EVEN_ODD_50' || config.mode === 'HISTORIADORA_25' ? (
                       <>
                         <option value="UNDER_7">Par (0, 2, 4, 6, 8)</option>
                         <option value="OVER_2">Ímpar (1, 3, 5, 7, 9)</option>
@@ -1420,22 +2156,51 @@ export function DigitsCasinoSuite() {
                   </select>
                 </div>
 
-                <div>
-                  <Label className="mb-1.5 block text-xs font-medium">Ritmo (Filtro Virtual)</Label>
-                  <select
-                    disabled={isAutopilotOn}
-                    value={config.virtualOppositeFilter}
-                    onChange={(e) =>
-                      setConfig((prev) => ({ ...prev, virtualOppositeFilter: Number(e.target.value) }))
-                    }
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
-                  >
-                    <option value={0}>Direto (todo tick)</option>
-                    <option value={1}>Após 1 dígito fora</option>
-                    <option value={2}>Após 2 dígitos fora</option>
-                    <option value={3}>Após 3 dígitos fora</option>
-                  </select>
-                </div>
+                {config.mode === 'HISTORIADORA_25' ? (
+                  <div>
+                    <Label className="mb-1.5 block text-xs font-medium">Motor Historiadora v2</Label>
+                    <select
+                      disabled={isAutopilotOn}
+                      value={config.historianProfile ?? 'AUTO_TOURNAMENT'}
+                      onChange={(e) => {
+                        const nextProfile = e.target.value as HistorianExecutionProfile;
+                        setConfig((prev) => ({
+                          ...prev,
+                          historianProfile: nextProfile,
+                          historianAllowDemoOverride:
+                            accountType === 'demo' && nextProfile !== 'STRICT_SCIENTIFIC',
+                        }));
+                      }}
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                    >
+                      <option value="AUTO_TOURNAMENT">Arena Autônoma (3 Perfis · 40 Contratos)</option>
+                      <option value="STRICT_SCIENTIFIC">Somente Científico Estrito (Holdout)</option>
+                      {accountType === 'demo' && (
+                        <>
+                          <option value="ADAPTIVE_PULSE_DEMO">Somente Pulso Adaptativo (Demo)</option>
+                          <option value="RULE_REPLAY_DEMO">Somente Replay de Regra (Demo)</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                ) : (
+                  <div>
+                    <Label className="mb-1.5 block text-xs font-medium">Ritmo (Filtro Virtual)</Label>
+                    <select
+                      disabled={isAutopilotOn}
+                      value={config.virtualOppositeFilter}
+                      onChange={(e) =>
+                        setConfig((prev) => ({ ...prev, virtualOppositeFilter: Number(e.target.value) }))
+                      }
+                      className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                    >
+                      <option value={0}>Direto (todo tick)</option>
+                      <option value={1}>Após 1 dígito fora</option>
+                      <option value={2}>Após 2 dígitos fora</option>
+                      <option value={3}>Após 3 dígitos fora</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-3 gap-3">
@@ -1746,6 +2511,45 @@ export function DigitsCasinoSuite() {
                 </div>
               )}
 
+            {/* Alerta bloqueante de pendência / estado desconhecido */}
+            {hasBlockingExecutionState && (
+              <div
+                role="alert"
+                data-testid="digits-pending-block-banner"
+                className="rounded-lg border border-red-500/50 bg-red-500/10 p-3 text-xs space-y-2"
+              >
+                <div className="flex items-start gap-2 text-red-700 dark:text-red-300">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {hasUnknownOrderState
+                        ? 'Piloto bloqueado: compra em estado desconhecido'
+                        : `Piloto bloqueado: ${unmanagedPendingCount} contrato(s) pendente(s)`}
+                    </p>
+                    <p className="text-[11px] leading-snug">
+                      {hasUnknownOrderState
+                        ? unknownOrderMessage ||
+                          'A resposta do buy não chegou a tempo ou a conexão caiu. Nenhuma segunda ordem foi enviada; confira portfolio e profit_table antes de operar.'
+                        : 'Aguardando liquidação confirmada pela Deriv para atualizar P&L, dívida do ciclo e Stop-Loss antes de liberar novas ordens.'}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!isConnected || isReconciling}
+                  onClick={() => void handleManualReconcile()}
+                  className="h-7 w-full border-red-500/40 text-xs text-red-700 hover:bg-red-500/15 dark:text-red-300"
+                >
+                  <RefreshCw className={cn('mr-1.5 h-3 w-3', isReconciling && 'animate-spin')} />
+                  {isReconciling
+                    ? 'Reconciliando na Deriv...'
+                    : 'Reconciliar agora (portfolio / profit_table)'}
+                </Button>
+              </div>
+            )}
+
             {/* Botões de Ação */}
             <div className="space-y-2.5 border-t border-border/60 pt-4">
               <Button
@@ -1755,6 +2559,7 @@ export function DigitsCasinoSuite() {
                 disabled={
                   !isAutopilotOn && (
                     !isConnected ||
+                    hasBlockingExecutionState ||
                     symbolSupportsDigits === false ||
                     Boolean(nextPlan.insufficientBalance) ||
                     (accountType === 'real' && !realAccountConfirmed)
@@ -1772,6 +2577,11 @@ export function DigitsCasinoSuite() {
                     <Pause className="mr-2 h-4 w-4" />
                     Pausar Piloto ({isOrderInFlight ? 'Aguardando liquidação...' : `Próximo: $${nextPlan.stakeUsd.toFixed(2)}`})
                   </>
+                ) : hasBlockingExecutionState ? (
+                  <>
+                    <ShieldAlert className="mr-2 h-4 w-4" />
+                    Piloto Bloqueado (Reconciliar Pendência)
+                  </>
                 ) : (
                   <>
                     <Play className="mr-2 h-4 w-4" />
@@ -1788,6 +2598,7 @@ export function DigitsCasinoSuite() {
                     !isConnected ||
                     isOrderInFlight ||
                     isAutopilotOn ||
+                    hasBlockingExecutionState ||
                     symbolSupportsDigits === false ||
                     Boolean(nextPlan.insufficientBalance) ||
                     (accountType === 'real' && !realAccountConfirmed)
@@ -1844,7 +2655,7 @@ export function DigitsCasinoSuite() {
                   Auditoria Deriv
                 </span>
                 <span className="font-mono tabular-nums text-muted-foreground">
-                  {executionTelemetry.confirmedContracts} confirmados · {executionTelemetry.pendingContracts} pendentes
+                  {executionTelemetry.confirmedContracts} confirmados · {pendingContractsCount} pendentes
                 </span>
               </div>
               <p className="mt-1 font-mono text-[11px] text-muted-foreground">
@@ -1856,6 +2667,69 @@ export function DigitsCasinoSuite() {
           </div>
         </aside>
       </div>
+
+      {/* ZONA 2.5: Historiadora Quant v2 — Arena Autônoma dos 3 Perfis, Markov 10×10, Auditoria Forense & 40 Contratos Deriv */}
+      <DigitsHistorianPanel
+        activeSymbol={activeSymbol}
+        accountType={accountType}
+        isConnected={isConnected}
+        isAutopilotOn={isAutopilotOn}
+        config={config}
+        livePayouts={livePayouts}
+        multiHorizon={multiHorizon}
+        adaptivePulse={adaptivePulse}
+        arenaDecision={arenaDecision}
+        arenaScoreboard={arenaScoreboard}
+        auditReport={activeAuditForSymbol}
+        controlResult={historianControlResult}
+        autoCalibrationStatus={historianAutoStatus}
+        autoCalibrationProgress={historianAutoProgress}
+        lastFromCache={historianLastFromCache}
+        historianInput={historianOrderInput}
+        onTriggerRecalibration={(targetTicks, forceRefresh) => {
+          void triggerHistorianAutoCalibration({ targetTicks, forceRefresh, silent: false });
+        }}
+        onRunControlTest={() => {
+          const ctrl = runHistorianControlTest({
+            trials: 20,
+            sampleSizePerTrial: 3000,
+            payouts: livePayouts,
+          });
+          setHistorianControlResult(ctrl);
+          toast({
+            title: ctrl.passed
+              ? `Controle Aleatório APROVADO (${ctrl.falsePositiveRatePct}% falsos positivos)`
+              : `Controle Aleatório em alerta (${ctrl.falsePositiveRatePct}%)`,
+            description: `${ctrl.trialsWithAnyApproval}/${ctrl.trials} lotes uniformes aprovaram algum modelo (meta ≤ 5%).`,
+          });
+        }}
+        onUpdateHistorianConfig={(patch, activateMode) => {
+          setConfig((prev) => {
+            const safePatch: Partial<DigitsCasinoConfig> =
+              accountType === 'real' &&
+              patch.historianProfile &&
+              patch.historianProfile !== 'AUTO_TOURNAMENT'
+                ? {
+                    ...patch,
+                    historianProfile: 'STRICT_SCIENTIFIC',
+                    historianAllowDemoOverride: false,
+                  }
+                : patch;
+            return {
+              ...prev,
+              ...safePatch,
+              mode: activateMode ? 'HISTORIADORA_25' : prev.mode,
+            };
+          });
+          if (activateMode) {
+            toast({
+              title: 'Historiadora v2 (Arena Autônoma) ativada',
+              description: 'Os 3 perfis competem automaticamente sobre todos os 40 contratos da Deriv. Basta iniciar o Piloto.',
+            });
+          }
+        }}
+        onNotify={(msg) => toast(msg)}
+      />
 
       {/* ZONA 3: Simulador Monte Carlo (Base + Condicional ao Estado Atual da Sessão) */}
       <section className="rounded-xl border border-border bg-card p-5 space-y-5">
@@ -1955,7 +2829,7 @@ export function DigitsCasinoSuite() {
           </div>
         )}
 
-        {/* 6 KPIs claros do Monte Carlo */}
+        {/* 6 KPIs transparentes do Monte Carlo (incluindo EV, IC 95%, Volume Médio e CVaR 5%) */}
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <div className="rounded-lg border border-border/70 bg-background/60 p-3">
             <div className="text-[11px] text-muted-foreground">Fecham no Verde</div>
@@ -1963,7 +2837,50 @@ export function DigitsCasinoSuite() {
               {activeMonteCarlo.positiveCloseRatePct.toFixed(1)}%
             </div>
             <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
-              Meta {activeMonteCarlo.stopWinHitRatePct.toFixed(0)}% · Trava {activeMonteCarlo.trailingLockHitRatePct.toFixed(0)}%
+              IC95% {activeMonteCarlo.positiveCloseCi95LowPct.toFixed(0)}–{activeMonteCarlo.positiveCloseCi95HighPct.toFixed(0)}% · Meta {activeMonteCarlo.stopWinHitRatePct.toFixed(0)}%
+            </div>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
+            <div className="text-[11px] text-muted-foreground">Valor Esperado (EV)</div>
+            <div
+              className={cn(
+                'mt-1 font-mono text-xl font-bold tabular-nums',
+                activeMonteCarlo.expectedValueUsd > 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : activeMonteCarlo.expectedValueUsd < 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-foreground'
+              )}
+            >
+              {formatUsd(activeMonteCarlo.expectedValueUsd)}
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
+              IC95% {formatUsd(activeMonteCarlo.evCi95LowUsd)} a {formatUsd(activeMonteCarlo.evCi95HighUsd)}
+            </div>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
+            <div className="text-[11px] text-muted-foreground">Volume Médio Apostado</div>
+            <div className="mt-1 font-mono text-xl font-bold tabular-nums text-foreground">
+              ${activeMonteCarlo.avgVolumeStakedUsd.toFixed(2)}
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
+              Retorno/vol {activeMonteCarlo.expectedRoiOnVolumePct.toFixed(2)}% · ~{activeMonteCarlo.avgTradesToFinish.toFixed(0)} ops
+            </div>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
+            <div className="text-[11px] text-muted-foreground">CVaR 5% (Pior 5%)</div>
+            <div
+              className={cn(
+                'mt-1 font-mono text-xl font-bold tabular-nums',
+                activeMonteCarlo.cvar5Usd < 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-foreground'
+              )}
+            >
+              {formatUsd(activeMonteCarlo.cvar5Usd)}
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
+              Mediana {formatUsd(activeMonteCarlo.medianFinalPnlUsd)} · Pior DD -${activeMonteCarlo.worstDrawdownUsd.toFixed(2)}
             </div>
           </div>
           <div className="rounded-lg border border-border/70 bg-background/60 p-3">
@@ -1981,43 +2898,16 @@ export function DigitsCasinoSuite() {
             <div className="text-[11px] text-muted-foreground">
               {trailingStatus.armed && activeMonteCarlo.isConditional
                 ? 'Bloqueado pela trava'
-                : `Trava -$${config.stopLossUsd.toFixed(2)}`}
+                : `Trava -$${config.stopLossUsd.toFixed(2)} · Trava +${activeMonteCarlo.trailingLockHitRatePct.toFixed(0)}%`}
             </div>
           </div>
           <div className="rounded-lg border border-border/70 bg-background/60 p-3">
-            <div className="text-[11px] text-muted-foreground">Mediana / Média</div>
-            <div className="mt-1 font-mono text-xl font-bold tabular-nums text-foreground">
-              {formatUsd(activeMonteCarlo.medianFinalPnlUsd)}
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
-              Média {formatUsd(activeMonteCarlo.avgFinalPnlUsd)}
-            </div>
-          </div>
-          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
-            <div className="text-[11px] text-muted-foreground">Drawdown Médio</div>
-            <div className="mt-1 font-mono text-xl font-bold tabular-nums text-foreground">
-              -${activeMonteCarlo.avgMaxDrawdownUsd.toFixed(2)}
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
-              Pior -${activeMonteCarlo.worstDrawdownUsd.toFixed(2)}
-            </div>
-          </div>
-          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
-            <div className="text-[11px] text-muted-foreground">Sem Estourar 3 Gales</div>
+            <div className="text-[11px] text-muted-foreground">Sem Estourar Gales</div>
             <div className="mt-1 font-mono text-xl font-bold tabular-nums text-foreground">
               {activeMonteCarlo.pctSessionsWithin3Gales.toFixed(1)}%
             </div>
             <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
-              Ciclo {activeMonteCarlo.cycleSurvivalPct.toFixed(1)}%
-            </div>
-          </div>
-          <div className="rounded-lg border border-border/70 bg-background/60 p-3">
-            <div className="text-[11px] text-muted-foreground">≤ 3 Alternâncias W/L</div>
-            <div className="mt-1 font-mono text-xl font-bold tabular-nums text-foreground">
-              {activeMonteCarlo.pctSessionsWithin3Alternations.toFixed(1)}%
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-muted-foreground">
-              ~{activeMonteCarlo.avgTradesToFinish.toFixed(0)} trades rest.
+              Ciclo real {activeMonteCarlo.cycleSurvivalPct.toFixed(2)}%
             </div>
           </div>
         </div>
@@ -2035,12 +2925,13 @@ export function DigitsCasinoSuite() {
             <thead>
               <tr className="border-b border-border text-muted-foreground">
                 <th className="py-2 pr-3 font-medium">Estratégia</th>
-                <th className="py-2 pr-3 text-right font-medium">Risco 4 Passos</th>
+                <th className="py-2 pr-3 text-right font-medium">Escada Efetiva</th>
                 <th className="py-2 pr-3 text-right font-medium">Sobrev. Ciclo</th>
-                <th className="py-2 pr-3 text-right font-medium">Batem Meta</th>
-                <th className="py-2 pr-3 text-right font-medium">Trava Lucro</th>
+                <th className="py-2 pr-3 text-right font-medium">Verde</th>
                 <th className="py-2 pr-3 text-right font-medium">Batem Stop</th>
-                <th className="py-2 pr-3 text-right font-medium">Pior Drawdown</th>
+                <th className="py-2 pr-3 text-right font-medium">EV Médio</th>
+                <th className="py-2 pr-3 text-right font-medium">Vol. Médio</th>
+                <th className="py-2 pr-3 text-right font-medium">CVaR 5%</th>
                 <th className="py-2 text-right font-medium">Ação</th>
               </tr>
             </thead>
@@ -2052,19 +2943,37 @@ export function DigitsCasinoSuite() {
                     <td className="py-2.5 pr-3 font-sans font-medium text-foreground">
                       {row.profile.name}
                     </td>
-                    <td className="py-2.5 pr-3 text-right">${row.maxExposureUsd.toFixed(2)}</td>
+                    <td className="py-2.5 pr-3 text-right">
+                      {row.hasStopLossBlockedSteps ? (
+                        <span className="text-amber-600 dark:text-amber-400" title={`Escada completa $${row.maxExposureUsd.toFixed(2)} bloqueada pelo Stop-Loss`}>
+                          G{row.effectiveMaxReachableStep} (${row.effectiveMaxExposureUsd.toFixed(2)})
+                        </span>
+                      ) : (
+                        `$${row.maxExposureUsd.toFixed(2)}`
+                      )}
+                    </td>
                     <td className="py-2.5 pr-3 text-right">{row.cycleSurvivalPct.toFixed(2)}%</td>
                     <td className="py-2.5 pr-3 text-right text-emerald-600 dark:text-emerald-400">
-                      {row.stopWinHitRatePct.toFixed(1)}%
-                    </td>
-                    <td className="py-2.5 pr-3 text-right text-amber-600 dark:text-amber-400">
-                      {row.trailingLockHitRatePct.toFixed(1)}%
+                      {row.positiveCloseRatePct.toFixed(1)}%
                     </td>
                     <td className="py-2.5 pr-3 text-right text-red-600 dark:text-red-400">
                       {row.stopLossHitRatePct.toFixed(1)}%
                     </td>
+                    <td
+                      className={cn(
+                        'py-2.5 pr-3 text-right',
+                        row.expectedValueUsd < 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      )}
+                    >
+                      {formatUsd(row.expectedValueUsd)}
+                    </td>
                     <td className="py-2.5 pr-3 text-right text-muted-foreground">
-                      -${row.worstDrawdownUsd.toFixed(2)}
+                      ${row.avgVolumeStakedUsd.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right text-red-600 dark:text-red-400">
+                      {formatUsd(row.cvar5Usd)}
                     </td>
                     <td className="py-2.5 text-right font-sans">
                       <button

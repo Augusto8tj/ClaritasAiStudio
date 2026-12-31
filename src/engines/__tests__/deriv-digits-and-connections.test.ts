@@ -199,7 +199,7 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
     }
   });
 
-  it('Amortizado 70% em 2 vitórias atinge >99% de sobrevivência em 3 martingales com risco enxuto', () => {
+  it('Amortizado 70% em 2 vitórias calcula risco real de estouro acima de 4 perdas seguidas puras (0,81%) devido a vitórias parciais', () => {
     const cfg: DigitsCasinoConfig = {
       ...DEFAULT_DIGITS_CASINO_CONFIG,
       mode: 'AMORTIZED_70_SPLIT',
@@ -210,7 +210,12 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
     const ladder = previewRecoveryLadder(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS);
     expect(ladder.rows).toHaveLength(4);
     expect(ladder.rows.every((r) => r.winProbPct === 70)).toBe(true);
-    expect(ladder.cycleSurvivalPct).toBeGreaterThan(99.1);
+    // Vitórias parciais alongam o ciclo: risco real de estouro (~1,49%+) é estritamente maior que 0,3^4 = 0,81%
+    expect(ladder.naiveConsecutiveBustPct).toBeCloseTo(0.81, 2);
+    expect(ladder.bustProbabilityPct).toBeGreaterThan(1.1);
+    expect(ladder.bustProbabilityPct).toBeLessThan(3.0);
+    expect(ladder.cycleSurvivalPct).toBeLessThan(99.0);
+    expect(ladder.cycleSurvivalPct).toBeGreaterThan(97.0);
     expect(ladder.totalMaxExposureUsd).toBeLessThan(8.0);
 
     // Compara exposição com o clássico 70% turbo (muito mais caro)
@@ -233,7 +238,7 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
     expect(ladder.rows[0].winProbPct).toBe(80);
     expect(ladder.rows[1].winProbPct).toBe(60);
     expect(ladder.cycleSurvivalPct).toBeGreaterThan(98.5);
-    expect(CASINO_STRATEGY_PROFILES).toHaveLength(5);
+    expect(CASINO_STRATEGY_PROFILES).toHaveLength(6);
   });
 
   it('respeita estritamente o teto de 3 martingales (RESET_CYCLE e PAUSE_SESSION)', () => {
@@ -900,4 +905,90 @@ describe('Deriv Digits Casino Engine — Extração Oficial & Recuperação Inte
     ]);
     expect(reportNullTs.equityCurve.map((p) => p.cumulativePnlUsd)).toEqual([0.33, -0.02]);
   });
+
+  it('marca degraus bloqueados pelo Stop-Loss no Clássico 70% (G3 ~$16 nunca enviado com Stop-Loss $8)', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      mode: 'CLASSIC_70_TURBO',
+      baseStakeUsd: 0.35,
+      maxMartingaleSteps: 3,
+      stopLossUsd: 8.0,
+    };
+
+    const ladder = previewRecoveryLadder(cfg, DEFAULT_LIVE_DIGIT_PAYOUTS);
+    expect(ladder.hasStopLossBlockedSteps).toBe(true);
+    expect(ladder.rows[0].blockedByStopLoss).toBe(false);
+    expect(ladder.rows[1].blockedByStopLoss).toBe(false);
+    expect(ladder.rows[2].blockedByStopLoss).toBe(false);
+    expect(ladder.rows[3].blockedByStopLoss).toBe(true);
+    expect(ladder.effectiveMaxReachableStep).toBe(2);
+    expect(ladder.effectiveMaxExposureUsd).toBeLessThanOrEqual(8.0);
+  });
+
+  it('Monte Carlo expõe valor esperado (EV), IC 95%, volume médio apostado e CVaR 5% consistentes', () => {
+    const mc = runDigitsMonteCarloSimulation(
+      {
+        ...DEFAULT_DIGITS_CASINO_CONFIG,
+        mode: 'HYBRID_70_TO_50',
+        baseStakeUsd: 0.35,
+        stopWinUsd: 3.0,
+        stopLossUsd: 8.0,
+      },
+      DEFAULT_LIVE_DIGIT_PAYOUTS,
+      { sessions: 1000, maxTradesPerSession: 180, seed: 20261230 }
+    );
+
+    expect(mc.avgVolumeStakedUsd).toBeGreaterThan(5);
+    expect(mc.evCi95LowUsd).toBeLessThanOrEqual(mc.expectedValueUsd);
+    expect(mc.evCi95HighUsd).toBeGreaterThanOrEqual(mc.expectedValueUsd);
+    expect(mc.positiveCloseCi95LowPct).toBeLessThanOrEqual(mc.positiveCloseRatePct);
+    expect(mc.positiveCloseCi95HighPct).toBeGreaterThanOrEqual(mc.positiveCloseRatePct);
+    // CVaR 5% (média dos piores 5%) deve ser <= P10 e negativo
+    expect(mc.cvar5Usd).toBeLessThanOrEqual(mc.p10PnlUsd + 0.01);
+    expect(mc.cvar5Usd).toBeLessThan(0);
+    // Em jogo de margem da casa negativa, o EV médio e ROI sobre volume tendem a ser negativos
+    expect(mc.expectedRoiOnVolumePct).toBeLessThan(0);
+  });
+
+  it('applySettledTradeToCasinoState é estritamente idempotente por contractId (nunca aplica duas vezes)', () => {
+    const cfg: DigitsCasinoConfig = {
+      ...DEFAULT_DIGITS_CASINO_CONFIG,
+      stopLossUsd: 2.0,
+    };
+    const s0 = createInitialCasinoSessionState();
+    const s1 = applySettledTradeToCasinoState(
+      s0,
+      cfg,
+      { won: false, stakeUsd: 1.0, profitUsd: -1.0, exitDigit: 9, contractId: 777001 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    expect(s1.totalTrades).toBe(1);
+    expect(s1.sessionPnlUsd).toBe(-1.0);
+    expect(s1.cycleDebtUsd).toBe(1.0);
+    expect(s1.appliedContractIds).toEqual([777001]);
+
+    // Reaplicar o mesmo contractId deve devolver o estado idêntico sem alterar PnL nem contadores
+    const s1Dup = applySettledTradeToCasinoState(
+      s1,
+      cfg,
+      { won: false, stakeUsd: 1.0, profitUsd: -1.0, exitDigit: 9, contractId: 777001 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    expect(s1Dup).toBe(s1);
+    expect(s1Dup.totalTrades).toBe(1);
+    expect(s1Dup.sessionPnlUsd).toBe(-1.0);
+
+    // Novo contrato diferente aplica normalmente e dispara STOP_LOSS
+    const s2 = applySettledTradeToCasinoState(
+      s1Dup,
+      cfg,
+      { won: false, stakeUsd: 1.1, profitUsd: -1.1, exitDigit: 8, contractId: 777002 },
+      DEFAULT_LIVE_DIGIT_PAYOUTS
+    );
+    expect(s2.totalTrades).toBe(2);
+    expect(s2.sessionPnlUsd).toBe(-2.1);
+    expect(s2.stopReason).toBe('STOP_LOSS');
+    expect(s2.appliedContractIds).toEqual([777001, 777002]);
+  });
 });
+
