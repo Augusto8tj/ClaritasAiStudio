@@ -24,13 +24,17 @@ vi.mock('@/hooks/use-toast', () => ({
   useToast: () => ({ toast: mockToast }),
 }));
 
-function buildAlternatingBiasedTicks(count = 2500): HistoricalDigitTick[] {
+function buildAlternatingBiasedTicks(
+  count = 2500,
+  endEpochSec = Math.floor(Date.now() / 1000)
+): HistoricalDigitTick[] {
+  const startEpochSec = endEpochSec - (count - 1);
   const ticks: HistoricalDigitTick[] = [];
   for (let i = 0; i < count; i += 1) {
     const isEven = i % 2 === 0;
     const digit = isEven ? [0, 2, 4, 6, 8][i % 5]! : [1, 3, 5, 7, 9][i % 5]!;
     ticks.push({
-      epoch: 1700000000 + i,
+      epoch: startEpochSec + i,
       quote: 1000 + digit / 100,
       lastDigit: digit,
     });
@@ -287,7 +291,10 @@ describe('DigitsCasinoSuite — FASE 1 Trava de Conta Real (HISTORIADORA_25)', (
     const baseTime = new Date('2026-12-31T12:00:00Z').getTime();
     vi.setSystemTime(baseTime);
 
-    const biasedTicks = buildAlternatingBiasedTicks(2400);
+    const fetchTicksMock = vi.fn(async (_opts?: any) => ({
+      ticks: buildAlternatingBiasedTicks(2400, Math.floor(Date.now() / 1000)),
+      fromCache: false,
+    }));
     let contractCounter = 500001;
     const executeMock = vi.fn(async (params: any) => ({
       success: true,
@@ -324,10 +331,7 @@ describe('DigitsCasinoSuite — FASE 1 Trava de Conta Real (HISTORIADORA_25)', (
       accountType: 'real',
       activeSymbol: '1HZ10V',
       executeAndAwaitDigitTrade: executeMock,
-      fetchPaginatedDigitTicksHistory: vi.fn(async () => ({
-        ticks: biasedTicks,
-        fromCache: false,
-      })),
+      fetchPaginatedDigitTicksHistory: fetchTicksMock,
     });
     mockUseDerivApiDigits.mockReturnValue(apiState1);
 
@@ -425,12 +429,16 @@ describe('DigitsCasinoSuite — FASE 1 Trava de Conta Real (HISTORIADORA_25)', (
     });
     expect(findButtonByText(container!, /Disparo Manual/i)!.disabled).toBe(false);
 
-    // 5) Avança o relógio além de 10 minutos -> aprovação EXPIRA e bloqueia Piloto e Manual
+    // 5) Avança o relógio além de 10 minutos a partir do último tick auditado -> aprovação EXPIRA e mostra motivo + botão Recalibrar
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 6000);
     });
     const manualAfterExpiry = findButtonByText(container!, /Disparo Manual/i);
     expect(manualAfterExpiry!.disabled).toBe(true);
+
+    const invalidBanner = container!.querySelector('[data-testid="historian-approval-invalid-banner"]');
+    expect(invalidBanner).not.toBeNull();
+    expect(invalidBanner!.textContent).toMatch(/expirada/i);
 
     const pilotAfterExpiry = findButtonByText(container!, /Iniciar Piloto/i);
     expect(pilotAfterExpiry).toBeDefined();
@@ -445,5 +453,86 @@ describe('DigitsCasinoSuite — FASE 1 Trava de Conta Real (HISTORIADORA_25)', (
         variant: 'destructive',
       })
     );
+
+    // 6) Clicar em "Recalibrar" baixa ticks novos ignorando cache (forceRefresh: true) e revalida a aprovação
+    const recalibrateBtn = container!.querySelector(
+      '[data-testid="historian-recalibrate-btn"]'
+    ) as HTMLButtonElement | null;
+    expect(recalibrateBtn).not.toBeNull();
+    expect(recalibrateBtn!.textContent).toMatch(/Recalibrar/i);
+    fetchTicksMock.mockClear();
+
+    await act(async () => {
+      recalibrateBtn!.click();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await flushCalibrationMicrotasks();
+
+    expect(fetchTicksMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        symbol: '1HZ10V',
+        forceRefresh: true,
+      })
+    );
+    expect(findButtonByText(container!, /Disparo Manual/i)!.disabled).toBe(false);
   }, 20_000);
+
+  it('FASE 2 (Demo): recuperação desligada por padrão na G0 dinâmica; ao ligar mostra meta fixa em USD, Matches excluído e exposição máxima antes de iniciar', async () => {
+    localStorage.setItem(
+      'derivDigitsCasinoSuite_v1_demo',
+      JSON.stringify({
+        config: {
+          ...DEFAULT_DIGITS_CASINO_CONFIG,
+          mode: 'HISTORIADORA_25',
+          baseStakeUsd: 1.0,
+          maxMartingaleSteps: 3,
+          stopLossUsd: 25,
+          historianProfile: 'AUTO_TOURNAMENT',
+        },
+        sessionState: createInitialCasinoSessionState(),
+        sessionStartedAtMs: Date.now(),
+      })
+    );
+
+    mockUseDerivApiDigits.mockReturnValue(
+      buildMockApiState({
+        accountType: 'demo',
+        resolvedAccountId: 'VRTC123456',
+        fetchPaginatedDigitTicksHistory: vi.fn(async () => ({ ticks: [], fromCache: false })),
+      })
+    );
+
+    await act(async () => {
+      root!.render(<DigitsCasinoSuite />);
+    });
+    await flushCalibrationMicrotasks();
+
+    const recoveryPanel = container!.querySelector('[data-testid="demo-dynamic-recovery-panel"]');
+    expect(recoveryPanel).not.toBeNull();
+
+    // Desligada por padrão
+    const toggle = container!.querySelector(
+      '[data-testid="demo-dynamic-recovery-toggle"]'
+    ) as HTMLInputElement | null;
+    expect(toggle).not.toBeNull();
+    expect(toggle!.checked).toBe(false);
+    expect(container!.querySelector('[data-testid="demo-recovery-target-input"]')).toBeNull();
+
+    // Ao ligar: exibe meta fixa em USD, aviso de Matches excluído e exposição máxima antes de iniciar
+    await act(async () => {
+      toggle!.click();
+    });
+
+    expect(toggle!.checked).toBe(true);
+    const targetInput = container!.querySelector(
+      '[data-testid="demo-recovery-target-input"]'
+    ) as HTMLInputElement | null;
+    expect(targetInput).not.toBeNull();
+    expect(Number(targetInput!.value)).toBeGreaterThan(0);
+
+    const maxExposureBox = container!.querySelector('[data-testid="demo-recovery-max-exposure"]');
+    expect(maxExposureBox).not.toBeNull();
+    expect(maxExposureBox!.textContent).toMatch(/Exposição máxima/i);
+    expect(recoveryPanel!.textContent).toMatch(/Matches.*excluído/i);
+  });
 });

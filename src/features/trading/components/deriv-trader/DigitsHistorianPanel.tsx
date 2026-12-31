@@ -800,6 +800,22 @@ export function DigitsHistorianPanel({
               ? historianInput.liveSignal.reason
               : adaptivePulse.summary}
           </p>
+          {!historianInput.gateOpen &&
+            (accountType === 'real' || effectiveProfile === 'STRICT_SCIENTIFIC') && (
+              <div className="pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!isConnected || isAuditing}
+                  onClick={() => onTriggerRecalibration(10000, true)}
+                  className="h-7 border-amber-500/45 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                >
+                  <RefreshCw className={cn('mr-1.5 h-3 w-3', isAuditing && 'animate-spin')} />
+                  Recalibrar
+                </Button>
+              </div>
+            )}
         </div>
       </div>
 

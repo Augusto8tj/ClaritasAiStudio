@@ -22,15 +22,18 @@ import {
 
 function buildApprovedAuditReport(
   symbol: string,
-  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
+  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS,
+  endEpochSec = 1_700_004_000
 ): HistorianAuditReport {
   // Série sintética fortemente alternada (Par -> Ímpar -> Par) que supera holdout 30% + BH + Holm
+  const count = 4000;
+  const startEpochSec = endEpochSec - (count - 1);
   const ticks: HistoricalDigitTick[] = [];
-  for (let i = 0; i < 4000; i += 1) {
+  for (let i = 0; i < count; i += 1) {
     const isEven = i % 2 === 0;
     const digit = isEven ? [0, 2, 4, 6, 8][i % 5]! : [1, 3, 5, 7, 9][i % 5]!;
     ticks.push({
-      epoch: 1700000000 + i,
+      epoch: startEpochSec + i,
       quote: 1000 + digit / 100,
       lastDigit: digit,
     });
@@ -43,6 +46,7 @@ function buildApprovedAuditReport(
   });
   expect(report.honestyGatePassed).toBe(true);
   expect(report.approvedResults.length).toBeGreaterThan(0);
+  expect(report.endEpoch).toBe(endEpochSec);
   return report;
 }
 
@@ -249,18 +253,20 @@ describe('FASE 1 — Trava de Conta Real (HISTORIADORA_25)', () => {
     expect(afterSettle.sessionPnlUsd).toBe(-5.5);
   });
 
-  it('expira aprovação exatamente aos 10 minutos e invalida imediatamente ao mudar ativo, stake, payout ou conta', () => {
+  it('expira aprovação exatamente aos 10 minutos a partir do último tick auditado (report.endEpoch) e invalida ao mudar ativo, stake, payout ou conta', () => {
     const t0 = 1_700_000_000_000;
-    const report = buildApprovedAuditReport('1HZ10V', DEFAULT_LIVE_DIGIT_PAYOUTS);
+    const t0Sec = Math.floor(t0 / 1000);
+    const report = buildApprovedAuditReport('1HZ10V', DEFAULT_LIVE_DIGIT_PAYOUTS, t0Sec);
     const snapshot = createHistorianApprovalSnapshot({
       symbol: '1HZ10V',
       accountType: 'real',
       baseStakeUsd: 1.0,
       payouts: DEFAULT_LIVE_DIGIT_PAYOUTS,
-      approvedAtMs: t0,
+      approvedAtMs: t0 + 30_000, // auditoria terminou 30s após o último tick
+      lastAuditedTickEpoch: report.endEpoch,
     });
 
-    // Válida em t0 + 9min 59s
+    // Válida em report.endEpoch + 9min 59s (mesmo que approvedAtMs tenha sido 30s depois)
     const validJustBefore = validateHistorianApproval({
       report,
       snapshot,
@@ -274,7 +280,7 @@ describe('FASE 1 — Trava de Conta Real (HISTORIADORA_25)', () => {
     expect(validJustBefore.reasonCode).toBe('VALID');
     expect(validJustBefore.remainingMs).toBe(1000);
 
-    // Expirada exatamente em t0 + 10min
+    // Expirada exatamente em report.endEpoch + 10min (NÃO espera approvedAtMs + 10min!)
     const expiredAtLimit = validateHistorianApproval({
       report,
       snapshot,
@@ -287,6 +293,30 @@ describe('FASE 1 — Trava de Conta Real (HISTORIADORA_25)', () => {
     expect(expiredAtLimit.valid).toBe(false);
     expect(expiredAtLimit.reasonCode).toBe('EXPIRED');
     expect(expiredAtLimit.remainingMs).toBe(0);
+    expect(expiredAtLimit.message).toMatch(/último tick auditado/i);
+
+    // Auditoria concluída AGORA usando ticks em cache antigos (>= 10 min atrás) já nasce EXPIRADA
+    const staleNowMs = t0 + HISTORIAN_APPROVAL_TTL_MS + 15_000;
+    const staleSnapshot = createHistorianApprovalSnapshot({
+      symbol: '1HZ10V',
+      accountType: 'real',
+      baseStakeUsd: 1.0,
+      payouts: DEFAULT_LIVE_DIGIT_PAYOUTS,
+      approvedAtMs: staleNowMs,
+      lastAuditedTickEpoch: report.endEpoch,
+    });
+    const expiredFromCache = validateHistorianApproval({
+      report,
+      snapshot: staleSnapshot,
+      currentSymbol: '1HZ10V',
+      currentAccountType: 'real',
+      currentBaseStakeUsd: 1.0,
+      currentPayouts: DEFAULT_LIVE_DIGIT_PAYOUTS,
+      nowMs: staleNowMs,
+    });
+    expect(expiredFromCache.valid).toBe(false);
+    expect(expiredFromCache.reasonCode).toBe('EXPIRED');
+    expect(expiredFromCache.remainingMs).toBe(0);
 
     // Troca de ativo invalida
     const symbolChanged = validateHistorianApproval({

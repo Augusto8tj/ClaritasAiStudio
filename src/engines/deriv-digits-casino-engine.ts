@@ -110,6 +110,10 @@ export interface DigitsCasinoConfig {
   historianEnabledBuckets?: Array<'EVEN_ODD' | 'OU_50' | 'OU_60' | 'OU_70' | 'OU_80' | 'DIFF' | 'MATCH'>;
   /** Retrocompatibilidade: libera modo exploratório em Demo (espelhado com historianProfile). */
   historianAllowDemoOverride?: boolean;
+  /** Em Demo com entrada dinâmica (HISTORIADORA_25): recuperação G1+ desligada por padrão (false). Em Conta Real é sempre proibida. */
+  historianDemoRecoveryEnabled?: boolean;
+  /** Meta fixa em USD do ciclo quando a recuperação Demo em entrada dinâmica estiver ligada (padrão $0.35). */
+  historianDemoRecoveryTargetUsd?: number;
 }
 
 export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
@@ -131,6 +135,8 @@ export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
   historianSensitivity: 'BALANCED',
   historianEnabledBuckets: ['EVEN_ODD', 'OU_50', 'OU_60', 'OU_70', 'OU_80', 'DIFF', 'MATCH'],
   historianAllowDemoOverride: true,
+  historianDemoRecoveryEnabled: false,
+  historianDemoRecoveryTargetUsd: 0.35,
 };
 
 export interface CasinoSessionState {
@@ -239,6 +245,12 @@ export interface SettledDigitTradeInput {
   profitUsd: number; // líquido (+lucro se ganhou, -stake se perdeu)
   exitDigit: number;
   contractId?: number;
+  /** Contrato realmente enviado na operação (usado para calcular a meta real da G0 dinâmica em vez de Par/Ímpar). */
+  contractType?: DigitContractCode;
+  /** Barreira do contrato realmente enviado (quando aplicável: Over/Under/Match/Diff). */
+  barrier?: number;
+  /** Payout líquido cotado/esperado do contrato realmente enviado (sobrescreve estimativa se fornecido). */
+  expectedPayoutRatio?: number;
 }
 
 export interface DigitFrequencyStat {
@@ -779,9 +791,21 @@ function buildRecoveryLadderCore(
   consecutiveLossProb: number;
 } {
   const baseStake = clampStake(config.baseStakeUsd);
-  const maxSteps = Math.max(0, Math.min(5, Math.round(config.maxMartingaleSteps)));
+  const isHistorianDynamic = config.mode === 'HISTORIADORA_25';
+  const isHistorianRecoveryActive = isHistorianDynamic && Boolean(config.historianDemoRecoveryEnabled);
+  const maxSteps =
+    isHistorianDynamic && !isHistorianRecoveryActive
+      ? 0
+      : Math.max(0, Math.min(5, Math.round(config.maxMartingaleSteps)));
   const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
-  const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
+  const fixedDemoTarget =
+    isHistorianRecoveryActive &&
+    typeof config.historianDemoRecoveryTargetUsd === 'number' &&
+    Number.isFinite(config.historianDemoRecoveryTargetUsd) &&
+    config.historianDemoRecoveryTargetUsd > 0
+      ? roundCents(config.historianDemoRecoveryTargetUsd)
+      : null;
+  const baseTargetProfit = fixedDemoTarget ?? roundCents(baseStake * g0Spec.payoutRatio);
 
   const rows: RecoveryLadderRow[] = [];
   let cumulativeRisk = 0;
@@ -1001,7 +1025,7 @@ export function previewRecoveryLadder(
   };
 }
 
-function resolveDynamicContractPayout(
+export function resolveDynamicContractPayout(
   contractType: DigitContractCode,
   barrier: number | undefined,
   payouts: LiveDigitPayoutMap
@@ -1025,6 +1049,61 @@ function resolveDynamicContractPayout(
 }
 
 /**
+ * Calcula a meta de lucro do ciclo a partir do contrato REALMENTE enviado na G0
+ * (ou da meta fixa em USD configurada pelo usuário quando a recuperação Demo estiver ligada).
+ * Nunca substitui silenciosamente Differs/Matches/Over/Under pelo payout de Par/Ímpar.
+ */
+export function computeG0CycleTargetProfitUsd(params: {
+  config: DigitsCasinoConfig;
+  payouts: LiveDigitPayoutMap;
+  settledContractType?: DigitContractCode;
+  settledBarrier?: number;
+  settledExpectedPayoutRatio?: number;
+  settledStakeUsd?: number;
+  useFixedDemoTarget?: boolean;
+}): number {
+  const {
+    config,
+    payouts,
+    settledContractType,
+    settledBarrier,
+    settledExpectedPayoutRatio,
+    settledStakeUsd,
+    useFixedDemoTarget = false,
+  } = params;
+
+  if (
+    useFixedDemoTarget &&
+    typeof config.historianDemoRecoveryTargetUsd === 'number' &&
+    Number.isFinite(config.historianDemoRecoveryTargetUsd) &&
+    config.historianDemoRecoveryTargetUsd > 0
+  ) {
+    return roundCents(config.historianDemoRecoveryTargetUsd);
+  }
+
+  const stakeBasis =
+    typeof settledStakeUsd === 'number' && Number.isFinite(settledStakeUsd) && settledStakeUsd > 0
+      ? clampStake(settledStakeUsd)
+      : clampStake(config.baseStakeUsd);
+
+  let payoutRatio: number;
+  if (
+    typeof settledExpectedPayoutRatio === 'number' &&
+    Number.isFinite(settledExpectedPayoutRatio) &&
+    settledExpectedPayoutRatio > 0
+  ) {
+    payoutRatio = settledExpectedPayoutRatio;
+  } else if (settledContractType) {
+    payoutRatio = resolveDynamicContractPayout(settledContractType, settledBarrier, payouts);
+  } else {
+    const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
+    payoutRatio = g0Spec.payoutRatio;
+  }
+
+  return roundCents(stakeBasis * payoutRatio);
+}
+
+/**
  * Calcula a próxima ordem exata respeitando Stop-Win, Stop-Loss (incluindo risco da próxima aposta),
  * teto de Martingale, trava de alternância, Trava de Honestidade da Historiadora e filtro opcional de ritmo.
  */
@@ -1040,6 +1119,13 @@ export function computeNextCasinoOrder(
   const isHistorianRealLocked =
     config.mode === 'HISTORIADORA_25' &&
     (historianInput?.accountType === 'real' || historianInput?.strictRealAccountLock === true);
+  // Em Demo na HISTORIADORA_25, recuperação G1+ é desligada por padrão (só ativa se o usuário ligar)
+  const isHistorianDemoRecoveryEnabled =
+    config.mode === 'HISTORIADORA_25' &&
+    !isHistorianRealLocked &&
+    Boolean(config.historianDemoRecoveryEnabled);
+  const isHistorianFixedStakeOnly =
+    config.mode === 'HISTORIADORA_25' && (isHistorianRealLocked || !isHistorianDemoRecoveryEnabled);
 
   const g0Spec = resolveStepContractSpec(
     config.mode,
@@ -1049,9 +1135,16 @@ export function computeNextCasinoOrder(
     recentDigits,
     state.lockedCycleSide
   );
-  const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
-  // Em Conta Real na HISTORIADORA_25: proibido G1+ mesmo se houver cycleStep/dívida salvos de antes
-  const stepIndex = isHistorianRealLocked
+  const fixedDemoTargetProfit =
+    isHistorianDemoRecoveryEnabled &&
+    typeof config.historianDemoRecoveryTargetUsd === 'number' &&
+    Number.isFinite(config.historianDemoRecoveryTargetUsd) &&
+    config.historianDemoRecoveryTargetUsd > 0
+      ? roundCents(config.historianDemoRecoveryTargetUsd)
+      : null;
+  const baseTargetProfit = fixedDemoTargetProfit ?? roundCents(baseStake * g0Spec.payoutRatio);
+  // Em Conta Real ou em Demo com recuperação desligada na HISTORIADORA_25: proibido G1+ mesmo com dívida salva
+  const stepIndex = isHistorianFixedStakeOnly
     ? 0
     : Math.max(0, Math.min(config.maxMartingaleSteps, state.cycleStep));
   let spec = resolveStepContractSpec(
@@ -1063,10 +1156,10 @@ export function computeNextCasinoOrder(
     state.lockedCycleSide
   );
 
-  // No modo HISTORIADORA_25, sobrescreve o contrato pelo sinal vivo da hipótese (em Real, SEMPRE somente o modelo aprovado)
+  // No modo HISTORIADORA_25, sobrescreve o contrato pelo sinal vivo da hipótese (em Real ou stake fixo, SEMPRE somente o sinal vivo)
   if (
     config.mode === 'HISTORIADORA_25' &&
-    (isHistorianRealLocked || stepIndex === 0) &&
+    (isHistorianFixedStakeOnly || stepIndex === 0) &&
     historianInput?.gateOpen &&
     historianInput.liveSignal
   ) {
@@ -1201,10 +1294,10 @@ export function computeNextCasinoOrder(
     }
   }
 
-  // 2. Calcula stake exato para o passo atual (em Conta Real na HISTORIADORA_25: SEMPRE stake fixo, ignora dívida salva)
+  // 2. Calcula stake exato para o passo atual (em Conta Real ou Demo com recuperação desligada na HISTORIADORA_25: SEMPRE stake fixo)
   let stakeUsd = baseStake;
   let cycleExposureCapped = false;
-  const hasEffectiveCycleDebt = !isHistorianRealLocked && state.cycleDebtUsd > 0.005;
+  const hasEffectiveCycleDebt = !isHistorianFixedStakeOnly && state.cycleDebtUsd > 0.005;
   if (hasEffectiveCycleDebt) {
     const targetProfit = state.cycleTargetProfitUsd > 0 ? state.cycleTargetProfitUsd : baseTargetProfit;
     const desiredGain =
@@ -1354,6 +1447,24 @@ export function computeNextCasinoOrder(
         cycleExposureCapped,
       };
     }
+    if (isHistorianDemoRecoveryEnabled && historianInput.liveSignal.contractType === 'DIGITMATCH') {
+      return {
+        shouldTrade: false,
+        reason:
+          'Recuperação Demo ativa (entrada dinâmica): contratos Matches (DIGITMATCH) são excluídos da G0 devido à variância extrema (10%). Aguardando contrato elegível.',
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd,
+        stepIndex,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+        cycleExposureCapped,
+      };
+    }
   }
 
   // 5. Filtro opcional de ritmo / virtual opposite filter (só aplicado na entrada G0 para não travar recuperação)
@@ -1436,11 +1547,36 @@ export function applySettledTradeToCasinoState(
 
   const baseStake = clampStake(config.baseStakeUsd);
   const g0Spec = resolveStepContractSpec(config.mode, config.direction, 0, payouts, []);
-  const baseTargetProfit = roundCents(baseStake * g0Spec.payoutRatio);
+  const isRealAccount = options?.accountType === 'real';
+  const isHistorianDynamic = config.mode === 'HISTORIADORA_25';
+  const isHistorianDemoRecoveryEnabled =
+    isHistorianDynamic && !isRealAccount && Boolean(config.historianDemoRecoveryEnabled);
   const disableCycleRecovery = Boolean(
     options?.disableCycleRecovery ||
-      (config.mode === 'HISTORIADORA_25' && options?.accountType === 'real')
+      (isHistorianDynamic && (isRealAccount || !isHistorianDemoRecoveryEnabled))
   );
+
+  const hasFixedDemoTarget =
+    isHistorianDemoRecoveryEnabled &&
+    typeof config.historianDemoRecoveryTargetUsd === 'number' &&
+    Number.isFinite(config.historianDemoRecoveryTargetUsd) &&
+    config.historianDemoRecoveryTargetUsd > 0;
+  const resetTargetProfit = isHistorianDynamic
+    ? hasFixedDemoTarget
+      ? roundCents(config.historianDemoRecoveryTargetUsd!)
+      : 0
+    : roundCents(baseStake * g0Spec.payoutRatio);
+
+  // Meta real do ciclo para a entrada G0: usa o contrato realmente enviado na G0 (ou meta fixa USD se configurada em Demo)
+  const settledG0TargetProfit = computeG0CycleTargetProfitUsd({
+    config,
+    payouts,
+    settledContractType: settled.contractType,
+    settledBarrier: settled.barrier,
+    settledExpectedPayoutRatio: settled.expectedPayoutRatio,
+    settledStakeUsd: settled.stakeUsd,
+    useFixedDemoTarget: hasFixedDemoTarget,
+  });
 
   const deltaPnl = roundCents(settled.profitUsd);
   const sessionPnlUsd = roundCents(prev.sessionPnlUsd + deltaPnl);
@@ -1456,9 +1592,14 @@ export function applySettledTradeToCasinoState(
   const bestWinStreak = Math.max(prev.bestWinStreak, currentWinStreak);
   const worstLossStreak = Math.max(prev.worstLossStreak, currentLossStreak);
 
+  const wasInG0 = prev.cycleStep === 0 && prev.cycleDebtUsd <= 0.005;
   let cycleStep = prev.cycleStep;
   let cycleDebtUsd = prev.cycleDebtUsd;
-  let cycleTargetProfitUsd = prev.cycleTargetProfitUsd || baseTargetProfit;
+  let cycleTargetProfitUsd = wasInG0
+    ? settledG0TargetProfit
+    : prev.cycleTargetProfitUsd > 0
+    ? prev.cycleTargetProfitUsd
+    : settledG0TargetProfit;
   let lockedCycleSide: 'OVER' | 'UNDER' | null = prev.lockedCycleSide ?? null;
   let alternationCount = prev.alternationCount;
   let lastOutcomeInCycle: 'won' | 'lost' | null = prev.lastOutcomeInCycle;
@@ -1471,18 +1612,19 @@ export function applySettledTradeToCasinoState(
   let lastEventNote: string | null = null;
 
   if (disableCycleRecovery) {
-    // Em Conta Real na HISTORIADORA_25: stake fixo, sem G1+, limpa qualquer dívida residual de ciclo
+    // Em Conta Real (sempre) ou em Demo com recuperação desligada na HISTORIADORA_25: stake fixo, sem G1+
     cycleStep = 0;
     cycleDebtUsd = 0;
-    cycleTargetProfitUsd = baseTargetProfit;
+    cycleTargetProfitUsd = resetTargetProfit;
     lockedCycleSide = null;
     alternationCount = 0;
     lastOutcomeInCycle = null;
+    const scopeLabel = isRealAccount ? 'Conta Real' : 'Demo · recuperação desligada';
     if (settled.won) {
       completedCycles += 1;
-      lastEventNote = `Stake fixo (Conta Real): operação liquidada com ganho (+$${deltaPnl.toFixed(2)}).`;
+      lastEventNote = `Stake fixo (${scopeLabel}): operação liquidada com ganho (+$${deltaPnl.toFixed(2)}).`;
     } else {
-      lastEventNote = `Stake fixo (Conta Real): perda de -$${Math.abs(deltaPnl).toFixed(2)} — sem recuperação G1+.`;
+      lastEventNote = `Stake fixo (${scopeLabel}): perda de -$${Math.abs(deltaPnl).toFixed(2)} — sem recuperação G1+.`;
     }
   } else {
     const outcome: 'won' | 'lost' = settled.won ? 'won' : 'lost';
@@ -1500,7 +1642,7 @@ export function applySettledTradeToCasinoState(
         // Ciclo fechado no positivo (ou empate zero)! Reset limpo para G0
         cycleStep = 0;
         cycleDebtUsd = 0;
-        cycleTargetProfitUsd = baseTargetProfit;
+        cycleTargetProfitUsd = resetTargetProfit;
         lockedCycleSide = null;
         alternationCount = 0;
         lastOutcomeInCycle = null;
@@ -1528,7 +1670,7 @@ export function applySettledTradeToCasinoState(
         bustedCycles += 1;
         cycleStep = 0;
         cycleDebtUsd = 0;
-        cycleTargetProfitUsd = baseTargetProfit;
+        cycleTargetProfitUsd = resetTargetProfit;
         lockedCycleSide = null;
         alternationCount = 0;
         lastOutcomeInCycle = null;
@@ -1540,7 +1682,7 @@ export function applySettledTradeToCasinoState(
         }
       } else {
         cycleStep = nextStep;
-        lastEventNote = `G${cycleStep} armado · déficit $${cycleDebtUsd.toFixed(2)}.`;
+        lastEventNote = `G${cycleStep} armado · déficit $${cycleDebtUsd.toFixed(2)} (meta ciclo $${cycleTargetProfitUsd.toFixed(2)}).`;
       }
     }
 
@@ -1549,7 +1691,7 @@ export function applySettledTradeToCasinoState(
       alternationStops += 1;
       cycleStep = 0;
       cycleDebtUsd = 0;
-      cycleTargetProfitUsd = baseTargetProfit;
+      cycleTargetProfitUsd = resetTargetProfit;
       lockedCycleSide = null;
       alternationCount = 0;
       lastOutcomeInCycle = null;

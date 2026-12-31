@@ -2423,7 +2423,8 @@ export function updateArenaScoreboardWithTick(
 function pickBestFullUniverseMarkovSignal(
   recentDigits: readonly number[],
   payouts: LiveDigitPayoutMap,
-  referenceMatrix: MarkovTransitionMatrix
+  referenceMatrix: MarkovTransitionMatrix,
+  excludeMatches = false
 ): { signal: HistorianSignal; score: number; houseEdgePct: number; payoutRatio: number } | null {
   if (recentDigits.length === 0) return null;
   const last = recentDigits[recentDigits.length - 1]!;
@@ -2439,6 +2440,9 @@ function pickBestFullUniverseMarkovSignal(
   let bestWinPct = 50;
 
   for (const spec of DERIV_DIGIT_CONTRACT_UNIVERSE) {
+    if (excludeMatches && (spec.contractType === 'DIGITMATCH' || spec.bucket === 'MATCH')) {
+      continue;
+    }
     const { winProb: theoreticalProb } = getWinLossDigitsForContract(spec.contractType, spec.barrier);
     let empWinProb = 0;
     let rawWins = 0;
@@ -2496,11 +2500,17 @@ export function evaluateHistorianArenaRound(params: {
   auditReport: HistorianAuditReport | null;
   multiHorizon?: MultiHorizonMonitorState | null;
   scoreboard?: HistorianArenaScoreboard | null;
+  /** Quando verdadeiro (ex.: recuperação Demo ligada na G0 dinâmica), exclui contratos Matches (DIGITMATCH). */
+  excludeMatches?: boolean;
 }): HistorianArenaDecision {
   const { recentDigits, payouts, accountType, auditReport } = params;
+  const excludeMatches = Boolean(params.excludeMatches);
   const monitor = params.multiHorizon ?? analyzeMultiHorizonDigits(recentDigits, 6);
   const sb = params.scoreboard ?? createInitialArenaScoreboard();
   const blk = monitor.currentBlock;
+  const eligibleBuckets: HistorianContractBucket[] = excludeMatches
+    ? ALL_HISTORIAN_CONTRACT_BUCKETS.filter((b) => b !== 'MATCH')
+    : [...ALL_HISTORIAN_CONTRACT_BUCKETS];
 
   // Auto-calibração dinâmica de sensibilidade conforme regime do bloco atual
   const autoSensitivity: HistorianSensitivity =
@@ -2531,6 +2541,10 @@ export function evaluateHistorianArenaRound(params: {
       strictSignal = def ? def.evaluate(recentDigits.slice(-40)) : null;
     }
 
+    if (excludeMatches && strictSignal?.contractType === 'DIGITMATCH') {
+      strictSignal = null;
+    }
+
     if (strictSignal) {
       // Edge validado cientificamente no Holdout 30% recebe prioridade máxima (92..100)
       strictBaseScore = Number(
@@ -2557,17 +2571,17 @@ export function evaluateHistorianArenaRound(params: {
     recentDigits,
     payouts,
     sensitivity: 'ACTIVE', // na Arena sempre ranqueia o líder; autoSensitivity ajusta rigor do bônus
-    enabledBuckets: [...ALL_HISTORIAN_CONTRACT_BUCKETS],
+    enabledBuckets: eligibleBuckets,
     referenceMarkov: auditReport?.markovFullMatrix ?? null,
   });
 
-  // Compara também a varredura direta dos 40 contratos Deriv (incluindo barreiras assimétricas 0..9)
+  // Compara também a varredura direta dos contratos Deriv (incluindo barreiras assimétricas 0..9; exclui Matches se solicitado)
   const refMatrix =
     auditReport && auditReport.markovFullMatrix.sampleTransitions >= 500
       ? auditReport.markovFullMatrix
       : monitor.liveMarkov;
   const universePick = recentDigits.length >= 3
-    ? pickBestFullUniverseMarkovSignal(recentDigits, payouts, refMatrix)
+    ? pickBestFullUniverseMarkovSignal(recentDigits, payouts, refMatrix, excludeMatches)
     : null;
 
   const pulseCand = pulse.selected;
@@ -2629,7 +2643,7 @@ export function evaluateHistorianArenaRound(params: {
       (recentDigits.length >= 12 ? trainMarkovPolicyOnSlice(recentDigits, payouts).policy : null);
     if (markovPolicy) {
       const mSig = evaluateLearnedMarkovPolicySignal(recentDigits.slice(-40), markovPolicy);
-      if (mSig) {
+      if (mSig && (!excludeMatches || mSig.contractType !== 'DIGITMATCH')) {
         const auditRow = auditReport?.results.find((r) => r.id === MARKOV_MODEL_RULE_ID);
         const holdoutAdj = auditRow ? Math.max(-18, Math.min(28, auditRow.holdoutNetEvPerUsd * 180)) : 4;
         const mScore = Number(Math.max(20, Math.min(88, 56 + holdoutAdj)).toFixed(1));
@@ -2649,6 +2663,7 @@ export function evaluateHistorianArenaRound(params: {
     for (const def of HISTORIAN_HYPOTHESIS_CATALOG) {
       const sig = def.evaluate(recentDigits.slice(-40));
       if (!sig) continue;
+      if (excludeMatches && sig.contractType === 'DIGITMATCH') continue;
       const auditRow = auditReport?.results.find((r) => r.id === def.id);
       const payout = resolveHistorianContractPayoutRatio(sig.contractType, sig.barrier, payouts, true);
       const { winProb } = getWinLossDigitsForContract(sig.contractType, sig.barrier);
@@ -2774,7 +2789,9 @@ export function evaluateHistorianArenaRound(params: {
     : `Arena calibrando (${recentDigits.length}/3 ticks ao vivo) — pronta assim que o fluxo estabilizar.`;
 
   return {
-    totalDerivContractsScanned: DERIV_DIGIT_CONTRACT_UNIVERSE.length,
+    totalDerivContractsScanned: excludeMatches
+      ? DERIV_DIGIT_CONTRACT_UNIVERSE.filter((c) => c.contractType !== 'DIGITMATCH').length
+      : DERIV_DIGIT_CONTRACT_UNIVERSE.length,
     autoSensitivity,
     autoSelectedModelId: bestModelId,
     autoSelectedModelName: bestModelName,
@@ -2800,6 +2817,8 @@ export interface HistorianApprovalSnapshot {
   baseStakeUsd: number;
   payoutFingerprint: string;
   approvedAtMs: number;
+  /** Epoch (em segundos Unix) do último tick auditado (report.endEpoch). A validade de 10 min conta a partir daqui. */
+  lastAuditedTickEpoch?: number | null;
 }
 
 export type HistorianApprovalReasonCode =
@@ -2823,6 +2842,11 @@ export interface HistorianApprovalValidationResult {
 
 function fmtPayoutKey(val: number | undefined): string {
   return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(4) : 'na';
+}
+
+function normalizeEpochToMs(epoch: number | null | undefined): number | null {
+  if (typeof epoch !== 'number' || !Number.isFinite(epoch) || epoch <= 0) return null;
+  return epoch > 1e11 ? Math.round(epoch) : Math.round(epoch * 1000);
 }
 
 /**
@@ -2856,19 +2880,23 @@ export function createHistorianApprovalSnapshot(params: {
   baseStakeUsd: number;
   payouts: LiveDigitPayoutMap;
   approvedAtMs?: number;
+  lastAuditedTickEpoch?: number | null;
 }): HistorianApprovalSnapshot {
+  const tickMs = normalizeEpochToMs(params.lastAuditedTickEpoch);
   return {
     symbol: params.symbol,
     accountType: params.accountType,
     baseStakeUsd: Number(Number(params.baseStakeUsd).toFixed(4)),
     payoutFingerprint: computeHistorianPayoutFingerprint(params.payouts),
-    approvedAtMs: params.approvedAtMs ?? Date.now(),
+    approvedAtMs: params.approvedAtMs ?? tickMs ?? Date.now(),
+    lastAuditedTickEpoch: params.lastAuditedTickEpoch ?? null,
   };
 }
 
 /**
  * Valida se uma aprovação científica da Historiadora continua válida no instante atual.
- * Invalida imediatamente após 10 minutos ou se mudar ativo, conta, stake base ou qualquer payout.
+ * A validade de 10 minutos é contada a partir do último tick auditado (report.endEpoch),
+ * e invalida imediatamente se mudar ativo, conta, stake base ou qualquer payout.
  */
 export function validateHistorianApproval(params: {
   report: HistorianAuditReport | null;
@@ -2932,7 +2960,7 @@ export function validateHistorianApproval(params: {
     return {
       valid: false,
       reasonCode: 'SYMBOL_CHANGED',
-      message: `Aprovação invalidada: o ativo mudou (${snapshot.symbol} → ${currentSymbol ?? 'indefinido'}). Nova auditoria obrigatória antes de operar.`,
+      message: `Aprovação invalidada: o ativo mudou (${snapshot.symbol} → ${currentSymbol ?? 'indefinido'}). Clique em "Recalibrar" para baixar ticks novos e validar.`,
       remainingMs: 0,
       expiresAtMs: null,
     };
@@ -2942,7 +2970,7 @@ export function validateHistorianApproval(params: {
     return {
       valid: false,
       reasonCode: 'ACCOUNT_CHANGED',
-      message: `Aprovação invalidada: a conta mudou (${snapshot.accountType.toUpperCase()} → ${currentAccountType.toUpperCase()}). Nova auditoria obrigatória antes de operar.`,
+      message: `Aprovação invalidada: a conta mudou (${snapshot.accountType.toUpperCase()} → ${currentAccountType.toUpperCase()}). Clique em "Recalibrar" antes de operar.`,
       remainingMs: 0,
       expiresAtMs: null,
     };
@@ -2952,7 +2980,7 @@ export function validateHistorianApproval(params: {
     return {
       valid: false,
       reasonCode: 'STAKE_CHANGED',
-      message: `Aprovação invalidada: o stake base mudou ($${snapshot.baseStakeUsd.toFixed(2)} → $${Number(currentBaseStakeUsd).toFixed(2)}). Recalibre para validar no novo stake.`,
+      message: `Aprovação invalidada: o stake base mudou ($${snapshot.baseStakeUsd.toFixed(2)} → $${Number(currentBaseStakeUsd).toFixed(2)}). Clique em "Recalibrar" para validar no novo stake.`,
       remainingMs: 0,
       expiresAtMs: null,
     };
@@ -2964,30 +2992,45 @@ export function validateHistorianApproval(params: {
       valid: false,
       reasonCode: 'PAYOUT_CHANGED',
       message:
-        'Aprovação invalidada: os payouts da Deriv mudaram desde a auditoria. Recalibre com os payouts atuais antes de operar.',
+        'Aprovação invalidada: os payouts da Deriv mudaram desde a auditoria. Clique em "Recalibrar" para validar com os payouts atuais.',
       remainingMs: 0,
       expiresAtMs: null,
     };
   }
 
-  const elapsedMs = nowMs - snapshot.approvedAtMs;
-  const expiresAtMs = snapshot.approvedAtMs + ttlMs;
-  if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= ttlMs) {
+  // Validade de 10 minutos contada a partir do último tick auditado (report.endEpoch)
+  const lastAuditedTickMs = normalizeEpochToMs(report.endEpoch);
+  if (lastAuditedTickMs === null) {
     return {
       valid: false,
       reasonCode: 'EXPIRED',
       message:
-        'Aprovação expirada (limite de 10 minutos excedido). Execute uma nova auditoria antes de enviar ordens.',
+        'Aprovação inválida: a auditoria não possui timestamp do último tick (endEpoch). Clique em "Recalibrar" para baixar ticks novos.',
+      remainingMs: 0,
+      expiresAtMs: null,
+    };
+  }
+
+  const rawElapsedMs = nowMs - lastAuditedTickMs;
+  const expiresAtMs = lastAuditedTickMs + ttlMs;
+  // Permite pequena diferença de relógio cliente/servidor (até 60s), mas expira estritamente em >= 10 min
+  if (!Number.isFinite(rawElapsedMs) || rawElapsedMs < -60_000 || rawElapsedMs >= ttlMs) {
+    return {
+      valid: false,
+      reasonCode: 'EXPIRED',
+      message:
+        'Aprovação expirada (mais de 10 minutos desde o último tick auditado). Clique em "Recalibrar" para baixar ticks novos sem cache.',
       remainingMs: 0,
       expiresAtMs,
     };
   }
 
+  const effectiveElapsedMs = Math.max(0, rawElapsedMs);
   return {
     valid: true,
     reasonCode: 'VALID',
     message: '',
-    remainingMs: Math.max(0, expiresAtMs - nowMs),
+    remainingMs: Math.max(0, ttlMs - effectiveElapsedMs),
     expiresAtMs,
   };
 }

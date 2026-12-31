@@ -249,7 +249,7 @@ describe('deriv-digits-historian-engine v2 — Auditoria Forense, Markov 10×10 
     expect(fired.contractType).toBe('DIGITDIFF');
     expect(fired.barrier).toBe(7);
 
-    // 4) Em recuperação (G1 com déficit), recupera com contrato 50% (Par/Ímpar) sem travar o ciclo
+    // 4) Em recuperação (G1 com déficit) quando recuperação Demo estiver ligada, recupera com contrato 50% (Par/Ímpar) sem travar o ciclo
     const recoveryState = {
       ...state0,
       cycleStep: 1,
@@ -258,7 +258,7 @@ describe('deriv-digits-historian-engine v2 — Auditoria Forense, Markov 10×10 
     };
     const recPlan = computeNextCasinoOrder(
       recoveryState,
-      cfg,
+      { ...cfg, historianDemoRecoveryEnabled: true },
       DEFAULT_LIVE_DIGIT_PAYOUTS,
       [7, 7, 7],
       100,

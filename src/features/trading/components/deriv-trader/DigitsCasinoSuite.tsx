@@ -435,6 +435,24 @@ export function DigitsCasinoSuite() {
           ? vlog.exitDigit
           : 0;
 
+      const opContractType =
+        typeof op.contractType === 'string' &&
+        ['DIGITOVER', 'DIGITUNDER', 'DIGITEVEN', 'DIGITODD', 'DIGITMATCH', 'DIGITDIFF'].includes(
+          op.contractType
+        )
+          ? (op.contractType as
+              | 'DIGITOVER'
+              | 'DIGITUNDER'
+              | 'DIGITEVEN'
+              | 'DIGITODD'
+              | 'DIGITMATCH'
+              | 'DIGITDIFF')
+          : undefined;
+      const opBarrier =
+        typeof vlog?.barrier === 'number' && Number.isFinite(vlog.barrier)
+          ? vlog.barrier
+          : undefined;
+
       const updated = applySettledTradeToCasinoState(
         nextState,
         configRef.current,
@@ -444,6 +462,8 @@ export function DigitsCasinoSuite() {
           profitUsd,
           exitDigit,
           contractId: cid,
+          contractType: opContractType,
+          barrier: opBarrier,
         },
         livePayoutsRef.current,
         { accountType }
@@ -572,27 +592,39 @@ export function DigitsCasinoSuite() {
     [recentDigits]
   );
 
+  const isDemoDynamicRecoveryActive =
+    accountType === 'demo' &&
+    config.mode === 'HISTORIADORA_25' &&
+    Boolean(config.historianDemoRecoveryEnabled);
+
   // Motor de Pulso Adaptativo Multi-Contrato (score 0–100 atualizado a cada tick)
-  const adaptivePulse = useMemo(
-    () =>
-      evaluateAdaptiveHistorianPulse({
-        recentDigits,
-        payouts: livePayouts,
-        sensitivity: (config.historianSensitivity ?? 'BALANCED') as HistorianSensitivity,
-        enabledBuckets:
-          config.historianEnabledBuckets && config.historianEnabledBuckets.length > 0
-            ? (config.historianEnabledBuckets as HistorianContractBucket[])
-            : [...ALL_HISTORIAN_CONTRACT_BUCKETS],
-        referenceMarkov: activeAuditForSymbol?.markovFullMatrix ?? null,
-      }),
-    [
-      activeAuditForSymbol,
-      config.historianEnabledBuckets,
-      config.historianSensitivity,
-      livePayouts,
+  const adaptivePulse = useMemo(() => {
+    const rawBuckets: HistorianContractBucket[] =
+      config.historianEnabledBuckets && config.historianEnabledBuckets.length > 0
+        ? (config.historianEnabledBuckets as HistorianContractBucket[])
+        : [...ALL_HISTORIAN_CONTRACT_BUCKETS];
+    const effectiveBuckets = isDemoDynamicRecoveryActive
+      ? rawBuckets.filter((b) => b !== 'MATCH')
+      : rawBuckets;
+
+    return evaluateAdaptiveHistorianPulse({
       recentDigits,
-    ]
-  );
+      payouts: livePayouts,
+      sensitivity: (config.historianSensitivity ?? 'BALANCED') as HistorianSensitivity,
+      enabledBuckets:
+        effectiveBuckets.length > 0
+          ? effectiveBuckets
+          : ALL_HISTORIAN_CONTRACT_BUCKETS.filter((b) => b !== 'MATCH'),
+      referenceMarkov: activeAuditForSymbol?.markovFullMatrix ?? null,
+    });
+  }, [
+    activeAuditForSymbol,
+    config.historianEnabledBuckets,
+    config.historianSensitivity,
+    isDemoDynamicRecoveryActive,
+    livePayouts,
+    recentDigits,
+  ]);
 
   // Reseta placar da Arena ao trocar de ativo
   useEffect(() => {
@@ -660,6 +692,7 @@ export function DigitsCasinoSuite() {
             baseStakeUsd: calibrationStakeUsd,
             payouts: usedPayouts,
             approvedAtMs: nowMs,
+            lastAuditedTickEpoch: report.endEpoch,
           });
           setHistorianApprovalSnapshot(snap);
           historianApprovalSnapshotRef.current = snap;
@@ -707,23 +740,37 @@ export function DigitsCasinoSuite() {
     [accountType, activeSymbol, fetchPaginatedDigitTicksHistory, isConnected, refreshLivePayouts, toast]
   );
 
+  // Recalibração explícita de aprovação expirada/invalidada: sempre baixa ticks novos (ignora cache)
+  const handleRecalibrateHistorian = useCallback(() => {
+    void triggerHistorianAutoCalibration({
+      targetTicks: 10000,
+      forceRefresh: true,
+      silent: false,
+    });
+  }, [triggerHistorianAutoCalibration]);
+
   // Dispara auto-calibração imediatamente assim que HISTORIADORA_25 for selecionada
   useEffect(() => {
     if (config.mode !== 'HISTORIADORA_25') return;
     if (!isConnected || !activeSymbol) return;
     const key = `${activeSymbol}:${accountType}:10000`;
     if (autoCalibratedKeyRef.current === key && activeAuditForSymbol) return;
-    void triggerHistorianAutoCalibration({ targetTicks: 10000, forceRefresh: false, silent: true });
+    void triggerHistorianAutoCalibration({
+      targetTicks: 10000,
+      forceRefresh: historianApprovalStatus.reasonCode === 'EXPIRED',
+      silent: true,
+    });
   }, [
     accountType,
     activeAuditForSymbol,
     activeSymbol,
     config.mode,
+    historianApprovalStatus.reasonCode,
     isConnected,
     triggerHistorianAutoCalibration,
   ]);
 
-  // Arena Autônoma: coloca os 3 perfis em concorrência simultânea em tempo real sobre os 40 contratos Deriv
+  // Arena Autônoma: coloca os 3 perfis em concorrência simultânea em tempo real sobre os contratos Deriv
   const arenaDecision = useMemo<HistorianArenaDecision>(
     () =>
       evaluateHistorianArenaRound({
@@ -733,12 +780,14 @@ export function DigitsCasinoSuite() {
         auditReport: accountType === 'real' ? approvedAuditForExecution : activeAuditForSymbol,
         multiHorizon,
         scoreboard: arenaScoreboard,
+        excludeMatches: isDemoDynamicRecoveryActive,
       }),
     [
       accountType,
       activeAuditForSymbol,
       approvedAuditForExecution,
       arenaScoreboard,
+      isDemoDynamicRecoveryActive,
       livePayouts,
       multiHorizon,
       recentDigits,
@@ -815,21 +864,29 @@ export function DigitsCasinoSuite() {
       : selectedDef?.shortName ?? 'Historiadora';
 
     const evaluateRuleLive = () => {
-      if (isMarkovRule) {
-        return evaluateLearnedMarkovPolicySignal(
-          recentDigits.slice(-40),
-          activeAuditForSymbol?.learnedMarkovPolicy
-        );
+      const rawSig = isMarkovRule
+        ? evaluateLearnedMarkovPolicySignal(
+            recentDigits.slice(-40),
+            activeAuditForSymbol?.learnedMarkovPolicy
+          )
+        : selectedDef
+        ? selectedDef.evaluate(recentDigits.slice(-40))
+        : null;
+      if (isDemoDynamicRecoveryActive && rawSig?.contractType === 'DIGITMATCH') {
+        return null;
       }
-      return selectedDef ? selectedDef.evaluate(recentDigits.slice(-40)) : null;
+      return rawSig;
     };
 
     if (effectiveProfile === 'ADAPTIVE_PULSE_DEMO') {
+      const pulseSig =
+        adaptivePulse.shouldFire && adaptivePulse.selected ? adaptivePulse.selected.signal : null;
       return {
         gateOpen: true,
         gateMessage: '',
         ruleName: `Pulso Adaptativo (${config.historianSensitivity ?? 'BALANCED'})`,
-        liveSignal: adaptivePulse.shouldFire && adaptivePulse.selected ? adaptivePulse.selected.signal : null,
+        liveSignal:
+          isDemoDynamicRecoveryActive && pulseSig?.contractType === 'DIGITMATCH' ? null : pulseSig,
         accountType: 'demo',
         strictRealAccountLock: false,
       };
@@ -863,6 +920,9 @@ export function DigitsCasinoSuite() {
         const def = getHistorianHypothesisById(targetApprovedId);
         liveSignal = def ? def.evaluate(recentDigits.slice(-40)) : null;
       }
+      if (isDemoDynamicRecoveryActive && liveSignal?.contractType === 'DIGITMATCH') {
+        liveSignal = null;
+      }
     }
 
     const gateMessage = !historianApprovalStatus.valid
@@ -893,6 +953,7 @@ export function DigitsCasinoSuite() {
     config.historianRuleId,
     config.historianSensitivity,
     historianApprovalStatus,
+    isDemoDynamicRecoveryActive,
     recentDigits,
   ]);
 
@@ -1219,6 +1280,9 @@ export function DigitsCasinoSuite() {
             profitUsd: res.profitUsd ?? (res.won ? plan.stakeUsd * plan.expectedPayoutRatio : -plan.stakeUsd),
             exitDigit: res.exitDigit ?? 0,
             contractId: res.contractId,
+            contractType: plan.contractType,
+            barrier: plan.barrier,
+            expectedPayoutRatio: plan.expectedPayoutRatio,
           },
           livePayoutsRef.current,
           { accountType }
@@ -2220,6 +2284,132 @@ export function DigitsCasinoSuite() {
                     </span>
                   )}
                 </div>
+
+                {/* Banner de aprovação expirada ou invalidada + botão Recalibrar (sempre baixa ticks novos sem cache) */}
+                {!historianApprovalStatus.valid &&
+                  (accountType === 'real' || config.historianProfile === 'STRICT_SCIENTIFIC') && (
+                    <div
+                      data-testid="historian-approval-invalid-banner"
+                      className="rounded-md border border-amber-500/45 bg-amber-500/10 p-2.5 text-[11px] leading-snug space-y-2"
+                    >
+                      <p className="text-amber-800 dark:text-amber-300">
+                        {historianApprovalStatus.message}
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="historian-recalibrate-btn"
+                        disabled={
+                          !isConnected ||
+                          historianAutoStatus === 'calibrating_ticks' ||
+                          historianAutoStatus === 'calibrating_control'
+                        }
+                        onClick={handleRecalibrateHistorian}
+                        className="h-7 w-full border-amber-500/50 text-xs text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                      >
+                        <RefreshCw
+                          className={cn(
+                            'mr-1.5 h-3 w-3',
+                            (historianAutoStatus === 'calibrating_ticks' ||
+                              historianAutoStatus === 'calibrating_control') &&
+                              'animate-spin'
+                          )}
+                        />
+                        {historianAutoStatus === 'calibrating_ticks' ||
+                        historianAutoStatus === 'calibrating_control'
+                          ? 'Recalibrando com ticks novos...'
+                          : 'Recalibrar'}
+                      </Button>
+                    </div>
+                  )}
+
+                {/* Controle de Recuperação com Entrada Dinâmica em Demo (desligada por padrão; Conta Real sempre sem G1+) */}
+                {accountType === 'demo' && (
+                  <div
+                    data-testid="demo-dynamic-recovery-panel"
+                    className="rounded-md border border-border/70 bg-background/70 p-2.5 space-y-2 text-[11px]"
+                  >
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        data-testid="demo-dynamic-recovery-toggle"
+                        disabled={isAutopilotOn}
+                        checked={Boolean(config.historianDemoRecoveryEnabled)}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            historianDemoRecoveryEnabled: e.target.checked,
+                            historianDemoRecoveryTargetUsd:
+                              prev.historianDemoRecoveryTargetUsd && prev.historianDemoRecoveryTargetUsd > 0
+                                ? prev.historianDemoRecoveryTargetUsd
+                                : 0.35,
+                          }))
+                        }
+                        className="mt-0.5"
+                      />
+                      <span className="leading-snug">
+                        <strong className="text-foreground">
+                          Recuperação G1+ na G0 dinâmica (somente Demo)
+                        </strong>
+                        <span className="block text-muted-foreground">
+                          {config.historianDemoRecoveryEnabled
+                            ? 'Ligada: meta fixa em USD e contratos Matches (DIGITMATCH) excluídos.'
+                            : 'Desligada por padrão: stake fixo por operação (sem Martingale).'}
+                        </span>
+                      </span>
+                    </label>
+
+                    {config.historianDemoRecoveryEnabled && (
+                      <div className="space-y-2 border-t border-border/60 pt-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <Label htmlFor="demo-recovery-fixed-target" className="text-[11px] font-medium">
+                            Meta fixa do ciclo (USD)
+                          </Label>
+                          <Input
+                            id="demo-recovery-fixed-target"
+                            data-testid="demo-recovery-target-input"
+                            type="number"
+                            step="0.05"
+                            min={0.05}
+                            disabled={isAutopilotOn}
+                            value={config.historianDemoRecoveryTargetUsd ?? 0.35}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              setConfig((prev) => ({
+                                ...prev,
+                                historianDemoRecoveryTargetUsd:
+                                  Number.isFinite(val) && val >= 0.05 ? Number(val.toFixed(2)) : 0.05,
+                              }));
+                            }}
+                            className="h-7 w-24 font-mono text-xs tabular-nums"
+                          />
+                        </div>
+                        <div
+                          data-testid="demo-recovery-max-exposure"
+                          className="rounded border border-amber-500/35 bg-amber-500/[0.07] px-2 py-1.5 text-[10px] leading-snug text-foreground space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span>Exposição máxima (G0–G{config.maxMartingaleSteps}):</span>
+                            <strong className="font-mono tabular-nums">
+                              ${ladderPreview.totalMaxExposureUsd.toFixed(2)}
+                            </strong>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                            <span>Efetiva no Stop-Loss (${config.stopLossUsd.toFixed(2)}):</span>
+                            <strong className="font-mono tabular-nums text-foreground">
+                              ${ladderPreview.effectiveMaxExposureUsd.toFixed(2)} (até G
+                              {ladderPreview.effectiveMaxReachableStep})
+                            </strong>
+                          </div>
+                          <div className="text-amber-700 dark:text-amber-300">
+                            Matches (DIGITMATCH) excluído automaticamente enquanto a recuperação estiver ligada.
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
