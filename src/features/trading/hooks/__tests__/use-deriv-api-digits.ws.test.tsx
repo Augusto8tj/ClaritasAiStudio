@@ -17,11 +17,11 @@ vi.mock('@/hooks/use-toast', () => ({
 
 vi.mock('../../services/deriv-connection-helper', () => ({
   getCachedDerivServerSecrets: vi.fn(async () => ({
-    hasApiKey: false,
-    hasDemoToken: false,
-    hasRealToken: false,
+    hasApiKey: true,
+    hasDemoToken: true,
+    hasRealToken: true,
   })),
-  hasDerivServerSecret: vi.fn(() => false),
+  hasDerivServerSecret: vi.fn(() => true),
   resolveUnifiedDerivWsUrl: vi.fn(async () => ({
     success: true,
     url: 'wss://mock.deriv.test/websockets/v3?app_id=1089',
@@ -207,7 +207,6 @@ describe('useDerivApiDigits — WebSocket safety (duplicate buy prevention & rec
   beforeEach(() => {
     vi.useFakeTimers();
     localStorage.clear();
-    localStorage.setItem('derivDemoApiToken', 'demo-token-test');
     MockDerivWebSocket.instances = [];
     MockDerivWebSocket.onSendHandler = null;
     (globalThis as any).WebSocket = MockDerivWebSocket;

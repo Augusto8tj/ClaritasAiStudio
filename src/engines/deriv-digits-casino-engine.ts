@@ -114,6 +114,8 @@ export interface DigitsCasinoConfig {
   historianDemoRecoveryEnabled?: boolean;
   /** Meta fixa em USD do ciclo quando a recuperação Demo em entrada dinâmica estiver ligada (padrão $0.35). */
   historianDemoRecoveryTargetUsd?: number;
+  /** Teto rígido de margem da casa (%) no stake efetivo da Historiadora, idêntico nos 3 perfis (padrão 4.0%). */
+  historianMaxHouseEdgePct?: number;
 }
 
 export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
@@ -137,6 +139,7 @@ export const DEFAULT_DIGITS_CASINO_CONFIG: DigitsCasinoConfig = {
   historianAllowDemoOverride: true,
   historianDemoRecoveryEnabled: false,
   historianDemoRecoveryTargetUsd: 0.35,
+  historianMaxHouseEdgePct: 4.0,
 };
 
 export interface CasinoSessionState {
@@ -169,8 +172,21 @@ export interface CasinoSessionState {
     | 'MAX_ALTERNATION_PAUSE'
     | null;
   lastEventNote: string | null;
+  /** Custo esperado acumulado da sessão em USD (soma de stake * margem da casa de cada operação liquidada). */
+  expectedSessionCostUsd: number;
   /** IDs de contratos já aplicados ao estado da sessão (garante idempotência na reconciliação). */
   appliedContractIds?: number[];
+}
+
+export interface SignalEconomicsSnapshot {
+  winProb: number;
+  winProbPct: number;
+  payoutRatio: number;
+  payoutPct: number;
+  evPerUsd: number;
+  evUsd: number;
+  houseEdgePct: number;
+  expectedCostUsd: number;
 }
 
 export interface TrailingProfitLockStatus {
@@ -207,7 +223,7 @@ export interface HistorianOrderSignal {
 }
 
 export interface HistorianOrderInput {
-  /** Verdadeiro se a hipótese foi APROVADA no holdout 30% + BH ou liberada explicitamente em Demo exploratório. */
+  /** Verdadeiro se a hipótese foi APROVADA no holdout 30% + Holm-Bonferroni (FWER <= 5%) ou liberada explicitamente em Demo exploratório. */
   gateOpen: boolean;
   /** Mensagem explicativa quando a Trava de Honestidade bloqueia a ordem. */
   gateMessage: string;
@@ -734,7 +750,46 @@ export function createInitialCasinoSessionState(): CasinoSessionState {
     worstLossStreak: 0,
     stopReason: null,
     lastEventNote: null,
+    expectedSessionCostUsd: 0,
     appliedContractIds: [],
+  };
+}
+
+/**
+ * Calcula a economia transparente de qualquer sinal de dígitos (FASE 6):
+ * probabilidade teórica (distribuição uniforme 0..9), payout ao vivo, EV em USD e margem da casa.
+ */
+export function computeSignalEconomics(params: {
+  contractType: DigitContractCode;
+  barrier?: number;
+  stakeUsd: number;
+  payouts?: LiveDigitPayoutMap;
+  payoutRatioOverride?: number | null;
+}): SignalEconomicsSnapshot {
+  const { winProb } = getWinLossDigitsForContract(params.contractType, params.barrier);
+  const payouts = params.payouts ?? DEFAULT_LIVE_DIGIT_PAYOUTS;
+  const stake = Math.max(0, Number.isFinite(params.stakeUsd) ? params.stakeUsd : 0);
+  const payoutRatio =
+    typeof params.payoutRatioOverride === 'number' &&
+    Number.isFinite(params.payoutRatioOverride) &&
+    params.payoutRatioOverride > 0
+      ? params.payoutRatioOverride
+      : resolveDynamicContractPayout(params.contractType, params.barrier, payouts);
+
+  const evPerUsd = winProb * (1 + payoutRatio) - 1;
+  const evUsd = Number((stake * evPerUsd).toFixed(4));
+  const houseEdgePct = Number(((1 - winProb * (1 + payoutRatio)) * 100).toFixed(2));
+  const expectedCostUsd = Number((stake * Math.max(0, -evPerUsd)).toFixed(4));
+
+  return {
+    winProb,
+    winProbPct: Number((winProb * 100).toFixed(1)),
+    payoutRatio: Number(payoutRatio.toFixed(4)),
+    payoutPct: Number((payoutRatio * 100).toFixed(1)),
+    evPerUsd: Number(evPerUsd.toFixed(4)),
+    evUsd,
+    houseEdgePct,
+    expectedCostUsd,
   };
 }
 
@@ -1041,11 +1096,15 @@ export function resolveDynamicContractPayout(
     return Math.max(0.05, payouts.payoutDiff ?? payouts.benchmarkPayoutDiff ?? 0.09);
   }
   const bucket = Math.round(winProb * 10);
-  if (bucket === 8) return Math.max(0.12, payouts.payout80);
-  if (bucket === 7) return Math.max(0.25, payouts.payout70);
-  if (bucket === 6) return Math.max(0.45, payouts.payout60);
-  if (bucket === 5) return Math.max(0.75, payouts.payout50);
-  return Math.max(0.05, Number(((1 - 0.025) / Math.max(0.1, winProb) - 1).toFixed(4)));
+  if (bucket === 9) return Math.max(0.01, payouts.payoutDiff ?? payouts.benchmarkPayoutDiff ?? 0.09);
+  if (bucket === 8) return Math.max(0.05, payouts.payout80);
+  if (bucket === 7) return Math.max(0.15, payouts.payout70);
+  if (bucket === 6) return Math.max(0.3, payouts.payout60);
+  if (bucket === 5) return Math.max(0.5, payouts.payout50);
+  if (bucket === 1) return Math.max(4.0, payouts.payoutMatch ?? payouts.benchmarkPayoutMatch ?? 7.9);
+  const evenOdd = payouts.payoutEvenOdd ?? payouts.payout50 ?? 0.95;
+  const impliedEdge = Math.max(0, 1 - 0.5 * (1 + evenOdd));
+  return Math.max(0.01, Number(((1 - impliedEdge) / Math.max(0.1, winProb) - 1).toFixed(4)));
 }
 
 /**
@@ -1465,6 +1524,31 @@ export function computeNextCasinoOrder(
         cycleExposureCapped,
       };
     }
+    const maxHouseEdgePct =
+      typeof config.historianMaxHouseEdgePct === 'number' &&
+      Number.isFinite(config.historianMaxHouseEdgePct) &&
+      config.historianMaxHouseEdgePct > 0
+        ? config.historianMaxHouseEdgePct
+        : 4.0;
+    const liveHouseEdgePct = Number(((1 - spec.winProb * (1 + spec.payoutRatio)) * 100).toFixed(2));
+    if (liveHouseEdgePct > maxHouseEdgePct + 1e-6) {
+      return {
+        shouldTrade: false,
+        reason: `Filtro de margem da casa: ${contractLabel} tem custo real de ${liveHouseEdgePct.toFixed(2)}% no stake efetivo (acima do limite de ${maxHouseEdgePct.toFixed(2)}%). Operação bloqueada.`,
+        contractType: spec.contractType,
+        barrier: spec.barrier,
+        contractLabel,
+        stakeUsd,
+        stepIndex,
+        expectedWinProb: spec.winProb,
+        expectedPayoutRatio: spec.payoutRatio,
+        winDigits,
+        lossDigits,
+        stopTriggered: null,
+        cycleExposureCapped,
+        historianGateBlocked: true,
+      };
+    }
   }
 
   // 5. Filtro opcional de ritmo / virtual opposite filter (só aplicado na entrada G0 para não travar recuperação)
@@ -1583,6 +1667,20 @@ export function applySettledTradeToCasinoState(
   const peakPnlUsd = Math.max(prev.peakPnlUsd, sessionPnlUsd);
   const currentDrawdown = roundCents(Math.max(0, peakPnlUsd - sessionPnlUsd));
   const maxDrawdownUsd = Math.max(prev.maxDrawdownUsd, currentDrawdown);
+
+  const settledContractType = settled.contractType ?? g0Spec.contractType;
+  const settledBarrier =
+    settled.contractType !== undefined ? settled.barrier : g0Spec.barrier;
+  const tradeEcon = computeSignalEconomics({
+    contractType: settledContractType,
+    barrier: settledBarrier,
+    stakeUsd: Math.max(0, settled.stakeUsd),
+    payouts,
+    payoutRatioOverride: settled.expectedPayoutRatio,
+  });
+  const expectedSessionCostUsd = Number(
+    ((prev.expectedSessionCostUsd ?? 0) + tradeEcon.expectedCostUsd).toFixed(4)
+  );
 
   const totalTrades = prev.totalTrades + 1;
   const totalWins = prev.totalWins + (settled.won ? 1 : 0);
@@ -1745,6 +1843,7 @@ export function applySettledTradeToCasinoState(
     worstLossStreak,
     stopReason,
     lastEventNote,
+    expectedSessionCostUsd,
     appliedContractIds:
       contractId !== null ? [...prevAppliedIds, contractId].slice(-2000) : prevAppliedIds,
   };

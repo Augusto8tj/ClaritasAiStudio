@@ -23,6 +23,7 @@ import {
     type DigitContractCode,
     type LiveDigitPayoutMap,
 } from '@/engines/deriv-digits-casino-engine';
+import { HistorianCancelledError } from '@/engines/deriv-digits-historian-worker-client';
 
 // --- CONSTANTS ---
 const DERIV_DEMO_TOKEN_KEY = 'derivDemoApiToken';
@@ -116,6 +117,67 @@ export interface SettledDigitExecutionResult {
     verifiedByDeriv?: boolean;
     executionState?: 'settled' | 'rejected' | 'unknown';
     unknownState?: boolean;
+    idempotencyKey?: string;
+    viaServerGateway?: boolean;
+}
+
+export interface OperatorAuthClientStatus {
+    loaded: boolean;
+    envPasscodeConfigured: boolean;
+    requiresBootstrapClaim: boolean;
+}
+
+export interface ServerGatewayClientStatus {
+    accountType: 'demo' | 'real';
+    policy: {
+        killSwitchActive: boolean;
+        killSwitchReason: string | null;
+        maxStakeUsd: number;
+        dailyLossLimitUsd: number;
+        updatedAtMs: number;
+    };
+    dailyRisk: {
+        dayKey: string;
+        realizedPnlUsd: number;
+        pendingExposureUsd: number;
+        settledCount: number;
+        pendingCount: number;
+    };
+    allowedSymbols: string[];
+    allowedContracts: DigitContractCode[];
+    demoTokenConfigured: boolean;
+    realTokenConfigured: boolean;
+    realAccountReady: boolean;
+    wsHealth: {
+        connected: boolean;
+        accountLoginId: string | null;
+        scopes: string[];
+        scopesValid: boolean;
+        scopesReason: string;
+        balance: number | null;
+        currency: string | null;
+    };
+    recentIntents: Array<{
+        idempotencyKey: string;
+        accountType: 'demo' | 'real';
+        symbol: string;
+        contractType: string;
+        barrier: number | null;
+        stakeUsd: number;
+        status: string;
+        contractId: number | null;
+        profitUsd: number | null;
+        exitDigit: number | null;
+        rejectionReason: string | null;
+        createdAtMs: number;
+    }>;
+    recentAuditEvents: Array<{
+        id: number;
+        eventType: string;
+        accountType: string | null;
+        detail: string;
+        createdAtMs: number;
+    }>;
 }
 
 /**
@@ -234,6 +296,7 @@ export interface DerivApiContextTypeDigits {
         symbol: string;
         targetCount: number;
         forceRefresh?: boolean;
+        signal?: AbortSignal;
         onProgress?: (progress: { fetched: number; target: number; page: number; totalPages: number }) => void;
     }) => Promise<{
         ticks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }>;
@@ -241,6 +304,27 @@ export interface DerivApiContextTypeDigits {
         pipSize: number;
     }>;
     connectionEvents: ConnectionEvent[];
+    // FASE 5: Gateway de Segurança no Servidor (Bearer apenas em memória, sem tokens no localStorage)
+    operatorAuthStatus?: OperatorAuthClientStatus;
+    isOperatorAuthenticated?: boolean;
+    operatorSessionExpiresAtMs?: number | null;
+    loginOrClaimOperator?: (
+        passcode: string,
+        mode?: 'login' | 'claim'
+    ) => Promise<{ ok: boolean; error?: string; claimed?: boolean }>;
+    logoutOperator?: () => void;
+    serverGatewayStatus?: ServerGatewayClientStatus | null;
+    refreshServerGatewayStatus?: () => Promise<ServerGatewayClientStatus | null>;
+    toggleServerKillSwitch?: (
+        active: boolean,
+        reason?: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+    updateServerRiskPolicy?: (patch: {
+        maxStakeUsd?: number;
+        dailyLossLimitUsd?: number;
+    }) => Promise<{ ok: boolean; error?: string }>;
+    serverKillSwitchActive?: boolean;
+    realAccountServerReady?: boolean;
 }
 
 export const DerivApiContextDigits = createContext<DerivApiContextTypeDigits | undefined>(undefined);
@@ -284,6 +368,7 @@ export function useDerivApiDigitsState() {
     const [accountType, setAccountTypeState] = useState<AccountType>('demo');
     const accountTypeRef = useRef<AccountType>('demo');
     accountTypeRef.current = accountType;
+    const accountGenerationRef = useRef<number>(0);
     const [resolvedAccountId, setResolvedAccountId] = useState<string | null>(null);
     const [accountBalance, setAccountBalance] = useState<AccountBalance>({ balance: null, currency: null, loading: true });
     const [isLoading, setIsLoading] = useState(true);
@@ -339,8 +424,12 @@ export function useDerivApiDigitsState() {
     const activeSubscriptionIdRef = useRef<string | null>(null);
     const wsRef = useRef<WebSocket | null>(null);
     const [isConnected, setIsConnected] = useState(false);
+    const isConnectedRef = useRef(isConnected);
+    isConnectedRef.current = isConnected;
     const [isConnecting, setIsConnecting] = useState(false);
     const [connectionError, setConnectionError] = useState<string | null>(null);
+    const connectionErrorRef = useRef(connectionError);
+    connectionErrorRef.current = connectionError;
     const promisesRef = useRef<Map<string, PromiseCallbacks>>(new Map());
     const settlementWaitersRef = useRef<Map<number, PendingSettlementWaiter>>(new Map());
     const settledResultsCacheRef = useRef<Map<number, SettledDigitExecutionResult>>(new Map());
@@ -801,6 +890,7 @@ export function useDerivApiDigitsState() {
         symbol: string;
         targetCount: number;
         forceRefresh?: boolean;
+        signal?: AbortSignal;
         onProgress?: (progress: { fetched: number; target: number; page: number; totalPages: number }) => void;
     }): Promise<{
         ticks: Array<{ epoch: number; price: number; quoteStr: string; lastDigit: number }>;
@@ -809,6 +899,95 @@ export function useDerivApiDigitsState() {
     }> => {
         const sym = params.symbol || activeSymbolRef.current;
         const targetCount = Math.max(1000, Math.min(30000, Math.round(params.targetCount || 10000)));
+        const startAccountType = accountTypeRef.current;
+        const startAccountGeneration = accountGenerationRef.current;
+        const signal = params.signal;
+
+        const assertNotCancelled = () => {
+            if (signal?.aborted) {
+                throw new HistorianCancelledError('Download paginado de ticks cancelado.');
+            }
+            if (
+                accountTypeRef.current !== startAccountType ||
+                accountGenerationRef.current !== startAccountGeneration
+            ) {
+                throw new HistorianCancelledError(
+                    'Download paginado de ticks cancelado por troca de conta.'
+                );
+            }
+        };
+
+        const sleepAbortable = (ms: number): Promise<void> =>
+            new Promise((resolve, reject) => {
+                try {
+                    assertNotCancelled();
+                } catch (err) {
+                    reject(err);
+                    return;
+                }
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    reject(new HistorianCancelledError('Download paginado de ticks cancelado.'));
+                };
+                const timer = setTimeout(() => {
+                    signal?.removeEventListener('abort', onAbort);
+                    try {
+                        assertNotCancelled();
+                        resolve();
+                    } catch (err) {
+                        reject(err);
+                    }
+                }, ms);
+                signal?.addEventListener('abort', onAbort, { once: true });
+            });
+
+        const waitForSocketReconnect = (maxWaitMs = 12000): Promise<void> =>
+            new Promise((resolve, reject) => {
+                try {
+                    assertNotCancelled();
+                } catch (err) {
+                    reject(err);
+                    return;
+                }
+                if (wsRef.current?.readyState === WebSocket.OPEN && isConnectedRef.current) {
+                    resolve();
+                    return;
+                }
+                const startedAt = Date.now();
+                const cleanup = () => {
+                    clearInterval(poll);
+                    signal?.removeEventListener('abort', onAbort);
+                };
+                const onAbort = () => {
+                    cleanup();
+                    reject(new HistorianCancelledError('Download paginado de ticks cancelado.'));
+                };
+                const poll = setInterval(() => {
+                    try {
+                        assertNotCancelled();
+                    } catch (err) {
+                        cleanup();
+                        reject(err);
+                        return;
+                    }
+                    if (wsRef.current?.readyState === WebSocket.OPEN && isConnectedRef.current) {
+                        cleanup();
+                        resolve();
+                        return;
+                    }
+                    if (Date.now() - startedAt >= maxWaitMs) {
+                        cleanup();
+                        reject(
+                            new Error(
+                                'WebSocket da Deriv não reconectou a tempo durante a paginação de ticks.'
+                            )
+                        );
+                    }
+                }, 100);
+                signal?.addEventListener('abort', onAbort, { once: true });
+            });
+
+        assertNotCancelled();
         if (!sym) throw new Error('Selecione um ativo elegível para Dígitos antes de baixar ticks.');
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
             throw new Error('WebSocket da Deriv desconectado. Conecte antes de baixar o histórico de ticks.');
@@ -818,11 +997,13 @@ export function useDerivApiDigitsState() {
         const cached = paginatedTicksCacheRef.current.get(cacheKey);
         const CACHE_TTL_MS = 10 * 60 * 1000;
         if (!params.forceRefresh && cached && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS && cached.ticks.length >= targetCount * 0.9) {
+            assertNotCancelled();
             params.onProgress?.({ fetched: cached.ticks.length, target: targetCount, page: 1, totalPages: 1 });
             return { ticks: cached.ticks, fromCache: true, pipSize: cached.pipSize };
         }
 
         const PAGE_SIZE = 5000;
+        const MAX_RECONNECT_RETRIES_PER_PAGE = 3;
         const totalPages = Math.ceil(targetCount / PAGE_SIZE);
         let endCursor: string | number = 'latest';
         let resolvedPip = livePipSizeRef.current;
@@ -830,6 +1011,7 @@ export function useDerivApiDigitsState() {
         const seenEpochPrice = new Set<string>();
 
         for (let page = 1; page <= totalPages; page += 1) {
+            assertNotCancelled();
             const remaining = targetCount - collected.length;
             if (remaining <= 0) break;
             const count = Math.min(PAGE_SIZE, remaining);
@@ -841,10 +1023,38 @@ export function useDerivApiDigitsState() {
                 adjust_start_time: 1,
                 style: 'ticks',
             };
-            const response: any = await makeRequest(req, 15000);
-            if (response?.error) {
+
+            let response: any = null;
+            for (let attempt = 0; attempt <= MAX_RECONNECT_RETRIES_PER_PAGE; attempt += 1) {
+                assertNotCancelled();
+                if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+                    await waitForSocketReconnect(12000);
+                    assertNotCancelled();
+                }
+
+                response = await makeRequest(req, 15000);
+                assertNotCancelled();
+
+                if (!response?.error) break;
+
+                const errText = `${String(response.error.code || '')} ${String(response.error.message || '')}`;
+                const isTransportDrop =
+                    /WebSocket|desconectado|fechado|Timeout|encerrada|closed|disconnect/i.test(errText);
+
+                if (isTransportDrop && attempt < MAX_RECONNECT_RETRIES_PER_PAGE) {
+                    addEvent(
+                        `Reconexão detectada durante a paginação de ticks (página ${page}/${totalPages}) — aguardando túnel para retomar...`,
+                        'warning'
+                    );
+                    await waitForSocketReconnect(12000);
+                    assertNotCancelled();
+                    continue;
+                }
+
                 throw new Error(response.error.message || 'Erro ao baixar ticks históricos da Deriv.');
             }
+
+            assertNotCancelled();
             if (typeof response?.pip_size === 'number' && Number.isFinite(response.pip_size)) {
                 resolvedPip = resolveDerivDecimalPlaces(response.pip_size, resolvedPip);
                 livePipSizeRef.current = resolvedPip;
@@ -885,12 +1095,13 @@ export function useDerivApiDigitsState() {
             if (!Number.isFinite(oldestEpoch) || times.length < Math.min(count, 200)) break;
             endCursor = oldestEpoch - 1;
 
-            // Respeita limite de taxa da Deriv entre páginas
+            // Respeita limite de taxa da Deriv entre páginas (cancelável imediatamente)
             if (page < totalPages && collected.length < targetCount) {
-                await new Promise((r) => setTimeout(r, 320));
+                await sleepAbortable(320);
             }
         }
 
+        assertNotCancelled();
         // Garante ordem cronológica estrita e recorta ao limite pedido
         collected.sort((a, b) => a.epoch - b.epoch);
         const finalTicks = collected.length > targetCount ? collected.slice(-targetCount) : collected;
@@ -902,7 +1113,7 @@ export function useDerivApiDigitsState() {
         });
 
         return { ticks: finalTicks, fromCache: false, pipSize: resolvedPip };
-    }, [makeRequest]);
+    }, [addEvent, makeRequest]);
 
     const refreshLivePayouts = useCallback(async (
         symbolOverride?: string,
@@ -1199,25 +1410,202 @@ export function useDerivApiDigitsState() {
 
     const [serverSecrets, setServerSecrets] = useState<DerivServerSecretsStatus>({ hasApiKey: false, hasDemoToken: false, hasRealToken: false });
 
+    // FASE 5: Sessão de operador com Bearer mantido estritamente em memória (nunca em localStorage)
+    const [operatorBearerToken, setOperatorBearerToken] = useState<string | null>(null);
+    const operatorBearerTokenRef = useRef<string | null>(null);
+    operatorBearerTokenRef.current = operatorBearerToken;
+    const [operatorSessionExpiresAtMs, setOperatorSessionExpiresAtMs] = useState<number | null>(null);
+    const [operatorAuthStatus, setOperatorAuthStatus] = useState<OperatorAuthClientStatus>({
+        loaded: false,
+        envPasscodeConfigured: false,
+        requiresBootstrapClaim: false,
+    });
+    const [serverGatewayStatus, setServerGatewayStatus] = useState<ServerGatewayClientStatus | null>(null);
+    const serverGatewayStatusRef = useRef<ServerGatewayClientStatus | null>(null);
+    serverGatewayStatusRef.current = serverGatewayStatus;
+
+    const refreshServerGatewayStatus = useCallback(
+        async (tokenOverride?: string | null, accountOverride?: AccountType): Promise<ServerGatewayClientStatus | null> => {
+            const bearer = tokenOverride ?? operatorBearerTokenRef.current;
+            if (!bearer) return null;
+            const targetAcc = accountOverride ?? accountTypeRef.current;
+            try {
+                const res = await fetch(`/api/deriv/digits/status?accountType=${targetAcc}`, {
+                    method: 'GET',
+                    headers: { Authorization: `Bearer ${bearer}` },
+                    cache: 'no-store',
+                });
+                if (res.status === 401) {
+                    setOperatorBearerToken(null);
+                    setOperatorSessionExpiresAtMs(null);
+                    setServerGatewayStatus(null);
+                    return null;
+                }
+                if (!res.ok) return null;
+                const data = (await res.json()) as ServerGatewayClientStatus;
+                setServerGatewayStatus(data);
+                return data;
+            } catch {
+                return null;
+            }
+        },
+        []
+    );
+
+    const loginOrClaimOperator = useCallback(
+        async (
+            passcode: string,
+            mode: 'login' | 'claim' = 'login'
+        ): Promise<{ ok: boolean; error?: string; claimed?: boolean }> => {
+            try {
+                const res = await fetch('/api/deriv/digits/auth/session', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ passcode, mode }),
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok || !payload?.token) {
+                    return { ok: false, error: payload?.error || 'Falha ao autenticar sessão de operador.' };
+                }
+                setOperatorBearerToken(payload.token);
+                operatorBearerTokenRef.current = payload.token;
+                setOperatorSessionExpiresAtMs(typeof payload.expiresAtMs === 'number' ? payload.expiresAtMs : null);
+                setOperatorAuthStatus((prev) => ({ ...prev, loaded: true, requiresBootstrapClaim: false }));
+                addEvent('Sessão de operador autenticada no Gateway do Servidor.', 'success');
+                await refreshServerGatewayStatus(payload.token, accountTypeRef.current);
+                return { ok: true, claimed: Boolean(payload.claimed) };
+            } catch (err: any) {
+                return { ok: false, error: err?.message || 'Erro de rede ao autenticar operador.' };
+            }
+        },
+        [addEvent, refreshServerGatewayStatus]
+    );
+
+    const logoutOperator = useCallback(() => {
+        setOperatorBearerToken(null);
+        operatorBearerTokenRef.current = null;
+        setOperatorSessionExpiresAtMs(null);
+        setServerGatewayStatus(null);
+        addEvent('Sessão de operador encerrada.', 'info');
+    }, [addEvent]);
+
+    const toggleServerKillSwitch = useCallback(
+        async (active: boolean, reason?: string): Promise<{ ok: boolean; error?: string }> => {
+            const bearer = operatorBearerTokenRef.current;
+            if (!bearer) {
+                return { ok: false, error: 'Autentique a sessão do operador para acionar o botão de parada do servidor.' };
+            }
+            try {
+                const res = await fetch('/api/deriv/digits/kill-switch', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${bearer}`,
+                    },
+                    body: JSON.stringify({ active, reason }),
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    return { ok: false, error: payload?.error || 'Erro ao atualizar botão de parada.' };
+                }
+                addEvent(
+                    active
+                        ? 'BOTÃO DE PARADA DO SERVIDOR ATIVADO — todas as ordens bloqueadas.'
+                        : 'Botão de parada do servidor desarmado.',
+                    active ? 'warning' : 'success'
+                );
+                await refreshServerGatewayStatus(bearer, accountTypeRef.current);
+                return { ok: true };
+            } catch (err: any) {
+                return { ok: false, error: err?.message || 'Erro de rede no kill switch.' };
+            }
+        },
+        [addEvent, refreshServerGatewayStatus]
+    );
+
+    const updateServerRiskPolicy = useCallback(
+        async (patch: {
+            maxStakeUsd?: number;
+            dailyLossLimitUsd?: number;
+        }): Promise<{ ok: boolean; error?: string }> => {
+            const bearer = operatorBearerTokenRef.current;
+            if (!bearer) {
+                return { ok: false, error: 'Autentique a sessão do operador para atualizar limites do servidor.' };
+            }
+            try {
+                const res = await fetch('/api/deriv/digits/policy', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${bearer}`,
+                    },
+                    body: JSON.stringify(patch),
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    return { ok: false, error: payload?.error || 'Erro ao atualizar política de risco do servidor.' };
+                }
+                addEvent('Limites de stake máximo e perda diária atualizados no servidor.', 'info');
+                await refreshServerGatewayStatus(bearer, accountTypeRef.current);
+                return { ok: true };
+            } catch (err: any) {
+                return { ok: false, error: err?.message || 'Erro de rede ao salvar limites.' };
+            }
+        },
+        [addEvent, refreshServerGatewayStatus]
+    );
+
     useEffect(() => {
         try {
-            const storedDemoToken = localStorage.getItem(DERIV_DEMO_TOKEN_KEY);
-            const storedRealToken = localStorage.getItem(DERIV_REAL_TOKEN_KEY);
+            // FASE 5: Nunca ler nem manter tokens Deriv no localStorage; remove proativamente chaves legadas
+            localStorage.removeItem(DERIV_DEMO_TOKEN_KEY);
+            localStorage.removeItem(DERIV_REAL_TOKEN_KEY);
             const storedAccountType = localStorage.getItem(DERIV_ACCOUNT_TYPE_KEY) as AccountType | null;
             const storedLog = localStorage.getItem(DERIV_DIGITS_LOG_KEY);
-            if (storedDemoToken) setDemoToken(storedDemoToken);
-            if (storedRealToken) setRealToken(storedRealToken);
-            if (storedAccountType) setAccountTypeState(storedAccountType);
+            if (storedAccountType === 'demo' || storedAccountType === 'real') {
+                setAccountTypeState(storedAccountType);
+            }
             if (storedLog) {
                 const parsedLog = JSON.parse(storedLog);
                 if (Array.isArray(parsedLog)) setOperationsLog(parsedLog.filter(op => op && op.id));
             }
         } catch (error) { console.error("Failed to access localStorage:", error); }
+
+        // Consulta status de autenticação do gateway do servidor (sem bloquear ambiente de testes sem backend)
+        if (typeof fetch === 'function') {
+            fetch('/api/deriv/digits/auth/session', { method: 'GET', cache: 'no-store' })
+                .then((res) => (res.ok ? res.json() : null))
+                .then((data) => {
+                    if (data && typeof data === 'object') {
+                        setOperatorAuthStatus({
+                            loaded: true,
+                            envPasscodeConfigured: Boolean(data.envPasscodeConfigured),
+                            requiresBootstrapClaim: Boolean(data.requiresBootstrapClaim),
+                        });
+                    }
+                })
+                .catch(() => {
+                    // Ambiente sem servidor HTTP ativo (ex.: testes unitários jsdom)
+                });
+        }
+
         getCachedDerivServerSecrets().then(setServerSecrets).finally(() => setIsLoading(false));
     }, []);
 
+    useEffect(() => {
+        if (operatorBearerToken) {
+            void refreshServerGatewayStatus(operatorBearerToken, accountType);
+        }
+    }, [operatorBearerToken, accountType, refreshServerGatewayStatus]);
+
     const activeToken = accountType === 'demo' ? demoToken : realToken;
     const canUseServerSecret = !activeToken && hasDerivServerSecret(serverSecrets, accountType);
+    const serverKillSwitchActive = Boolean(serverGatewayStatus?.policy.killSwitchActive);
+    const realAccountServerReady = Boolean(
+        operatorBearerToken &&
+            serverGatewayStatus?.realAccountReady &&
+            !serverGatewayStatus.policy.killSwitchActive
+    );
 
     useEffect(() => {
         if ((!activeToken && !canUseServerSecret) || isLoading) {
@@ -1391,6 +1779,7 @@ export function useDerivApiDigitsState() {
                     if (wsRef.current !== ws || isCancelled) return;
                     if (!authCheck.ok) throw new Error(authCheck.error || 'Falha na autenticação.');
 
+                    isConnectedRef.current = true;
                     setIsConnected(true);
                     setIsConnecting(false);
                     setConnectionError(null);
@@ -1494,6 +1883,7 @@ export function useDerivApiDigitsState() {
                         setTriggerReconnect(c => c + 1);
                     }, 3000);
                 }
+                isConnectedRef.current = false;
                 setIsConnected(false);
                 setIsConnecting(false);
                 setAccountBalance({ balance: null, currency: null, loading: false });
@@ -1507,6 +1897,13 @@ export function useDerivApiDigitsState() {
         return () => {
             isCancelled = true;
             allowAutoReconnectRef.current = false;
+            isConnectedRef.current = false;
+            if (promisesRef.current.size > 0) {
+                promisesRef.current.forEach((p) =>
+                    p.reject(new Error('Conexão encerrada por troca de conta ou reconexão.'))
+                );
+                promisesRef.current.clear();
+            }
             if (wsRef.current) {
                 wsRef.current.onclose = null;
                 wsRef.current.close();
@@ -1792,6 +2189,181 @@ export function useDerivApiDigitsState() {
         strategy?: string;
         cycleStep?: number;
     }): Promise<SettledDigitExecutionResult> => {
+        const idempotencyKey = `digits-${accountTypeRef.current}-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 10)}`;
+
+        // FASE 5: Kill switch do servidor bloqueia imediatamente no cliente antes de qualquer envio
+        if (serverGatewayStatusRef.current?.policy.killSwitchActive) {
+            return {
+                success: false,
+                message:
+                    serverGatewayStatusRef.current.policy.killSwitchReason ||
+                    'Botão de parada de emergência do servidor ativo. Novas ordens bloqueadas.',
+                verifiedByDeriv: false,
+                executionState: 'rejected',
+                unknownState: false,
+                idempotencyKey,
+            };
+        }
+
+        // FASE 5: Conta Real exige sessão autenticada no Gateway do Servidor (token protegido exclusivamente no servidor)
+        if (accountTypeRef.current === 'real' && !operatorBearerTokenRef.current) {
+            return {
+                success: false,
+                message:
+                    'Conta Real bloqueada: autentique a sessão do operador no Gateway do Servidor (FASE 5) antes de enviar ordens reais.',
+                verifiedByDeriv: false,
+                executionState: 'rejected',
+                unknownState: false,
+                idempotencyKey,
+            };
+        }
+
+        // FASE 5: Quando a sessão de operador está ativa, envia intenção autenticada com chave de idempotência ao servidor
+        if (operatorBearerTokenRef.current) {
+            const startedAtMs = Date.now();
+            try {
+                const res = await fetch('/api/deriv/digits/intents', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${operatorBearerTokenRef.current}`,
+                    },
+                    body: JSON.stringify({
+                        idempotencyKey,
+                        accountType: accountTypeRef.current,
+                        symbol: params.symbol,
+                        contractType: params.contractType,
+                        barrier: params.barrier,
+                        stakeUsd: Math.max(MIN_DERIV_DIGIT_STAKE_USD, parseFloat(params.stake.toFixed(2))),
+                        durationTicks: Math.max(1, Math.round(params.duration)),
+                        initiator: params.initiator,
+                        strategy: params.strategy,
+                        cycleStep: params.cycleStep ?? 0,
+                    }),
+                });
+                const payload = await res.json().catch(() => ({}));
+                const elapsedMs = Math.max(1, Date.now() - startedAtMs);
+
+                if (res.status === 401) {
+                    setOperatorBearerToken(null);
+                    setOperatorSessionExpiresAtMs(null);
+                    return {
+                        success: false,
+                        message: payload?.error || 'Sessão de operador expirada. Autentique novamente.',
+                        verifiedByDeriv: false,
+                        executionState: 'rejected',
+                        unknownState: false,
+                        idempotencyKey,
+                        viaServerGateway: true,
+                    };
+                }
+
+                const rec = payload?.record;
+                if (typeof payload?.balanceAfter === 'number') {
+                    setAccountBalance((prev) => ({
+                        ...prev,
+                        balance: payload.balanceAfter,
+                        loading: false,
+                    }));
+                }
+
+                void refreshServerGatewayStatus(operatorBearerTokenRef.current, accountTypeRef.current);
+
+                if (!payload?.ok || !rec || rec.status === 'rejected') {
+                    return {
+                        success: false,
+                        message: payload?.error || rec?.rejectionReason || 'Ordem bloqueada pela política do servidor.',
+                        verifiedByDeriv: false,
+                        executionState: 'rejected',
+                        unknownState: false,
+                        idempotencyKey,
+                        viaServerGateway: true,
+                    };
+                }
+
+                if (rec.status === 'unknown' || rec.status === 'pending') {
+                    return {
+                        success: false,
+                        contractId: rec.contractId ?? undefined,
+                        message: payload?.error || 'Estado de liquidação pendente no servidor. Confira o ledger antes de prosseguir.',
+                        verifiedByDeriv: false,
+                        executionState: 'unknown',
+                        unknownState: true,
+                        idempotencyKey,
+                        viaServerGateway: true,
+                    };
+                }
+
+                const won = rec.status === 'won';
+                const profitUsd = Number(rec.profitUsd ?? 0);
+                const buyPriceUsd = Number(rec.stakeUsd ?? params.stake);
+                const payoutUsd = won ? Number((buyPriceUsd + profitUsd).toFixed(2)) : 0;
+
+                if (rec.contractId) {
+                    const direction =
+                        params.contractType.includes('MATCH') ||
+                        params.contractType.includes('EVEN') ||
+                        params.contractType.includes('OVER')
+                            ? 'rise'
+                            : 'fall';
+                    const serverOp: Operation & { last_digit_prediction?: number; accountType?: AccountType } = {
+                        id: Number(rec.contractId),
+                        asset: params.symbol,
+                        direction,
+                        stake: buyPriceUsd,
+                        status: won ? 'won' : 'lost',
+                        apiStatus: won ? 'won' : 'lost',
+                        result: profitUsd,
+                        timestamp: new Date(rec.createdAtMs || Date.now()).toISOString(),
+                        duration: Math.max(1, Math.round(params.duration)),
+                        durationUnit: 't',
+                        initiator: params.initiator,
+                        entryPrice: 0,
+                        isSellable: false,
+                        expirationTime: Date.now(),
+                        contractType: params.contractType,
+                        strategy: params.strategy,
+                        executionLatency: elapsedMs,
+                        last_digit_prediction: params.barrier,
+                        accountType: accountTypeRef.current,
+                        resolvedBy: 'api',
+                    };
+                    setAndPersistOperationsLog((prevLog) => [serverOp, ...prevLog]);
+                }
+
+                return {
+                    success: true,
+                    message: won
+                        ? `Contrato #${rec.contractId ?? 'SRV'} ganho via Gateway do Servidor (+$${profitUsd.toFixed(2)}).`
+                        : `Contrato #${rec.contractId ?? 'SRV'} perdido via Gateway do Servidor ($${profitUsd.toFixed(2)}).`,
+                    contractId: rec.contractId ?? undefined,
+                    won,
+                    profitUsd,
+                    payoutUsd,
+                    buyPriceUsd,
+                    exitDigit: typeof rec.exitDigit === 'number' ? rec.exitDigit : undefined,
+                    settlementMs: elapsedMs,
+                    verifiedByDeriv: true,
+                    executionState: 'settled',
+                    unknownState: false,
+                    idempotencyKey,
+                    viaServerGateway: true,
+                };
+            } catch (err: any) {
+                return {
+                    success: false,
+                    message: err?.message || 'Erro de comunicação com o Gateway de Segurança do Servidor.',
+                    verifiedByDeriv: false,
+                    executionState: 'unknown',
+                    unknownState: true,
+                    idempotencyKey,
+                    viaServerGateway: true,
+                };
+            }
+        }
+
         const buyRes = await sendBuyOrder({
             contractType: params.contractType,
             stake: params.stake,
@@ -1810,6 +2382,7 @@ export function useDerivApiDigitsState() {
                 verifiedByDeriv: false,
                 executionState: buyRes.executionState ?? 'rejected',
                 unknownState: Boolean(buyRes.unknownState),
+                idempotencyKey,
             };
         }
 
@@ -1900,7 +2473,7 @@ export function useDerivApiDigitsState() {
                 pendingContracts: settlementWaitersRef.current.size,
             }));
         });
-    }, [makeRequest, sendBuyOrder, settleContractFromDeriv]);
+    }, [makeRequest, refreshServerGatewayStatus, sendBuyOrder, setAndPersistOperationsLog, settleContractFromDeriv]);
 
     const sellContract = useCallback(async (): Promise<TradeResult> => {
         return { success: false, message: "Contratos de dígitos expiram automaticamente no tick final." };
@@ -1960,20 +2533,29 @@ export function useDerivApiDigitsState() {
     const setAccountType = useCallback((type: AccountType) => {
         try {
             localStorage.setItem(DERIV_ACCOUNT_TYPE_KEY, type);
+            accountTypeRef.current = type;
+            accountGenerationRef.current += 1;
             setAccountTypeState(type);
             allowAutoReconnectRef.current = true;
             setTriggerReconnect(c => c + 1);
         } catch (e) { console.error('Failed to save account type to localStorage:', e); }
     }, []);
 
-    const setTokens = useCallback((tokens: { demo?: string; real?: string }) => {
+    const setTokens = useCallback((_tokens: { demo?: string; real?: string }) => {
+        // FASE 5: Tokens Deriv nunca são gravados no navegador/localStorage; ficam exclusivamente no servidor.
         try {
-            if (tokens.demo) { localStorage.setItem(DERIV_DEMO_TOKEN_KEY, tokens.demo); setDemoToken(tokens.demo); }
-            if (tokens.real) { localStorage.setItem(DERIV_REAL_TOKEN_KEY, tokens.real); setRealToken(tokens.real); }
-            allowAutoReconnectRef.current = true;
-            setTriggerReconnect(c => c + 1);
-        } catch (e) { console.error('Failed to save tokens to localStorage:', e); }
-    }, []);
+            localStorage.removeItem(DERIV_DEMO_TOKEN_KEY);
+            localStorage.removeItem(DERIV_REAL_TOKEN_KEY);
+        } catch {
+            // ignora erro de storage
+        }
+        setDemoToken(null);
+        setRealToken(null);
+        addEvent(
+            'Tokens Deriv agora ficam exclusivamente no servidor (DERIV_DEMO_TOKEN / DERIV_REAL_TOKEN). Nenhum token é armazenado no navegador.',
+            'info'
+        );
+    }, [addEvent]);
 
     const disconnect = useCallback((type: AccountType) => {
         try {
@@ -1981,11 +2563,6 @@ export function useDerivApiDigitsState() {
             else { localStorage.removeItem(DERIV_REAL_TOKEN_KEY); setRealToken(null); }
         } catch (e) { console.error('Failed to remove token from localStorage:', e); }
     }, []);
-
-    const isConnectedRef = useRef(isConnected);
-    isConnectedRef.current = isConnected;
-    const connectionErrorRef = useRef(connectionError);
-    connectionErrorRef.current = connectionError;
 
     const reconnect = useCallback(async (): Promise<boolean> => {
         allowAutoReconnectRef.current = true;
@@ -2064,6 +2641,17 @@ export function useDerivApiDigitsState() {
         getHistoricalData,
         fetchPaginatedDigitTicksHistory,
         connectionEvents,
+        operatorAuthStatus,
+        isOperatorAuthenticated: Boolean(operatorBearerToken),
+        operatorSessionExpiresAtMs,
+        loginOrClaimOperator,
+        logoutOperator,
+        serverGatewayStatus,
+        refreshServerGatewayStatus,
+        toggleServerKillSwitch,
+        updateServerRiskPolicy,
+        serverKillSwitchActive,
+        realAccountServerReady,
     }), [
         isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, resolvedAccountId,
         accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, activeAsset, livePipSize,
@@ -2072,6 +2660,9 @@ export function useDerivApiDigitsState() {
         hasUnknownOrderState, unknownOrderMessage, executionTelemetry, sellContract, clearActiveContracts,
         chartData, isChartLoading, chartError, chartType, timePeriod, dataVersion, tradeAnnotations,
         durationLimits, getHistoricalData, fetchPaginatedDigitTicksHistory, connectionEvents,
+        operatorAuthStatus, operatorBearerToken, operatorSessionExpiresAtMs, loginOrClaimOperator, logoutOperator,
+        serverGatewayStatus, refreshServerGatewayStatus, toggleServerKillSwitch, updateServerRiskPolicy,
+        serverKillSwitchActive, realAccountServerReady,
     ]);
 
     return contextValue;

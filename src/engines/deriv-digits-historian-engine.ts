@@ -181,6 +181,8 @@ export interface HistorianHypothesisResult {
   holdoutPValueRaw: number;
   holdoutQValueBH: number;
   holdoutPValueHolm: number;
+  /** Menor EV líquido por $1 detectável com 80% de potência (Holm α = 0,05/M) no número atual de sinais do holdout. */
+  holdoutMinDetectableEvUsd: number;
   status: 'APROVADA' | 'REPROVADA' | 'AMOSTRA_INSUFICIENTE';
   rejectionReasons: string[];
 }
@@ -226,13 +228,57 @@ export interface ContractEconomicsRow {
   expectedCostPer100Usd: number;
 }
 
+export interface MinimumDetectableEvRow {
+  bucket: HistorianContractBucket;
+  label: string;
+  winProbPct: number;
+  payoutRatio: number;
+  breakEvenWinRatePct: number;
+  liveHouseEdgePct: number;
+  holdoutTradesBasis: number;
+  minDetectableEvUsd: number;
+  minDetectableEvPct: number;
+  minDetectableWinRatePct: number;
+  requiredEdgeAboveFairPct: number;
+}
+
+export interface MinimumDetectableEvSummary {
+  holdoutTicks: number;
+  hypothesesTested: number;
+  alphaFamilyWise: number;
+  alphaPerTestBonferroni: number;
+  targetPowerPct: number;
+  headlineEvenOddEvPct: number;
+  byContract: MinimumDetectableEvRow[];
+}
+
 export interface HistorianControlTestResult {
   trials: number;
   sampleSizePerTrial: number;
   hypothesesPerTrial: number;
   trialsWithAnyApproval: number;
   falsePositiveRatePct: number;
+  falsePositiveCi95LowPct: number;
+  falsePositiveCi95HighPct: number;
+  payoutMode: 'FAIR_ZERO_EV' | 'LIVE_DERIV';
   passed: boolean;
+}
+
+export type HistorianPowerBiasType =
+  | 'PARITY_ALTERNATION'
+  | 'DIGIT_REPEAT_AVOID'
+  | 'HIGH_ZONE_BIAS';
+
+export interface HistorianPowerTestResult {
+  trials: number;
+  sampleSizePerTrial: number;
+  biasType: HistorianPowerBiasType;
+  biasStrength: number;
+  detectedTrials: number;
+  detectionRatePct: number;
+  detectionCi95LowPct: number;
+  detectionCi95HighPct: number;
+  theoreticalMdeEvPct: number;
 }
 
 export interface HistorianAuditReport {
@@ -251,6 +297,7 @@ export interface HistorianAuditReport {
   markovFullMatrix: MarkovTransitionMatrix;
   learnedMarkovPolicy: LearnedMarkovDigitPolicy[];
   contractEconomics: ContractEconomicsRow[];
+  minimumDetectableEv: MinimumDetectableEvSummary;
   results: HistorianHypothesisResult[];
   approvedResults: HistorianHypothesisResult[];
   bestByHoldoutEv: HistorianHypothesisResult | null;
@@ -326,6 +373,8 @@ export interface AdaptivePulseCandidate {
   signal: HistorianSignal;
   payoutRatio: number;
   houseEdgePct: number;
+  /** Verdadeiro se a margem da casa no stake efetivo passa no filtro rígido configurado (<= maxHouseEdgePct). */
+  passesHouseEdgeFilter: boolean;
   block25Score: number; // 0..40
   multiHorizonScore: number; // 0..25
   markovGapScore: number; // 0..20
@@ -337,6 +386,7 @@ export interface AdaptivePulseDecision {
   shouldFire: boolean;
   sensitivity: HistorianSensitivity;
   thresholdRequired: number;
+  maxHouseEdgePct: number;
   topScore: number;
   selected: AdaptivePulseCandidate | null;
   candidates: AdaptivePulseCandidate[];
@@ -350,7 +400,26 @@ export interface ArenaCompetitorShadowStats {
   shadowNetR: number;
   recentOutcomes: Array<0 | 1>;
   recentWinRatePct: number;
-  momentumBonusPts: number; // -8..+12 baseado no desempenho real em sombra na sessão
+  /** Soma das probabilidades teóricas dos sinais avaliados em sombra (acertos esperados pelo acaso). */
+  expectedHitsSum: number;
+  /** Soma de p*(1-p) dos sinais avaliados em sombra (variância Poisson-binomial sob o acaso). */
+  expectedVarianceSum: number;
+  /** Mantido em 0 por rigor estatístico: placar em sombra é apenas informativo e não altera a escolha do perfil. */
+  momentumBonusPts: number;
+}
+
+export interface ShadowVsChanceComparison {
+  totalEvaluated: number;
+  observedHits: number;
+  observedWinRatePct: number;
+  expectedHits: number;
+  expectedWinRatePct: number;
+  chanceCi95LowHits: number;
+  chanceCi95HighHits: number;
+  chanceCi95LowPct: number;
+  chanceCi95HighPct: number;
+  zScoreVsChance: number;
+  withinChance95: boolean;
 }
 
 export interface HistorianArenaScoreboard {
@@ -368,8 +437,9 @@ export interface HistorianArenaCompetitorDecision {
   eligibleForExecution: boolean;
   signal: HistorianSignal | null;
   baseScore: number; // 0..100
-  shadowBonusPts: number; // -8..+12
-  finalScore: number; // 0..100
+  /** Sempre 0: bônus de forma removido da escolha do perfil (placar em sombra é apenas informativo). */
+  shadowBonusPts: number;
+  finalScore: number; // 0..100 (estritamente igual ao baseScore quando elegível)
   payoutRatio: number | null;
   houseEdgePct: number | null;
   statusNote: string;
@@ -379,6 +449,8 @@ export interface HistorianArenaCompetitorDecision {
 
 export interface HistorianArenaDecision {
   totalDerivContractsScanned: number;
+  maxHouseEdgePct: number;
+  blockedByHouseEdgeFilter: boolean;
   autoSensitivity: HistorianSensitivity;
   autoSelectedModelId: string;
   autoSelectedModelName: string;
@@ -469,6 +541,143 @@ export function binomialUpperTailPValue(wins: number, total: number, p0: number)
   return normalUpperTail(z);
 }
 
+/** Limite rígido padrão de margem da casa no stake efetivo, igual nos 3 perfis (4,0%). */
+export const DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT = 4.0;
+
+/**
+ * Mapa de payouts matematicamente justos (EV = 0 em todos os contratos de dígitos)
+ * para o Teste de Controle de taxa de falsos positivos sob a hipótese nula exata.
+ */
+export const FAIR_ZERO_EV_DIGIT_PAYOUTS: LiveDigitPayoutMap = {
+  source: 'DEFAULT_ESTIMATE',
+  quotedStakeUsd: 1.0,
+  payout80: 0.25, // 0.8 * 1.25 - 1 = 0
+  payout70: 3 / 7, // 0.7 * (10/7) - 1 = 0
+  payout60: 2 / 3, // 0.6 * (5/3) - 1 = 0
+  payout50: 1.0, // 0.5 * 2.0 - 1 = 0
+  payoutEvenOdd: 1.0, // 0.5 * 2.0 - 1 = 0
+  payoutDiff: 1 / 9, // 0.9 * (10/9) - 1 = 0
+  payoutMatch: 9.0, // 0.1 * 10.0 - 1 = 0
+  benchmarkPayout80: 0.25,
+  benchmarkPayout70: 3 / 7,
+  benchmarkPayout60: 2 / 3,
+  benchmarkPayout50: 1.0,
+  benchmarkPayoutEvenOdd: 1.0,
+  benchmarkPayoutDiff: 1 / 9,
+  benchmarkPayoutMatch: 9.0,
+  updatedAtMs: 0,
+};
+
+/**
+ * Aproximação racional de Acklam para a inversa da CDF normal padrão Φ⁻¹(p),
+ * precisão < 1.15e-9 em (0, 1). Usada no cálculo do Menor EV Detectável (MDE).
+ */
+export function inverseNormalCdf(p: number): number {
+  if (!Number.isFinite(p) || p <= 0) return -Infinity;
+  if (p >= 1) return Infinity;
+  if (p === 0.5) return 0;
+
+  const a = [
+    -3.969683028665376e1,
+    2.209460984245205e2,
+    -2.759285104469687e2,
+    1.38357751867269e2,
+    -3.066479806614716e1,
+    2.506628277459239,
+  ];
+  const b = [
+    -5.447609879822406e1,
+    1.615858368580409e2,
+    -1.556989798598866e2,
+    6.680131188771972e1,
+    -1.328068155288572e1,
+  ];
+  const c = [
+    -7.784894002430293e-3,
+    -3.223964580411365e-1,
+    -2.400758277161838,
+    -2.549732539343734,
+    4.374664141464968,
+    2.938163982698783,
+  ];
+  const d = [
+    7.784695709041462e-3,
+    3.224671290700398e-1,
+    2.445134137142996,
+    3.754408661907416,
+  ];
+
+  const pLow = 0.02425;
+  const pHigh = 1 - pLow;
+
+  if (p < pLow) {
+    const q = Math.sqrt(-2 * Math.log(p));
+    return (
+      (((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
+      ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1)
+    );
+  }
+  if (p <= pHigh) {
+    const q = p - 0.5;
+    const r = q * q;
+    return (
+      ((((((a[0]! * r + a[1]!) * r + a[2]!) * r + a[3]!) * r + a[4]!) * r + a[5]!) * q) /
+      (((((b[0]! * r + b[1]!) * r + b[2]!) * r + b[3]!) * r + b[4]!) * r + 1)
+    );
+  }
+  const q = Math.sqrt(-2 * Math.log(1 - p));
+  return -(
+    (((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
+    ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1)
+  );
+}
+
+/**
+ * Calcula o Menor EV Líquido Detectável (MDE) por $1 apostado para o tamanho atual do holdout,
+ * sob correção Holm-Bonferroni (nível efetivo α / M) e potência estatística alvo (padrão 80%).
+ */
+export function computeMinimumDetectableEv(params: {
+  holdoutTrades: number;
+  payoutRatio: number;
+  hypothesesCount: number;
+  alpha?: number;
+  power?: number;
+}): {
+  minDetectableEvUsd: number;
+  minDetectableEvPct: number;
+  minDetectableWinRatePct: number;
+  deltaWinProbPct: number;
+} {
+  const n = Math.max(1, Math.floor(params.holdoutTrades));
+  const payout = Math.max(0.01, params.payoutRatio);
+  const m = Math.max(1, Math.floor(params.hypothesesCount));
+  const alpha = Math.max(1e-6, Math.min(0.5, params.alpha ?? 0.05));
+  const power = Math.max(0.5, Math.min(0.99, params.power ?? 0.8));
+
+  const p0 = 1 / (1 + payout);
+  const alphaEff = Math.max(1e-9, Math.min(0.5, alpha / m));
+  const zAlpha = inverseNormalCdf(1 - alphaEff);
+  const zBeta = inverseNormalCdf(power);
+  const sd0 = Math.sqrt((p0 * (1 - p0)) / n);
+
+  // Resolve p1 - p0 = zAlpha * sqrt(p0(1-p0)/n) + zBeta * sqrt(p1(1-p1)/n) por ponto fixo
+  let p1 = Math.min(0.999999, p0 + (zAlpha + zBeta) * sd0);
+  for (let iter = 0; iter < 6; iter += 1) {
+    const sd1 = Math.sqrt((p1 * (1 - p1)) / n);
+    p1 = Math.min(0.999999, p0 + zAlpha * sd0 + zBeta * sd1);
+  }
+
+  const deltaP = Math.max(0, p1 - p0);
+  const mdeEv = deltaP * (1 + payout);
+
+  return {
+    minDetectableEvUsd: Number(mdeEv.toFixed(4)),
+    minDetectableEvPct: Number((mdeEv * 100).toFixed(2)),
+    minDetectableWinRatePct: Number((p1 * 100).toFixed(2)),
+    deltaWinProbPct: Number((deltaP * 100).toFixed(2)),
+  };
+}
+
 export function resolveHistorianContractPayoutRatio(
   contractType: DigitContractCode,
   barrier: number | undefined,
@@ -509,9 +718,37 @@ export function resolveHistorianContractPayoutRatio(
   if (probBucket === 5) {
     return Math.max(0.75, useLiveEntryStake ? payouts.payout50 : payouts.benchmarkPayout50 ?? payouts.payout50 ?? 0.95);
   }
-  if (probBucket === 9) return Math.max(0.05, payouts.benchmarkPayoutDiff ?? payouts.payoutDiff ?? 0.09);
-  if (probBucket === 1) return Math.max(5.0, payouts.benchmarkPayoutMatch ?? payouts.payoutMatch ?? 7.9);
-  return Number(Math.max(0.05, (1 - 0.025) / Math.max(0.1, winProb) - 1).toFixed(4));
+  if (probBucket === 9) {
+    const v = useLiveEntryStake
+      ? payouts.payoutDiff ?? payouts.benchmarkPayoutDiff ?? 0.09
+      : payouts.benchmarkPayoutDiff ?? payouts.payoutDiff ?? 0.09;
+    return Math.max(0.05, v);
+  }
+  if (probBucket === 1) {
+    const v = useLiveEntryStake
+      ? payouts.payoutMatch ?? payouts.benchmarkPayoutMatch ?? 7.9
+      : payouts.benchmarkPayoutMatch ?? payouts.payoutMatch ?? 7.9;
+    return Math.max(5.0, v);
+  }
+  // Para barreiras assimétricas 20%/30%/40%, preserva exatamente a margem implícita de Par/Ímpar (0% se payouts justos)
+  const refEvenOdd = useLiveEntryStake
+    ? payouts.payoutEvenOdd ?? payouts.payout50 ?? 0.95
+    : payouts.benchmarkPayoutEvenOdd ?? payouts.payoutEvenOdd ?? payouts.payout50 ?? 0.95;
+  const impliedEdge = Math.max(0, Math.min(0.15, 1 - 0.5 * (1 + refEvenOdd)));
+  return Number(Math.max(0.05, (1 - impliedEdge) / Math.max(0.1, winProb) - 1).toFixed(6));
+}
+
+/**
+ * Calcula a margem real da casa (%) de um contrato no stake efetivo atual (payout ao vivo).
+ */
+export function computeLiveContractHouseEdgePct(
+  contractType: DigitContractCode,
+  barrier: number | undefined,
+  payouts: LiveDigitPayoutMap = DEFAULT_LIVE_DIGIT_PAYOUTS
+): number {
+  const { winProb } = getWinLossDigitsForContract(contractType, barrier);
+  const livePayout = resolveHistorianContractPayoutRatio(contractType, barrier, payouts, true);
+  return Number(((1 - winProb * (1 + livePayout)) * 100).toFixed(2));
 }
 
 export function didDigitWinContract(
@@ -645,11 +882,24 @@ export function computeMarkovTransitionMatrix(digits: readonly number[]): Markov
  */
 export function trainMarkovPolicyOnSlice(
   trainDigits: readonly number[],
-  payouts: LiveDigitPayoutMap
+  payouts: LiveDigitPayoutMap,
+  maxHouseEdgePct: number = DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT
 ): { matrix: MarkovTransitionMatrix; policy: LearnedMarkovDigitPolicy[] } {
   const matrix = computeMarkovTransitionMatrix(trainDigits);
+  const edgeLimit =
+    Number.isFinite(maxHouseEdgePct) && maxHouseEdgePct > 0
+      ? maxHouseEdgePct
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
 
-  const candidateContracts = DERIV_DIGIT_CONTRACT_UNIVERSE;
+  const candidateContracts = DERIV_DIGIT_CONTRACT_UNIVERSE.filter(
+    (cand) =>
+      computeLiveContractHouseEdgePct(cand.contractType, cand.barrier, payouts) <=
+      edgeLimit + 1e-6
+  );
+
+  if (candidateContracts.length === 0) {
+    return { matrix, policy: [] };
+  }
 
   const policy: LearnedMarkovDigitPolicy[] = [];
   for (let d = 0; d <= 9; d += 1) {
@@ -1410,11 +1660,18 @@ export function runHistorianAudit(params: {
   minHoldoutTrades?: number;
   trainRatio?: number;
   catalog?: readonly HistorianHypothesisDefinition[];
+  maxHouseEdgePct?: number;
 }): HistorianAuditReport {
   const payouts = params.payouts ?? DEFAULT_LIVE_DIGIT_PAYOUTS;
   const baseCatalog = params.catalog ?? HISTORIAN_HYPOTHESIS_CATALOG;
   const minHoldoutTrades = Math.max(20, Math.round(params.minHoldoutTrades ?? 100));
   const trainRatio = Math.max(0.5, Math.min(0.85, params.trainRatio ?? 0.7));
+  const maxHouseEdgePct =
+    typeof params.maxHouseEdgePct === 'number' &&
+    Number.isFinite(params.maxHouseEdgePct) &&
+    params.maxHouseEdgePct > 0
+      ? params.maxHouseEdgePct
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
 
   const digits = params.ticks.map((t) => t.lastDigit);
   const totalTicks = digits.length;
@@ -1425,7 +1682,8 @@ export function runHistorianAudit(params: {
   // 1) Matrizes de Markov: uma só nos 70% de treino (para política zero-leakage) e outra completa para o heatmap
   const { matrix: markovTrainMatrix, policy: learnedMarkovPolicy } = trainMarkovPolicyOnSlice(
     digits.slice(0, splitIdx),
-    payouts
+    payouts,
+    maxHouseEdgePct
   );
   const markovFullMatrix = computeMarkovTransitionMatrix(digits);
   const diagnostics = computeForensicRandomnessBattery(digits, markovFullMatrix);
@@ -1539,8 +1797,11 @@ export function runHistorianAudit(params: {
     if (entry.holdoutEvCi95Low <= 0) {
       rejectionReasons.push(`IC95% inferior de EV não supera zero (${(entry.holdoutEvCi95Low * 100).toFixed(2)}%).`);
     }
-    if (qVal >= 0.05) {
-      rejectionReasons.push(`Reprovado na correção BH de múltiplos testes (q = ${qVal.toFixed(4)} ≥ 0,05).`);
+    // Regra alinhada ao texto: correção Holm-Bonferroni (FWER ≤ 5%) decide a aprovação; q-BH reportado em paralelo
+    if (pHolm >= 0.05 || qVal >= 0.05) {
+      rejectionReasons.push(
+        `Reprovado na correção Holm-Bonferroni de múltiplos testes (p_Holm = ${pHolm.toFixed(4)} ≥ 0,05; q_BH = ${qVal.toFixed(4)}).`
+      );
     }
 
     const status: HistorianHypothesisResult['status'] =
@@ -1549,6 +1810,14 @@ export function runHistorianAudit(params: {
         : rejectionReasons.length === 0
         ? 'APROVADA'
         : 'REPROVADA';
+
+    const mdeForModel = computeMinimumDetectableEv({
+      holdoutTrades: Math.max(1, entry.holdout.trades || holdoutTicks),
+      payoutRatio: entry.avgPayout,
+      hypothesesCount: fullCatalog.length,
+      alpha: 0.05,
+      power: 0.8,
+    });
 
     return {
       id: entry.hyp.id,
@@ -1578,6 +1847,7 @@ export function runHistorianAudit(params: {
       holdoutPValueRaw: Number(entry.pValueRaw.toFixed(6)),
       holdoutQValueBH: qVal,
       holdoutPValueHolm: pHolm,
+      holdoutMinDetectableEvUsd: mdeForModel.minDetectableEvUsd,
       status,
       rejectionReasons,
     };
@@ -1595,10 +1865,55 @@ export function runHistorianAudit(params: {
   const bestByHoldoutEv =
     results.find((r) => r.holdoutTrades >= Math.min(30, minHoldoutTrades)) ?? results[0] ?? null;
 
+  // Menor EV detectável (MDE) para o tamanho atual do holdout (80% de potência, Holm α = 0,05 / M)
+  const mdeHoldoutN = Math.max(1, holdoutTicks);
+  const mdeByContract: MinimumDetectableEvRow[] = contractEconomics.map((econ) => {
+    const payoutRatio = resolveHistorianContractPayoutRatio(
+      econ.contractType,
+      econ.barrier,
+      payouts,
+      false
+    );
+    const mde = computeMinimumDetectableEv({
+      holdoutTrades: mdeHoldoutN,
+      payoutRatio,
+      hypothesesCount: results.length,
+      alpha: 0.05,
+      power: 0.8,
+    });
+    const requiredEdgeAboveFairPct = Number(
+      Math.max(0, mde.minDetectableWinRatePct - econ.winProbPct).toFixed(2)
+    );
+    return {
+      bucket: econ.bucket,
+      label: econ.label,
+      winProbPct: econ.winProbPct,
+      payoutRatio: Number(payoutRatio.toFixed(4)),
+      breakEvenWinRatePct: econ.breakEvenWinRatePct,
+      liveHouseEdgePct: econ.liveHouseEdgePct,
+      holdoutTradesBasis: mdeHoldoutN,
+      minDetectableEvUsd: mde.minDetectableEvUsd,
+      minDetectableEvPct: mde.minDetectableEvPct,
+      minDetectableWinRatePct: mde.minDetectableWinRatePct,
+      requiredEdgeAboveFairPct,
+    };
+  });
+  const evenOddMde =
+    mdeByContract.find((r) => r.bucket === 'EVEN_ODD') ?? mdeByContract[0];
+  const minimumDetectableEv: MinimumDetectableEvSummary = {
+    holdoutTicks: mdeHoldoutN,
+    hypothesesTested: results.length,
+    alphaFamilyWise: 0.05,
+    alphaPerTestBonferroni: Number((0.05 / Math.max(1, results.length)).toFixed(6)),
+    targetPowerPct: 80,
+    headlineEvenOddEvPct: evenOddMde?.minDetectableEvPct ?? 0,
+    byContract: mdeByContract,
+  };
+
   const honestyGatePassed = approvedResults.length > 0;
   const honestyGateMessage = honestyGatePassed
-    ? `${approvedResults.length} modelo(s) superaram a margem da Deriv no Holdout Cego de 30% após correção BH/Holm.`
-    : `Nenhuma das ${results.length} estratégias ortogonais (incluindo o Modelo de Markov 10×10) superou a margem da Deriv no Holdout Cego de 30%. Conta Real permanece protegida; em Conta Demo você pode usar o Pulso Adaptativo Multi-Contrato para testar ao vivo.`;
+    ? `${approvedResults.length} modelo(s) superaram a margem da Deriv no Holdout Cego de 30% após correção Holm-Bonferroni (p_Holm < 0,05; FWER ≤ 5%).`
+    : `Nenhuma das ${results.length} estratégias ortogonais (incluindo o Modelo de Markov 10×10) passou na correção Holm-Bonferroni (p_Holm < 0,05) no Holdout Cego de 30%. Conta Real permanece protegida; em Conta Demo você pode testar o Pulso Adaptativo Multi-Contrato.`;
 
   return {
     symbol: params.symbol,
@@ -1616,6 +1931,7 @@ export function runHistorianAudit(params: {
     markovFullMatrix,
     learnedMarkovPolicy,
     contractEconomics,
+    minimumDetectableEv,
     results,
     approvedResults,
     bestByHoldoutEv,
@@ -1625,7 +1941,8 @@ export function runHistorianAudit(params: {
 }
 
 // ============================================================================
-// TESTE DE CONTROLE (CSPRNG UNIFORME — FALSOS POSITIVOS <= 5%)
+// TESTE DE CONTROLE (CSPRNG UNIFORME — FALSOS POSITIVOS <= 5% COM IC 95%)
+// E TESTE DE POTÊNCIA (INJEÇÃO DE VIESES CONHECIDOS)
 // ============================================================================
 
 function mulberry32(seed: number): () => number {
@@ -1652,16 +1969,68 @@ export function generateSyntheticUniformDigitTicks(
   return ticks;
 }
 
+/**
+ * Gera uma série sintética de dígitos com viés controlado e conhecido para Teste de Potência.
+ */
+export function generateBiasedDigitTicks(params: {
+  count: number;
+  seed: number;
+  biasType: HistorianPowerBiasType;
+  biasStrength: number;
+}): HistorianTickSample[] {
+  const { count, seed, biasType, biasStrength } = params;
+  const rng = mulberry32(seed);
+  const baseEpoch = 1700000000;
+  const ticks: HistorianTickSample[] = new Array(count);
+  let prevDigit = Math.floor(rng() * 10);
+
+  for (let i = 0; i < count; i += 1) {
+    let d: number;
+    if (biasType === 'PARITY_ALTERNATION') {
+      const pAlt = Math.max(0.05, Math.min(0.95, 0.5 + biasStrength));
+      const prevParity = prevDigit % 2;
+      const nextParity = rng() < pAlt ? 1 - prevParity : prevParity;
+      const idx = Math.floor(rng() * 5);
+      d = nextParity === 0 ? idx * 2 : idx * 2 + 1;
+    } else if (biasType === 'DIGIT_REPEAT_AVOID') {
+      const pRepeat = Math.max(0.0, Math.min(0.5, 0.1 - biasStrength));
+      if (rng() < pRepeat) {
+        d = prevDigit;
+      } else {
+        const pick = Math.floor(rng() * 9);
+        d = pick >= prevDigit ? pick + 1 : pick;
+      }
+    } else {
+      // HIGH_ZONE_BIAS: probabilidade de 5..9 = 0.5 + biasStrength
+      const pHigh = Math.max(0.05, Math.min(0.95, 0.5 + biasStrength));
+      const isHigh = rng() < pHigh;
+      const idx = Math.floor(rng() * 5);
+      d = isHigh ? 5 + idx : idx;
+    }
+    prevDigit = d;
+    ticks[i] = { epoch: baseEpoch + i, price: 1000 + d / 100, lastDigit: d };
+  }
+
+  return ticks;
+}
+
 export function runHistorianControlTest(params?: {
   trials?: number;
   sampleSizePerTrial?: number;
   payouts?: LiveDigitPayoutMap;
+  fairZeroEv?: boolean;
+  minHoldoutTrades?: number;
   seedBase?: number;
 }): HistorianControlTestResult {
-  const trials = Math.max(5, Math.min(40, Math.round(params?.trials ?? 20)));
-  const sampleSizePerTrial = Math.max(1000, Math.round(params?.sampleSizePerTrial ?? 3500));
+  const trials = Math.max(5, Math.min(5000, Math.round(params?.trials ?? 20)));
+  const sampleSizePerTrial = Math.max(500, Math.round(params?.sampleSizePerTrial ?? 3500));
   const seedBase = params?.seedBase ?? 20261230;
-  const payouts = params?.payouts ?? DEFAULT_LIVE_DIGIT_PAYOUTS;
+  const useFair = Boolean(params?.fairZeroEv);
+  const payouts = useFair
+    ? FAIR_ZERO_EV_DIGIT_PAYOUTS
+    : params?.payouts ?? DEFAULT_LIVE_DIGIT_PAYOUTS;
+  const minHoldoutTrades =
+    params?.minHoldoutTrades ?? Math.min(100, Math.max(40, Math.floor(sampleSizePerTrial * 0.02)));
 
   let trialsWithAnyApproval = 0;
   for (let k = 0; k < trials; k += 1) {
@@ -1670,19 +2039,93 @@ export function runHistorianControlTest(params?: {
       symbol: `CONTROL_${k + 1}`,
       ticks,
       payouts,
-      minHoldoutTrades: Math.min(100, Math.max(40, Math.floor(sampleSizePerTrial * 0.02))),
+      minHoldoutTrades,
     });
     if (report.approvedResults.length > 0) trialsWithAnyApproval += 1;
   }
 
-  const falsePositiveRatePct = Number(((trialsWithAnyApproval / trials) * 100).toFixed(1));
+  const falsePositiveRatePct = Number(((trialsWithAnyApproval / trials) * 100).toFixed(2));
+  const ci = wilsonInterval95(trialsWithAnyApproval, trials);
+  const falsePositiveCi95LowPct = Number((ci.low * 100).toFixed(2));
+  const falsePositiveCi95HighPct = Number((ci.high * 100).toFixed(2));
+  const isFairPayout =
+    useFair ||
+    Math.abs((payouts.benchmarkPayoutEvenOdd ?? payouts.payoutEvenOdd ?? payouts.payout50) - 1.0) <
+      1e-6;
+
   return {
     trials,
     sampleSizePerTrial,
     hypothesesPerTrial: HISTORIAN_HYPOTHESIS_CATALOG.length + 1,
     trialsWithAnyApproval,
     falsePositiveRatePct,
+    falsePositiveCi95LowPct,
+    falsePositiveCi95HighPct,
+    payoutMode: isFairPayout ? 'FAIR_ZERO_EV' : 'LIVE_DERIV',
     passed: falsePositiveRatePct <= 5.0,
+  };
+}
+
+/**
+ * Teste de Potência: injeta vieses conhecidos em séries sintéticas e mede a taxa de detecção
+ * (com intervalo de confiança Wilson 95%) do motor de auditoria completo.
+ */
+export function runHistorianPowerTest(params: {
+  trials?: number;
+  sampleSizePerTrial?: number;
+  biasType: HistorianPowerBiasType;
+  biasStrength: number;
+  payouts?: LiveDigitPayoutMap;
+  minHoldoutTrades?: number;
+  seedBase?: number;
+}): HistorianPowerTestResult {
+  const trials = Math.max(5, Math.min(1000, Math.round(params.trials ?? 40)));
+  const sampleSizePerTrial = Math.max(1000, Math.round(params.sampleSizePerTrial ?? 4000));
+  const seedBase = params.seedBase ?? 20261299;
+  const payouts = params.payouts ?? FAIR_ZERO_EV_DIGIT_PAYOUTS;
+  const minHoldoutTrades =
+    params.minHoldoutTrades ?? Math.min(100, Math.max(40, Math.floor(sampleSizePerTrial * 0.02)));
+
+  let detectedTrials = 0;
+  for (let k = 0; k < trials; k += 1) {
+    const ticks = generateBiasedDigitTicks({
+      count: sampleSizePerTrial,
+      seed: seedBase + k * 6151,
+      biasType: params.biasType,
+      biasStrength: params.biasStrength,
+    });
+    const report = runHistorianAudit({
+      symbol: `POWER_${params.biasType}_${k + 1}`,
+      ticks,
+      payouts,
+      minHoldoutTrades,
+    });
+    if (report.approvedResults.length > 0) detectedTrials += 1;
+  }
+
+  const detectionRatePct = Number(((detectedTrials / trials) * 100).toFixed(2));
+  const ci = wilsonInterval95(detectedTrials, trials);
+  const refPayout =
+    params.biasType === 'DIGIT_REPEAT_AVOID'
+      ? resolveHistorianContractPayoutRatio('DIGITDIFF', 0, payouts, false)
+      : resolveHistorianContractPayoutRatio('DIGITEVEN', undefined, payouts, false);
+  const holdoutTicksEst = Math.max(1, Math.floor(sampleSizePerTrial * 0.3));
+  const mde = computeMinimumDetectableEv({
+    holdoutTrades: holdoutTicksEst,
+    payoutRatio: refPayout,
+    hypothesesCount: HISTORIAN_HYPOTHESIS_CATALOG.length + 1,
+  });
+
+  return {
+    trials,
+    sampleSizePerTrial,
+    biasType: params.biasType,
+    biasStrength: params.biasStrength,
+    detectedTrials,
+    detectionRatePct,
+    detectionCi95LowPct: Number((ci.low * 100).toFixed(2)),
+    detectionCi95HighPct: Number((ci.high * 100).toFixed(2)),
+    theoreticalMdeEvPct: mde.minDetectableEvPct,
   };
 }
 
@@ -1968,9 +2411,15 @@ export function evaluateAdaptiveHistorianPulse(params: {
   sensitivity: HistorianSensitivity;
   enabledBuckets?: readonly HistorianContractBucket[];
   referenceMarkov?: MarkovTransitionMatrix | null;
+  /** Filtro rígido de margem da casa (%) no stake efetivo (padrão 4,0%). */
+  maxHouseEdgePct?: number;
 }): AdaptivePulseDecision {
   const { recentDigits, payouts, sensitivity } = params;
   const thresholdRequired = SENSITIVITY_THRESHOLDS[sensitivity];
+  const maxHouseEdgePct =
+    typeof params.maxHouseEdgePct === 'number' && Number.isFinite(params.maxHouseEdgePct)
+      ? Math.max(0, params.maxHouseEdgePct)
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
   const enabledSet = new Set<HistorianContractBucket>(
     params.enabledBuckets && params.enabledBuckets.length > 0
       ? params.enabledBuckets
@@ -1982,6 +2431,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       shouldFire: false,
       sensitivity,
       thresholdRequired,
+      maxHouseEdgePct,
       topScore: 0,
       selected: null,
       candidates: [],
@@ -2052,6 +2502,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       signal: makeSig(contractType, reason, undefined, 'EVEN_ODD'),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2091,6 +2542,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2131,6 +2583,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2169,6 +2622,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2206,6 +2660,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2242,6 +2697,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2275,6 +2731,7 @@ export function evaluateAdaptiveHistorianPulse(params: {
       ),
       payoutRatio,
       houseEdgePct,
+      passesHouseEdgeFilter: houseEdgePct <= maxHouseEdgePct + 1e-6,
       block25Score: Number(block25Score.toFixed(1)),
       multiHorizonScore: Number(multiHorizonScore.toFixed(1)),
       markovGapScore: Number(markovGapScore.toFixed(1)),
@@ -2284,20 +2741,24 @@ export function evaluateAdaptiveHistorianPulse(params: {
   }
 
   candidates.sort((a, b) => b.totalScore - a.totalScore);
-  const selected = candidates[0] ?? null;
+  const eligibleCandidates = candidates.filter((c) => c.passesHouseEdgeFilter);
+  const selected = eligibleCandidates[0] ?? null;
   const topScore = selected?.totalScore ?? 0;
   const shouldFire = Boolean(selected && topScore >= thresholdRequired);
 
   const summary = selected
     ? shouldFire
-      ? `Pulso DISPARADO (${topScore.toFixed(0)}/100 ≥ ${thresholdRequired}): ${selected.signal.contractLabel} — ${selected.signal.reason}`
+      ? `Pulso DISPARADO (${topScore.toFixed(0)}/100 ≥ ${thresholdRequired}): ${selected.signal.contractLabel} (margem ${selected.houseEdgePct.toFixed(2)}% ≤ ${maxHouseEdgePct.toFixed(1)}%) — ${selected.signal.reason}`
       : `Pulso monitorando (${topScore.toFixed(0)}/${thresholdRequired}): líder atual ${selected.signal.contractLabel} (${selected.signal.reason})`
+    : candidates.length > 0
+    ? `Nenhum contrato passou no filtro rígido de margem da casa (≤ ${maxHouseEdgePct.toFixed(1)}%) no stake efetivo — sem operação.`
     : 'Nenhum contrato habilitado para o Pulso Adaptativo.';
 
   return {
     shouldFire,
     sensitivity,
     thresholdRequired,
+    maxHouseEdgePct,
     topScore,
     selected,
     candidates,
@@ -2317,7 +2778,65 @@ function createEmptyShadowStats(): ArenaCompetitorShadowStats {
     shadowNetR: 0,
     recentOutcomes: [],
     recentWinRatePct: 0,
+    expectedHitsSum: 0,
+    expectedVarianceSum: 0,
     momentumBonusPts: 0,
+  };
+}
+
+/**
+ * Compara os acertos em sombra de um perfil com o número de acertos esperado pelo acaso
+ * (soma das probabilidades teóricas dos contratos previstos) e seu intervalo de 95% (Poisson-binomial).
+ */
+export function evaluateShadowVsChance(
+  stats: ArenaCompetitorShadowStats
+): ShadowVsChanceComparison {
+  const n = Math.max(0, stats.totalEvaluated);
+  if (n === 0) {
+    return {
+      totalEvaluated: 0,
+      observedHits: 0,
+      observedWinRatePct: 0,
+      expectedHits: 0,
+      expectedWinRatePct: 0,
+      chanceCi95LowHits: 0,
+      chanceCi95HighHits: 0,
+      chanceCi95LowPct: 0,
+      chanceCi95HighPct: 0,
+      zScoreVsChance: 0,
+      withinChance95: true,
+    };
+  }
+
+  const hasExactExpected =
+    typeof stats.expectedHitsSum === 'number' &&
+    Number.isFinite(stats.expectedHitsSum) &&
+    stats.expectedHitsSum > 0;
+  const meanHits = hasExactExpected ? stats.expectedHitsSum : n * 0.5;
+  const varHits =
+    hasExactExpected &&
+    typeof stats.expectedVarianceSum === 'number' &&
+    Number.isFinite(stats.expectedVarianceSum)
+      ? Math.max(0, stats.expectedVarianceSum)
+      : n * 0.25;
+  const sd = Math.sqrt(varHits);
+
+  const lowHits = Math.max(0, meanHits - 1.96 * sd);
+  const highHits = Math.min(n, meanHits + 1.96 * sd);
+  const zScore = sd > 1e-6 ? (stats.hits - meanHits) / sd : 0;
+
+  return {
+    totalEvaluated: n,
+    observedHits: stats.hits,
+    observedWinRatePct: Number(((stats.hits / n) * 100).toFixed(1)),
+    expectedHits: Number(meanHits.toFixed(1)),
+    expectedWinRatePct: Number(((meanHits / n) * 100).toFixed(1)),
+    chanceCi95LowHits: Number(lowHits.toFixed(1)),
+    chanceCi95HighHits: Number(highHits.toFixed(1)),
+    chanceCi95LowPct: Number(((lowHits / n) * 100).toFixed(1)),
+    chanceCi95HighPct: Number(((highHits / n) * 100).toFixed(1)),
+    zScoreVsChance: Number(zScore.toFixed(2)),
+    withinChance95: stats.hits >= lowHits - 1e-6 && stats.hits <= highHits + 1e-6,
   };
 }
 
@@ -2384,10 +2903,17 @@ export function updateArenaScoreboardWithTick(
     const recentWinRatePct =
       recentOutcomes.length > 0 ? Number(((recentHits / recentOutcomes.length) * 100).toFixed(1)) : 0;
 
-    // Forma empírica em sombra limitada a [-8, +12] pontos para premiar o perfil com melhor tração sem distorcer a matemática
-    const confidenceWeight = Math.min(1, totalEvaluated / 12);
-    const rawMomentum = (shadowNetR / Math.max(4, totalEvaluated * 0.35)) * 6 * confidenceWeight;
-    const momentumBonusPts = Number(Math.max(-8, Math.min(12, rawMomentum)).toFixed(1));
+    const { winProb: theoreticalProb } = getWinLossDigitsForContract(
+      prevSig.contractType,
+      prevSig.barrier
+    );
+    const expectedHitsSum = Number(((old.expectedHitsSum ?? 0) + theoreticalProb).toFixed(4));
+    const expectedVarianceSum = Number(
+      ((old.expectedVarianceSum ?? 0) + theoreticalProb * (1 - theoreticalProb)).toFixed(4)
+    );
+
+    // Placar em sombra é mantido estritamente como informação (bônus de forma removido da escolha do perfil)
+    const momentumBonusPts = 0;
 
     nextByProfile[pid] = {
       hits,
@@ -2396,6 +2922,8 @@ export function updateArenaScoreboardWithTick(
       shadowNetR,
       recentOutcomes,
       recentWinRatePct,
+      expectedHitsSum,
+      expectedVarianceSum,
       momentumBonusPts,
     };
   }
@@ -2424,7 +2952,8 @@ function pickBestFullUniverseMarkovSignal(
   recentDigits: readonly number[],
   payouts: LiveDigitPayoutMap,
   referenceMatrix: MarkovTransitionMatrix,
-  excludeMatches = false
+  excludeMatches = false,
+  maxHouseEdgePct = DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT
 ): { signal: HistorianSignal; score: number; houseEdgePct: number; payoutRatio: number } | null {
   if (recentDigits.length === 0) return null;
   const last = recentDigits[recentDigits.length - 1]!;
@@ -2444,6 +2973,12 @@ function pickBestFullUniverseMarkovSignal(
       continue;
     }
     const { winProb: theoreticalProb } = getWinLossDigitsForContract(spec.contractType, spec.barrier);
+    const payout = resolveHistorianContractPayoutRatio(spec.contractType, spec.barrier, payouts, true);
+    const houseEdgePct = Number(((1 - theoreticalProb * (1 + payout)) * 100).toFixed(2));
+    // Filtro rígido de margem da casa no stake efetivo
+    if (houseEdgePct > maxHouseEdgePct + 1e-6) {
+      continue;
+    }
     let empWinProb = 0;
     let rawWins = 0;
     for (let nextD = 0; nextD <= 9; nextD += 1) {
@@ -2452,12 +2987,10 @@ function pickBestFullUniverseMarkovSignal(
         rawWins += rowCounts[nextD]!;
       }
     }
-    const payout = resolveHistorianContractPayoutRatio(spec.contractType, spec.barrier, payouts, true);
-    const houseEdgePct = Number(((1 - theoreticalProb * (1 + payout)) * 100).toFixed(2));
     const ci = rowN > 0 ? wilsonInterval95(rawWins, rowN) : { low: empWinProb, high: empWinProb };
     const lcbEv = ci.low * (1 + payout) - 1;
     const edgeAboveFair = empWinProb - theoreticalProb;
-    // Score unificado (0..100): combina LCB-EV real, desvio Markov positivo e eficiência de custo da Deriv
+    // Score heurístico (0..100): combina LCB-EV empírico, desvio Markov e eficiência de custo da Deriv
     const score = Math.max(
       15,
       Math.min(92, 54 + lcbEv * 160 + edgeAboveFair * 120 - Math.max(0, houseEdgePct - 2.3) * 3.5)
@@ -2489,9 +3022,14 @@ function pickBestFullUniverseMarkovSignal(
 
 /**
  * Executa a ARENA AUTÔNOMA dos 3 perfis em concorrência simultânea na rodada atual:
- * 1) Científico Estrito (Holdout Cego 30% + BH/Holm — máxima prioridade quando aprovado; único liberado em Conta Real).
- * 2) Pulso Adaptativo Multi-Contrato (varredura dinâmica dos 40 contratos Deriv com sensibilidade auto-calibrada).
- * 3) Modelo Estatístico Dinâmico (Markov 10×10 + melhor dos 18 arquétipos ortogonais selecionado automaticamente).
+ * 1) Científico Estrito (Holdout Cego 30% + Holm-Bonferroni — máxima prioridade quando aprovado; único liberado em Conta Real).
+ * 2) Pulso Adaptativo Multi-Contrato (varredura dinâmica dos contratos Deriv com filtro rígido de margem da casa).
+ * 3) Modelo Estatístico Dinâmico (Markov 10×10 + melhor dos 18 arquétipos ortogonais dentro da margem da casa).
+ *
+ * Rigor estatístico (Fase 3):
+ * - Placar em sombra é apenas informativo (zero bônus de forma na escolha do perfil).
+ * - Filtro rígido e configurável de margem da casa no stake efetivo (padrão 4%), igual nos 3 perfis.
+ *   Se nenhum contrato passar, não opera.
  */
 export function evaluateHistorianArenaRound(params: {
   recentDigits: readonly number[];
@@ -2502,9 +3040,15 @@ export function evaluateHistorianArenaRound(params: {
   scoreboard?: HistorianArenaScoreboard | null;
   /** Quando verdadeiro (ex.: recuperação Demo ligada na G0 dinâmica), exclui contratos Matches (DIGITMATCH). */
   excludeMatches?: boolean;
+  /** Limite rígido de margem da casa (%) no stake efetivo, igual nos 3 perfis (padrão 4,0%). */
+  maxHouseEdgePct?: number;
 }): HistorianArenaDecision {
   const { recentDigits, payouts, accountType, auditReport } = params;
   const excludeMatches = Boolean(params.excludeMatches);
+  const maxHouseEdgePct =
+    typeof params.maxHouseEdgePct === 'number' && Number.isFinite(params.maxHouseEdgePct)
+      ? Math.max(0, params.maxHouseEdgePct)
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
   const monitor = params.multiHorizon ?? analyzeMultiHorizonDigits(recentDigits, 6);
   const sb = params.scoreboard ?? createInitialArenaScoreboard();
   const blk = monitor.currentBlock;
@@ -2522,66 +3066,102 @@ export function evaluateHistorianArenaRound(params: {
       ? 'BALANCED'
       : 'ACTIVE';
 
-  // --- COMPETIDOR 1: CIENTÍFICO ESTRITO (HOLDOUT CEGO 30%) ---
-  const approvedTop = auditReport?.approvedResults[0] ?? null;
+  // --- COMPETIDOR 1: CIENTÍFICO ESTRITO (HOLDOUT CEGO 30% + HOLM-BONFERRONI) ---
+  const approvedList = auditReport?.approvedResults ?? [];
+  const approvedTop = approvedList[0] ?? null;
+  let strictSelectedModel = approvedTop;
   let strictSignal: HistorianSignal | null = null;
+  let strictPayout: number | null = null;
+  let strictHouseEdge: number | null = null;
   let strictBaseScore = 0;
+  let strictBlockedByHouseEdge = false;
+  let strictRejectedEdgeDetail = '';
   let strictNote = !auditReport
     ? 'Calibrando auditoria forense de 10.000 ticks reais em segundo plano...'
-    : `Nenhum modelo superou a margem Deriv no holdout 30% (${auditReport.hypothesesTested} testados).`;
+    : `Nenhum modelo passou na correção Holm-Bonferroni (p_Holm < 0,05) no holdout 30% (${auditReport.hypothesesTested} testados).`;
 
-  if (approvedTop && auditReport) {
-    if (approvedTop.id === MARKOV_MODEL_RULE_ID) {
-      strictSignal = evaluateLearnedMarkovPolicySignal(
-        recentDigits.slice(-40),
-        auditReport.learnedMarkovPolicy
+  if (approvedList.length > 0 && auditReport) {
+    for (const candidateModel of approvedList) {
+      let candSig: HistorianSignal | null = null;
+      if (candidateModel.id === MARKOV_MODEL_RULE_ID) {
+        candSig = evaluateLearnedMarkovPolicySignal(
+          recentDigits.slice(-40),
+          auditReport.learnedMarkovPolicy
+        );
+      } else {
+        const def = getHistorianHypothesisById(candidateModel.id);
+        candSig = def ? def.evaluate(recentDigits.slice(-40)) : null;
+      }
+
+      if (!candSig) continue;
+      if (excludeMatches && candSig.contractType === 'DIGITMATCH') continue;
+
+      const candPayout = resolveHistorianContractPayoutRatio(
+        candSig.contractType,
+        candSig.barrier,
+        payouts,
+        true
       );
-    } else {
-      const def = getHistorianHypothesisById(approvedTop.id);
-      strictSignal = def ? def.evaluate(recentDigits.slice(-40)) : null;
+      const candHouseEdge = Number(
+        (
+          (1 -
+            getWinLossDigitsForContract(candSig.contractType, candSig.barrier).winProb *
+              (1 + candPayout)) *
+          100
+        ).toFixed(2)
+      );
+
+      // Mesmo filtro rígido de margem da casa no stake efetivo aplicado aos 3 perfis
+      if (candHouseEdge > maxHouseEdgePct + 1e-6) {
+        strictBlockedByHouseEdge = true;
+        strictRejectedEdgeDetail = `${candSig.contractLabel} (${candHouseEdge.toFixed(2)}% > ${maxHouseEdgePct.toFixed(1)}%)`;
+        continue;
+      }
+
+      strictSelectedModel = candidateModel;
+      strictSignal = candSig;
+      strictPayout = candPayout;
+      strictHouseEdge = candHouseEdge;
+      break;
     }
 
-    if (excludeMatches && strictSignal?.contractType === 'DIGITMATCH') {
-      strictSignal = null;
-    }
-
-    if (strictSignal) {
-      // Edge validado cientificamente no Holdout 30% recebe prioridade máxima (92..100)
+    if (strictSignal && strictSelectedModel) {
+      // Edge validado cientificamente no Holdout 30% + Holm-Bonferroni recebe prioridade máxima (92..100)
       strictBaseScore = Number(
-        Math.min(100, 92 + Math.max(0, approvedTop.holdoutNetEvPerUsd) * 40).toFixed(1)
+        Math.min(100, 92 + Math.max(0, strictSelectedModel.holdoutNetEvPerUsd) * 40).toFixed(1)
       );
-      strictNote = `APROVADO no Holdout 30% (EV +$${approvedTop.holdoutNetEvPerUsd.toFixed(3)} · q=${approvedTop.holdoutQValueBH.toFixed(3)})`;
-    } else {
+      strictNote = `APROVADO no Holdout 30% (EV +$${strictSelectedModel.holdoutNetEvPerUsd.toFixed(3)} · p_Holm=${strictSelectedModel.holdoutPValueHolm.toFixed(3)} · q_BH=${strictSelectedModel.holdoutQValueBH.toFixed(3)})`;
+    } else if (strictBlockedByHouseEdge) {
+      strictBaseScore = 0;
+      strictNote = `Bloqueado pelo filtro de margem da casa (≤ ${maxHouseEdgePct.toFixed(1)}%): ${strictRejectedEdgeDetail}.`;
+    } else if (approvedTop) {
       strictBaseScore = 10;
       strictNote = `Modelo "${approvedTop.shortName}" aprovado no Holdout 30% — aguardando gatilho no próximo tick.`;
     }
   }
 
-  const strictPayout = strictSignal
-    ? resolveHistorianContractPayoutRatio(strictSignal.contractType, strictSignal.barrier, payouts, true)
-    : null;
-  const strictHouseEdge = strictSignal && strictPayout !== null
-    ? Number(
-        ((1 - getWinLossDigitsForContract(strictSignal.contractType, strictSignal.barrier).winProb * (1 + strictPayout)) * 100).toFixed(2)
-      )
-    : null;
-
-  // --- COMPETIDOR 2: PULSO ADAPTATIVO MULTI-CONTRATO (LEQUE COMPLETO DERIV) ---
+  // --- COMPETIDOR 2: PULSO ADAPTATIVO MULTI-CONTRATO (FILTRO RÍGIDO DE MARGEM DA CASA) ---
   const pulse = evaluateAdaptiveHistorianPulse({
     recentDigits,
     payouts,
-    sensitivity: 'ACTIVE', // na Arena sempre ranqueia o líder; autoSensitivity ajusta rigor do bônus
+    sensitivity: 'ACTIVE',
     enabledBuckets: eligibleBuckets,
     referenceMarkov: auditReport?.markovFullMatrix ?? null,
+    maxHouseEdgePct,
   });
 
-  // Compara também a varredura direta dos contratos Deriv (incluindo barreiras assimétricas 0..9; exclui Matches se solicitado)
   const refMatrix =
     auditReport && auditReport.markovFullMatrix.sampleTransitions >= 500
       ? auditReport.markovFullMatrix
       : monitor.liveMarkov;
   const universePick = recentDigits.length >= 3
-    ? pickBestFullUniverseMarkovSignal(recentDigits, payouts, refMatrix, excludeMatches)
+    ? pickBestFullUniverseMarkovSignal(
+        recentDigits,
+        payouts,
+        refMatrix,
+        excludeMatches,
+        maxHouseEdgePct
+      )
     : null;
 
   const pulseCand = pulse.selected;
@@ -2613,18 +3193,22 @@ export function evaluateHistorianArenaRound(params: {
       : useUniverseOverride
       ? universePick!.houseEdgePct
       : pulseCand?.houseEdgePct ?? null;
+  const adaptiveBlockedByHouseEdge = recentDigits.length >= 3 && adaptiveSignal === null;
   const adaptiveNote =
     recentDigits.length < 3
       ? `Calibrando pulso multi-contrato (${recentDigits.length}/3 ticks ao vivo)...`
+      : adaptiveBlockedByHouseEdge
+      ? `Nenhum contrato passou no filtro rígido de margem da casa (≤ ${maxHouseEdgePct.toFixed(1)}%) no stake efetivo.`
       : useUniverseOverride
-      ? `Leque 40 contratos Deriv · ${universePick!.signal.contractLabel} (auto-${autoSensitivity.toLowerCase()})`
-      : `Líder multi-horizonte entre 7 famílias Deriv (auto-${autoSensitivity.toLowerCase()})`;
+      ? `Leque Deriv (margem ≤ ${maxHouseEdgePct.toFixed(1)}%) · ${universePick!.signal.contractLabel} (auto-${autoSensitivity.toLowerCase()})`
+      : `Líder multi-horizonte (margem ≤ ${maxHouseEdgePct.toFixed(1)}%, auto-${autoSensitivity.toLowerCase()})`;
 
-  // --- COMPETIDOR 3: MODELO ESTATÍSTICO DINÂMICO (MARKOV 10×10 + MELHOR ARQUÉTIPO) ---
+  // --- COMPETIDOR 3: MODELO ESTATÍSTICO DINÂMICO (MARKOV 10×10 + MELHOR ARQUÉTIPO COM MESMO FILTRO DE MARGEM) ---
   let bestModelId = MARKOV_MODEL_RULE_ID;
   let bestModelName = auditReport ? 'Markov 10×10 (Treino 70%)' : 'Markov 10×10 (Ao Vivo)';
   let modelSignal: HistorianSignal | null = null;
   let modelBaseScore = 0;
+  let modelBlockedByHouseEdge = false;
   let modelNote = 'Aguardando 3 ticks para calibrar modelo estatístico...';
 
   if (recentDigits.length >= 3) {
@@ -2636,6 +3220,7 @@ export function evaluateHistorianArenaRound(params: {
       note: string;
     };
     const modelCandidates: ModelCandidate[] = [];
+    let rejectedAnyByHouseEdge = false;
 
     // 3a) Política Markov 10×10 (auditada nos 70% ou treinada on-the-fly nos ticks ao vivo)
     const markovPolicy =
@@ -2644,30 +3229,37 @@ export function evaluateHistorianArenaRound(params: {
     if (markovPolicy) {
       const mSig = evaluateLearnedMarkovPolicySignal(recentDigits.slice(-40), markovPolicy);
       if (mSig && (!excludeMatches || mSig.contractType !== 'DIGITMATCH')) {
-        const auditRow = auditReport?.results.find((r) => r.id === MARKOV_MODEL_RULE_ID);
-        const holdoutAdj = auditRow ? Math.max(-18, Math.min(28, auditRow.holdoutNetEvPerUsd * 180)) : 4;
-        const mScore = Number(Math.max(20, Math.min(88, 56 + holdoutAdj)).toFixed(1));
-        modelCandidates.push({
-          id: MARKOV_MODEL_RULE_ID,
-          name: auditReport ? 'Markov 10×10 (Treino 70%)' : 'Markov 10×10 (Ao Vivo)',
-          signal: mSig,
-          score: mScore,
-          note: auditRow
-            ? `Markov 10×10 · Holdout EV ${auditRow.holdoutNetEvPerUsd >= 0 ? '+' : ''}$${auditRow.holdoutNetEvPerUsd.toFixed(3)} · ${auditRow.holdoutWinRatePct}% acerto`
-            : `Markov 10×10 online calibrado em ${recentDigits.length} ticks ao vivo`,
-        });
+        const mHePct = computeLiveContractHouseEdgePct(mSig.contractType, mSig.barrier, payouts);
+        if (mHePct > maxHouseEdgePct + 1e-6) {
+          rejectedAnyByHouseEdge = true;
+        } else {
+          const auditRow = auditReport?.results.find((r) => r.id === MARKOV_MODEL_RULE_ID);
+          const holdoutAdj = auditRow ? Math.max(-18, Math.min(28, auditRow.holdoutNetEvPerUsd * 180)) : 4;
+          const mScore = Number(Math.max(20, Math.min(88, 56 + holdoutAdj)).toFixed(1));
+          modelCandidates.push({
+            id: MARKOV_MODEL_RULE_ID,
+            name: auditReport ? 'Markov 10×10 (Treino 70%)' : 'Markov 10×10 (Ao Vivo)',
+            signal: mSig,
+            score: mScore,
+            note: auditRow
+              ? `Markov 10×10 · Holdout EV ${auditRow.holdoutNetEvPerUsd >= 0 ? '+' : ''}$${auditRow.holdoutNetEvPerUsd.toFixed(3)} · ${auditRow.holdoutWinRatePct}% acerto`
+              : `Markov 10×10 online calibrado em ${recentDigits.length} ticks ao vivo`,
+          });
+        }
       }
     }
 
-    // 3b) Varredura dinâmica dos 18 arquétipos ortogonais (prioriza melhor EV/LCB no holdout)
+    // 3b) Varredura dinâmica dos 18 arquétipos ortogonais com o mesmo filtro rígido de margem da casa
     for (const def of HISTORIAN_HYPOTHESIS_CATALOG) {
       const sig = def.evaluate(recentDigits.slice(-40));
       if (!sig) continue;
       if (excludeMatches && sig.contractType === 'DIGITMATCH') continue;
+      const hePct = computeLiveContractHouseEdgePct(sig.contractType, sig.barrier, payouts);
+      if (hePct > maxHouseEdgePct + 1e-6) {
+        rejectedAnyByHouseEdge = true;
+        continue;
+      }
       const auditRow = auditReport?.results.find((r) => r.id === def.id);
-      const payout = resolveHistorianContractPayoutRatio(sig.contractType, sig.barrier, payouts, true);
-      const { winProb } = getWinLossDigitsForContract(sig.contractType, sig.barrier);
-      const hePct = (1 - winProb * (1 + payout)) * 100;
       const holdoutAdj = auditRow ? Math.max(-20, Math.min(30, auditRow.holdoutNetEvPerUsd * 190)) : 0;
       const costAdj = Math.max(-10, Math.min(10, (3.2 - hePct) * 3));
       const score = Number(Math.max(18, Math.min(89, 55 + holdoutAdj + costAdj)).toFixed(1));
@@ -2690,6 +3282,9 @@ export function evaluateHistorianArenaRound(params: {
       modelSignal = topModel.signal;
       modelBaseScore = topModel.score;
       modelNote = topModel.note;
+    } else if (rejectedAnyByHouseEdge) {
+      modelBlockedByHouseEdge = true;
+      modelNote = `Nenhum modelo passou no filtro rígido de margem da casa (≤ ${maxHouseEdgePct.toFixed(1)}%) no stake efetivo.`;
     }
   }
 
@@ -2702,20 +3297,18 @@ export function evaluateHistorianArenaRound(params: {
       )
     : null;
 
-  // Monta os 3 competidores com bônus de forma real em sombra
+  // Monta os 3 competidores SEM bônus de forma em sombra (placar em sombra é apenas informativo)
   const rawCompetitors: Array<Omit<HistorianArenaCompetitorDecision, 'isWinner'>> = [
     {
       profileId: 'STRICT_SCIENTIFIC',
       label: 'Científico Estrito (Holdout 30%)',
       shortLabel: 'Científico 30%',
-      modelName: approvedTop ? approvedTop.shortName : 'Trava Científica',
-      eligibleForExecution: Boolean(approvedTop && strictSignal),
+      modelName: strictSelectedModel ? strictSelectedModel.shortName : 'Trava Científica',
+      eligibleForExecution: Boolean(strictSelectedModel && strictSignal),
       signal: strictSignal,
       baseScore: strictBaseScore,
-      shadowBonusPts: approvedTop ? sb.byProfile.STRICT_SCIENTIFIC.momentumBonusPts : 0,
-      finalScore: approvedTop
-        ? Number(Math.max(0, Math.min(100, strictBaseScore + sb.byProfile.STRICT_SCIENTIFIC.momentumBonusPts)).toFixed(1))
-        : 0,
+      shadowBonusPts: 0,
+      finalScore: strictSignal ? Number(Math.max(0, Math.min(100, strictBaseScore)).toFixed(1)) : 0,
       payoutRatio: strictPayout,
       houseEdgePct: strictHouseEdge,
       statusNote: strictNote,
@@ -2729,9 +3322,9 @@ export function evaluateHistorianArenaRound(params: {
       eligibleForExecution: accountType === 'demo' && Boolean(adaptiveSignal),
       signal: adaptiveSignal,
       baseScore: adaptiveBaseScore,
-      shadowBonusPts: sb.byProfile.ADAPTIVE_PULSE_DEMO.momentumBonusPts,
+      shadowBonusPts: 0,
       finalScore: adaptiveSignal
-        ? Number(Math.max(0, Math.min(100, adaptiveBaseScore + sb.byProfile.ADAPTIVE_PULSE_DEMO.momentumBonusPts)).toFixed(1))
+        ? Number(Math.max(0, Math.min(100, adaptiveBaseScore)).toFixed(1))
         : 0,
       payoutRatio: adaptivePayout,
       houseEdgePct: adaptiveHouseEdge,
@@ -2746,9 +3339,9 @@ export function evaluateHistorianArenaRound(params: {
       eligibleForExecution: accountType === 'demo' && Boolean(modelSignal),
       signal: modelSignal,
       baseScore: modelBaseScore,
-      shadowBonusPts: sb.byProfile.RULE_REPLAY_DEMO.momentumBonusPts,
+      shadowBonusPts: 0,
       finalScore: modelSignal
-        ? Number(Math.max(0, Math.min(100, modelBaseScore + sb.byProfile.RULE_REPLAY_DEMO.momentumBonusPts)).toFixed(1))
+        ? Number(Math.max(0, Math.min(100, modelBaseScore)).toFixed(1))
         : 0,
       payoutRatio: modelPayout,
       houseEdgePct: modelHouseEdge,
@@ -2757,7 +3350,7 @@ export function evaluateHistorianArenaRound(params: {
     },
   ];
 
-  // Elege o Campeão da Rodada entre os competidores elegíveis para execução
+  // Elege o líder entre os competidores elegíveis para execução (sem bônus de sombra)
   const eligible = rawCompetitors
     .filter((c) => c.eligibleForExecution && c.signal !== null)
     .sort((a, b) => b.finalScore - a.finalScore);
@@ -2769,21 +3362,31 @@ export function evaluateHistorianArenaRound(params: {
   }));
   const winner = competitors.find((c) => c.isWinner) ?? null;
 
+  const blockedByHouseEdgeFilter =
+    recentDigits.length >= 3 &&
+    winner === null &&
+    (accountType === 'real'
+      ? strictBlockedByHouseEdge
+      : adaptiveBlockedByHouseEdge && modelBlockedByHouseEdge);
+
   const gateOpen =
-    accountType === 'real'
-      ? Boolean(approvedTop)
+    blockedByHouseEdgeFilter
+      ? false
+      : accountType === 'real'
+      ? Boolean(approvedTop && strictSignal)
       : true;
 
-  const gateMessage =
-    accountType === 'real' && !approvedTop
-      ? !auditReport
-        ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento. Execução real só libera se algum modelo aprovar EV > 0 no Holdout Cego de 30%.'
-        : `Trava de Honestidade (Conta Real): os 3 perfis competem em modo leitura, mas nenhum dos ${auditReport.hypothesesTested} modelos superou a margem da Deriv no Holdout Cego de 30%. Execução real protegida.`
-      : '';
+  const gateMessage = blockedByHouseEdgeFilter
+    ? `Filtro de margem da casa (≤ ${maxHouseEdgePct.toFixed(1)}% no stake efetivo): nenhum contrato passou nos 3 perfis — sem operação.`
+    : accountType === 'real' && !approvedTop
+    ? !auditReport
+      ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento. Execução real só libera se algum modelo passar no Holdout Cego de 30% com correção Holm-Bonferroni (p_Holm < 0,05).'
+      : `Trava de Honestidade (Conta Real): os 3 perfis competem em modo leitura, mas nenhum dos ${auditReport.hypothesesTested} modelos passou na correção Holm-Bonferroni no Holdout Cego de 30%. Execução real protegida.`
+    : '';
 
   const liveSignal = gateOpen && winner ? winner.signal : null;
   const roundSummary = winner && liveSignal
-    ? `Campeão da Rodada: ${winner.shortLabel} (${winner.finalScore.toFixed(0)} pts) → ${liveSignal.contractLabel} · ${liveSignal.reason}`
+    ? `Selecionado para teste: ${winner.shortLabel} (${winner.finalScore.toFixed(0)} pts · heurística, não é probabilidade · margem ${winner.houseEdgePct?.toFixed(2) ?? '—'}%) → ${liveSignal.contractLabel} · ${liveSignal.reason}`
     : !gateOpen
     ? gateMessage
     : `Arena calibrando (${recentDigits.length}/3 ticks ao vivo) — pronta assim que o fluxo estabilizar.`;
@@ -2792,6 +3395,8 @@ export function evaluateHistorianArenaRound(params: {
     totalDerivContractsScanned: excludeMatches
       ? DERIV_DIGIT_CONTRACT_UNIVERSE.filter((c) => c.contractType !== 'DIGITMATCH').length
       : DERIV_DIGIT_CONTRACT_UNIVERSE.length,
+    maxHouseEdgePct,
+    blockedByHouseEdgeFilter,
     autoSensitivity,
     autoSelectedModelId: bestModelId,
     autoSelectedModelName: bestModelName,

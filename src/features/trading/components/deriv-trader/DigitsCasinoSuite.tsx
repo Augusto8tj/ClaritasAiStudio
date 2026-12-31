@@ -11,6 +11,9 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  KeyRound,
+  Lock,
+  OctagonAlert,
   Pause,
   Play,
   RefreshCw,
@@ -40,6 +43,7 @@ import {
   CASINO_STRATEGY_PROFILES,
   computeDigitDistribution,
   computeNextCasinoOrder,
+  computeSignalEconomics,
   computeTrailingProfitLockStatus,
   createInitialCasinoSessionState,
   DEFAULT_DIGITS_CASINO_CONFIG,
@@ -62,12 +66,12 @@ import {
   analyzeMultiHorizonDigits,
   createHistorianApprovalSnapshot,
   createInitialArenaScoreboard,
+  DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT,
+  computeLiveContractHouseEdgePct,
   evaluateAdaptiveHistorianPulse,
   evaluateHistorianArenaRound,
   evaluateLearnedMarkovPolicySignal,
   getHistorianHypothesisById,
-  runHistorianAudit,
-  runHistorianControlTest,
   updateArenaScoreboardWithTick,
   validateHistorianApproval,
   type HistorianApprovalSnapshot,
@@ -79,6 +83,12 @@ import {
   type HistorianExecutionProfile,
   type HistorianSensitivity,
 } from '@/engines/deriv-digits-historian-engine';
+import {
+  isHistorianCancelledError,
+  runHistorianAuditInWorker,
+  runHistorianControlTestInWorker,
+  terminateAllHistorianWorkers,
+} from '@/engines/deriv-digits-historian-worker-client';
 
 const QUICK_SYNTHETIC_SYMBOLS = [
   { symbol: '1HZ10V', label: 'V10 (1s)' },
@@ -198,7 +208,34 @@ export function DigitsCasinoSuite() {
     executionTelemetry,
     isChartLoading,
     fetchPaginatedDigitTicksHistory,
+    operatorAuthStatus,
+    isOperatorAuthenticated = false,
+    loginOrClaimOperator,
+    logoutOperator,
+    serverGatewayStatus = null,
+    toggleServerKillSwitch,
+    updateServerRiskPolicy,
+    serverKillSwitchActive = false,
+    realAccountServerReady,
   } = useDerivApiDigits();
+
+  const [operatorPasscodeInput, setOperatorPasscodeInput] = useState('');
+  const [operatorAuthBusy, setOperatorAuthBusy] = useState(false);
+  const [operatorAuthError, setOperatorAuthError] = useState<string | null>(null);
+  const [killSwitchBusy, setKillSwitchBusy] = useState(false);
+  const [policyMaxStakeInput, setPolicyMaxStakeInput] = useState('10');
+  const [policyDailyLossInput, setPolicyDailyLossInput] = useState('25');
+  const [policySaving, setPolicySaving] = useState(false);
+
+  useEffect(() => {
+    if (serverGatewayStatus?.policy) {
+      setPolicyMaxStakeInput(String(serverGatewayStatus.policy.maxStakeUsd));
+      setPolicyDailyLossInput(String(serverGatewayStatus.policy.dailyLossLimitUsd));
+    }
+  }, [serverGatewayStatus?.policy]);
+
+  const isRealAccountGatewayBlocked =
+    accountType === 'real' && (realAccountServerReady === false || serverKillSwitchActive);
 
   const [config, setConfig] = useState<DigitsCasinoConfig>(DEFAULT_DIGITS_CASINO_CONFIG);
   const [sessionState, setSessionState] = useState<CasinoSessionState>(() =>
@@ -208,6 +245,13 @@ export function DigitsCasinoSuite() {
   const [hasHydratedAccount, setHasHydratedAccount] = useState<'demo' | 'real' | null>(null);
   const [freqWindow, setFreqWindow] = useState<25 | 100 | 500>(100);
   const [isAutopilotOn, setIsAutopilotOn] = useState(false);
+
+  useEffect(() => {
+    if (serverKillSwitchActive && isAutopilotOn) {
+      setIsAutopilotOn(false);
+      setLastExecutionBanner('Botão de parada de emergência do servidor ativo — piloto interrompido.');
+    }
+  }, [serverKillSwitchActive, isAutopilotOn]);
   const [isOrderInFlight, setIsOrderInFlight] = useState(false);
   const [realAccountConfirmed, setRealAccountConfirmed] = useState(false);
   const [simSeed, setSimSeed] = useState<number>(20261229);
@@ -242,6 +286,10 @@ export function DigitsCasinoSuite() {
   );
   const autoCalibratedKeyRef = useRef<string | null>(null);
   const autoCalibratingRef = useRef<boolean>(false);
+  const calibrationAbortRef = useRef<AbortController | null>(null);
+  const calibrationRunIdRef = useRef<number>(0);
+  const calibrationContextKeyRef = useRef<string | null>(null);
+  const controlTestAbortRef = useRef<AbortController | null>(null);
   const historianAuditReportRef = useRef<HistorianAuditReport | null>(null);
   historianAuditReportRef.current = historianAuditReport;
   const historianApprovalSnapshotRef = useRef<HistorianApprovalSnapshot | null>(null);
@@ -597,6 +645,13 @@ export function DigitsCasinoSuite() {
     config.mode === 'HISTORIADORA_25' &&
     Boolean(config.historianDemoRecoveryEnabled);
 
+  const historianMaxHouseEdgePct =
+    typeof config.historianMaxHouseEdgePct === 'number' &&
+    Number.isFinite(config.historianMaxHouseEdgePct) &&
+    config.historianMaxHouseEdgePct > 0
+      ? config.historianMaxHouseEdgePct
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
+
   // Motor de Pulso Adaptativo Multi-Contrato (score 0–100 atualizado a cada tick)
   const adaptivePulse = useMemo(() => {
     const rawBuckets: HistorianContractBucket[] =
@@ -616,32 +671,75 @@ export function DigitsCasinoSuite() {
           ? effectiveBuckets
           : ALL_HISTORIAN_CONTRACT_BUCKETS.filter((b) => b !== 'MATCH'),
       referenceMarkov: activeAuditForSymbol?.markovFullMatrix ?? null,
+      maxHouseEdgePct: historianMaxHouseEdgePct,
     });
   }, [
     activeAuditForSymbol,
     config.historianEnabledBuckets,
     config.historianSensitivity,
+    historianMaxHouseEdgePct,
     isDemoDynamicRecoveryActive,
     livePayouts,
     recentDigits,
   ]);
 
-  // Reseta placar da Arena ao trocar de ativo
+  const cancelInFlightCalibration = useCallback(() => {
+    calibrationRunIdRef.current += 1;
+    if (calibrationAbortRef.current) {
+      calibrationAbortRef.current.abort();
+      calibrationAbortRef.current = null;
+    }
+    if (controlTestAbortRef.current) {
+      controlTestAbortRef.current.abort();
+      controlTestAbortRef.current = null;
+    }
+    autoCalibratingRef.current = false;
+    calibrationContextKeyRef.current = null;
+  }, []);
+
+  // Cancela calibração e limpa placar se o ativo OU a conta mudarem no meio do processo
   useEffect(() => {
+    cancelInFlightCalibration();
     setArenaScoreboard(createInitialArenaScoreboard());
     autoCalibratedKeyRef.current = null;
-  }, [activeSymbol]);
+    setHistorianAutoStatus('idle');
+    setHistorianAutoProgress(null);
+  }, [accountType, activeSymbol, cancelInFlightCalibration]);
 
-  // Orquestrador Zero-Toque da Historiadora v2: ao selecionar HISTORIADORA_25 (ou trocar de ativo),
-  // baixa automaticamente 10.000 ticks reais da Deriv, treina Markov 10×10, valida os 19 modelos
-  // no holdout cego de 30% e calibra o Controle Aleatório CSPRNG sem nenhum clique manual.
+  // Encerra Web Workers ao desmontar o componente
+  useEffect(() => {
+    return () => {
+      cancelInFlightCalibration();
+      terminateAllHistorianWorkers();
+    };
+  }, [cancelInFlightCalibration]);
+
+  // Orquestrador Zero-Toque da Historiadora v2 (Web Worker + cancelamento seguro):
+  // baixa 10.000 ticks reais da Deriv, executa a auditoria completa (Markov 10×10 + 18 arquétipos
+  // no holdout cego de 30%) e o Controle Aleatório CSPRNG (EV = 0) em Web Worker dedicado.
+  // Se ativo ou conta mudarem durante o processo, cancela e descarta resultados obsoletos.
   const triggerHistorianAutoCalibration = useCallback(
     async (opts?: { targetTicks?: number; forceRefresh?: boolean; silent?: boolean }) => {
       if (!activeSymbol || !isConnected || !fetchPaginatedDigitTicksHistory) return;
-      if (autoCalibratingRef.current) return;
 
       const targetCount = opts?.targetTicks ?? 10000;
       const forceRefresh = Boolean(opts?.forceRefresh);
+      const calibrationSymbol = activeSymbol;
+      const calibrationAccountType = accountType;
+      const contextKey = `${calibrationSymbol}:${calibrationAccountType}:${targetCount}`;
+
+      if (autoCalibratingRef.current) {
+        if (!forceRefresh && calibrationContextKeyRef.current === contextKey) {
+          return;
+        }
+        // Nova calibração para outro contexto ou forceRefresh: cancela a execução anterior
+        cancelInFlightCalibration();
+      }
+
+      const controller = new AbortController();
+      const runId = ++calibrationRunIdRef.current;
+      calibrationAbortRef.current = controller;
+      calibrationContextKeyRef.current = contextKey;
       autoCalibratingRef.current = true;
       setHistorianAutoStatus('calibrating_ticks');
       setHistorianAutoProgress({
@@ -651,25 +749,33 @@ export function DigitsCasinoSuite() {
         totalPages: Math.ceil(targetCount / 5000),
       });
 
-      const calibrationSymbol = activeSymbol;
-      const calibrationAccountType = accountType;
       const calibrationStakeUsd = configRef.current.baseStakeUsd;
+      const isStale = () =>
+        controller.signal.aborted ||
+        calibrationRunIdRef.current !== runId ||
+        activeSymbolRef.current !== calibrationSymbol ||
+        accountTypeRef.current !== calibrationAccountType;
 
       try {
-        // Garante payouts ao vivo atualizados para todos os 6 contratos Deriv no stake atual
+        // Garante payouts ao vivo atualizados para todos os contratos Deriv no stake atual
         const freshPayouts = await refreshLivePayouts(
           calibrationSymbol,
           configRef.current.durationTicks,
           calibrationStakeUsd
         );
+        if (isStale()) return;
         const usedPayouts = freshPayouts ?? livePayoutsRef.current;
 
         const { ticks, fromCache } = await fetchPaginatedDigitTicksHistory({
           symbol: calibrationSymbol,
           targetCount,
           forceRefresh,
-          onProgress: (p) => setHistorianAutoProgress(p),
+          signal: controller.signal,
+          onProgress: (p) => {
+            if (!isStale()) setHistorianAutoProgress(p);
+          },
         });
+        if (isStale()) return;
 
         if (ticks.length < 500) {
           setHistorianAutoStatus('error');
@@ -677,12 +783,19 @@ export function DigitsCasinoSuite() {
         }
 
         setHistorianLastFromCache(fromCache);
-        const report = runHistorianAudit({
-          symbol: calibrationSymbol,
-          ticks,
-          payouts: usedPayouts,
-          minHoldoutTrades: Math.min(100, Math.max(40, Math.floor(ticks.length * 0.01))),
-        });
+        const report = await runHistorianAuditInWorker(
+          {
+            symbol: calibrationSymbol,
+            ticks,
+            payouts: usedPayouts,
+            minHoldoutTrades: Math.min(100, Math.max(40, Math.floor(ticks.length * 0.01))),
+            maxHouseEdgePct:
+              configRef.current.historianMaxHouseEdgePct ?? DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT,
+          },
+          { signal: controller.signal }
+        );
+        if (isStale()) return;
+
         setHistorianAuditReport(report);
         if (report.honestyGatePassed && report.approvedResults.length > 0) {
           const nowMs = Date.now();
@@ -711,16 +824,21 @@ export function DigitsCasinoSuite() {
           historianEnabledBuckets: [...ALL_HISTORIAN_CONTRACT_BUCKETS],
         }));
 
-        // Calibra automaticamente o Teste de Controle CSPRNG em seguida (sem travar a UI)
+        // Calibra automaticamente o Teste de Controle CSPRNG em Web Worker (payouts justos EV = 0)
         setHistorianAutoStatus('calibrating_control');
-        await new Promise((r) => setTimeout(r, 25));
-        const ctrl = runHistorianControlTest({
-          trials: 20,
-          sampleSizePerTrial: 3000,
-          payouts: usedPayouts,
-        });
+        const ctrl = await runHistorianControlTestInWorker(
+          {
+            trials: 20,
+            sampleSizePerTrial: 3000,
+            payouts: usedPayouts,
+            fairZeroEv: true,
+          },
+          { signal: controller.signal }
+        );
+        if (isStale()) return;
+
         setHistorianControlResult(ctrl);
-        autoCalibratedKeyRef.current = `${calibrationSymbol}:${calibrationAccountType}:${targetCount}`;
+        autoCalibratedKeyRef.current = contextKey;
         setHistorianAutoStatus('ready');
 
         if (!opts?.silent) {
@@ -728,16 +846,31 @@ export function DigitsCasinoSuite() {
             title: report.honestyGatePassed
               ? `Historiadora auto-calibrada: ${report.approvedResults.length} modelo(s) aprovado(s)`
               : 'Historiadora v2 auto-calibrada — Arena pronta',
-            description: `${report.totalTicks.toLocaleString('pt-BR')} ticks auditados · Markov 10×10 + 18 arquétipos + Controle ${ctrl.falsePositiveRatePct}% · 40 contratos Deriv ativos.`,
+            description: `${report.totalTicks.toLocaleString('pt-BR')} ticks auditados · Markov 10×10 + 18 arquétipos + Controle EV=0 ${ctrl.falsePositiveRatePct}% (IC 95%: ${ctrl.falsePositiveCi95LowPct}%–${ctrl.falsePositiveCi95HighPct}%).`,
           });
         }
-      } catch {
+      } catch (err) {
+        if (isHistorianCancelledError(err) || isStale()) {
+          return;
+        }
         setHistorianAutoStatus('error');
       } finally {
-        autoCalibratingRef.current = false;
+        if (calibrationRunIdRef.current === runId) {
+          autoCalibratingRef.current = false;
+          calibrationAbortRef.current = null;
+          calibrationContextKeyRef.current = null;
+        }
       }
     },
-    [accountType, activeSymbol, fetchPaginatedDigitTicksHistory, isConnected, refreshLivePayouts, toast]
+    [
+      accountType,
+      activeSymbol,
+      cancelInFlightCalibration,
+      fetchPaginatedDigitTicksHistory,
+      isConnected,
+      refreshLivePayouts,
+      toast,
+    ]
   );
 
   // Recalibração explícita de aprovação expirada/invalidada: sempre baixa ticks novos (ignora cache)
@@ -781,12 +914,14 @@ export function DigitsCasinoSuite() {
         multiHorizon,
         scoreboard: arenaScoreboard,
         excludeMatches: isDemoDynamicRecoveryActive,
+        maxHouseEdgePct: historianMaxHouseEdgePct,
       }),
     [
       accountType,
       activeAuditForSymbol,
       approvedAuditForExecution,
       arenaScoreboard,
+      historianMaxHouseEdgePct,
       isDemoDynamicRecoveryActive,
       livePayouts,
       multiHorizon,
@@ -881,23 +1016,37 @@ export function DigitsCasinoSuite() {
     if (effectiveProfile === 'ADAPTIVE_PULSE_DEMO') {
       const pulseSig =
         adaptivePulse.shouldFire && adaptivePulse.selected ? adaptivePulse.selected.signal : null;
+      const filteredPulseSig =
+        isDemoDynamicRecoveryActive && pulseSig?.contractType === 'DIGITMATCH' ? null : pulseSig;
+      const pulseEdgeBlocked =
+        adaptivePulse.candidates.length > 0 &&
+        adaptivePulse.candidates.every((c) => !c.passesHouseEdgeFilter);
       return {
-        gateOpen: true,
-        gateMessage: '',
+        gateOpen: !pulseEdgeBlocked,
+        gateMessage: pulseEdgeBlocked
+          ? `Filtro de margem da casa (≤ ${historianMaxHouseEdgePct.toFixed(1)}%): nenhum contrato elegível passou no stake efetivo. Não operar.`
+          : '',
         ruleName: `Pulso Adaptativo (${config.historianSensitivity ?? 'BALANCED'})`,
-        liveSignal:
-          isDemoDynamicRecoveryActive && pulseSig?.contractType === 'DIGITMATCH' ? null : pulseSig,
+        liveSignal: pulseEdgeBlocked ? null : filteredPulseSig,
         accountType: 'demo',
         strictRealAccountLock: false,
       };
     }
 
     if (effectiveProfile === 'RULE_REPLAY_DEMO') {
+      const replaySig = evaluateRuleLive();
+      const replayEdge = replaySig
+        ? computeLiveContractHouseEdgePct(replaySig.contractType, replaySig.barrier, livePayouts)
+        : null;
+      const blockedByEdge =
+        replayEdge !== null && replayEdge > historianMaxHouseEdgePct + 1e-6;
       return {
-        gateOpen: true,
-        gateMessage: '',
+        gateOpen: !blockedByEdge,
+        gateMessage: blockedByEdge && replaySig
+          ? `Filtro de margem da casa (≤ ${historianMaxHouseEdgePct.toFixed(1)}%): ${replaySig.contractLabel} tem custo real de ${replayEdge.toFixed(2)}% no stake efetivo. Não operar.`
+          : '',
         ruleName: ruleShortName,
-        liveSignal: evaluateRuleLive(),
+        liveSignal: blockedByEdge ? null : replaySig,
         accountType: 'demo',
         strictRealAccountLock: false,
       };
@@ -907,10 +1056,10 @@ export function DigitsCasinoSuite() {
     const validAudit = approvedAuditForExecution;
     const approvedIds = validAudit?.approvedResults.map((r) => r.id) ?? [];
     const targetApprovedId = approvedIds.includes(ruleId) ? ruleId : approvedIds[0] ?? null;
-    const gateOpen = historianApprovalStatus.valid && targetApprovedId !== null;
+    const baseGateOpen = historianApprovalStatus.valid && targetApprovedId !== null;
 
     let liveSignal = null;
-    if (gateOpen && targetApprovedId) {
+    if (baseGateOpen && targetApprovedId) {
       if (targetApprovedId === MARKOV_MODEL_RULE_ID) {
         liveSignal = evaluateLearnedMarkovPolicySignal(
           recentDigits.slice(-40),
@@ -925,21 +1074,30 @@ export function DigitsCasinoSuite() {
       }
     }
 
-    const gateMessage = !historianApprovalStatus.valid
+    const strictEdge = liveSignal
+      ? computeLiveContractHouseEdgePct(liveSignal.contractType, liveSignal.barrier, livePayouts)
+      : null;
+    const blockedByStrictEdge =
+      strictEdge !== null && strictEdge > historianMaxHouseEdgePct + 1e-6;
+    const gateOpen = baseGateOpen && !blockedByStrictEdge;
+
+    const gateMessage = blockedByStrictEdge && liveSignal
+      ? `Filtro de margem da casa (≤ ${historianMaxHouseEdgePct.toFixed(1)}%): ${liveSignal.contractLabel} tem custo real de ${strictEdge!.toFixed(2)}% no stake efetivo. Não operar.`
+      : !historianApprovalStatus.valid
       ? historianApprovalStatus.message
       : !validAudit
       ? accountType === 'real'
-        ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento — aguarde validação EV > 0 no holdout cego de 30%.'
+        ? 'Trava de Honestidade (Conta Real): auditoria automática de 10.000 ticks reais em andamento — aguarde validação EV > 0 no holdout cego de 30% (Holm-Bonferroni < 0,05).'
         : 'Trava de Honestidade ativa no modo Científico Estrito: ative a Arena Autônoma (3 Perfis) para operar imediatamente em Demo.'
       : accountType === 'real'
-      ? `Trava de Honestidade (Conta Real): nenhum modelo superou a margem da Deriv no Holdout Cego de 30% (${validAudit.hypothesesTested} testados). Execução real bloqueada.`
-      : `Trava de Honestidade ativa: nenhum modelo passou no Holdout Cego de 30%. Volte para a Arena Autônoma (3 Perfis) para operar ao vivo em Demo.`;
+      ? `Trava de Honestidade (Conta Real): nenhum modelo superou a margem da Deriv com Holm-Bonferroni < 0,05 no Holdout Cego de 30% (${validAudit.hypothesesTested} testados). Execução real bloqueada.`
+      : `Trava de Honestidade ativa: nenhum modelo passou no Holdout Cego de 30% (Holm-Bonferroni < 0,05). Volte para a Arena Autônoma (3 Perfis) para operar ao vivo em Demo.`;
 
     return {
       gateOpen,
       gateMessage,
       ruleName: ruleShortName,
-      liveSignal,
+      liveSignal: blockedByStrictEdge ? null : liveSignal,
       accountType,
       strictRealAccountLock: accountType === 'real',
     };
@@ -953,7 +1111,9 @@ export function DigitsCasinoSuite() {
     config.historianRuleId,
     config.historianSensitivity,
     historianApprovalStatus,
+    historianMaxHouseEdgePct,
     isDemoDynamicRecoveryActive,
+    livePayouts,
     recentDigits,
   ]);
 
@@ -1145,6 +1305,25 @@ export function DigitsCasinoSuite() {
           description: 'Aguarde o WebSocket da Deriv conectar antes de disparar.',
           variant: 'destructive',
         });
+        return;
+      }
+      if (serverKillSwitchActive) {
+        toast({
+          title: 'Botão de parada do servidor ativo',
+          description: 'Desarme o botão de parada de emergência do servidor antes de enviar ordens.',
+          variant: 'destructive',
+        });
+        setIsAutopilotOn(false);
+        return;
+      }
+      if (isRealAccountGatewayBlocked) {
+        toast({
+          title: 'Conta Real bloqueada pelo Gateway de Segurança',
+          description:
+            'Autentique a sessão do operador no Gateway do Servidor e verifique DERIV_REAL_TOKEN (escopos read + trade) antes de operar em Conta Real.',
+          variant: 'destructive',
+        });
+        setIsAutopilotOn(false);
         return;
       }
       if (accountType === 'real' && !realAccountConfirmed) {
@@ -1374,6 +1553,23 @@ export function DigitsCasinoSuite() {
       toast({
         title: 'Corretora desconectada',
         description: 'Conecte à Deriv antes de iniciar o piloto.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    if (serverKillSwitchActive) {
+      toast({
+        title: 'Botão de parada do servidor ativo',
+        description: 'Desarme o kill switch do servidor antes de iniciar o piloto.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    if (isRealAccountGatewayBlocked) {
+      toast({
+        title: 'Conta Real bloqueada pelo Gateway do Servidor',
+        description:
+          'Autentique a sessão do operador no painel de segurança do servidor e configure DERIV_REAL_TOKEN para operar em Conta Real.',
         variant: 'destructive',
       });
       return;
@@ -1788,9 +1984,240 @@ export function DigitsCasinoSuite() {
                 {formatUsd(sessionState.sessionPnlUsd)}
               </div>
             </div>
+            <div className="h-7 w-px bg-border" />
+            <div className="text-right" title="Custo teórico acumulado da margem da casa nas operações liquidadas desta sessão">
+              <div className="text-[11px] text-muted-foreground">Custo Esperado</div>
+              <div
+                data-testid="session-expected-cost-usd"
+                className="font-mono text-sm font-semibold tabular-nums text-amber-600 dark:text-amber-400"
+              >
+                -${(sessionState.expectedSessionCostUsd ?? 0).toFixed(2)}
+              </div>
+            </div>
           </div>
         </div>
       </header>
+
+      {/* FASE 5: Painel de Segurança do Servidor (Token no Servidor, Sessão Bearer em Memória, Kill Switch e Limites) */}
+      <section
+        data-testid="server-security-gateway-panel"
+        className={cn(
+          'rounded-xl border px-4 py-3 text-xs space-y-2.5',
+          serverKillSwitchActive
+            ? 'border-red-500/70 bg-red-500/[0.09]'
+            : isOperatorAuthenticated
+            ? 'border-emerald-500/40 bg-emerald-500/[0.04]'
+            : 'border-border bg-card'
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {serverKillSwitchActive ? (
+              <OctagonAlert className="h-4 w-4 text-red-600 dark:text-red-400" />
+            ) : isOperatorAuthenticated ? (
+              <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Lock className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            )}
+            <span className="font-semibold text-foreground">
+              Gateway de Segurança do Servidor
+            </span>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {serverKillSwitchActive
+                ? 'PARADA DE EMERGÊNCIA ATIVA — ORDENS BLOQUEADAS'
+                : isOperatorAuthenticated
+                ? 'Sessão autenticada (Bearer em memória · 0 tokens no localStorage)'
+                : 'Tokens Deriv protegidos somente no servidor (0 tokens no navegador)'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isOperatorAuthenticated && toggleServerKillSwitch && (
+              <Button
+                type="button"
+                size="sm"
+                variant={serverKillSwitchActive ? 'outline' : 'destructive'}
+                data-testid="server-kill-switch-btn"
+                disabled={killSwitchBusy}
+                onClick={async () => {
+                  setKillSwitchBusy(true);
+                  setIsAutopilotOn(false);
+                  const res = await toggleServerKillSwitch(
+                    !serverKillSwitchActive,
+                    !serverKillSwitchActive
+                      ? 'Botão de parada de emergência acionado no painel.'
+                      : undefined
+                  );
+                  setKillSwitchBusy(false);
+                  if (!res.ok) {
+                    toast({
+                      title: 'Falha no Kill Switch',
+                      description: res.error || 'Erro ao acionar botão de parada.',
+                      variant: 'destructive',
+                    });
+                  }
+                }}
+                className="h-7 px-2.5 text-xs font-semibold whitespace-nowrap"
+              >
+                <OctagonAlert className="mr-1.5 h-3.5 w-3.5" />
+                {serverKillSwitchActive ? 'Desarmar Parada' : 'Parada de Emergência (Kill Switch)'}
+              </Button>
+            )}
+            {isOperatorAuthenticated && logoutOperator && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={logoutOperator}
+                className="h-7 px-2 text-xs text-muted-foreground"
+              >
+                Encerrar Sessão
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {!isOperatorAuthenticated && loginOrClaimOperator ? (
+          <form
+            className="flex flex-wrap items-center gap-2 pt-1"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!operatorPasscodeInput.trim()) return;
+              setOperatorAuthBusy(true);
+              setOperatorAuthError(null);
+              const mode = operatorAuthStatus?.requiresBootstrapClaim ? 'claim' : 'login';
+              const res = await loginOrClaimOperator(operatorPasscodeInput.trim(), mode);
+              setOperatorAuthBusy(false);
+              if (!res.ok) {
+                setOperatorAuthError(res.error || 'Falha na autenticação.');
+              } else {
+                setOperatorPasscodeInput('');
+                toast({
+                  title: res.claimed ? 'Senha do operador configurada' : 'Gateway autenticado',
+                  description:
+                    'Intenções de ordem serão validadas e executadas exclusivamente pelo servidor com chave de idempotência e registro em banco.',
+                });
+              }
+            }}
+          >
+            <KeyRound className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <Input
+              type="password"
+              data-testid="operator-passcode-input"
+              value={operatorPasscodeInput}
+              onChange={(e) => setOperatorPasscodeInput(e.target.value)}
+              placeholder={
+                operatorAuthStatus?.requiresBootstrapClaim
+                  ? 'Defina a senha inicial do operador (mín. 6 caracteres)...'
+                  : 'Senha do operador (DERIV_DIGITS_OPERATOR_PASSCODE)...'
+              }
+              className="h-7 w-64 text-xs"
+            />
+            <Button
+              type="submit"
+              size="sm"
+              variant="secondary"
+              disabled={operatorAuthBusy || operatorPasscodeInput.trim().length < 4}
+              className="h-7 px-3 text-xs whitespace-nowrap"
+            >
+              {operatorAuthBusy
+                ? 'Validando...'
+                : operatorAuthStatus?.requiresBootstrapClaim
+                ? 'Configurar Senha & Ativar Gateway'
+                : 'Autenticar Gateway'}
+            </Button>
+            {operatorAuthError && (
+              <span className="text-[11px] text-destructive font-medium">{operatorAuthError}</span>
+            )}
+          </form>
+        ) : serverGatewayStatus ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-2 font-mono text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>
+                Stake máx.: <strong className="text-foreground">${serverGatewayStatus.policy.maxStakeUsd.toFixed(2)}</strong>
+              </span>
+              <span>
+                Perda diária máx.: <strong className="text-foreground">${serverGatewayStatus.policy.dailyLossLimitUsd.toFixed(2)}</strong>
+              </span>
+              <span>
+                PnL hoje (DB):{' '}
+                <strong
+                  className={
+                    serverGatewayStatus.dailyRisk.realizedPnlUsd >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }
+                >
+                  {formatUsd(serverGatewayStatus.dailyRisk.realizedPnlUsd)}
+                </strong>
+              </span>
+              <span>
+                Permitidos: <strong className="text-foreground">{serverGatewayStatus.allowedSymbols.length} ativos / {serverGatewayStatus.allowedContracts.length} contratos</strong>
+              </span>
+              <span>
+                Ledger DB: <strong className="text-foreground">{serverGatewayStatus.recentIntents.length} ordens</strong>
+              </span>
+              <span>
+                Conta Real:{' '}
+                <strong className={serverGatewayStatus.realAccountReady ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                  {serverGatewayStatus.realAccountReady ? 'Pronta (token servidor)' : 'Bloqueada (sem DERIV_REAL_TOKEN)'}
+                </strong>
+              </span>
+            </div>
+
+            {updateServerRiskPolicy && (
+              <div className="flex flex-wrap items-center gap-1.5 font-sans">
+                <label className="text-[10px] text-muted-foreground">Max $</label>
+                <Input
+                  type="number"
+                  step="0.5"
+                  min={0.35}
+                  max={50}
+                  value={policyMaxStakeInput}
+                  onChange={(e) => setPolicyMaxStakeInput(e.target.value)}
+                  className="h-6 w-16 px-1.5 font-mono text-[11px]"
+                />
+                <label className="text-[10px] text-muted-foreground">Perda/dia $</label>
+                <Input
+                  type="number"
+                  step="1"
+                  min={1}
+                  max={500}
+                  value={policyDailyLossInput}
+                  onChange={(e) => setPolicyDailyLossInput(e.target.value)}
+                  className="h-6 w-16 px-1.5 font-mono text-[11px]"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={policySaving}
+                  onClick={async () => {
+                    setPolicySaving(true);
+                    const maxStakeUsd = parseFloat(policyMaxStakeInput);
+                    const dailyLossLimitUsd = parseFloat(policyDailyLossInput);
+                    const res = await updateServerRiskPolicy({
+                      maxStakeUsd: Number.isFinite(maxStakeUsd) ? maxStakeUsd : undefined,
+                      dailyLossLimitUsd: Number.isFinite(dailyLossLimitUsd) ? dailyLossLimitUsd : undefined,
+                    });
+                    setPolicySaving(false);
+                    if (!res.ok) {
+                      toast({
+                        title: 'Erro ao salvar limites',
+                        description: res.error || 'Valores fora do teto do servidor.',
+                        variant: 'destructive',
+                      });
+                    }
+                  }}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  Salvar Limites
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </section>
 
       {/* Atalhos rápidos de Índices Sintéticos 1s / Clássicos */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2952,8 +3379,65 @@ export function DigitsCasinoSuite() {
               </div>
             )}
 
+            {/* FASE 6: Economia transparente do próximo sinal armado (probabilidade teórica, payout ao vivo, EV em USD e margem da casa) */}
+            {(() => {
+              const nextSignalEcon = computeSignalEconomics({
+                contractType: nextPlan.contractType,
+                barrier: nextPlan.barrier,
+                stakeUsd: nextPlan.stakeUsd,
+                payouts: livePayouts,
+                payoutRatioOverride: nextPlan.expectedPayoutRatio,
+              });
+              return (
+                <div
+                  data-testid="next-signal-economics-card"
+                  className="rounded-lg border border-border/70 bg-muted/25 p-3 text-[11px] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">
+                      Economia do Próximo Sinal · {nextPlan.contractLabel}
+                    </span>
+                    <span className="font-mono text-muted-foreground">
+                      Stake ${nextPlan.stakeUsd.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                    <span>
+                      Prob. teórica: <strong className="text-foreground">{nextSignalEcon.winProbPct.toFixed(1)}%</strong>
+                    </span>
+                    <span>
+                      Payout ao vivo: <strong className="text-foreground">+{nextSignalEcon.payoutPct.toFixed(1)}%</strong>
+                    </span>
+                    <span>
+                      EV em USD:{' '}
+                      <strong
+                        className={
+                          nextSignalEcon.evUsd >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }
+                      >
+                        {nextSignalEcon.evUsd >= 0 ? '+' : '-'}${Math.abs(nextSignalEcon.evUsd).toFixed(3)}
+                      </strong>
+                    </span>
+                    <span>
+                      Margem da casa: <strong className="text-foreground">{nextSignalEcon.houseEdgePct.toFixed(2)}%</strong>
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Botões de Ação */}
             <div className="space-y-2.5 border-t border-border/60 pt-4">
+              {isRealAccountGatewayBlocked && (
+                <div
+                  data-testid="real-account-gateway-block-notice"
+                  className="rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-700 dark:text-red-300"
+                >
+                  Conta Real desativada até autenticar a sessão no Gateway de Segurança do Servidor (com DERIV_REAL_TOKEN configurado e botão de parada desarmado).
+                </div>
+              )}
               <Button
                 type="button"
                 size="lg"
@@ -2962,6 +3446,8 @@ export function DigitsCasinoSuite() {
                   !isAutopilotOn && (
                     !isConnected ||
                     hasBlockingExecutionState ||
+                    serverKillSwitchActive ||
+                    isRealAccountGatewayBlocked ||
                     symbolSupportsDigits === false ||
                     Boolean(nextPlan.insufficientBalance) ||
                     (accountType === 'real' && !realAccountConfirmed)
@@ -2978,6 +3464,11 @@ export function DigitsCasinoSuite() {
                   <>
                     <Pause className="mr-2 h-4 w-4" />
                     Pausar Piloto ({isOrderInFlight ? 'Aguardando liquidação...' : `Próximo: $${nextPlan.stakeUsd.toFixed(2)}`})
+                  </>
+                ) : serverKillSwitchActive ? (
+                  <>
+                    <OctagonAlert className="mr-2 h-4 w-4" />
+                    Piloto Bloqueado (Kill Switch do Servidor)
                   </>
                 ) : hasBlockingExecutionState ? (
                   <>
@@ -3001,6 +3492,8 @@ export function DigitsCasinoSuite() {
                     isOrderInFlight ||
                     isAutopilotOn ||
                     hasBlockingExecutionState ||
+                    serverKillSwitchActive ||
+                    isRealAccountGatewayBlocked ||
                     symbolSupportsDigits === false ||
                     Boolean(nextPlan.insufficientBalance) ||
                     (accountType === 'real' && !realAccountConfirmed) ||
@@ -3095,18 +3588,50 @@ export function DigitsCasinoSuite() {
           void triggerHistorianAutoCalibration({ targetTicks, forceRefresh, silent: false });
         }}
         onRunControlTest={() => {
-          const ctrl = runHistorianControlTest({
-            trials: 20,
-            sampleSizePerTrial: 3000,
-            payouts: livePayouts,
-          });
-          setHistorianControlResult(ctrl);
-          toast({
-            title: ctrl.passed
-              ? `Controle Aleatório APROVADO (${ctrl.falsePositiveRatePct}% falsos positivos)`
-              : `Controle Aleatório em alerta (${ctrl.falsePositiveRatePct}%)`,
-            description: `${ctrl.trialsWithAnyApproval}/${ctrl.trials} lotes uniformes aprovaram algum modelo (meta ≤ 5%).`,
-          });
+          if (controlTestAbortRef.current) {
+            controlTestAbortRef.current.abort();
+          }
+          const controller = new AbortController();
+          controlTestAbortRef.current = controller;
+          const startedSymbol = activeSymbolRef.current;
+          const startedAccount = accountTypeRef.current;
+          setHistorianAutoStatus('calibrating_control');
+
+          void runHistorianControlTestInWorker(
+            {
+              trials: 20,
+              sampleSizePerTrial: 3000,
+              payouts: livePayoutsRef.current,
+              fairZeroEv: true,
+            },
+            { signal: controller.signal }
+          )
+            .then((ctrl) => {
+              if (
+                controller.signal.aborted ||
+                activeSymbolRef.current !== startedSymbol ||
+                accountTypeRef.current !== startedAccount
+              ) {
+                return;
+              }
+              setHistorianControlResult(ctrl);
+              setHistorianAutoStatus('ready');
+              toast({
+                title: ctrl.passed
+                  ? `Controle Aleatório EV=0 APROVADO (${ctrl.falsePositiveRatePct}% falsos positivos)`
+                  : `Controle Aleatório EV=0 em alerta (${ctrl.falsePositiveRatePct}%)`,
+                description: `${ctrl.trialsWithAnyApproval}/${ctrl.trials} lotes uniformes (payouts justos EV=0) aprovaram algum modelo · IC 95%: [${ctrl.falsePositiveCi95LowPct}% – ${ctrl.falsePositiveCi95HighPct}%] (meta FWER ≤ 5%).`,
+              });
+            })
+            .catch((err) => {
+              if (isHistorianCancelledError(err)) return;
+              setHistorianAutoStatus('error');
+            })
+            .finally(() => {
+              if (controlTestAbortRef.current === controller) {
+                controlTestAbortRef.current = null;
+              }
+            });
         }}
         onUpdateHistorianConfig={(patch, activateMode) => {
           setConfig((prev) => {

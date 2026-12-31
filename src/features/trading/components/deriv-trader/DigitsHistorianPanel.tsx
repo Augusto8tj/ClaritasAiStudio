@@ -21,16 +21,19 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import type {
-  DigitsCasinoConfig,
-  HistorianOrderInput,
-  LiveDigitPayoutMap,
+import {
+  computeSignalEconomics,
+  type DigitsCasinoConfig,
+  type HistorianOrderInput,
+  type LiveDigitPayoutMap,
 } from '@/engines/deriv-digits-casino-engine';
 import {
   ALL_HISTORIAN_CONTRACT_BUCKETS,
+  DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT,
   HISTORIAN_HYPOTHESIS_CATALOG,
   MARKOV_MODEL_RULE_ID,
   computeContractEconomics,
+  evaluateShadowVsChance,
   exportHistorianReportToCsv,
   type AdaptivePulseDecision,
   type Block25Snapshot,
@@ -426,6 +429,12 @@ export function DigitsHistorianPanel({
 
   const curBlock = multiHorizon.currentBlock;
   const isHistorianModeActive = config.mode === 'HISTORIADORA_25';
+  const maxHouseEdgePct =
+    typeof config.historianMaxHouseEdgePct === 'number' &&
+    Number.isFinite(config.historianMaxHouseEdgePct) &&
+    config.historianMaxHouseEdgePct > 0
+      ? config.historianMaxHouseEdgePct
+      : DEFAULT_HISTORIAN_MAX_HOUSE_EDGE_PCT;
 
   return (
     <section
@@ -554,7 +563,27 @@ export function DigitsHistorianPanel({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1 text-[11px] text-muted-foreground">
+              <span className="font-medium text-foreground">Teto margem casa:</span>
+              <input
+                data-testid="historian-max-house-edge-input"
+                type="number"
+                min={0.5}
+                max={15}
+                step={0.5}
+                disabled={isAutopilotOn}
+                value={maxHouseEdgePct}
+                onChange={(e) => {
+                  const parsed = Number(e.target.value);
+                  if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 15) {
+                    onUpdateHistorianConfig({ historianMaxHouseEdgePct: Number(parsed.toFixed(1)) });
+                  }
+                }}
+                className="w-14 rounded border border-border bg-background px-1.5 py-0.5 text-right font-mono text-xs font-semibold text-foreground disabled:opacity-50"
+              />
+              <span className="font-mono text-[11px]">%</span>
+            </label>
             <span className="font-mono text-[11px] text-muted-foreground">
               {arenaScoreboard.roundsEvaluated} rodadas medidas ao vivo
             </span>
@@ -589,6 +618,16 @@ export function DigitsHistorianPanel({
               effectiveProfile !== 'AUTO_TOURNAMENT' && effectiveProfile === comp.profileId;
             const highlightWinner =
               effectiveProfile === 'AUTO_TOURNAMENT' ? comp.isWinner : isPinnedHere;
+            const signalEcon = comp.signal
+              ? computeSignalEconomics({
+                  contractType: comp.signal.contractType,
+                  barrier: comp.signal.barrier,
+                  stakeUsd: config.baseStakeUsd,
+                  payouts: livePayouts,
+                  payoutRatioOverride: comp.payoutRatio,
+                })
+              : null;
+            const shadowCmp = evaluateShadowVsChance(comp.shadowStats);
             return (
               <div
                 key={comp.profileId}
@@ -618,10 +657,13 @@ export function DigitsHistorianPanel({
                       {comp.finalScore.toFixed(0)}
                       <span className="text-[10px] font-normal text-muted-foreground">/100</span>
                     </div>
+                    <div className="text-[9px] font-sans text-muted-foreground">
+                      heurística, não é probabilidade
+                    </div>
                     <div className="text-[10px] font-semibold uppercase tracking-wide">
                       {highlightWinner ? (
                         <span className="text-emerald-600 dark:text-emerald-400">
-                          {effectiveProfile === 'AUTO_TOURNAMENT' ? 'Campeão da Rodada' : 'Perfil Ativo'}
+                          {effectiveProfile === 'AUTO_TOURNAMENT' ? 'Selecionado para teste' : 'Perfil Ativo'}
                         </span>
                       ) : comp.eligibleForExecution ? (
                         <span className="text-muted-foreground">Competindo</span>
@@ -632,7 +674,7 @@ export function DigitsHistorianPanel({
                   </div>
                 </div>
 
-                {/* Barra de score do competidor */}
+                {/* Barra de pontuação heurística do competidor */}
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                   <div
                     className={cn(
@@ -643,14 +685,35 @@ export function DigitsHistorianPanel({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-foreground truncate">
-                    {comp.signal ? `→ ${comp.signal.contractLabel}` : 'Sem contrato armado'}
-                  </span>
-                  {comp.houseEdgePct !== null && (
-                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                      Custo {comp.houseEdgePct.toFixed(1)}%
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-foreground truncate">
+                      {comp.signal ? `→ ${comp.signal.contractLabel}` : 'Sem contrato armado'}
                     </span>
+                    {signalEcon && (
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        Margem {signalEcon.houseEdgePct.toFixed(2)}%
+                      </span>
+                    )}
+                  </div>
+                  {signalEcon && (
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 rounded bg-muted/35 px-2 py-1 font-mono text-[10px] text-muted-foreground">
+                      <span>Prob. teórica: <strong className="text-foreground">{signalEcon.winProbPct.toFixed(1)}%</strong></span>
+                      <span>Payout ao vivo: <strong className="text-foreground">+{signalEcon.payoutPct.toFixed(1)}%</strong></span>
+                      <span>
+                        EV (USD):{' '}
+                        <strong
+                          className={
+                            signalEcon.evUsd >= 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-red-600 dark:text-red-400'
+                          }
+                        >
+                          {signalEcon.evUsd >= 0 ? '+' : '-'}${Math.abs(signalEcon.evUsd).toFixed(3)}
+                        </strong>
+                      </span>
+                      <span>Margem casa: <strong className="text-foreground">{signalEcon.houseEdgePct.toFixed(2)}%</strong></span>
+                    </div>
                   )}
                 </div>
 
@@ -658,28 +721,42 @@ export function DigitsHistorianPanel({
                   {comp.statusNote}
                 </p>
 
-                {/* Placar real em sombra da sessão */}
-                <div className="flex items-center justify-between border-t border-border/50 pt-1.5 font-mono text-[10px] text-muted-foreground">
-                  <span>
-                    Sombra: {comp.shadowStats.hits}/{comp.shadowStats.totalEvaluated} (
-                    {comp.shadowStats.recentWinRatePct.toFixed(0)}%)
-                  </span>
-                  <span
-                    className={cn(
-                      'font-semibold',
-                      comp.shadowStats.shadowNetR > 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : comp.shadowStats.shadowNetR < 0
-                        ? 'text-red-600 dark:text-red-400'
-                        : ''
+                {/* Placar real em sombra comparado ao acaso com IC 95% (estritamente informativo) */}
+                <div className="space-y-0.5 border-t border-border/50 pt-1.5 font-mono text-[10px] text-muted-foreground">
+                  <div className="flex items-center justify-between">
+                    <span>
+                      Sombra: {shadowCmp.observedHits}/{shadowCmp.totalEvaluated} (
+                      {shadowCmp.observedWinRatePct.toFixed(1)}%)
+                    </span>
+                    <span
+                      className={cn(
+                        'font-semibold',
+                        comp.shadowStats.shadowNetR > 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : comp.shadowStats.shadowNetR < 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : ''
+                      )}
+                    >
+                      {comp.shadowStats.shadowNetR >= 0 ? '+' : ''}
+                      {comp.shadowStats.shadowNetR.toFixed(2)}R
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[9px]">
+                    {shadowCmp.totalEvaluated > 0 ? (
+                      <>
+                        <span>
+                          Acaso esp.: {shadowCmp.expectedHits.toFixed(1)} ({shadowCmp.expectedWinRatePct.toFixed(1)}%)
+                        </span>
+                        <span>
+                          IC 95% [{shadowCmp.chanceCi95LowHits.toFixed(1)}–{shadowCmp.chanceCi95HighHits.toFixed(1)}]{' '}
+                          {shadowCmp.withinChance95 ? '· no acaso' : '· fora IC 95%'}
+                        </span>
+                      </>
+                    ) : (
+                      <span>Aguardando avaliações em sombra vs acaso (IC 95%)</span>
                     )}
-                  >
-                    {comp.shadowStats.shadowNetR >= 0 ? '+' : ''}
-                    {comp.shadowStats.shadowNetR.toFixed(2)}R
-                    {comp.shadowBonusPts !== 0
-                      ? ` (${comp.shadowBonusPts > 0 ? '+' : ''}${comp.shadowBonusPts} pts)`
-                      : ''}
-                  </span>
+                  </div>
                 </div>
               </div>
             );
@@ -787,7 +864,7 @@ export function DigitsHistorianPanel({
                   ? 'Trava de Honestidade (Conta Real): execução bloqueada até aprovação no Holdout Cego de 30%'
                   : 'Trava de Honestidade ativa no modo Científico Estrito'
                 : historianInput.liveSignal
-                ? `Próximo contrato eleito pela Arena → ${historianInput.liveSignal.contractLabel}`
+                ? `Selecionado para teste → ${historianInput.liveSignal.contractLabel}`
                 : 'Arena armada — aguardando estabilização dos primeiros 3 ticks'}
             </span>
           </div>
@@ -800,6 +877,36 @@ export function DigitsHistorianPanel({
               ? historianInput.liveSignal.reason
               : adaptivePulse.summary}
           </p>
+          {historianInput.liveSignal && (() => {
+            const liveEcon = computeSignalEconomics({
+              contractType: historianInput.liveSignal.contractType,
+              barrier: historianInput.liveSignal.barrier,
+              stakeUsd: config.baseStakeUsd,
+              payouts: livePayouts,
+            });
+            return (
+              <div
+                data-testid="historian-live-signal-economics"
+                className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground"
+              >
+                <span>
+                  Prob. teórica: <strong className="text-foreground">{liveEcon.winProbPct.toFixed(1)}%</strong>
+                </span>
+                <span>
+                  Payout ao vivo: <strong className="text-foreground">+{liveEcon.payoutPct.toFixed(1)}%</strong>
+                </span>
+                <span>
+                  EV (stake ${config.baseStakeUsd.toFixed(2)}):{' '}
+                  <strong className={liveEcon.evUsd >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}>
+                    {liveEcon.evUsd >= 0 ? '+' : '-'}${Math.abs(liveEcon.evUsd).toFixed(3)}
+                  </strong>
+                </span>
+                <span>
+                  Margem da casa: <strong className="text-foreground">{liveEcon.houseEdgePct.toFixed(2)}%</strong>
+                </span>
+              </div>
+            );
+          })()}
           {!historianInput.gateOpen &&
             (accountType === 'real' || effectiveProfile === 'STRICT_SCIENTIFIC') && (
               <div className="pt-1">
@@ -988,7 +1095,7 @@ export function DigitsHistorianPanel({
                             {idx + 1}. {cand.signal.contractLabel}
                           </span>
                           <span className="font-mono tabular-nums font-bold">
-                            {cand.totalScore.toFixed(0)}/100
+                            {cand.totalScore.toFixed(0)}/100 <span className="font-sans text-[9px] font-normal text-muted-foreground">(heurística, não é probabilidade)</span>
                           </span>
                         </div>
                         <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -1000,12 +1107,32 @@ export function DigitsHistorianPanel({
                             style={{ width: `${Math.min(100, Math.max(2, cand.totalScore))}%` }}
                           />
                         </div>
-                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-muted-foreground">
-                          <span className="truncate">{cand.signal.reason}</span>
-                          <span className="font-mono shrink-0">
-                            Custo {cand.houseEdgePct.toFixed(1)}%
-                          </span>
-                        </div>
+                        {(() => {
+                          const cEcon = computeSignalEconomics({
+                            contractType: cand.signal.contractType,
+                            barrier: cand.signal.barrier,
+                            stakeUsd: config.baseStakeUsd,
+                            payouts: livePayouts,
+                            payoutRatioOverride: cand.payoutRatio,
+                          });
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                              <span className="font-mono">
+                                Prob. {cEcon.winProbPct.toFixed(0)}% · Payout +{cEcon.payoutPct.toFixed(1)}% · EV{' '}
+                                {cEcon.evUsd >= 0 ? '+' : '-'}${Math.abs(cEcon.evUsd).toFixed(3)}
+                              </span>
+                              <span
+                                className={cn(
+                                  'font-mono shrink-0',
+                                  !cand.passesHouseEdgeFilter && 'text-red-600 dark:text-red-400 font-semibold'
+                                )}
+                              >
+                                Margem {cEcon.houseEdgePct.toFixed(2)}%
+                                {!cand.passesHouseEdgeFilter ? ` · bloqueado (> ${maxHouseEdgePct.toFixed(1)}%)` : ''}
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })}
@@ -1168,69 +1295,120 @@ export function DigitsHistorianPanel({
         <div className="space-y-4">
           {auditReport ? (
             <>
-              {/* Bateria Forense de 6 Testes */}
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
-                <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="text-[11px] text-muted-foreground">Índice Aleatoriedade</div>
-                  <div className="mt-1 font-mono text-lg font-bold text-foreground">
-                    {auditReport.diagnostics.randomnessIndexPct}%
-                  </div>
-                  <div className="text-[10px] text-muted-foreground">
-                    {auditReport.totalTicks.toLocaleString('pt-BR')} ticks{lastFromCache ? ' · cache' : ''}
-                  </div>
-                </div>
-
+              {/* Resultados Individuais dos Testes de Aleatoriedade (sem índice único agregado) */}
+              <div
+                data-testid="historian-randomness-tests-grid"
+                className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6"
+              >
                 <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
                   <div className="text-[11px] text-muted-foreground">Uniformidade χ²(9)</div>
-                  <div className="mt-1 font-mono text-base font-bold">
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
                     p = {auditReport.diagnostics.chiSquarePValue.toFixed(4)}
                   </div>
                   <div className="text-[10px] text-muted-foreground">
-                    χ² = {auditReport.diagnostics.chiSquareUniform}
+                    χ² = {auditReport.diagnostics.chiSquareUniform} · {auditReport.diagnostics.chiSquarePValue < 0.05 ? 'desvio (p<0,05)' : 'compatível'}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="text-[11px] text-muted-foreground">Markov χ²(81)</div>
-                  <div className="mt-1 font-mono text-base font-bold">
+                  <div className="text-[11px] text-muted-foreground">Markov 10×10 χ²(81)</div>
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
                     p = {auditReport.diagnostics.markovPValue.toFixed(4)}
                   </div>
                   <div className="text-[10px] text-muted-foreground">
-                    χ² = {auditReport.diagnostics.markovChiSquare}
+                    χ² = {auditReport.diagnostics.markovChiSquare} · {auditReport.diagnostics.markovPValue < 0.05 ? 'desvio (p<0,05)' : 'independente'}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="text-[11px] text-muted-foreground">Runs Par/Ímpar</div>
-                  <div className="mt-1 font-mono text-base font-bold">
-                    {auditReport.diagnostics.observedAlternationPct}%
+                  <div className="text-[11px] text-muted-foreground">Teste de Runs (Par/Ímpar)</div>
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
+                    p = {auditReport.diagnostics.runsPValue.toFixed(4)}
                   </div>
                   <div className="text-[10px] text-muted-foreground">
-                    Z = {auditReport.diagnostics.runsZScore >= 0 ? '+' : ''}
-                    {auditReport.diagnostics.runsZScore} · p = {auditReport.diagnostics.runsPValue.toFixed(3)}
+                    Alt. {auditReport.diagnostics.observedAlternationPct}% · Z = {auditReport.diagnostics.runsZScore >= 0 ? '+' : ''}
+                    {auditReport.diagnostics.runsZScore}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="text-[11px] text-muted-foreground">Repetições Seriais</div>
-                  <div className="mt-1 font-mono text-base font-bold">
-                    {auditReport.diagnostics.serialRepeatPct}%
+                  <div className="text-[11px] text-muted-foreground">Repetições Seriais (d_t=d_t-1)</div>
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
+                    p = {auditReport.diagnostics.serialRepeatPValue.toFixed(4)}
                   </div>
                   <div className="text-[10px] text-muted-foreground">
-                    Esp. 10,0% · Gap {auditReport.diagnostics.meanGapTicks}t
+                    Obs. {auditReport.diagnostics.serialRepeatPct}% (esp. 10,0%) · Z = {auditReport.diagnostics.serialRepeatZScore >= 0 ? '+' : ''}
+                    {auditReport.diagnostics.serialRepeatZScore}
                   </div>
                 </div>
 
                 <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="text-[11px] text-muted-foreground">Entropia Shannon</div>
-                  <div className="mt-1 font-mono text-base font-bold">
-                    {auditReport.diagnostics.entropyEfficiencyPct}%
+                  <div className="text-[11px] text-muted-foreground">Entropia Shannon & Lag-1</div>
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
+                    {auditReport.diagnostics.shannonEntropyBits.toFixed(4)} bits
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">
+                    Máx {auditReport.diagnostics.maxEntropyBits.toFixed(4)} ({auditReport.diagnostics.entropyEfficiencyPct}%) · r₁={auditReport.diagnostics.lag1Autocorr}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-border/70 bg-muted/20 p-3">
+                  <div className="text-[11px] text-muted-foreground">Amostra Auditada</div>
+                  <div className="mt-1 font-mono text-base font-bold text-foreground">
+                    {auditReport.totalTicks.toLocaleString('pt-BR')} ticks
                   </div>
                   <div className="text-[10px] text-muted-foreground">
                     {formatEpochShort(auditReport.startEpoch)} → {formatEpochShort(auditReport.endEpoch)}
+                    {lastFromCache ? ' · cache' : ''}
                   </div>
                 </div>
               </div>
+
+              {/* Menor EV Detectável (MDE) para o tamanho atual do holdout */}
+              {auditReport.minimumDetectableEv && (
+                <div
+                  data-testid="historian-mde-card"
+                  className="rounded-lg border border-border/70 bg-muted/15 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-foreground">
+                        Menor EV Detectável (MDE) no Holdout Atual ({auditReport.minimumDetectableEv.holdoutTicks.toLocaleString('pt-BR')} ticks)
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Vantagem líquida mínima necessária acima do break-even para atingir 80% de potência sob Holm-Bonferroni (FWER ≤ 5%, {auditReport.minimumDetectableEv.hypothesesTested} modelos). Vieses menores que o MDE são estatisticamente indistinguíveis de ruído neste tamanho de amostra.
+                      </p>
+                    </div>
+                    <div className="text-right font-mono">
+                      <div className="text-sm font-bold text-foreground">
+                        +{auditReport.minimumDetectableEv.headlineEvenOddEvPct.toFixed(2)}% EV
+                      </div>
+                      <div className="text-[10px] text-muted-foreground">
+                        Par/Ímpar · α_Holm = {(auditReport.minimumDetectableEv.alphaPerTestBonferroni * 100).toFixed(3)}%
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                    {auditReport.minimumDetectableEv.byContract.map((mdeRow) => (
+                      <div
+                        key={mdeRow.bucket}
+                        className="rounded-md border border-border/60 bg-background/70 p-2 font-mono"
+                      >
+                        <div className="font-sans text-[11px] font-medium text-foreground truncate">
+                          {mdeRow.label}
+                        </div>
+                        <div className="mt-0.5 text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                          +{mdeRow.minDetectableEvPct.toFixed(2)}%
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          Acerto ≥ {mdeRow.minDetectableWinRatePct.toFixed(1)}% (BE {mdeRow.breakEvenWinRatePct.toFixed(1)}%)
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Curva de Equity no Holdout Cego de 30% */}
               {inspectedResult && (
@@ -1242,7 +1420,7 @@ export function DigitsHistorianPanel({
                       </span>
                       <p className="text-[11px] text-muted-foreground">
                         {inspectedResult.status === 'APROVADA'
-                          ? 'Aprovada no holdout cego após correção de múltiplos testes.'
+                          ? 'Aprovada no holdout cego após correção Holm-Bonferroni (FWER ≤ 5%).'
                           : inspectedResult.rejectionReasons[0] || 'Não superou a margem da corretora no holdout.'}
                       </p>
                     </div>
@@ -1257,7 +1435,11 @@ export function DigitsHistorianPanel({
                       >
                         {formatSignedPct(inspectedResult.holdoutNetEvPerUsd * 100)}
                       </strong>{' '}
-                      · q-BH {inspectedResult.holdoutQValueBH.toFixed(4)}
+                      · p-Holm {inspectedResult.holdoutPValueHolm.toFixed(4)} · q-BH{' '}
+                      {inspectedResult.holdoutQValueBH.toFixed(4)}
+                      {inspectedResult.holdoutMinDetectableEvUsd !== null && (
+                        <> · MDE +{(inspectedResult.holdoutMinDetectableEvUsd * 100).toFixed(2)}%</>
+                      )}
                     </div>
                   </div>
                   <HoldoutEquitySvg result={inspectedResult} />
@@ -1299,7 +1481,7 @@ export function DigitsHistorianPanel({
                       <th className="px-2.5 py-2 font-medium text-right">Acerto / BE</th>
                       <th className="px-2.5 py-2 font-medium text-right">EV Treino</th>
                       <th className="px-2.5 py-2 font-medium text-right">EV Holdout (IC inf.)</th>
-                      <th className="px-2.5 py-2 font-medium text-right">q-BH / Holm</th>
+                      <th className="px-2.5 py-2 font-medium text-right">p-Holm (regra) / q-BH</th>
                       <th className="px-2.5 py-2 font-medium text-right">Veredito</th>
                       <th className="px-2.5 py-2 font-medium text-right">Ação</th>
                     </tr>
@@ -1363,8 +1545,18 @@ export function DigitsHistorianPanel({
                             </div>
                           </td>
                           <td className="px-2.5 py-2 text-right font-mono text-[11px]">
-                            <div>{row.holdoutQValueBH.toFixed(3)}</div>
-                            <div className="text-[10px] text-muted-foreground">{row.holdoutPValueHolm.toFixed(3)}</div>
+                            <div
+                              className={
+                                row.holdoutPValueHolm < 0.05
+                                  ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                                  : ''
+                              }
+                            >
+                              {row.holdoutPValueHolm.toFixed(3)}
+                            </div>
+                            <div className="text-[10px] text-muted-foreground">
+                              BH {row.holdoutQValueBH.toFixed(3)}
+                            </div>
                           </td>
                           <td className="px-2.5 py-2 text-right font-mono text-[11px] font-semibold">
                             <span
@@ -1463,33 +1655,49 @@ export function DigitsHistorianPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50 font-mono">
-                {liveEconomics.map((row, idx) => (
-                  <tr key={row.bucket} className={idx === 0 ? 'bg-emerald-500/5' : ''}>
-                    <td className="px-3 py-2 font-bold">{idx + 1}</td>
-                    <td className="px-3 py-2 font-sans font-medium text-foreground">{row.label}</td>
-                    <td className="px-3 py-2 text-right">{row.winProbPct}%</td>
-                    <td className="px-3 py-2 text-right">+{row.livePayoutPct.toFixed(1)}%</td>
-                    <td className="px-3 py-2 text-right">{row.breakEvenWinRatePct.toFixed(2)}%</td>
-                    <td
+                {liveEconomics.map((row, idx) => {
+                  const blockedByEdge = row.liveHouseEdgePct > maxHouseEdgePct + 1e-6;
+                  return (
+                    <tr
+                      key={row.bucket}
                       className={cn(
-                        'px-3 py-2 text-right font-semibold',
-                        row.liveHouseEdgePct <= 3.0
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : row.liveHouseEdgePct >= 4.5
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-amber-600 dark:text-amber-400'
+                        idx === 0 && !blockedByEdge ? 'bg-emerald-500/5' : '',
+                        blockedByEdge && 'bg-red-500/[0.04] opacity-75'
                       )}
                     >
-                      -{row.liveHouseEdgePct.toFixed(2)}%
-                    </td>
-                    <td className="px-3 py-2 text-right text-muted-foreground">
-                      {row.roundingPenaltyPct > 0.05 ? `+${row.roundingPenaltyPct.toFixed(2)}%` : '0,00%'}
-                    </td>
-                    <td className="px-3 py-2 text-right font-semibold">
-                      -${row.expectedCostPer100Usd.toFixed(2)}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="px-3 py-2 font-bold">{idx + 1}</td>
+                      <td className="px-3 py-2 font-sans font-medium text-foreground">
+                        <span>{row.label}</span>
+                        {blockedByEdge && (
+                          <span className="ml-2 font-mono text-[10px] font-semibold text-red-600 dark:text-red-400">
+                            [Bloqueado &gt; {maxHouseEdgePct.toFixed(1)}%]
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right">{row.winProbPct}%</td>
+                      <td className="px-3 py-2 text-right">+{row.livePayoutPct.toFixed(1)}%</td>
+                      <td className="px-3 py-2 text-right">{row.breakEvenWinRatePct.toFixed(2)}%</td>
+                      <td
+                        className={cn(
+                          'px-3 py-2 text-right font-semibold',
+                          blockedByEdge
+                            ? 'text-red-600 dark:text-red-400'
+                            : row.liveHouseEdgePct <= 3.0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        )}
+                      >
+                        -{row.liveHouseEdgePct.toFixed(2)}%
+                      </td>
+                      <td className="px-3 py-2 text-right text-muted-foreground">
+                        {row.roundingPenaltyPct > 0.05 ? `+${row.roundingPenaltyPct.toFixed(2)}%` : '0,00%'}
+                      </td>
+                      <td className="px-3 py-2 text-right font-semibold">
+                        -${row.expectedCostPer100Usd.toFixed(2)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1511,11 +1719,18 @@ export function DigitsHistorianPanel({
                   <AlertTriangle className="h-4 w-4 shrink-0" />
                 )}
                 <span>
-                  <strong>Teste de Controle CSPRNG (Passeio Aleatório):</strong>{' '}
+                  <strong>
+                    Teste de Controle CSPRNG (
+                    {controlResult.payoutMode === 'FAIR_ZERO_EV'
+                      ? 'EV = 0 · Payouts Justos'
+                      : 'Payouts ao Vivo'}
+                    ):
+                  </strong>{' '}
                   {controlResult.trialsWithAnyApproval}/{controlResult.trials} lotes aleatórios puros de{' '}
                   {controlResult.sampleSizePerTrial.toLocaleString('pt-BR')} ticks ({controlResult.hypothesesPerTrial}{' '}
                   modelos cada) aprovaram falso positivo → taxa = <strong>{controlResult.falsePositiveRatePct}%</strong>{' '}
-                  (limite científico ≤ 5,0%).
+                  · IC 95%: <strong>[{controlResult.falsePositiveCi95LowPct}% – {controlResult.falsePositiveCi95HighPct}%]</strong>{' '}
+                  (regra Holm-Bonferroni · meta FWER ≤ 5,0%).
                 </span>
               </div>
               <span className="font-mono font-bold">
