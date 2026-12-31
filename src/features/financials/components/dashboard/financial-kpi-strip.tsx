@@ -6,6 +6,7 @@ import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
 import { Skeleton } from "@/components/ui/skeleton";
+import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
 
 const formatBRL = (value: number) =>
   value.toLocaleString("pt-BR", {
@@ -38,6 +39,11 @@ export function FinancialKpiStrip() {
 
   useEffect(() => {
     loadSummary();
+    const handleUpdated = () => {
+      void loadSummary();
+    };
+    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
+    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
   }, [loadSummary]);
 
   const savingsRate = summary.income > 0 ? ((summary.income - summary.expenses) / summary.income) * 100 : 0;

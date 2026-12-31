@@ -1,15 +1,17 @@
+// /src/app/copilot/page.tsx
+'use client';
 
-import { AICopilotDashboard } from "@/features/ai-copilot/components/ai-copilot-dashboard";
+import { useEffect } from 'react';
+import { useRouter } from 'next/navigation';
+import { openAjudaIa } from '@/lib/ajudaIaEvents';
 
-export const metadata = {
-  title: 'AI Copilot | Claritas',
-  description: 'Seu consultor de inteligência artificial para finanças e trading.',
-};
+export default function LegacyCopilotRedirectPage() {
+  const router = useRouter();
 
-export default function AICopilotPage() {
-  return (
-    <div data-tip="copilot-dashboard" className="flex-1 space-y-4 px-3.5 sm:px-8 py-4 sm:py-6">
-      <AICopilotDashboard />
-    </div>
-  );
+  useEffect(() => {
+    openAjudaIa({ tab: 'copiloto' });
+    router.replace('/');
+  }, [router]);
+
+  return null;
 }

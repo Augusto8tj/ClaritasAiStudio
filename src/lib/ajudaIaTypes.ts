@@ -25,9 +25,72 @@ export interface ScriptedTourDefinition {
   steps: GuidedTourStep[];
 }
 
+export type AjudaIaAction =
+  | {
+      type: 'add_transaction';
+      description: string;
+      amount: number;
+      transactionType: 'income' | 'expense';
+      category: string;
+      date: string;
+    }
+  | {
+      type: 'add_goal';
+      name: string;
+      targetAmount: number;
+      currentAmount: number;
+      deadline?: string;
+    }
+  | {
+      type: 'update_budget_limit';
+      category: string;
+      newLimit: number;
+    }
+  | {
+      type: 'navigate';
+      route: string;
+      label?: string;
+    };
+
+export interface AjudaIaFinancialSnapshot {
+  authenticated: boolean;
+  todayIso: string;
+  summary: {
+    income: number;
+    expenses: number;
+    balance: number;
+  };
+  budgets: Array<{
+    name: string;
+    budgeted: number;
+    spent: number;
+  }>;
+  goals: Array<{
+    name: string;
+    currentAmount: number;
+    targetAmount: number;
+    deadline?: string;
+  }>;
+  recentTransactions: Array<{
+    date: string;
+    type: 'income' | 'expense';
+    category: string;
+    description: string;
+    amount: number;
+  }>;
+  tradingSummary?: {
+    totalLogs: number;
+    wins: number;
+    losses: number;
+    netProfitUsd: number;
+    recentSymbols: string[];
+  };
+}
+
 export interface AjudaIaResponsePayload {
   resposta: string;
   passosGuiados: GuidedTourStep[];
+  acoes?: AjudaIaAction[];
   model: string;
   provider?: 'gemini' | 'nvidia-nim';
   supportsVision: boolean;
@@ -35,6 +98,7 @@ export interface AjudaIaResponsePayload {
   redactedCount?: number;
   latencyMs?: number;
   marketSnapshotUsed?: boolean;
+  financialSnapshotUsed?: boolean;
 }
 
 export interface AjudaIaStatusPayload {
@@ -63,6 +127,98 @@ export function resolveAjudaIaModel(): string {
     process.env.NVIDIA_NIM_MODEL ||
     'nvidia/nemotron-3.5-lightning-30b-a3b'
   ).trim();
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function sanitizeAmount(val: unknown, allowZero = false): number | null {
+  const n = typeof val === 'number' ? val : Number(String(val ?? '').replace(',', '.'));
+  if (!Number.isFinite(n)) return null;
+  if (allowZero ? n < 0 : n <= 0) return null;
+  if (n > 1_000_000_000) return null;
+  return Math.round(n * 100) / 100;
+}
+
+export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
+  if (!Array.isArray(rawActions)) return [];
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const clean: AjudaIaAction[] = [];
+
+  for (const item of rawActions) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const type = typeof rec.type === 'string' ? rec.type.trim() : '';
+
+    if (type === 'add_transaction') {
+      const description = typeof rec.description === 'string' ? rec.description.trim().slice(0, 120) : '';
+      const amount = sanitizeAmount(rec.amount, false);
+      const rawTxType = typeof rec.transactionType === 'string' ? rec.transactionType.trim().toLowerCase() : '';
+      const transactionType: 'income' | 'expense' =
+        rawTxType === 'income' || rawTxType === 'receita' ? 'income' : 'expense';
+      const category =
+        typeof rec.category === 'string' && rec.category.trim()
+          ? rec.category.trim().slice(0, 48)
+          : transactionType === 'income'
+            ? 'Receita'
+            : 'Outros';
+      const rawDate = typeof rec.date === 'string' ? rec.date.trim() : '';
+      const date = ISO_DATE_RE.test(rawDate) ? rawDate : todayIso;
+
+      if (description && amount !== null) {
+        clean.push({
+          type: 'add_transaction',
+          description,
+          amount,
+          transactionType,
+          category,
+          date,
+        });
+      }
+    } else if (type === 'add_goal') {
+      const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 100) : '';
+      const targetAmount = sanitizeAmount(rec.targetAmount, false);
+      const currentAmount = sanitizeAmount(rec.currentAmount ?? 0, true) ?? 0;
+      const rawDeadline = typeof rec.deadline === 'string' ? rec.deadline.trim() : '';
+      const deadline = ISO_DATE_RE.test(rawDeadline) ? rawDeadline : undefined;
+
+      if (name && targetAmount !== null) {
+        clean.push({
+          type: 'add_goal',
+          name,
+          targetAmount,
+          currentAmount,
+          ...(deadline ? { deadline } : {}),
+        });
+      }
+    } else if (type === 'update_budget_limit') {
+      const category = typeof rec.category === 'string' ? rec.category.trim().slice(0, 48) : '';
+      const newLimit = sanitizeAmount(rec.newLimit, false);
+      if (category && newLimit !== null) {
+        clean.push({
+          type: 'update_budget_limit',
+          category,
+          newLimit,
+        });
+      }
+    } else if (type === 'navigate') {
+      const route = typeof rec.route === 'string' ? rec.route.trim().slice(0, 120) : '';
+      const label =
+        typeof rec.label === 'string' && rec.label.trim()
+          ? rec.label.trim().slice(0, 80)
+          : undefined;
+      if (route.startsWith('/') && !route.startsWith('//') && !/^\/\s*javascript:/i.test(route)) {
+        clean.push({
+          type: 'navigate',
+          route,
+          ...(label ? { label } : {}),
+        });
+      }
+    }
+
+    if (clean.length >= 6) break;
+  }
+
+  return clean;
 }
 
 function sanitizeGuidedSteps(rawSteps: unknown): GuidedTourStep[] {
@@ -137,9 +293,46 @@ function escapeControlCharsInsideStrings(jsonLike: string): string {
   return out;
 }
 
+function extractBalancedArray(text: string, keyName: string): unknown[] | null {
+  const regex = new RegExp(`"${keyName}"\\s*:\\s*(\\[[\\s\\S]*)`);
+  const match = text.match(regex);
+  if (!match) return null;
+  const rawArr = match[1];
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let endIdx = -1;
+  for (let i = 0; i < rawArr.length; i += 1) {
+    const ch = rawArr[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === '[') depth += 1;
+      else if (ch === ']') {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+  }
+  if (endIdx === -1) return null;
+  try {
+    const parsedArr = JSON.parse(escapeControlCharsInsideStrings(rawArr.slice(0, endIdx + 1)));
+    return Array.isArray(parsedArr) ? parsedArr : null;
+  } catch {
+    return null;
+  }
+}
+
 function extractFieldsLoosely(text: string): {
   resposta: string;
   passosGuiados: GuidedTourStep[];
+  acoes: AjudaIaAction[];
 } | null {
   const respMatch = text.match(/"resposta"\s*:\s*"((?:\\.|[^"\\])*)"/);
   if (!respMatch) return null;
@@ -153,58 +346,31 @@ function extractFieldsLoosely(text: string): {
   resposta = resposta.trim();
   if (!resposta) return null;
 
-  let passosGuiados: GuidedTourStep[] = [];
-  const stepsKeyMatch = text.match(/"passosGuiados"\s*:\s*(\[[\s\S]*\])/);
-  if (stepsKeyMatch) {
-    const rawArr = stepsKeyMatch[1];
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    let endIdx = -1;
-    for (let i = 0; i < rawArr.length; i += 1) {
-      const ch = rawArr[i];
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === '\\') esc = true;
-        else if (ch === '"') inStr = false;
-      } else {
-        if (ch === '"') inStr = true;
-        else if (ch === '[') depth += 1;
-        else if (ch === ']') {
-          depth -= 1;
-          if (depth === 0) {
-            endIdx = i;
-            break;
-          }
-        }
-      }
-    }
-    if (endIdx !== -1) {
-      try {
-        const parsedArr = JSON.parse(escapeControlCharsInsideStrings(rawArr.slice(0, endIdx + 1)));
-        passosGuiados = sanitizeGuidedSteps(parsedArr);
-      } catch {
-        // mantém [] se array estiver corrompido
-      }
-    }
-  }
+  const rawSteps = extractBalancedArray(text, 'passosGuiados');
+  const rawActions = extractBalancedArray(text, 'acoes');
 
-  return { resposta, passosGuiados };
+  return {
+    resposta,
+    passosGuiados: sanitizeGuidedSteps(rawSteps),
+    acoes: sanitizeAjudaIaActions(rawActions),
+  };
 }
 
 /**
- * Faz parse estruturado de `{ resposta, passosGuiados }` a partir da saída da IA (Gemini ou NVIDIA NIM),
+ * Faz parse estruturado de `{ resposta, passosGuiados, acoes }` a partir da saída da IA (Gemini ou NVIDIA NIM),
  * com reparo automático de quirks comuns de LLMs e fallback seguro para texto puro.
  */
 export function parseAjudaIaLlmOutput(rawText: string): {
   resposta: string;
   passosGuiados: GuidedTourStep[];
+  acoes: AjudaIaAction[];
 } {
   const cleaned = stripThinkingTags(rawText || '').trim();
   if (!cleaned) {
     return {
       resposta: 'Não recebi conteúdo útil do modelo agora. Tente reformular sua pergunta.',
       passosGuiados: [],
+      acoes: [],
     };
   }
 
@@ -214,7 +380,9 @@ export function parseAjudaIaLlmOutput(rawText: string): {
     .replace(/\s*```$/i, '')
     .trim();
 
-  const tryParse = (candidate: string): { resposta: string; passosGuiados: GuidedTourStep[] } | null => {
+  const tryParse = (
+    candidate: string
+  ): { resposta: string; passosGuiados: GuidedTourStep[]; acoes: AjudaIaAction[] } | null => {
     const attempts = [candidate, escapeControlCharsInsideStrings(candidate)];
     for (const text of attempts) {
       try {
@@ -223,6 +391,7 @@ export function parseAjudaIaLlmOutput(rawText: string): {
           return {
             resposta: parsed.resposta.trim(),
             passosGuiados: sanitizeGuidedSteps(parsed.passosGuiados),
+            acoes: sanitizeAjudaIaActions(parsed.acoes),
           };
         }
         if (Array.isArray(parsed)) {
@@ -236,6 +405,7 @@ export function parseAjudaIaLlmOutput(rawText: string): {
             return {
               resposta: merged.resposta.trim(),
               passosGuiados: sanitizeGuidedSteps(merged.passosGuiados),
+              acoes: sanitizeAjudaIaActions(merged.acoes),
             };
           }
         }
@@ -275,5 +445,6 @@ export function parseAjudaIaLlmOutput(rawText: string): {
   return {
     resposta: cleaned,
     passosGuiados: [],
+    acoes: [],
   };
 }

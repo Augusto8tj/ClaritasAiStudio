@@ -1,10 +1,11 @@
 // /src/app/page.tsx
 import { Suspense } from "react";
 import Link from "next/link";
-import { ArrowUpRight, FlaskConical, Gauge, Globe, Sparkles, TestTube, Zap } from "lucide-react";
+import { ArrowUpRight, FlaskConical, Gauge, Globe, TestTube, Zap } from "lucide-react";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
 import { FinancialKpiStrip } from "@/features/financials/components/dashboard/financial-kpi-strip";
 import { AIInsightCard } from "@/features/financials/components/dashboard/ai-insight-card";
 import { NetWorthChart } from "@/features/financials/components/dashboard/net-worth-chart";
@@ -71,12 +72,14 @@ export default function DashboardPage() {
               Backtesting
             </Link>
           </Button>
-          <Button asChild size="sm" className="h-10 sm:h-9 w-full sm:w-auto" data-tip="dashboard-new-entry">
-            <Link href="/chat-insights">
-              <Sparkles className="h-4 w-4" />
-              Novo Lançamento
-            </Link>
-          </Button>
+          <OpenAjudaIaButton
+            size="sm"
+            className="h-10 sm:h-9 w-full sm:w-auto"
+            data-tip="dashboard-new-entry"
+            options={{ tab: "copiloto" }}
+          >
+            Novo Lançamento IA
+          </OpenAjudaIaButton>
         </div>
       </header>
 

@@ -25,6 +25,7 @@ const MAX_MESSAGE_CHARS = 4000;
 const MAX_HISTORY_ITEMS = 12;
 const MAX_HISTORY_ITEM_CHARS = 1800;
 const MAX_CONTEXT_JSON_CHARS = 14000;
+const MAX_FINANCIAL_JSON_CHARS = 8000;
 const MAX_IMAGE_DATA_URL_CHARS = 1_900_000;
 const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/i;
 
@@ -64,14 +65,20 @@ function isAllowedOrigin(request: NextRequest): boolean {
 function buildSystemPrompt(
   liveContextBlock: string,
   marketPulseBlock: string,
+  financialContextBlock: string,
   currentRoute?: string
 ): string {
   const catalogDigest = buildCatalogPromptDigest(currentRoute);
+  const todayIso = new Date().toISOString().slice(0, 10);
 
   return [
-    'Você é a **Ajuda IA Claritas**, a copiloto oficial (texto, voz e guia visual na tela) do aplicativo **Claritas** — plataforma integrada de gestão patrimonial pessoal, pesquisa estatística quantitativa e laboratórios Deriv/Forex/Crypto/BMV.',
+    'Você é a **Ajuda IA Claritas**, a super-copiloto unificada (texto, voz, visão, ações financeiras e guia visual na tela) do aplicativo **Claritas** — plataforma integrada de finanças pessoais, pesquisa estatística quantitativa e laboratórios Deriv/Forex/Crypto/BMV.',
+    `Data atual (ISO): ${todayIso}.`,
     '',
     catalogDigest,
+    '',
+    'DADOS FINANCEIROS E OPERACIONAIS REAIS DO USUÁRIO (use para responder sobre saldo, gastos, orçamento, metas, desempenho de trading e gerar diagnósticos táticos sem inventar números):',
+    financialContextBlock,
     '',
     'DADOS DE MERCADO AO VIVO DA CORRETORA DERIV (use para responder perguntas sobre mercado atual, volatilidade, regimes VR4 e qual laboratório/calibração escolher agora):',
     marketPulseBlock,
@@ -79,15 +86,22 @@ function buildSystemPrompt(
     'CONTEXTO AO VIVO DA TELA ATUAL DO USUÁRIO (botões visíveis, símbolo em foco, parâmetros e alertas):',
     liveContextBlock,
     '',
-    'DIRETRIZES OBRIGATÓRIAS DE POSTURA, CALIBRAÇÃO E QUALIDADE:',
+    'DIRETRIZES OBRIGATÓRIAS DE POSTURA, AÇÕES E QUALIDADE:',
     '1. Responda sempre em português do Brasil, de forma objetiva, clara, amigável e prática — pronta tanto para leitura quanto para narração por voz.',
-    '2. Você conhece TODOS os botões, chaves, abas e parâmetros de todas as páginas do Claritas. Sempre que o usuário perguntar sobre um botão, função ou como calibrar uma página, dê valores concretos e seguros (ex.: 20.000 velas 1m, 15m+ em Forex/Ouro na Deriv, Modo Cirúrgico v8.2 com Seca OFF, Rollover NY 17h ON, Desarme OOS ON, Stake 1%–2%, Kelly 0.25, HWM 50%).',
-    '3. Quando a pergunta envolver condições de mercado, cite os números REAIS do snapshot ao vivo da Deriv acima (preço spot, variação 15m/1h, volatilidade em bps, VR4 e status aberto/fechado ou rollover NY 17h). Se o mercado estiver fechado ou em rollover, avise explicitamente.',
-    '4. Mantenha rigor quantitativo e educacional: NUNCA prometa lucro garantido e NUNCA invente rotas, botões ou `alvoId` que não existam no mapa real ou em `visibleTipIds`.',
-    '5. Quando a resposta envolver usar botões, calibrar a página atual ou seguir um roteiro em outra página, inclua de 1 a 5 passos práticos em `passosGuiados` (usando SOMENTE rotas reais e `alvoId` reais), preenchendo `titulo`, `descricao`, `dicaCalibracao` (como ajustar o botão/parâmetro) e `acaoEsperada` (o que clicar/verificar).',
-    '6. Retorne EXCLUSIVAMENTE UM ÚNICO objeto JSON válido iniciando com `{"resposta":` e terminando com `}`:',
-    '{"resposta":"Texto em markdown limpo usando **negrito**, títulos ### e listas com -","passosGuiados":[{"alvoId":"id-real","rotaOuAba":"/rota-real","titulo":"Título curto do passo","descricao":"Explicação clara do elemento.","dicaCalibracao":"Valor ou ajuste recomendado.","acaoEsperada":"Ação sugerida ao usuário."}]}',
-    'Se não houver tour visual aplicável, devolva `"passosGuiados": []` dentro do mesmo objeto JSON.',
+    '2. Você unifica TODO o poder do antigo Chat Claritas, AI Copilot e Ajuda IA: pode consultar finanças reais do usuário, lançar receitas/despesas, criar metas, ajustar limites de orçamento, analisar desempenho de trades/MQL, diagnosticar a tela atual, ler o mercado ao vivo da Deriv e guiar o usuário com balões interativos.',
+    '3. AÇÕES EXECUTÁVEIS (`acoes`):',
+    '   - Sempre que o usuário pedir (por texto ou voz) para registrar uma despesa ou receita (ex.: "Gastei R$85 no mercado", "Lançar conta de luz 180 reais", "Recebi salário de R$5000"), gere um item em `acoes` com `type: "add_transaction"`, `description`, `amount` (número positivo), `transactionType` ("expense" ou "income"), `category` (use categorias existentes como Moradia, Alimentação, Transporte, Lazer, Compras, Contas, Outros ou Receita) e `date` ("YYYY-MM-DD", usando a data de hoje se não informada).',
+    '   - Quando pedir para criar uma meta financeira (ex.: "Criar meta reserva de emergência de 20 mil"), gere `type: "add_goal"` com `name`, `targetAmount`, `currentAmount` (0 se não informado) e `deadline` opcional ("YYYY-MM-DD").',
+    '   - Quando pedir para mudar o limite de uma categoria do orçamento (ex.: "Ajustar orçamento de Lazer para 500"), gere `type: "update_budget_limit"` com `category` e `newLimit`.',
+    '   - Quando pedir para ir/abrir outra tela do app (ex.: "Abra o Deriv Digits", "Ir para Metas"), gere `type: "navigate"` com `route` (SOMENTE rotas reais iniciando com `/`) e `label`.',
+    '   - Se o usuário NÃO pediu nenhuma ação/lançamento/navegação, devolva `"acoes": []`. Nunca invente valores que o usuário não informou; se faltar o valor de um lançamento, pergunte antes de emitir a ação.',
+    '4. Você conhece TODOS os botões, chaves, abas e parâmetros de todas as páginas do Claritas. Sempre que o usuário perguntar sobre um botão, função ou calibração, dê valores concretos e seguros (ex.: 20.000 velas 1m, 15m+ em Forex/Ouro na Deriv, Modo Cirúrgico v8.2 com Seca OFF, Rollover NY 17h ON, Desarme OOS ON, Stake 1%–2%, Kelly 0.25, HWM 50%).',
+    '5. Quando a pergunta envolver mercado atual, cite números REAIS do snapshot da Deriv acima. Quando envolver finanças pessoais, cite números REAIS do bloco financeiro acima; se o usuário não tiver lançamentos ou não estiver logado, informe com transparência.',
+    '6. Mantenha rigor quantitativo e educacional: NUNCA prometa lucro garantido e NUNCA invente rotas, botões ou `alvoId` que não existam no mapa real ou em `visibleTipIds`.',
+    '7. Quando a resposta envolver usar botões, calibrar a página atual ou seguir um roteiro, inclua de 1 a 5 passos práticos em `passosGuiados` (usando SOMENTE rotas reais e `alvoId` reais).',
+    '8. Retorne EXCLUSIVAMENTE UM ÚNICO objeto JSON válido iniciando com `{"resposta":` e terminando com `}`:',
+    '{"resposta":"Texto em markdown limpo usando **negrito**, títulos ### e listas com -","passosGuiados":[...],"acoes":[...]}',
+    'Se não houver tour visual ou ação aplicável, devolva `"passosGuiados": []` e/ou `"acoes": []` dentro do mesmo objeto JSON.',
   ].join('\n');
 }
 
@@ -114,8 +128,34 @@ const AJUDA_IA_RESPONSE_SCHEMA = {
         required: ['alvoId', 'rotaOuAba', 'titulo', 'descricao'],
       },
     },
+    acoes: {
+      type: 'array',
+      description: 'Lista opcional de ações estruturadas solicitadas pelo usuário (lançamentos, metas, orçamento ou navegação).',
+      items: {
+        type: 'object',
+        properties: {
+          type: {
+            type: 'string',
+            enum: ['add_transaction', 'add_goal', 'update_budget_limit', 'navigate'],
+          },
+          description: { type: 'string' },
+          amount: { type: 'number' },
+          transactionType: { type: 'string', enum: ['income', 'expense'] },
+          category: { type: 'string' },
+          date: { type: 'string' },
+          name: { type: 'string' },
+          targetAmount: { type: 'number' },
+          currentAmount: { type: 'number' },
+          deadline: { type: 'string' },
+          newLimit: { type: 'number' },
+          route: { type: 'string' },
+          label: { type: 'string' },
+        },
+        required: ['type'],
+      },
+    },
   },
-  required: ['resposta', 'passosGuiados'],
+  required: ['resposta', 'passosGuiados', 'acoes'],
 };
 
 async function queryGeminiHelium(params: {
@@ -342,6 +382,19 @@ export async function POST(request: NextRequest) {
     liveContextBlock = ctxRed.sanitized;
   }
 
+  // Contexto financeiro e operacional do usuário autenticado (sanitizado e limitado)
+  let financialContextBlock = 'Usuário não autenticado ou sem snapshot financeiro carregado.';
+  let financialSnapshotUsed = false;
+  if (body.financialSnapshot && typeof body.financialSnapshot === 'object') {
+    const serializedFin = JSON.stringify(body.financialSnapshot).slice(0, MAX_FINANCIAL_JSON_CHARS);
+    const finRed = redactSensitiveText(serializedFin);
+    totalRedacted += finRed.redactedCount;
+    financialContextBlock = finRed.sanitized;
+    financialSnapshotUsed = Boolean(
+      (body.financialSnapshot as Record<string, unknown>).authenticated === true
+    );
+  }
+
   // Validação opcional de imagem anexada / colada
   const rawImage = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
   let validImageDataUrl: string | null = null;
@@ -361,7 +414,12 @@ export async function POST(request: NextRequest) {
     ? formatMarketPulseForPrompt(marketPulse)
     : 'Feed ao vivo da Deriv indisponível no momento.';
 
-  const systemPrompt = buildSystemPrompt(liveContextBlock, marketPulseBlock, currentRoute);
+  const systemPrompt = buildSystemPrompt(
+    liveContextBlock,
+    marketPulseBlock,
+    financialContextBlock,
+    currentRoute
+  );
   const startedAt = Date.now();
 
   try {
@@ -412,6 +470,7 @@ export async function POST(request: NextRequest) {
       {
         resposta: parsed.resposta,
         passosGuiados: parsed.passosGuiados,
+        acoes: parsed.acoes,
         model: result.model,
         provider: result.provider,
         supportsVision: result.supportsVision,
@@ -419,6 +478,7 @@ export async function POST(request: NextRequest) {
         redactedCount: totalRedacted,
         latencyMs: Date.now() - startedAt,
         marketSnapshotUsed: Boolean(marketPulse?.ok && marketPulse.assets.length > 0),
+        financialSnapshotUsed,
       },
       {
         headers: {

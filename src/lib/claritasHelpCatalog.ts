@@ -352,10 +352,10 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
         howToCalibrate: 'Almeje taxa de poupança >= 20% antes de alocar capital em estratégias de maior variância.',
       },
       {
-        name: 'Botão Novo Lançamento',
+        name: 'Botão Novo Lançamento IA',
         alvoId: 'dashboard-new-entry',
-        whatItDoes: 'Direciona ao Chat Claritas para registrar receitas ou despesas em linguagem natural.',
-        howToCalibrate: 'Lance despesas no mesmo dia para que o cálculo de margem livre seja real.',
+        whatItDoes: 'Abre o Copiloto da Ajuda IA Claritas para registrar receitas, despesas, metas ou limites de orçamento por voz ou texto.',
+        howToCalibrate: 'Lance despesas no mesmo dia (por voz ou texto) para que o cálculo de margem livre seja real.',
       },
       {
         name: 'Atalho Backtesting Estatístico',
@@ -390,8 +390,8 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
           {
             alvoId: 'dashboard-new-entry',
             rotaOuAba: '/',
-            titulo: '2. Registrar Movimentações Rápidas',
-            descricao: 'Use este botão para lançar gastos e receitas via linguagem natural no Chat Claritas.',
+            titulo: '2. Registrar Movimentações por Voz ou Texto',
+            descricao: 'Use este botão para abrir a Ajuda IA Claritas e lançar gastos, receitas, metas ou limites de orçamento falando ou digitando.',
             dicaCalibracao: 'Manter os lançamentos atualizados evita decisões baseadas em caixa ilusório.',
           },
           {
@@ -426,9 +426,9 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
       },
       {
         alvoId: 'dashboard-new-entry',
-        label: 'Novo Lançamento',
-        description: 'Abre o Chat Claritas para lançar receitas ou despesas em linguagem natural.',
-        howToCalibrate: 'Ex.: "Despesa de R$ 85 com mercado hoje".',
+        label: 'Novo Lançamento IA',
+        description: 'Abre a Ajuda IA Claritas (Copiloto) para lançar receitas, despesas e metas por voz ou texto.',
+        howToCalibrate: 'Ex.: "Gastei R$ 85 no mercado hoje" ou "Cria uma meta de R$ 5.000 para reserva".',
       },
       {
         alvoId: 'dashboard-backtest-cta',
@@ -1294,14 +1294,14 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
     inputs: ['Transações sincronizadas da planilha'],
     outputs: ['Gráfico de despesas por categoria', 'Tabela de extrato com valores e datas'],
     strategies: ['Identificar categorias vilãs do orçamento para aumentar a taxa de poupança'],
-    nextRecommendedRoutes: ['/budget', '/goals', '/chat-insights'],
+    nextRecommendedRoutes: ['/budget', '/goals', '/'],
     calibrationPlaybook: 'Revise semanalmente as 3 maiores categorias de gasto e transforme o valor economizado em meta de aporte mensal.',
     tips: [
       {
         alvoId: 'analysis-add-cta',
-        label: 'Adicionar via Chat',
-        description: 'Abra o Chat Claritas para registrar novas receitas e despesas rapidamente.',
-        howToCalibrate: 'Sempre informe categoria e valor para manter o gráfico fiel.',
+        label: 'Lançar via Ajuda IA (Voz/Texto)',
+        description: 'Abre a Ajuda IA Claritas para registrar novas receitas, despesas ou ajustar limites por voz ou texto.',
+        howToCalibrate: 'Sempre informe valor e categoria na mesma frase para manter o gráfico fiel.',
       },
       {
         alvoId: 'analysis-chart',
@@ -1382,50 +1382,6 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
     ],
     quickSuggestions: [
       { theme: 'risco', label: 'Controlar exposição total aberta', prompt: 'Como monitorar minha exposição simultânea no Portfólio para evitar concentração de risco entre laboratórios?' },
-    ],
-  },
-  {
-    route: '/copilot',
-    section: 'Principal & Finanças',
-    title: 'AI Copilot',
-    stage: 'Gestão Patrimonial',
-    purpose: 'Painel dedicado de consultoria financeira e estratégica com IA.',
-    inputs: ['Perguntas estratégicas e perfil financeiro'],
-    outputs: ['Planos e orientações personalizadas'],
-    strategies: ['Alinhamento entre patrimônio pessoal e perfil de risco'],
-    nextRecommendedRoutes: ['/chat-insights', '/backtesting'],
-    tips: [
-      {
-        alvoId: 'copilot-dashboard',
-        label: 'Painel AI Copilot',
-        description: 'Consultoria estratégica dedicada para finanças pessoais e trading.',
-        howToCalibrate: 'Use para planejamentos de médio/longo prazo; use esta Ajuda IA Flutuante para calibração ao vivo na tela.',
-      },
-    ],
-    quickSuggestions: [
-      { theme: 'uso', label: 'Diferença para a Ajuda IA flutuante', prompt: 'Qual a diferença entre o AI Copilot, o Chat Claritas e esta Ajuda IA Flutuante?' },
-    ],
-  },
-  {
-    route: '/chat-insights',
-    section: 'Principal & Finanças',
-    title: 'Chat Claritas',
-    stage: 'Gestão Patrimonial',
-    purpose: 'Interface conversacional para registrar transações financeiras na planilha Google e consultar insights sobre seus gastos.',
-    inputs: ['Comandos em linguagem natural (ex.: "Adicione uma despesa de R$50 com transporte")'],
-    outputs: ['Lançamento registrado e respostas financeiras'],
-    strategies: ['Registro diário rápido para manter os indicadores do Painel sempre precisos'],
-    nextRecommendedRoutes: ['/', '/analysis', '/budget'],
-    tips: [
-      {
-        alvoId: 'chat-insights-panel',
-        label: 'Chat Claritas',
-        description: 'Envie comandos em linguagem natural para lançar receitas/despesas e obter insights.',
-        howToCalibrate: 'Inclua valor, categoria e se é receita ou despesa na mesma frase.',
-      },
-    ],
-    quickSuggestions: [
-      { theme: 'uso', label: 'Exemplos de comandos para lançar gastos', prompt: 'Dê exemplos de frases prontas para registrar receitas, contas fixas e despesas no Chat Claritas.' },
     ],
   },
   {

@@ -312,7 +312,7 @@ export default function HelpPage() {
                 Análise de Despesas
               </AccordionTrigger>
               <AccordionContent className="text-base leading-relaxed">
-                A página de <strong>Análise</strong> oferece um detalhamento dos seus gastos. O gráfico de pizza mostra a distribuição de suas despesas por categoria, enquanto a tabela exibe suas transações recentes. Para adicionar transações, use o <strong>Chat IA Claritas</strong> e peça, por exemplo, "Adicione um gasto de R$50 com Uber".
+                A página de <strong>Análise</strong> oferece um detalhamento dos seus gastos. O gráfico de pizza mostra a distribuição de suas despesas por categoria, enquanto a tabela exibe suas transações recentes. Para registrar movimentações, abra a <strong>Ajuda IA Claritas</strong> (botão flutuante no canto inferior direito) e fale ou digite, por exemplo: &ldquo;Gastei R$ 50 com Uber hoje&rdquo;.
               </AccordionContent>
             </AccordionItem>
 
@@ -336,13 +336,15 @@ export default function HelpPage() {
             
             <AccordionItem value="item-6">
               <AccordionTrigger className="text-lg font-semibold">
-                Chatbots com Inteligência Artificial
+                Ajuda IA Claritas (Copiloto Unificado por Voz e Texto)
               </AccordionTrigger>
               <AccordionContent className="text-base leading-relaxed space-y-2">
-                <p>O Claritas Copilot oferece dois assistentes de IA:</p>
+                <p>Toda a inteligência assistiva do aplicativo foi unificada no botão flutuante <strong>Ajuda IA</strong> (canto inferior direito), acessível em qualquer tela sem precisar trocar de aba:</p>
                 <ul className="list-disc pl-6 space-y-1">
-                  <li><strong>Chat com IA:</strong> Um chatbot para responder a perguntas gerais sobre finanças, conceitos de investimento, dicas de economia, etc.</li>
-                  <li><strong>Chat IA Claritas:</strong> Uma versão avançada da IA que pode <strong>acessar os dados do seu aplicativo</strong>. Use-a para perguntar sobre seu orçamento ("como estão meus gastos com lazer?"), obter insights, adicionar transações, criar metas ou até mesmo consultar a cotação de uma ação ("qual o preço de PETR4?").</li>
+                  <li><strong>Voz Bidirecional e Lançamentos Reais:</strong> Clique no microfone (ou digite) para lançar receitas e despesas (&ldquo;Gastei R$ 120 no mercado&rdquo;, &ldquo;Recebi R$ 3.500 de salário&rdquo;), criar metas (&ldquo;Cria uma meta de R$ 10.000 para reserva&rdquo;), ajustar limites do orçamento (&ldquo;Define limite de R$ 800 para alimentação&rdquo;) ou navegar entre telas.</li>
+                  <li><strong>Aba Copiloto &amp; Radar Estratégico Real:</strong> Mostra seus indicadores financeiros reais (Saldo, Receitas e Despesas), alertas dinâmicos de orçamento acima de 80%, progresso de metas, resumo de operações de trading e opção de <em>Auto-salvar</em> (ON/OFF) para confirmar ou salvar automaticamente cada comando.</li>
+                  <li><strong>Diagnóstico ao Vivo &amp; Pulso Deriv:</strong> Lê a tela atual e os dados de mercado ao vivo da corretora Deriv (Forex, Ouro, Cripto e Sintéticos) para orientar calibração de estratégias, risco e gestão de banca.</li>
+                  <li><strong>Balões Explicativos &amp; Roteiros Guiados:</strong> Ative balões contextuais sobre os controles da página atual ou siga roteiros passo a passo com destaque visual na tela.</li>
                 </ul>
               </AccordionContent>
             </AccordionItem>

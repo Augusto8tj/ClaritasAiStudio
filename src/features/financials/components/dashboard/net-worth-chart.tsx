@@ -10,7 +10,7 @@ import {
   YAxis,
   CartesianGrid,
 } from "recharts";
-import Link from "next/link";
+import { FINANCIAL_DATA_UPDATED_EVENT, openAjudaIa } from "@/lib/ajudaIaEvents";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getTransactions } from "@/services/financial-data-service";
 import type { Transaction } from "@/lib/types";
@@ -97,6 +97,11 @@ export function NetWorthChart() {
 
   useEffect(() => {
     fetchData();
+    const handleUpdated = () => {
+      void fetchData();
+    };
+    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
+    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
   }, [fetchData]);
 
   const latestValue = data[data.length - 1]?.netWorth ?? 0;
@@ -147,13 +152,17 @@ export function NetWorthChart() {
           <div className="flex h-[300px] w-full flex-col items-center justify-center gap-3 text-center px-4">
             <p className="text-sm font-medium text-foreground">Sem histórico patrimonial neste ano</p>
             <p className="text-xs text-muted-foreground max-w-sm">
-              Registre sua primeira receita ou despesa pelo Chat Claritas ou pela aba Análise para visualizar a curva acumulada.
+              Registre sua primeira receita ou despesa por voz ou texto na Ajuda IA Claritas para visualizar a curva acumulada.
             </p>
-            <Button asChild variant="outline" size="sm" className="mt-1">
-              <Link href="/chat-insights">
-                Registrar lançamento
-                <ArrowUpRight className="ml-1.5 h-3.5 w-3.5" />
-              </Link>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-1"
+              onClick={() => openAjudaIa({ tab: "copiloto" })}
+            >
+              Registrar lançamento com Ajuda IA
+              <ArrowUpRight className="ml-1.5 h-3.5 w-3.5" />
             </Button>
           </div>
         </CardContent>

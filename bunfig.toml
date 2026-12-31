@@ -2,4 +2,3 @@
 prefer = "offline"
 dev = false
 peer = false
-networkConcurrency = 8

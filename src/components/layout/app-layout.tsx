@@ -72,6 +72,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { SuporteIAWidget } from "@/components/help/SuporteIAWidget";
+import { openAjudaIa } from "@/lib/ajudaIaEvents";
 import { OfflineIndicator, PWAInstallButton } from "@/components/pwa/pwa-install-controls";
 
 interface NavItem {
@@ -89,8 +90,6 @@ const primaryNavItems: NavItem[] = [
   { href: "/budget", icon: PiggyBank, label: "Orçamento", section: "Finanças" },
   { href: "/goals", icon: Target, label: "Metas", section: "Finanças" },
   { href: "/portfolio", icon: Briefcase, label: "Portfólio", section: "Finanças" },
-  { href: "/copilot", icon: Brain, label: "AI Copilot", section: "Finanças" },
-  { href: "/chat-insights", icon: Sparkles, label: "Chat Claritas", section: "Finanças" },
 ];
 
 const quantSuiteNavItems: NavItem[] = [
@@ -328,12 +327,12 @@ const mobileBottomTabs: {
   href?: string;
   label: string;
   icon: LucideIcon;
-  action?: "menu";
+  action?: "menu" | "ajuda-ia";
 }[] = [
   { href: "/", label: "Painel", icon: LayoutDashboard },
   { href: "/apex-hft-lab", label: "Apex HFT", icon: Gauge },
   { href: "/backtesting", label: "Backtest", icon: FlaskConical },
-  { href: "/chat-insights", label: "Chat IA", icon: Sparkles },
+  { label: "Ajuda IA", icon: Sparkles, action: "ajuda-ia" },
   { label: "Menu", icon: Layers, action: "menu" },
 ];
 
@@ -349,6 +348,22 @@ function MobileBottomNav() {
       <div className="grid grid-cols-5 items-center h-[3.75rem] px-1">
         {mobileBottomTabs.map((tab) => {
           const Icon = tab.icon;
+          if (tab.action === "ajuda-ia") {
+            return (
+              <button
+                key="mobile-ajuda-ia-trigger"
+                type="button"
+                onClick={() => openAjudaIa({ tab: "chat" })}
+                className="flex flex-col items-center justify-center min-h-[44px] rounded-xl gap-0.5 transition-colors active:scale-95 text-primary hover:text-primary/90"
+                aria-label="Abrir Ajuda IA Claritas"
+              >
+                <Icon className="h-5 w-5" />
+                <span className="text-[10px] font-medium leading-none tracking-tight">
+                  {tab.label}
+                </span>
+              </button>
+            );
+          }
           if (tab.action === "menu") {
             return (
               <button

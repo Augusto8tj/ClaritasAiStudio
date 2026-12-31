@@ -13,6 +13,7 @@ import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
 import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
+import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
 
 function BalanceSkeleton() {
   return (
@@ -55,6 +56,11 @@ export function MonthlyBalance() {
 
   useEffect(() => {
     fetchSummary();
+    const handleUpdated = () => {
+      void fetchSummary();
+    };
+    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
+    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
   }, [fetchSummary]);
 
   if (loading) {

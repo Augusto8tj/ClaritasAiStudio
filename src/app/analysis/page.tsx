@@ -1,8 +1,7 @@
 // /src/app/analysis/page.tsx
-import Link from "next/link";
-import { Sparkles } from "lucide-react";
 import { SpendingChart } from "@/components/analysis/spending-chart";
 import { TransactionsTable } from "@/components/analysis/transactions-table";
+import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
 import {
   Card,
   CardContent,
@@ -10,7 +9,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
 
 export default function AnalysisPage() {
   return (
@@ -27,12 +25,15 @@ export default function AnalysisPage() {
             Distribuição de gastos por categoria e extrato completo de lançamentos do ciclo.
           </p>
         </div>
-        <Button asChild size="sm" variant="outline" className="h-10 sm:h-9 w-full sm:w-auto shrink-0" data-tip="analysis-add-cta">
-          <Link href="/chat-insights">
-            <Sparkles className="h-4 w-4" />
-            Adicionar via Chat Claritas
-          </Link>
-        </Button>
+        <OpenAjudaIaButton
+          size="sm"
+          variant="outline"
+          className="h-10 sm:h-9 w-full sm:w-auto shrink-0"
+          data-tip="analysis-add-cta"
+          options={{ tab: "copiloto" }}
+        >
+          Lançar via Ajuda IA (Voz ou Texto)
+        </OpenAjudaIaButton>
       </header>
 
       <Card data-tip="analysis-chart">
