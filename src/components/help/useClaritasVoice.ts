@@ -57,8 +57,13 @@ export function getClaritasVoiceShortLabel(voice: ClaritasVoiceOption): string {
 }
 
 const STORAGE_KEY_AUTO_SPEAK = 'claritas_help_auto_speak_v1';
+const STORAGE_KEY_HANDS_FREE = 'claritas_help_hands_free_v1';
 const STORAGE_KEY_VOICE = 'claritas_help_voice_v2';
 const LEGACY_STORAGE_KEY_VOICE = 'claritas_help_voice_v1';
+
+const DEFAULT_SILENCE_AUTO_SEND_MS = 2000;
+const SILENCE_COUNTDOWN_VISIBLE_AFTER_MS = 350;
+const MIN_SPEECH_HOLD_MS = 200;
 
 function sanitizeClientSpeech(raw: string, maxChars = 1400): string {
   const cleaned = (raw || '')
@@ -202,10 +207,22 @@ interface BrowserSpeechRecognition {
   abort: () => void;
 }
 
+export interface ClaritasSpeakOptions {
+  onEnded?: () => void;
+}
+
+export interface ClaritasRecordingOptions {
+  /** Tempo de silêncio após a fala para enviar automaticamente (ms). Padrão: 2000ms. Use 0 para desativar. */
+  autoStopOnSilenceMs?: number;
+  /** Disparado quando a gravação encerra sem fala compreensível (útil no modo sem mãos). */
+  onEmpty?: () => void;
+}
+
 export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
   const preferGeminiAudio = options?.preferGeminiAudio !== false;
 
   const [autoSpeak, setAutoSpeakState] = useState(false);
+  const [handsFreeMode, setHandsFreeModeState] = useState(false);
   const [selectedVoice, setSelectedVoiceState] = useState<ClaritasVoiceOption>(
     DEFAULT_CLARITAS_VOICE
   );
@@ -218,31 +235,42 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     'free-neural' | 'gemini' | 'browser' | null
   >(null);
 
-  // Estado STT (Microfone)
+  // Estado STT (Microfone + Detecção de Silêncio 2s)
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [micLevel, setMicLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [hasDetectedSpeech, setHasDetectedSpeech] = useState(false);
+  const [silenceCountdownMs, setSilenceCountdownMs] = useState<number | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
 
-  // Refs de mídia
+  // Refs de mídia TTS
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioObjectUrlRef = useRef<string | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const browserVoicesRef = useRef<SpeechSynthesisVoice[]>([]);
-  const browserSpeakTokenRef = useRef<number>(0);
+  const speakTokenRef = useRef<number>(0);
 
+  // Refs de mídia STT + VAD
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafLevelRef = useRef<number | null>(null);
   const recTimerRef = useRef<number | null>(null);
+  const silenceWatchdogRef = useRef<number | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const cancelledRecRef = useRef(false);
+  const isRecordingRef = useRef(false);
   const liveTranscriptRef = useRef('');
+  const hasSpokenRef = useRef(false);
+  const speechStartAtRef = useRef(0);
+  const lastSpeechAtRef = useRef(0);
+  const noiseFloorRef = useRef(0.008);
+  const autoStopTriggeredRef = useRef(false);
   const onTranscribedCallbackRef = useRef<((text: string) => void) | null>(null);
+  const onEmptyCallbackRef = useRef<(() => void) | null>(null);
 
   // Carrega preferências salvas e pré-carrega vozes do navegador para o fallback
   useEffect(() => {
@@ -250,6 +278,9 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     try {
       const savedAuto = window.localStorage.getItem(STORAGE_KEY_AUTO_SPEAK);
       if (savedAuto === '1') setAutoSpeakState(true);
+
+      const savedHandsFree = window.localStorage.getItem(STORAGE_KEY_HANDS_FREE);
+      if (savedHandsFree === '1') setHandsFreeModeState(true);
 
       const savedV2 = window.localStorage.getItem(STORAGE_KEY_VOICE);
       if (savedV2 && CLARITAS_VOICE_OPTIONS.some((v) => v.id === savedV2)) {
@@ -291,6 +322,15 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     }
   }, []);
 
+  const setHandsFreeMode = useCallback((next: boolean) => {
+    setHandsFreeModeState(next);
+    try {
+      window.localStorage.setItem(STORAGE_KEY_HANDS_FREE, next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const setSelectedVoice = useCallback((v: ClaritasVoiceOption) => {
     setSelectedVoiceState(v);
     try {
@@ -301,15 +341,24 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
   }, []);
 
   const stopSpeaking = useCallback(() => {
-    browserSpeakTokenRef.current += 1;
+    speakTokenRef.current += 1;
     if (ttsAbortRef.current) {
       ttsAbortRef.current.abort();
       ttsAbortRef.current = null;
     }
     if (audioElRef.current) {
-      audioElRef.current.pause();
-      audioElRef.current.src = '';
+      const el = audioElRef.current;
       audioElRef.current = null;
+      // Remove handlers ANTES de limpar src para evitar disparo indevido de onerror (voz duplicada)
+      el.onended = null;
+      el.onerror = null;
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore
+      }
     }
     if (audioObjectUrlRef.current) {
       URL.revokeObjectURL(audioObjectUrlRef.current);
@@ -327,7 +376,7 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
   }, []);
 
   const speakWithBrowserFallback = useCallback(
-    (plainText: string, id: string, rate: number) => {
+    (plainText: string, id: string, rate: number, onEnded?: () => void) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         setVoiceError('Seu navegador não oferece suporte à síntese de voz.');
         setSpeakingId(null);
@@ -335,7 +384,7 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
       }
       try {
         window.speechSynthesis.cancel();
-        const token = ++browserSpeakTokenRef.current;
+        const token = ++speakTokenRef.current;
         const availableVoices =
           browserVoicesRef.current.length > 0
             ? browserVoicesRef.current
@@ -351,9 +400,10 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
         setSpeakingId(id);
 
         const speakChunkAt = (index: number) => {
-          if (browserSpeakTokenRef.current !== token) return;
+          if (speakTokenRef.current !== token) return;
           if (index >= chunks.length) {
             setSpeakingId((curr) => (curr === id ? null : curr));
+            onEnded?.();
             return;
           }
           const utterance = new SpeechSynthesisUtterance(chunks[index]);
@@ -361,13 +411,17 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
           utterance.rate = rate;
           if (ptVoice) utterance.voice = ptVoice;
           utterance.onend = () => {
-            if (browserSpeakTokenRef.current === token) {
+            if (speakTokenRef.current === token) {
               speakChunkAt(index + 1);
             }
           };
-          utterance.onerror = () => {
-            if (browserSpeakTokenRef.current === token) {
+          utterance.onerror = (ev) => {
+            if (speakTokenRef.current === token) {
               setSpeakingId((curr) => (curr === id ? null : curr));
+              const errType = (ev as unknown as { error?: string })?.error;
+              if (errType !== 'interrupted' && errType !== 'canceled') {
+                onEnded?.();
+              }
             }
           };
           window.speechSynthesis.speak(utterance);
@@ -387,7 +441,8 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
       rawText: string,
       id: string,
       overrideRate?: number,
-      overrideVoice?: ClaritasVoiceOption
+      overrideVoice?: ClaritasVoiceOption,
+      speakOptions?: ClaritasSpeakOptions
     ) => {
       if (!rawText || !rawText.trim()) return;
       // Toggle: clicar novamente no mesmo item interrompe a fala
@@ -405,6 +460,7 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
 
       // Motor Neural PT-BR Gratuito (servidor /api/ajuda-ia/tts) sempre ativo, salvo escolha explícita offline
       if (voiceChoice !== 'browser-local') {
+        const token = ++speakTokenRef.current;
         const controller = new AbortController();
         ttsAbortRef.current = controller;
         setIsGeneratingAudio(true);
@@ -422,6 +478,11 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
             signal: controller.signal,
           });
 
+          if (speakTokenRef.current !== token) {
+            setIsGeneratingAudio(false);
+            return;
+          }
+
           if (res.ok) {
             const data = (await res.json()) as {
               audioBase64?: string;
@@ -429,6 +490,12 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
               provider?: string;
               rateApplied?: boolean;
             };
+
+            if (speakTokenRef.current !== token) {
+              setIsGeneratingAudio(false);
+              return;
+            }
+
             if (data.audioBase64) {
               const binaryStr = window.atob(data.audioBase64);
               const bytes = new Uint8Array(binaryStr.length);
@@ -444,12 +511,36 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
               audio.playbackRate = data.rateApplied ? 1.0 : rate;
               audioElRef.current = audio;
 
+              let finishedNormally = false;
+
               audio.onended = () => {
+                if (finishedNormally || speakTokenRef.current !== token) return;
+                finishedNormally = true;
+                audio.onended = null;
+                audio.onerror = null;
                 stopSpeaking();
+                speakOptions?.onEnded?.();
               };
+
               audio.onerror = () => {
+                if (finishedNormally || speakTokenRef.current !== token) return;
+                // Se o áudio já chegou praticamente ao final, considera concluído sem disparar voz de backup
+                if (
+                  Number.isFinite(audio.duration) &&
+                  audio.duration > 0 &&
+                  audio.currentTime >= audio.duration - 0.25
+                ) {
+                  finishedNormally = true;
+                  audio.onended = null;
+                  audio.onerror = null;
+                  stopSpeaking();
+                  speakOptions?.onEnded?.();
+                  return;
+                }
+                audio.onended = null;
+                audio.onerror = null;
                 stopSpeaking();
-                speakWithBrowserFallback(plain, id, rate);
+                speakWithBrowserFallback(plain, id, rate, speakOptions?.onEnded);
               };
 
               setIsGeneratingAudio(false);
@@ -461,21 +552,34 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
             }
           }
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError') {
+          if ((err as Error)?.name === 'AbortError' || speakTokenRef.current !== token) {
             setIsGeneratingAudio(false);
             return;
           }
-          // cai suavemente para voz aprimorada do navegador abaixo
+          // Se falhou ao iniciar reprodução, limpa handlers antes de cair para voz do navegador
+          if (audioElRef.current) {
+            audioElRef.current.onended = null;
+            audioElRef.current.onerror = null;
+            audioElRef.current = null;
+          }
+          if (audioObjectUrlRef.current) {
+            URL.revokeObjectURL(audioObjectUrlRef.current);
+            audioObjectUrlRef.current = null;
+          }
         } finally {
           setIsGeneratingAudio(false);
           if (ttsAbortRef.current === controller) {
             ttsAbortRef.current = null;
           }
         }
+
+        if (speakTokenRef.current !== token) {
+          return;
+        }
       }
 
       // Fallback confiável em pt-BR no navegador (com ranking de vozes e fatiamento por frases)
-      speakWithBrowserFallback(plain, id, rate);
+      speakWithBrowserFallback(plain, id, rate, speakOptions?.onEnded);
     },
     [
       isGeneratingAudio,
@@ -487,7 +591,7 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     ]
   );
 
-  // Limpeza completa da captura de microfone
+  // Limpeza completa da captura de microfone e watchdog de silêncio
   const cleanupRecordingResources = useCallback(() => {
     if (rafLevelRef.current !== null) {
       window.cancelAnimationFrame(rafLevelRef.current);
@@ -496,6 +600,10 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     if (recTimerRef.current !== null) {
       window.clearInterval(recTimerRef.current);
       recTimerRef.current = null;
+    }
+    if (silenceWatchdogRef.current !== null) {
+      window.clearInterval(silenceWatchdogRef.current);
+      silenceWatchdogRef.current = null;
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => undefined);
@@ -513,19 +621,97 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
       }
       speechRecRef.current = null;
     }
+    isRecordingRef.current = false;
+    hasSpokenRef.current = false;
+    speechStartAtRef.current = 0;
+    lastSpeechAtRef.current = 0;
+    autoStopTriggeredRef.current = false;
     setMicLevel(0);
     setRecordingSeconds(0);
+    setHasDetectedSpeech(false);
+    setSilenceCountdownMs(null);
   }, []);
 
+  const stopRecording = useCallback(() => {
+    if (!isRecordingRef.current) return;
+    cancelledRecRef.current = false;
+    if (silenceWatchdogRef.current !== null) {
+      window.clearInterval(silenceWatchdogRef.current);
+      silenceWatchdogRef.current = null;
+    }
+    setSilenceCountdownMs(null);
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      mediaRecorderRef.current.stop();
+      mediaRecorderRef.current = null;
+    } else if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        cleanupRecordingResources();
+        setIsRecording(false);
+      }
+    } else {
+      cleanupRecordingResources();
+      setIsRecording(false);
+    }
+  }, [cleanupRecordingResources]);
+
   const startRecording = useCallback(
-    async (onTranscribed: (text: string) => void) => {
-      if (isRecording || isTranscribing) return;
+    async (
+      onTranscribed: (text: string) => void,
+      recOptions?: ClaritasRecordingOptions
+    ) => {
+      if (isRecordingRef.current || isTranscribing) return;
       stopSpeaking();
       setVoiceError(null);
       setInterimTranscript('');
+      setHasDetectedSpeech(false);
+      setSilenceCountdownMs(null);
       liveTranscriptRef.current = '';
       cancelledRecRef.current = false;
+      hasSpokenRef.current = false;
+      speechStartAtRef.current = 0;
+      lastSpeechAtRef.current = 0;
+      noiseFloorRef.current = 0.008;
+      autoStopTriggeredRef.current = false;
       onTranscribedCallbackRef.current = onTranscribed;
+      onEmptyCallbackRef.current = recOptions?.onEmpty ?? null;
+
+      const silenceLimitMs =
+        typeof recOptions?.autoStopOnSilenceMs === 'number'
+          ? recOptions.autoStopOnSilenceMs
+          : DEFAULT_SILENCE_AUTO_SEND_MS;
+
+      const startSilenceWatchdog = () => {
+        if (silenceLimitMs <= 0) return;
+        if (silenceWatchdogRef.current !== null) {
+          window.clearInterval(silenceWatchdogRef.current);
+        }
+        silenceWatchdogRef.current = window.setInterval(() => {
+          if (!isRecordingRef.current || cancelledRecRef.current) return;
+          if (!hasSpokenRef.current || lastSpeechAtRef.current <= 0) {
+            setSilenceCountdownMs(null);
+            return;
+          }
+          const silentFor = performance.now() - lastSpeechAtRef.current;
+          if (silentFor >= silenceLimitMs) {
+            if (!autoStopTriggeredRef.current) {
+              autoStopTriggeredRef.current = true;
+              setSilenceCountdownMs(0);
+              stopRecording();
+            }
+          } else if (silentFor >= SILENCE_COUNTDOWN_VISIBLE_AFTER_MS) {
+            setSilenceCountdownMs(Math.max(0, Math.round(silenceLimitMs - silentFor)));
+          } else {
+            setSilenceCountdownMs(null);
+          }
+        }, 100);
+      };
 
       // 1. Tenta SpeechRecognition em paralelo para prévia ao vivo em PT-BR (e fallback offline gratuito)
       const SpeechRecCtor =
@@ -553,6 +739,11 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
               }
             }
             const combined = `${finalAccum}${interim}`.trim();
+            if (combined && combined !== liveTranscriptRef.current) {
+              hasSpokenRef.current = true;
+              lastSpeechAtRef.current = performance.now();
+              setHasDetectedSpeech(true);
+            }
             liveTranscriptRef.current = combined;
             setInterimTranscript(combined);
           };
@@ -563,10 +754,14 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
           };
           rec.onend = () => {
             if (asPrimary && !cancelledRecRef.current) {
+              const text = liveTranscriptRef.current.trim();
               setIsRecording(false);
               cleanupRecordingResources();
-              const text = liveTranscriptRef.current.trim();
-              if (text) onTranscribedCallbackRef.current?.(text);
+              if (text) {
+                onTranscribedCallbackRef.current?.(text);
+              } else {
+                onEmptyCallbackRef.current?.();
+              }
             }
           };
           speechRecRef.current = rec;
@@ -588,7 +783,7 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
           mediaStreamRef.current = stream;
 
-          // Medidor real de nível de voz via Web Audio AnalyserNode
+          // Medidor real de nível de voz + detector de atividade vocal (VAD) para pausa de 2s
           try {
             const ctx = new AudioContext();
             audioCtxRef.current = ctx;
@@ -607,11 +802,40 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
               }
               const rms = Math.sqrt(sumSq / dataArray.length);
               setMicLevel(Math.min(1, rms * 4.2));
+
+              // Calibra piso de ruído ambiente antes do início da fala
+              if (!hasSpokenRef.current && rms < 0.035) {
+                noiseFloorRef.current = noiseFloorRef.current * 0.94 + rms * 0.06;
+              }
+              const speechThreshold = Math.min(
+                0.085,
+                Math.max(0.022, noiseFloorRef.current * 2.4)
+              );
+              const now = performance.now();
+              if (rms >= speechThreshold) {
+                if (speechStartAtRef.current === 0) {
+                  speechStartAtRef.current = now;
+                }
+                if (
+                  hasSpokenRef.current ||
+                  now - speechStartAtRef.current >= MIN_SPEECH_HOLD_MS ||
+                  rms >= speechThreshold * 1.85
+                ) {
+                  if (!hasSpokenRef.current) {
+                    hasSpokenRef.current = true;
+                    setHasDetectedSpeech(true);
+                  }
+                  lastSpeechAtRef.current = now;
+                }
+              } else if (!hasSpokenRef.current) {
+                speechStartAtRef.current = 0;
+              }
+
               rafLevelRef.current = window.requestAnimationFrame(tickLevel);
             };
             tickLevel();
           } catch {
-            // sem medidor visual, gravação segue normal
+            // sem medidor visual, gravação segue normal com SpeechRecognition
           }
 
           const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -641,7 +865,10 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
             cleanupRecordingResources();
             setIsRecording(false);
 
-            if (wasCancelled || chunks.length === 0) return;
+            if (wasCancelled || chunks.length === 0) {
+              if (!wasCancelled) onEmptyCallbackRef.current?.();
+              return;
+            }
 
             setIsTranscribing(true);
             try {
@@ -664,6 +891,8 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
               }
               if (fallbackTranscript) {
                 onTranscribedCallbackRef.current?.(fallbackTranscript);
+              } else if (onEmptyCallbackRef.current) {
+                onEmptyCallbackRef.current();
               } else {
                 setVoiceError(
                   'Não foi possível entender o áudio. Fale mais perto do microfone e tente novamente.'
@@ -672,6 +901,8 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
             } catch {
               if (fallbackTranscript) {
                 onTranscribedCallbackRef.current?.(fallbackTranscript);
+              } else if (onEmptyCallbackRef.current) {
+                onEmptyCallbackRef.current();
               } else {
                 setVoiceError('Falha ao transcrever o áudio gravado.');
               }
@@ -683,13 +914,15 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
 
           mediaRecorderRef.current = recorder;
           recorder.start(250);
+          isRecordingRef.current = true;
           setIsRecording(true);
           setRecordingSeconds(0);
           recTimerRef.current = window.setInterval(() => {
             setRecordingSeconds((s) => s + 1);
           }, 1000);
+          startSilenceWatchdog();
 
-          // Também ativa reconhecimento leve para mostrar legenda instantânea enquanto grava
+          // Também ativa reconhecimento leve para mostrar legenda instantânea e reforçar detecção de fala
           startBrowserRecognition(false);
           return;
         } catch (err) {
@@ -709,36 +942,19 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
       // Fallback puro via Web SpeechRecognition
       const started = startBrowserRecognition(true);
       if (started) {
+        isRecordingRef.current = true;
         setIsRecording(true);
         setRecordingSeconds(0);
         recTimerRef.current = window.setInterval(() => {
           setRecordingSeconds((s) => s + 1);
         }, 1000);
+        startSilenceWatchdog();
       } else {
         setVoiceError('Seu navegador não suporta gravação de voz ou reconhecimento de fala.');
       }
     },
-    [cleanupRecordingResources, isRecording, isTranscribing, preferGeminiAudio, stopSpeaking]
+    [cleanupRecordingResources, isTranscribing, preferGeminiAudio, stopRecording, stopSpeaking]
   );
-
-  const stopRecording = useCallback(() => {
-    if (!isRecording) return;
-    cancelledRecRef.current = false;
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        speechRecRef.current?.stop();
-      } catch {
-        // ignore
-      }
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current = null;
-    } else if (speechRecRef.current) {
-      speechRecRef.current.stop();
-    } else {
-      cleanupRecordingResources();
-      setIsRecording(false);
-    }
-  }, [cleanupRecordingResources, isRecording]);
 
   const cancelRecording = useCallback(() => {
     cancelledRecRef.current = true;
@@ -763,6 +979,8 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
   return {
     autoSpeak,
     setAutoSpeak,
+    handsFreeMode,
+    setHandsFreeMode,
     selectedVoice,
     setSelectedVoice,
     playbackRate,
@@ -777,6 +995,8 @@ export function useClaritasVoice(options?: { preferGeminiAudio?: boolean }) {
     recordingSeconds,
     micLevel,
     interimTranscript,
+    hasDetectedSpeech,
+    silenceCountdownMs,
     voiceError,
     setVoiceError,
     startRecording,

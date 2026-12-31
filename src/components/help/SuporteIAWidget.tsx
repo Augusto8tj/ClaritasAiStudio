@@ -12,6 +12,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  AudioLines,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -334,9 +335,38 @@ export function SuporteIAWidget() {
     preferGeminiAudio: status?.supportsGeminiAudio !== false,
   });
 
+  // Sessão ativa de conversa natural sem mãos (liga ao clicar; pausa de 2s envia e volta a ouvir após resposta)
+  const [handsFreeSessionActive, setHandsFreeSessionActive] = useState(false);
+  const handsFreeSessionRef = useRef(false);
+  const isOpenRef = useRef(false);
+  const handsFreeRelistenTimerRef = useRef<number | null>(null);
+  const emptyVoiceTurnsRef = useRef(0);
+  const startVoiceTurnRef = useRef<(() => void) | null>(null);
+
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  useEffect(() => {
+    handsFreeSessionRef.current = handsFreeSessionActive;
+  }, [handsFreeSessionActive]);
+
+  const clearHandsFreeTimer = useCallback(() => {
+    if (handsFreeRelistenTimerRef.current !== null) {
+      window.clearTimeout(handsFreeRelistenTimerRef.current);
+      handsFreeRelistenTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearHandsFreeTimer();
+    };
+  }, [clearHandsFreeTimer]);
 
   const btnDragRef = useRef<{
     pointerId: number;
@@ -1036,9 +1066,18 @@ export function SuporteIAWidget() {
           });
         }
 
-        // Auto-fala resposta se o usuário enviou por voz ou ativou Auto-Voz
-        if (options?.speakReply || options?.fromVoice || voice.autoSpeak) {
-          void voice.speak(replyText, assistantId);
+        // Auto-fala resposta se o usuário enviou por voz, ativou Auto-Voz ou está em conversa sem mãos
+        if (options?.speakReply || options?.fromVoice || voice.autoSpeak || handsFreeSessionRef.current) {
+          void voice.speak(replyText, assistantId, undefined, undefined, {
+            onEnded: () => {
+              if (!handsFreeSessionRef.current || !isOpenRef.current) return;
+              clearHandsFreeTimer();
+              handsFreeRelistenTimerRef.current = window.setTimeout(() => {
+                if (!handsFreeSessionRef.current || !isOpenRef.current) return;
+                startVoiceTurnRef.current?.();
+              }, 450);
+            },
+          });
         }
       } catch (err) {
         setErrorBanner(
@@ -1053,6 +1092,7 @@ export function SuporteIAWidget() {
     [
       attachedImage,
       autoExecuteActions,
+      clearHandsFreeTimer,
       executeAjudaAction,
       fetchFinancialSnapshot,
       financialSnapshot,
@@ -1130,11 +1170,20 @@ export function SuporteIAWidget() {
     setBalloonsActive(next);
   };
 
-  const handleMicToggle = useCallback(() => {
-    if (voice.isRecording) {
-      voice.stopRecording();
-    } else {
-      void voice.startRecording((transcribedText) => {
+  const stopHandsFreeSession = useCallback(() => {
+    clearHandsFreeTimer();
+    handsFreeSessionRef.current = false;
+    emptyVoiceTurnsRef.current = 0;
+    setHandsFreeSessionActive(false);
+    voice.cancelRecording();
+    voice.stopSpeaking();
+  }, [clearHandsFreeTimer, voice]);
+
+  const startVoiceTurn = useCallback(() => {
+    clearHandsFreeTimer();
+    void voice.startRecording(
+      (transcribedText) => {
+        emptyVoiceTurnsRef.current = 0;
         if (transcribedText.trim()) {
           void sendQuery(transcribedText, {
             includeAttachedImage: true,
@@ -1142,9 +1191,58 @@ export function SuporteIAWidget() {
             speakReply: true,
           });
         }
-      });
+      },
+      {
+        autoStopOnSilenceMs: 2000,
+        onEmpty: () => {
+          if (!handsFreeSessionRef.current || !isOpenRef.current) return;
+          emptyVoiceTurnsRef.current += 1;
+          if (emptyVoiceTurnsRef.current <= 3) {
+            voice.setVoiceError(null);
+            clearHandsFreeTimer();
+            handsFreeRelistenTimerRef.current = window.setTimeout(() => {
+              if (!handsFreeSessionRef.current || !isOpenRef.current) return;
+              startVoiceTurnRef.current?.();
+            }, 650);
+          } else {
+            handsFreeSessionRef.current = false;
+            setHandsFreeSessionActive(false);
+            voice.setVoiceError(
+              'Modo sem mãos pausado após silêncio prolongado. Clique no ícone de ondas para retomar.'
+            );
+          }
+        },
+      }
+    );
+  }, [clearHandsFreeTimer, sendQuery, voice]);
+
+  useEffect(() => {
+    startVoiceTurnRef.current = startVoiceTurn;
+  }, [startVoiceTurn]);
+
+  const handleToggleHandsFree = useCallback(() => {
+    if (handsFreeSessionRef.current) {
+      stopHandsFreeSession();
+      return;
     }
-  }, [sendQuery, voice]);
+    setIsOpen(true);
+    setActiveTab('chat');
+    voice.setHandsFreeMode(true);
+    voice.setAutoSpeak(true);
+    voice.setVoiceError(null);
+    emptyVoiceTurnsRef.current = 0;
+    handsFreeSessionRef.current = true;
+    setHandsFreeSessionActive(true);
+    startVoiceTurn();
+  }, [startVoiceTurn, stopHandsFreeSession, voice]);
+
+  const handleMicToggle = useCallback(() => {
+    if (voice.isRecording) {
+      voice.stopRecording();
+    } else {
+      startVoiceTurn();
+    }
+  }, [startVoiceTurn, voice]);
 
   // Escuta evento global `claritas:open-ajuda-ia` para abrir o copiloto de qualquer página/botão
   useEffect(() => {
@@ -1327,6 +1425,29 @@ export function SuporteIAWidget() {
               </Button>
               <Button
                 type="button"
+                variant={handsFreeSessionActive ? 'secondary' : 'ghost'}
+                size="icon"
+                onClick={handleToggleHandsFree}
+                className={`h-8 w-8 sm:h-7 sm:w-7 ${
+                  handsFreeSessionActive
+                    ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/15 ring-1 ring-emerald-500/40'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+                title={
+                  handsFreeSessionActive
+                    ? 'Conversa natural sem mãos ativa (clique para encerrar)'
+                    : 'Ativar conversa natural sem mãos (pausa de 2s envia e volta a ouvir)'
+                }
+                aria-label={
+                  handsFreeSessionActive
+                    ? 'Encerrar conversa natural sem mãos'
+                    : 'Iniciar conversa natural sem mãos'
+                }
+              >
+                <AudioLines className={`h-3.5 w-3.5 ${handsFreeSessionActive ? 'animate-pulse' : ''}`} />
+              </Button>
+              <Button
+                type="button"
                 variant={voice.autoSpeak ? 'secondary' : 'ghost'}
                 size="icon"
                 onClick={() => {
@@ -1369,7 +1490,7 @@ export function SuporteIAWidget() {
                 variant="ghost"
                 size="icon"
                 onClick={() => {
-                  voice.stopSpeaking();
+                  stopHandsFreeSession();
                   setIsOpen(false);
                 }}
                 className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
@@ -1540,14 +1661,12 @@ export function SuporteIAWidget() {
                   <Button
                     type="button"
                     size="sm"
-                    onClick={() => {
-                      setActiveTab('chat');
-                      handleMicToggle();
-                    }}
+                    variant={handsFreeSessionActive ? 'destructive' : 'default'}
+                    onClick={handleToggleHandsFree}
                     className="h-8 text-[11.5px] whitespace-nowrap"
                   >
-                    <Mic className="h-3.5 w-3.5 mr-1.5" />
-                    Falar Lançamento
+                    <AudioLines className="h-3.5 w-3.5 mr-1.5" />
+                    {handsFreeSessionActive ? 'Encerrar Sem Mãos' : 'Conversa Sem Mãos'}
                   </Button>
                   <Button
                     type="button"
@@ -2445,61 +2564,145 @@ export function SuporteIAWidget() {
 
               {/* Rodapé: Gravação de Voz + Print + Campo de Mensagem */}
               <div className="border-t border-border/80 bg-background/85 p-3 space-y-2 shrink-0">
-                {/* Barra ativa de gravação ou transcrição de voz */}
-                {(voice.isRecording || voice.isTranscribing) && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/8 px-2.5 py-2 text-xs">
+                {/* Barra ativa de Conversa Sem Mãos quando Claritas está pensando ou falando */}
+                {handsFreeSessionActive && !voice.isRecording && !voice.isTranscribing && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 text-xs">
                     <div className="flex items-center gap-2 min-w-0">
-                      {voice.isTranscribing ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
-                      ) : (
-                        <span className="inline-flex h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
-                      )}
+                      <AudioLines className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 animate-pulse shrink-0" />
                       <div className="min-w-0">
-                        <p className="font-medium text-foreground tabular-nums">
-                          {voice.isTranscribing
-                            ? 'Transcrevendo sua fala…'
-                            : `Ouvindo você · ${formatRecordingTimer(voice.recordingSeconds)}`}
+                        <p className="font-medium text-foreground truncate">
+                          {isSending
+                            ? 'Sem mãos · Pensando na resposta…'
+                            : voice.isGeneratingAudio
+                              ? 'Sem mãos · Preparando voz…'
+                              : voice.speakingId
+                                ? 'Sem mãos · Claritas falando…'
+                                : 'Sem mãos · Retomando escuta…'}
                         </p>
-                        {voice.interimTranscript && (
-                          <p className="text-[11px] text-muted-foreground truncate">
-                            “{voice.interimTranscript}”
-                          </p>
-                        )}
+                        <p className="text-[10.5px] text-muted-foreground truncate">
+                          {voice.speakingId
+                            ? 'O microfone reabre automaticamente ao terminar'
+                            : 'Pausa de 2s envia sua fala automaticamente'}
+                        </p>
                       </div>
                     </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {voice.speakingId && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={startVoiceTurn}
+                          className="h-7 px-2 text-[11px] whitespace-nowrap"
+                          title="Interromper a fala da Claritas e falar agora"
+                        >
+                          Falar agora
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={stopHandsFreeSession}
+                        className="h-7 px-2 text-[11px] text-destructive hover:text-destructive whitespace-nowrap"
+                      >
+                        Encerrar
+                      </Button>
+                    </div>
+                  </div>
+                )}
 
-                    {voice.isRecording && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {/* Medidor real de nível de entrada do microfone */}
-                        <div className="flex items-end gap-0.5 h-4 w-7" aria-hidden="true">
-                          {[0.25, 0.5, 0.75, 1].map((threshold, idx) => (
-                            <span
-                              key={idx}
-                              className="w-1 rounded-full bg-primary transition-transform"
-                              style={{
-                                height: `${Math.max(25, Math.min(100, Math.round(voice.micLevel * 100 * (idx % 2 === 0 ? 1 : 0.85))))}%`,
-                                opacity: voice.micLevel >= threshold * 0.2 ? 1 : 0.25,
-                              }}
-                            />
-                          ))}
+                {/* Barra ativa de gravação ou transcrição de voz (com detecção de pausa de 2s) */}
+                {(voice.isRecording || voice.isTranscribing) && (
+                  <div className="rounded-lg border border-primary/35 bg-primary/8 px-2.5 py-2 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {voice.isTranscribing ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                        ) : (
+                          <span
+                            className={`inline-flex h-2.5 w-2.5 rounded-full animate-pulse shrink-0 ${
+                              handsFreeSessionActive ? 'bg-emerald-500' : 'bg-rose-500'
+                            }`}
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-medium text-foreground tabular-nums">
+                            {voice.isTranscribing
+                              ? 'Transcrevendo sua fala…'
+                              : voice.silenceCountdownMs !== null
+                                ? `Respondendo em ${(voice.silenceCountdownMs / 1000).toFixed(1)}s…`
+                                : handsFreeSessionActive
+                                  ? voice.hasDetectedSpeech
+                                    ? `Sem mãos · Ouvindo · ${formatRecordingTimer(voice.recordingSeconds)}`
+                                    : `Sem mãos · Pode falar · ${formatRecordingTimer(voice.recordingSeconds)}`
+                                  : `Ouvindo você · ${formatRecordingTimer(voice.recordingSeconds)}`}
+                          </p>
+                          {voice.interimTranscript ? (
+                            <p className="text-[11px] text-muted-foreground truncate">
+                              “{voice.interimTranscript}”
+                            </p>
+                          ) : (
+                            !voice.isTranscribing && (
+                              <p className="text-[10.5px] text-muted-foreground truncate">
+                                Pausa de 2s envia automaticamente
+                              </p>
+                            )
+                          )}
                         </div>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={voice.cancelRecording}
-                          className="h-7 px-2 text-[11px]"
-                        >
-                          Cancelar
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          onClick={voice.stopRecording}
-                          className="h-7 px-2.5 text-[11px]"
-                        >
-                          Enviar
-                        </Button>
+                      </div>
+
+                      {voice.isRecording && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {/* Medidor real de nível de entrada do microfone */}
+                          <div className="flex items-end gap-0.5 h-4 w-7" aria-hidden="true">
+                            {[0.25, 0.5, 0.75, 1].map((threshold, idx) => (
+                              <span
+                                key={idx}
+                                className="w-1 rounded-full bg-primary transition-transform"
+                                style={{
+                                  height: `${Math.max(25, Math.min(100, Math.round(voice.micLevel * 100 * (idx % 2 === 0 ? 1 : 0.85))))}%`,
+                                  opacity: voice.micLevel >= threshold * 0.2 ? 1 : 0.25,
+                                }}
+                              />
+                            ))}
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              if (handsFreeSessionActive) {
+                                stopHandsFreeSession();
+                              } else {
+                                voice.cancelRecording();
+                              }
+                            }}
+                            className="h-7 px-2 text-[11px]"
+                          >
+                            {handsFreeSessionActive ? 'Encerrar' : 'Cancelar'}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={voice.stopRecording}
+                            className="h-7 px-2.5 text-[11px]"
+                          >
+                            Enviar
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Barra visual da contagem regressiva de 2 segundos de pausa */}
+                    {voice.isRecording && voice.silenceCountdownMs !== null && (
+                      <div className="h-1 w-full rounded-full bg-primary/15 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 transition-[width] duration-100 ease-linear"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, Math.round(((2000 - voice.silenceCountdownMs) / 2000) * 100)))}%`,
+                          }}
+                        />
                       </div>
                     )}
                   </div>
@@ -2561,6 +2764,31 @@ export function SuporteIAWidget() {
 
                   <Button
                     type="button"
+                    variant={handsFreeSessionActive ? 'default' : 'outline'}
+                    size="icon"
+                    disabled={isSending && !handsFreeSessionActive}
+                    onClick={handleToggleHandsFree}
+                    className={`h-9 w-9 shrink-0 ${
+                      handsFreeSessionActive
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                        : ''
+                    }`}
+                    title={
+                      handsFreeSessionActive
+                        ? 'Encerrar conversa natural sem mãos'
+                        : 'Conversa natural sem mãos (pausa de 2s envia e volta a ouvir)'
+                    }
+                    aria-label={
+                      handsFreeSessionActive
+                        ? 'Encerrar conversa natural sem mãos'
+                        : 'Iniciar conversa natural sem mãos'
+                    }
+                  >
+                    <AudioLines className={`h-4 w-4 ${handsFreeSessionActive ? 'animate-pulse' : ''}`} />
+                  </Button>
+
+                  <Button
+                    type="button"
                     variant={voice.isRecording ? 'destructive' : 'outline'}
                     size="icon"
                     disabled={isSending || voice.isTranscribing}
@@ -2568,10 +2796,10 @@ export function SuporteIAWidget() {
                     className="h-9 w-9 shrink-0"
                     title={
                       voice.isRecording
-                        ? 'Parar gravação e enviar pergunta falada'
-                        : 'Falar pergunta com a Claritas por voz'
+                        ? 'Enviar fala agora (ou aguarde 2s de pausa)'
+                        : 'Falar pergunta com a Claritas por voz (pausa de 2s envia)'
                     }
-                    aria-label={voice.isRecording ? 'Parar gravação de voz' : 'Falar com a Claritas'}
+                    aria-label={voice.isRecording ? 'Enviar gravação de voz' : 'Falar com a Claritas'}
                   >
                     {voice.isTranscribing ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
