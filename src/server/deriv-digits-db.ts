@@ -12,7 +12,15 @@ import {
 } from './deriv-digits-policy';
 
 function openSqliteDatabase(location: string): NodeDatabaseSync {
-  const req = createRequire(import.meta.url);
+  const builtin = (
+    process as unknown as {
+      getBuiltinModule?: (id: string) => { DatabaseSync?: new (loc: string) => NodeDatabaseSync };
+    }
+  ).getBuiltinModule?.('node:sqlite');
+  if (builtin?.DatabaseSync) {
+    return new builtin.DatabaseSync(location);
+  }
+  const req = createRequire(path.resolve(process.cwd(), 'package.json'));
   const mod = req('node:' + 'sqlite') as {
     DatabaseSync: new (loc: string) => NodeDatabaseSync;
   };
