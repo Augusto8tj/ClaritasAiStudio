@@ -117,6 +117,7 @@ import {
   type QuantTradeEngineVoteSnapshot,
 } from '@/features/trading/services/quant-study-report';
 import { openAjudaIa } from '@/lib/ajudaIaEvents';
+import { registerQuantCommandHandler } from '@/lib/quantCommandBridge';
 
 export type QuantStrikeTab = 'desk' | 'backtest' | 'forex' | 'radar';
 
@@ -693,6 +694,8 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         arenaVotes?: { id: ArenaEngineId; vote: ArenaVoteDirection }[];
         engineVoteSnapshots?: QuantTradeEngineVoteSnapshot[];
         championLabel?: string | null;
+        directionOverride?: 'rise' | 'fall';
+        stakeOverride?: number;
       }
     ): Promise<boolean> => {
       if (isPlacingOrder) return false;
@@ -707,7 +710,24 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         return false;
       }
 
-      const plan = override?.plan ?? executionPlan;
+      const basePlan = override?.plan ?? executionPlan;
+      const plan = override?.directionOverride
+        ? {
+            ...basePlan,
+            direction: override.directionOverride,
+            contractType: (basePlan.contractType.startsWith('MULT')
+              ? override.directionOverride === 'rise'
+                ? 'MULTUP'
+                : 'MULTDOWN'
+              : basePlan.contractType.startsWith('RESET')
+                ? override.directionOverride === 'rise'
+                  ? 'RESETCALL'
+                  : 'RESETPUT'
+                : override.directionOverride === 'rise'
+                  ? 'CALL'
+                  : 'PUT') as typeof basePlan.contractType,
+          }
+        : basePlan;
 
       if (mode !== 'manual' && !sessionGate.allowed) {
         return false;
@@ -722,7 +742,10 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         return false;
       }
 
-      const safeStake = Math.max(0.35, Number(riskPolicy.stakeUsd) || 1);
+      const safeStake = Math.max(
+        0.35,
+        Number(override?.stakeOverride ?? riskPolicy.stakeUsd) || 1
+      );
       setIsPlacingOrder(true);
 
       try {
@@ -1742,6 +1765,287 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     });
   }, [clearActiveContracts, toast]);
 
+  // Ponte direta com a Ajuda IA Claritas (altera estado React, abas, contas, Auto-Arena e executa ordens Demo com segurança)
+  const quantBridgeLatestRef = useRef({
+    accountType,
+    isConnected,
+    activeSymbol,
+    dispatchOrder,
+    handleToggleAutoArena,
+    handleToggleAutoPilot,
+    handleManualScalpSell,
+    handleRunOpportunityScan,
+    handleRunHfBacktest,
+    liveContracts,
+    setActiveSymbol,
+    setAccountType,
+    setActiveTab,
+    setRiskPolicy,
+    setScalpPolicy,
+    setArenaConfig,
+    setPendingRealArmMode,
+    setRealConfirmOpen,
+    pushDecision,
+    toast,
+  });
+  quantBridgeLatestRef.current = {
+    accountType,
+    isConnected,
+    activeSymbol,
+    dispatchOrder,
+    handleToggleAutoArena,
+    handleToggleAutoPilot,
+    handleManualScalpSell,
+    handleRunOpportunityScan,
+    handleRunHfBacktest,
+    liveContracts,
+    setActiveSymbol,
+    setAccountType,
+    setActiveTab,
+    setRiskPolicy,
+    setScalpPolicy,
+    setArenaConfig,
+    setPendingRealArmMode,
+    setRealConfirmOpen,
+    pushDecision,
+    toast,
+  };
+
+  useEffect(() => {
+    return registerQuantCommandHandler(async (req) => {
+      const ctx = quantBridgeLatestRef.current;
+      const p = req.params || {};
+      const changes: string[] = [];
+
+      // Aplica ajustes de parâmetros (antes de qualquer execução)
+      if (p.tab) {
+        ctx.setActiveTab(p.tab);
+        changes.push(`aba ${p.tab}`);
+      }
+      if (p.symbol) {
+        ctx.setActiveSymbol(p.symbol);
+        changes.push(`ativo ${p.symbol}`);
+      }
+      if (p.accountType && p.accountType !== ctx.accountType) {
+        ctx.setAccountType(p.accountType);
+        changes.push(`conta ${p.accountType.toUpperCase()}`);
+      }
+
+      const riskUpdates: Partial<QuantRiskPolicy> = {};
+      if (typeof p.stakeUsd === 'number') {
+        riskUpdates.stakeUsd = Math.max(0.35, p.stakeUsd);
+        changes.push(`stake $${riskUpdates.stakeUsd}`);
+      }
+      if (typeof p.minConfidence === 'number') {
+        riskUpdates.minConfidence = Math.max(50, Math.min(95, p.minConfidence));
+        changes.push(`confiança ≥ ${riskUpdates.minConfidence}%`);
+      }
+      if (typeof p.maxDailyLossUsd === 'number') {
+        riskUpdates.maxDailyLossUsd = Math.max(1, p.maxDailyLossUsd);
+        changes.push(`stop diário $${riskUpdates.maxDailyLossUsd}`);
+      }
+      if (typeof p.dailyProfitTargetUsd === 'number') {
+        riskUpdates.dailyProfitTargetUsd = Math.max(1, p.dailyProfitTargetUsd);
+        changes.push(`alvo diário $${riskUpdates.dailyProfitTargetUsd}`);
+      }
+      if (typeof p.minEvPct === 'number') {
+        riskUpdates.minEvPct = p.minEvPct;
+        changes.push(`EV mín ${riskUpdates.minEvPct}%`);
+      }
+      if (typeof p.cooldownSeconds === 'number') {
+        riskUpdates.cooldownSeconds = Math.max(5, Math.min(300, p.cooldownSeconds));
+        changes.push(`cooldown ${riskUpdates.cooldownSeconds}s`);
+      }
+      if (p.windowMode) {
+        riskUpdates.windowMode = p.windowMode;
+        changes.push(`janela ${p.windowMode}`);
+      }
+      if (p.contractMode) {
+        riskUpdates.contractMode = p.contractMode;
+        changes.push(`contrato ${p.contractMode}`);
+      }
+      if (typeof p.preferScalpable === 'boolean') {
+        riskUpdates.preferScalpable = p.preferScalpable;
+        changes.push(`priorizar scalp ${p.preferScalpable ? 'ON' : 'OFF'}`);
+      }
+      if (Object.keys(riskUpdates).length > 0) {
+        ctx.setRiskPolicy((prev) => ({ ...prev, ...riskUpdates }));
+      }
+
+      const scalpUpdates: Partial<ScalpPolicy> = {};
+      if (typeof p.scalpEnabled === 'boolean') {
+        scalpUpdates.enabled = p.scalpEnabled;
+        changes.push(`auto-scalp ${p.scalpEnabled ? 'ON' : 'OFF'}`);
+      }
+      if (typeof p.takeProfitPct === 'number') {
+        scalpUpdates.takeProfitPct = Math.max(5, Math.min(200, p.takeProfitPct));
+        changes.push(`alvo scalp ${scalpUpdates.takeProfitPct}%`);
+      }
+      if (typeof p.trailingArmPct === 'number') {
+        scalpUpdates.trailingArmPct = Math.max(5, Math.min(100, p.trailingArmPct));
+        changes.push(`arma trailing ${scalpUpdates.trailingArmPct}%`);
+      }
+      if (typeof p.trailingStepPct === 'number') {
+        scalpUpdates.trailingStepPct = Math.max(3, Math.min(50, p.trailingStepPct));
+        changes.push(`recuo trailing ${scalpUpdates.trailingStepPct}%`);
+      }
+      if (typeof p.maxMultiplierHoldSec === 'number') {
+        scalpUpdates.maxMultiplierHoldSec = Math.max(30, Math.min(900, p.maxMultiplierHoldSec));
+        changes.push(`teto mult ${Math.round(scalpUpdates.maxMultiplierHoldSec / 60)} min`);
+      }
+      if (Object.keys(scalpUpdates).length > 0) {
+        ctx.setScalpPolicy((prev) => ({ ...prev, ...scalpUpdates }));
+      }
+
+      const arenaUpdates: Partial<typeof DEFAULT_ARENA_CONFIG> = {};
+      if (typeof p.minConsensusPct === 'number') {
+        arenaUpdates.minConsensusPct = Math.max(50, Math.min(90, p.minConsensusPct));
+        changes.push(`consenso ≥ ${arenaUpdates.minConsensusPct}%`);
+      }
+      if (typeof p.minQuorum === 'number') {
+        arenaUpdates.minQuorum = Math.max(2, Math.min(5, p.minQuorum));
+        changes.push(`quórum ${arenaUpdates.minQuorum}/5`);
+      }
+      if (typeof p.cycleIntervalSec === 'number') {
+        arenaUpdates.cycleIntervalSec = Math.max(4, Math.min(30, p.cycleIntervalSec));
+        changes.push(`intervalo ${arenaUpdates.cycleIntervalSec}s`);
+      }
+      if (typeof p.autoSwitchAsset === 'boolean') {
+        arenaUpdates.autoSwitchAsset = p.autoSwitchAsset;
+        changes.push(`auto-trocar ativo ${p.autoSwitchAsset ? 'ON' : 'OFF'}`);
+      }
+      if (Object.keys(arenaUpdates).length > 0) {
+        ctx.setArenaConfig((prev) => ({ ...prev, ...arenaUpdates }));
+      }
+
+      const effectiveAccount = p.accountType || ctx.accountType;
+      const summaryPrefix = changes.length > 0 ? `Ajustado (${changes.join(', ')}). ` : '';
+
+      if (req.op === 'set_params') {
+        if (changes.length > 0) {
+          ctx.pushDecision('research', 'Parâmetros ajustados pela Ajuda IA', changes.join(' · '));
+        }
+        return {
+          ok: true,
+          message:
+            changes.length > 0
+              ? `Quant Strike Suite atualizada: ${changes.join(', ')}.`
+              : 'Nenhum parâmetro alterado.',
+        };
+      }
+
+      if (req.op === 'run_radar_scan') {
+        if (!ctx.isConnected) {
+          return { ok: false, message: 'Conecte-se à Deriv para varrer oportunidades ao vivo.' };
+        }
+        ctx.setActiveTab('radar');
+        void ctx.handleRunOpportunityScan();
+        return { ok: true, message: `${summaryPrefix}Varredura multi-ativos iniciada ao vivo na Deriv.` };
+      }
+
+      if (req.op === 'run_backtest') {
+        void ctx.handleRunHfBacktest();
+        return { ok: true, message: `${summaryPrefix}Backtest rápido HF iniciado para ${p.symbol || ctx.activeSymbol || 'ativo atual'}.` };
+      }
+
+      if (req.op === 'close_open_positions') {
+        const ids = Object.keys(ctx.liveContracts).map(Number).filter(Boolean);
+        if (ids.length === 0) {
+          return { ok: true, message: 'Nenhuma posição aberta para encerrar no scalp agora.' };
+        }
+        for (const cid of ids) {
+          void ctx.handleManualScalpSell(cid);
+        }
+        return { ok: true, message: `Solicitada saída imediata no scalp para ${ids.length} posição(ões).` };
+      }
+
+      if (req.op === 'stop_auto_arena') {
+        ctx.handleToggleAutoArena(false);
+        return { ok: true, message: `${summaryPrefix}Auto-Arena pausada.` };
+      }
+
+      if (req.op === 'stop_autopilot') {
+        ctx.handleToggleAutoPilot(false);
+        return { ok: true, message: `${summaryPrefix}Piloto Automático pausado.` };
+      }
+
+      if (req.op === 'start_auto_arena') {
+        if (!ctx.isConnected) {
+          return { ok: false, message: 'Conecte sua conta Deriv primeiro para iniciar a Auto-Arena.' };
+        }
+        ctx.setActiveTab('desk');
+        if (effectiveAccount === 'real') {
+          ctx.setPendingRealArmMode('arena');
+          ctx.setRealConfirmOpen(true);
+          return {
+            ok: true,
+            message: `${summaryPrefix}Por segurança em Conta REAL, abri a confirmação manual da Auto-Arena na tela.`,
+          };
+        }
+        ctx.handleToggleAutoArena(true);
+        return { ok: true, message: `${summaryPrefix}Auto-Arena Unificada iniciada em conta DEMO.` };
+      }
+
+      if (req.op === 'start_autopilot') {
+        if (!ctx.isConnected) {
+          return { ok: false, message: 'Conecte sua conta Deriv primeiro para iniciar o Piloto Automático.' };
+        }
+        ctx.setActiveTab('desk');
+        if (effectiveAccount === 'real') {
+          ctx.setPendingRealArmMode('pilot');
+          ctx.setRealConfirmOpen(true);
+          return {
+            ok: true,
+            message: `${summaryPrefix}Por segurança em Conta REAL, abri a confirmação manual do Piloto Automático na tela.`,
+          };
+        }
+        ctx.handleToggleAutoPilot(true);
+        return { ok: true, message: `${summaryPrefix}Piloto Automático armado em conta DEMO.` };
+      }
+
+      if (req.op === 'execute_order') {
+        if (!ctx.isConnected) {
+          return {
+            ok: false,
+            message: `${summaryPrefix}Conecte sua conta Deriv (Demo ou Real) para enviar a ordem.`,
+          };
+        }
+        if (effectiveAccount === 'real') {
+          ctx.setActiveTab('desk');
+          ctx.toast({
+            title: 'Confirmação manual necessária (REAL)',
+            description: 'Parâmetros prontos na Quant Strike Suite. Clique em "Executar Ordem Agora (REAL)" para enviar.',
+          });
+          return {
+            ok: true,
+            message: `${summaryPrefix}Parâmetros prontos em conta REAL. Por segurança, dê o clique final em "Executar Ordem Agora (REAL)".`,
+          };
+        }
+        ctx.setActiveTab('desk');
+        // Aguarda um instante se trocou de ativo/conta antes de cotar a proposta
+        if (p.symbol || p.accountType) {
+          await new Promise((r) => window.setTimeout(r, 450));
+        }
+        const ok = await ctx.dispatchOrder('manual', {
+          directionOverride:
+            p.direction === 'rise' || p.direction === 'fall' ? p.direction : undefined,
+          stakeOverride: typeof p.stakeUsd === 'number' ? p.stakeUsd : undefined,
+        });
+        return ok
+          ? {
+              ok: true,
+              message: `${summaryPrefix}Ordem executada com sucesso em conta DEMO (${p.direction === 'rise' ? 'ALTA/CALL' : p.direction === 'fall' ? 'QUEDA/PUT' : 'direção automática'})!`,
+            }
+          : {
+              ok: false,
+              message: `${summaryPrefix}A Deriv recusou ou não foi possível enviar a ordem agora. Verifique o log de auditoria na tela.`,
+            };
+      }
+
+      return { ok: false, message: 'Comando não reconhecido pela Quant Strike Suite.' };
+    });
+  }, []);
+
   return (
     <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-5">
       {/* Cabeçalho Executivo */}
@@ -2244,8 +2548,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
               {/* Ajustes Rápidos da Competição */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 items-end">
                 <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Consenso Mín (%)</Label>
+                  <Label htmlFor="quant-arena-consensus" className="text-[11px] text-muted-foreground">Consenso Mín (%)</Label>
                   <Input
+                    id="quant-arena-consensus"
                     type="number"
                     min={50}
                     max={90}
@@ -2260,8 +2565,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Quórum Mín (de 5)</Label>
+                  <Label htmlFor="quant-arena-quorum" className="text-[11px] text-muted-foreground">Quórum Mín (de 5)</Label>
                   <Input
+                    id="quant-arena-quorum"
                     type="number"
                     min={2}
                     max={5}
@@ -2276,8 +2582,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">Intervalo Rodada (s)</Label>
+                  <Label htmlFor="quant-arena-interval" className="text-[11px] text-muted-foreground">Intervalo Rodada (s)</Label>
                   <Input
+                    id="quant-arena-interval"
                     type="number"
                     min={4}
                     max={30}
@@ -2443,8 +2750,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                   {/* Parâmetros compactos do Auto-Scalp */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-border/60">
                     <div className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">Alvo Scalp (%)</Label>
+                      <Label htmlFor="quant-scalp-tp" className="text-[11px] text-muted-foreground">Alvo Scalp (%)</Label>
                       <Input
+                        id="quant-scalp-tp"
                         type="number"
                         min={10}
                         max={200}
@@ -2459,8 +2767,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">Arma Trailing (%)</Label>
+                      <Label htmlFor="quant-scalp-arm" className="text-[11px] text-muted-foreground">Arma Trailing (%)</Label>
                       <Input
+                        id="quant-scalp-arm"
                         type="number"
                         min={5}
                         max={100}
@@ -2475,8 +2784,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">Recuo Trailing (%)</Label>
+                      <Label htmlFor="quant-scalp-step" className="text-[11px] text-muted-foreground">Recuo Trailing (%)</Label>
                       <Input
+                        id="quant-scalp-step"
                         type="number"
                         min={3}
                         max={50}
@@ -2491,8 +2801,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">Teto Mult (min ≤ 15)</Label>
+                      <Label htmlFor="quant-scalp-maxhold" className="text-[11px] text-muted-foreground">Teto Mult (min ≤ 15)</Label>
                       <Input
+                        id="quant-scalp-maxhold"
                         type="number"
                         min={1}
                         max={15}
@@ -2686,8 +2997,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 </CardHeader>
                 <CardContent className="space-y-3.5">
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Janela de Duração Permitida</Label>
+                    <Label htmlFor="quant-window-mode" className="text-xs">Janela de Duração Permitida</Label>
                     <select
+                      id="quant-window-mode"
                       value={riskPolicy.windowMode}
                       onChange={(e) =>
                         setRiskPolicy((p) => ({
@@ -2704,8 +3016,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Seleção de Tipo de Contrato</Label>
+                    <Label htmlFor="quant-contract-mode" className="text-xs">Seleção de Tipo de Contrato</Label>
                     <select
+                      id="quant-contract-mode"
                       value={riskPolicy.contractMode}
                       onChange={(e) =>
                         setRiskPolicy((p) => ({
@@ -2724,8 +3037,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
 
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <Label className="text-xs">Stake (USD)</Label>
+                      <Label htmlFor="quant-stake-usd" className="text-xs">Stake (USD)</Label>
                       <Input
+                        id="quant-stake-usd"
                         type="number"
                         step="0.5"
                         min={0.35}
@@ -2740,8 +3054,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">Confiança Mín (%)</Label>
+                      <Label htmlFor="quant-min-confidence" className="text-xs">Confiança Mín (%)</Label>
                       <Input
+                        id="quant-min-confidence"
                         type="number"
                         min={50}
                         max={95}
@@ -2756,8 +3071,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">Stop Diário ($)</Label>
+                      <Label htmlFor="quant-max-daily-loss" className="text-xs">Stop Diário ($)</Label>
                       <Input
+                        id="quant-max-daily-loss"
                         type="number"
                         min={1}
                         value={riskPolicy.maxDailyLossUsd}
@@ -2771,8 +3087,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">Alvo Diário ($)</Label>
+                      <Label htmlFor="quant-daily-profit-target" className="text-xs">Alvo Diário ($)</Label>
                       <Input
+                        id="quant-daily-profit-target"
                         type="number"
                         min={1}
                         value={riskPolicy.dailyProfitTargetUsd}
@@ -2786,8 +3103,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">EV Mín Auto (%)</Label>
+                      <Label htmlFor="quant-min-ev" className="text-xs">EV Mín Auto (%)</Label>
                       <Input
+                        id="quant-min-ev"
                         type="number"
                         step="0.5"
                         value={riskPolicy.minEvPct}
@@ -2801,8 +3119,9 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       />
                     </div>
                     <div className="space-y-1">
-                      <Label className="text-xs">Cooldown (seg)</Label>
+                      <Label htmlFor="quant-cooldown-sec" className="text-xs">Cooldown (seg)</Label>
                       <Input
+                        id="quant-cooldown-sec"
                         type="number"
                         min={5}
                         max={300}

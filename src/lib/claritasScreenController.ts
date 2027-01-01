@@ -210,6 +210,31 @@ function readElementLabel(el: Element): string {
   return '';
 }
 
+const FIELD_SYNONYMS: Record<string, string[]> = {
+  stake: ['valor', 'aposta', 'entrada', 'lote', 'usd'],
+  stop: ['loss', 'perda', 'limite', 'diario', 'drawdown'],
+  loss: ['stop', 'perda'],
+  alvo: ['target', 'meta', 'gain', 'profit', 'lucro'],
+  target: ['alvo', 'meta', 'profit'],
+  scalp: ['tp', 'take', 'profit', 'alvo'],
+  confianca: ['confidence', 'minima', 'min'],
+  consenso: ['consensus', 'quorum'],
+  ativo: ['symbol', 'par', 'moeda', 'asset'],
+  tempo: ['duracao', 'duration', 'prazo', 'intervalo', 'janela'],
+  limite: ['teto', 'budget', 'orcamento'],
+  descricao: ['titulo', 'nome', 'item'],
+  categoria: ['grupo', 'tipo'],
+};
+
+function expandSynonyms(tokens: string[]): string[] {
+  const out = new Set<string>(tokens);
+  for (const tok of tokens) {
+    const syns = FIELD_SYNONYMS[tok];
+    if (syns) syns.forEach((s) => out.add(s));
+  }
+  return Array.from(out);
+}
+
 function scoreMatch(candidateText: string, query: string): number {
   const normCand = normalizeText(candidateText);
   const normQuery = normalizeText(query);
@@ -224,17 +249,22 @@ function scoreMatch(candidateText: string, query: string): number {
   const cTokens = tokenize(normCand);
   if (qTokens.length === 0 || cTokens.length === 0) return 0;
 
+  const cExpanded = expandSynonyms(cTokens);
   let matched = 0;
+  let exactMatched = 0;
   for (const qt of qTokens) {
     if (cTokens.some((ct) => ct === qt || ct.startsWith(qt) || qt.startsWith(ct))) {
       matched += 1;
+      exactMatched += 1;
+    } else if (cExpanded.some((ct) => ct === qt || ct.startsWith(qt) || qt.startsWith(ct))) {
+      matched += 0.85;
     }
   }
   const ratio = matched / qTokens.length;
-  if (ratio >= 1) return 74;
+  if (ratio >= 1) return exactMatched === qTokens.length ? 74 : 66;
   if (ratio >= 0.75) return 58;
-  if (ratio >= 0.5 && matched >= 2) return 44;
-  if (qTokens.length === 1 && matched === 1) return 60;
+  if (ratio >= 0.5 && matched >= 1.5) return 46;
+  if (qTokens.length === 1 && matched >= 0.85) return 60;
   return 0;
 }
 
@@ -611,10 +641,10 @@ export async function applyScreenFieldChange(
     };
   }
 
-  // Retenta brevemente caso o DOM (rota recém-aberta ou modal) ainda esteja montando
+  // Retenta enquanto o DOM (rota recém-aberta, aba ou modal) termina de montar
   let match = findBestFieldCandidate(req);
-  for (let attempt = 0; attempt < 4 && (!match.el || match.score < 40); attempt += 1) {
-    await wait(220);
+  for (let attempt = 0; attempt < 10 && (!match.el || match.score < 40); attempt += 1) {
+    await wait(260);
     match = findBestFieldCandidate(req);
   }
 
@@ -868,8 +898,8 @@ export async function clickScreenControl(
   }
 
   let match = findBestControlCandidate(req);
-  for (let attempt = 0; attempt < 4 && (!match.el || match.score < 45); attempt += 1) {
-    await wait(220);
+  for (let attempt = 0; attempt < 10 && (!match.el || match.score < 45); attempt += 1) {
+    await wait(260);
     match = findBestControlCandidate(req);
   }
 

@@ -65,6 +65,49 @@ export async function addTransaction(
   return `Transação "${data.description}" de R$${data.amount.toFixed(2)} foi salva com sucesso.`;
 }
 
+export async function updateTransaction(
+  userId: string,
+  transactionId: string,
+  patch: Partial<Omit<Transaction, 'id' | 'userId'>>
+): Promise<Transaction | null> {
+  if (!userId || !transactionId) throw new Error('User ID e Transaction ID são obrigatórios.');
+  const existing = await getRecord<BaseEntityRecord>('Transacoes', userId, transactionId);
+  if (!existing) return null;
+
+  const ownerUserId = String(existing.userId || userId);
+  const updated: Transaction = {
+    id: String(existing.id),
+    description:
+      typeof patch.description === 'string' && patch.description.trim()
+        ? patch.description.trim()
+        : String(existing.description || ''),
+    amount:
+      typeof patch.amount === 'number' && Number.isFinite(patch.amount) && patch.amount > 0
+        ? Math.round(patch.amount * 100) / 100
+        : Number(existing.amount || 0),
+    type:
+      patch.type === 'income' || patch.type === 'expense'
+        ? patch.type
+        : ((existing.type === 'income' ? 'income' : 'expense') as Transaction['type']),
+    category:
+      typeof patch.category === 'string' && patch.category.trim()
+        ? patch.category.trim()
+        : String(existing.category || 'Outros'),
+    date:
+      typeof patch.date === 'string' && patch.date.trim()
+        ? patch.date.trim()
+        : String(existing.date || new Date().toISOString().slice(0, 10)),
+  };
+
+  await upsertRecord(
+    'Transacoes',
+    userId,
+    { ...updated, userId: ownerUserId },
+    { immediate: true, backgroundCloud: true }
+  );
+  return updated;
+}
+
 export async function deleteTransaction(
   userId: string,
   transactionId: string
@@ -156,6 +199,48 @@ export async function updateGoalProgress(
     imageUrl: String(existing.imageUrl || 'https://placehold.co/600x400.png'),
     imageHint: String(existing.imageHint || 'financial goal'),
   };
+}
+
+export async function updateGoal(
+  userId: string,
+  goalId: string,
+  patch: Partial<Pick<Goal, 'name' | 'targetAmount' | 'currentAmount' | 'deadline'>>
+): Promise<Goal | null> {
+  if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
+  const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
+  if (!existing) return null;
+
+  const updated: Goal = {
+    id: goalId,
+    name:
+      typeof patch.name === 'string' && patch.name.trim()
+        ? patch.name.trim()
+        : String(existing.name || ''),
+    targetAmount:
+      typeof patch.targetAmount === 'number' && Number.isFinite(patch.targetAmount) && patch.targetAmount > 0
+        ? Math.round(patch.targetAmount * 100) / 100
+        : Number(existing.targetAmount || 0),
+    currentAmount:
+      typeof patch.currentAmount === 'number' && Number.isFinite(patch.currentAmount) && patch.currentAmount >= 0
+        ? Math.round(patch.currentAmount * 100) / 100
+        : Number(existing.currentAmount || 0),
+    deadline:
+      patch.deadline !== undefined
+        ? patch.deadline || undefined
+        : existing.deadline
+          ? String(existing.deadline)
+          : undefined,
+    imageUrl: String(existing.imageUrl || 'https://placehold.co/600x400.png'),
+    imageHint: String(existing.imageHint || 'financial goal'),
+  };
+
+  await upsertRecord(
+    'Metas',
+    userId,
+    { ...existing, ...updated, id: goalId, userId },
+    { immediate: true, backgroundCloud: true }
+  );
+  return updated;
 }
 
 export async function deleteGoal(userId: string, goalId: string): Promise<void> {

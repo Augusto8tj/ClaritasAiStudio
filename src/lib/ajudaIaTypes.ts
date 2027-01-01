@@ -3,6 +3,7 @@
 // (incluindo voz/áudio, mercado ao vivo Deriv, Balões Explicativos e Passo a Passo Roteirizado).
 
 import { stripThinkingTags } from './nvidia-nim';
+import type { QuantCommandOperation, QuantCommandParams } from './quantCommandBridge';
 
 export interface GuidedTourStep {
   alvoId: string;
@@ -35,11 +36,40 @@ export type AjudaIaAction =
       date: string;
     }
   | {
+      type: 'update_transaction';
+      transactionId?: string;
+      matchDescription?: string;
+      description?: string;
+      amount?: number;
+      transactionType?: 'income' | 'expense';
+      category?: string;
+      date?: string;
+    }
+  | {
+      type: 'delete_transaction';
+      transactionId?: string;
+      matchDescription?: string;
+    }
+  | {
       type: 'add_goal';
       name: string;
       targetAmount: number;
       currentAmount: number;
       deadline?: string;
+    }
+  | {
+      type: 'update_goal';
+      goalId?: string;
+      matchName?: string;
+      name?: string;
+      targetAmount?: number;
+      currentAmount?: number;
+      deadline?: string;
+    }
+  | {
+      type: 'delete_goal';
+      goalId?: string;
+      matchName?: string;
     }
   | {
       type: 'update_budget_limit';
@@ -55,6 +85,11 @@ export type AjudaIaAction =
   | {
       type: 'delete_budget_category';
       category: string;
+    }
+  | {
+      type: 'quant_command';
+      op: QuantCommandOperation;
+      params?: QuantCommandParams;
     }
   | {
       type: 'navigate';
@@ -88,12 +123,14 @@ export interface AjudaIaFinancialSnapshot {
     spent: number;
   }>;
   goals: Array<{
+    id?: string;
     name: string;
     currentAmount: number;
     targetAmount: number;
     deadline?: string;
   }>;
   recentTransactions: Array<{
+    id?: string;
     date: string;
     type: 'income' | 'expense';
     category: string;
@@ -200,6 +237,65 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
           date,
         });
       }
+    } else if (type === 'update_transaction') {
+      const transactionId =
+        typeof rec.transactionId === 'string' && rec.transactionId.trim()
+          ? rec.transactionId.trim().slice(0, 80)
+          : undefined;
+      const matchDescription =
+        typeof rec.matchDescription === 'string' && rec.matchDescription.trim()
+          ? rec.matchDescription.trim().slice(0, 120)
+          : undefined;
+      const description =
+        typeof rec.description === 'string' && rec.description.trim()
+          ? rec.description.trim().slice(0, 120)
+          : undefined;
+      const amount =
+        rec.amount !== undefined && rec.amount !== null ? sanitizeAmount(rec.amount, false) : null;
+      const rawTxType = typeof rec.transactionType === 'string' ? rec.transactionType.trim().toLowerCase() : '';
+      const transactionType =
+        rawTxType === 'income' || rawTxType === 'receita'
+          ? 'income'
+          : rawTxType === 'expense' || rawTxType === 'despesa'
+            ? 'expense'
+            : undefined;
+      const category =
+        typeof rec.category === 'string' && rec.category.trim()
+          ? rec.category.trim().slice(0, 48)
+          : undefined;
+      const rawDate = typeof rec.date === 'string' ? rec.date.trim() : '';
+      const date = ISO_DATE_RE.test(rawDate) ? rawDate : undefined;
+
+      if ((transactionId || matchDescription || description) && (description || amount !== null || transactionType || category || date)) {
+        clean.push({
+          type: 'update_transaction',
+          ...(transactionId ? { transactionId } : {}),
+          ...(matchDescription ? { matchDescription } : {}),
+          ...(description ? { description } : {}),
+          ...(amount !== null ? { amount } : {}),
+          ...(transactionType ? { transactionType } : {}),
+          ...(category ? { category } : {}),
+          ...(date ? { date } : {}),
+        });
+      }
+    } else if (type === 'delete_transaction') {
+      const transactionId =
+        typeof rec.transactionId === 'string' && rec.transactionId.trim()
+          ? rec.transactionId.trim().slice(0, 80)
+          : undefined;
+      const matchDescription =
+        typeof rec.matchDescription === 'string' && rec.matchDescription.trim()
+          ? rec.matchDescription.trim().slice(0, 120)
+          : typeof rec.description === 'string' && rec.description.trim()
+            ? rec.description.trim().slice(0, 120)
+            : undefined;
+      if (transactionId || matchDescription) {
+        clean.push({
+          type: 'delete_transaction',
+          ...(transactionId ? { transactionId } : {}),
+          ...(matchDescription ? { matchDescription } : {}),
+        });
+      }
     } else if (type === 'add_goal') {
       const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 100) : '';
       const targetAmount = sanitizeAmount(rec.targetAmount, false);
@@ -214,6 +310,59 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
           targetAmount,
           currentAmount,
           ...(deadline ? { deadline } : {}),
+        });
+      }
+    } else if (type === 'update_goal') {
+      const goalId =
+        typeof rec.goalId === 'string' && rec.goalId.trim()
+          ? rec.goalId.trim().slice(0, 80)
+          : undefined;
+      const matchName =
+        typeof rec.matchName === 'string' && rec.matchName.trim()
+          ? rec.matchName.trim().slice(0, 100)
+          : undefined;
+      const name =
+        typeof rec.name === 'string' && rec.name.trim()
+          ? rec.name.trim().slice(0, 100)
+          : undefined;
+      const targetAmount =
+        rec.targetAmount !== undefined && rec.targetAmount !== null
+          ? sanitizeAmount(rec.targetAmount, false)
+          : null;
+      const currentAmount =
+        rec.currentAmount !== undefined && rec.currentAmount !== null
+          ? sanitizeAmount(rec.currentAmount, true)
+          : null;
+      const rawDeadline = typeof rec.deadline === 'string' ? rec.deadline.trim() : '';
+      const deadline = ISO_DATE_RE.test(rawDeadline) ? rawDeadline : undefined;
+
+      if ((goalId || matchName || name) && (name || targetAmount !== null || currentAmount !== null || deadline)) {
+        clean.push({
+          type: 'update_goal',
+          ...(goalId ? { goalId } : {}),
+          ...(matchName ? { matchName } : {}),
+          ...(name ? { name } : {}),
+          ...(targetAmount !== null ? { targetAmount } : {}),
+          ...(currentAmount !== null ? { currentAmount } : {}),
+          ...(deadline ? { deadline } : {}),
+        });
+      }
+    } else if (type === 'delete_goal') {
+      const goalId =
+        typeof rec.goalId === 'string' && rec.goalId.trim()
+          ? rec.goalId.trim().slice(0, 80)
+          : undefined;
+      const matchName =
+        typeof rec.matchName === 'string' && rec.matchName.trim()
+          ? rec.matchName.trim().slice(0, 100)
+          : typeof rec.name === 'string' && rec.name.trim()
+            ? rec.name.trim().slice(0, 100)
+            : undefined;
+      if (goalId || matchName) {
+        clean.push({
+          type: 'delete_goal',
+          ...(goalId ? { goalId } : {}),
+          ...(matchName ? { matchName } : {}),
         });
       }
     } else if (type === 'update_budget_limit') {
@@ -249,6 +398,91 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
         clean.push({
           type: 'delete_budget_category',
           category,
+        });
+      }
+    } else if (type === 'quant_command') {
+      const allowedOps: QuantCommandOperation[] = [
+        'set_params',
+        'execute_order',
+        'start_auto_arena',
+        'stop_auto_arena',
+        'start_autopilot',
+        'stop_autopilot',
+        'close_open_positions',
+        'run_radar_scan',
+        'run_backtest',
+      ];
+      const rawOp = typeof rec.op === 'string' ? rec.op.trim() : '';
+      if (allowedOps.includes(rawOp as QuantCommandOperation)) {
+        const src = (rec.params && typeof rec.params === 'object' ? rec.params : rec) as Record<string, unknown>;
+        const params: QuantCommandParams = {};
+        const num = (v: unknown) => {
+          const n = typeof v === 'number' ? v : Number(String(v ?? '').replace(',', '.'));
+          return Number.isFinite(n) ? n : undefined;
+        };
+        const bool = (v: unknown) => {
+          if (typeof v === 'boolean') return v;
+          if (v === 'true' || v === '1' || v === 'on') return true;
+          if (v === 'false' || v === '0' || v === 'off') return false;
+          return undefined;
+        };
+        if (src.tab === 'desk' || src.tab === 'backtest' || src.tab === 'forex' || src.tab === 'radar') {
+          params.tab = src.tab;
+        }
+        if (typeof src.symbol === 'string' && src.symbol.trim()) {
+          params.symbol = src.symbol.trim().slice(0, 24);
+        }
+        if (src.accountType === 'demo' || src.accountType === 'real') {
+          params.accountType = src.accountType;
+        }
+        if (src.direction === 'rise' || src.direction === 'fall' || src.direction === 'auto') {
+          params.direction = src.direction;
+        }
+        const stakeUsd = num(src.stakeUsd);
+        if (stakeUsd !== undefined && stakeUsd >= 0.35 && stakeUsd <= 10000) params.stakeUsd = stakeUsd;
+        const minConfidence = num(src.minConfidence);
+        if (minConfidence !== undefined && minConfidence >= 50 && minConfidence <= 95) params.minConfidence = minConfidence;
+        const maxDailyLossUsd = num(src.maxDailyLossUsd);
+        if (maxDailyLossUsd !== undefined && maxDailyLossUsd >= 1 && maxDailyLossUsd <= 100000) params.maxDailyLossUsd = maxDailyLossUsd;
+        const dailyProfitTargetUsd = num(src.dailyProfitTargetUsd);
+        if (dailyProfitTargetUsd !== undefined && dailyProfitTargetUsd >= 1 && dailyProfitTargetUsd <= 100000) params.dailyProfitTargetUsd = dailyProfitTargetUsd;
+        const minEvPct = num(src.minEvPct);
+        if (minEvPct !== undefined && minEvPct >= -20 && minEvPct <= 100) params.minEvPct = minEvPct;
+        const cooldownSeconds = num(src.cooldownSeconds);
+        if (cooldownSeconds !== undefined && cooldownSeconds >= 5 && cooldownSeconds <= 300) params.cooldownSeconds = cooldownSeconds;
+        if (src.windowMode === 'auto' || src.windowMode === 'ticks_5_10' || src.windowMode === 'timed_15s_15m') {
+          params.windowMode = src.windowMode;
+        }
+        if (src.contractMode === 'auto' || src.contractMode === 'rise_fall' || src.contractMode === 'multiplier' || src.contractMode === 'reset') {
+          params.contractMode = src.contractMode;
+        }
+        const preferScalpable = bool(src.preferScalpable);
+        if (preferScalpable !== undefined) params.preferScalpable = preferScalpable;
+        const scalpEnabled = bool(src.scalpEnabled);
+        if (scalpEnabled !== undefined) params.scalpEnabled = scalpEnabled;
+        const takeProfitPct = num(src.takeProfitPct);
+        if (takeProfitPct !== undefined && takeProfitPct >= 5 && takeProfitPct <= 200) params.takeProfitPct = takeProfitPct;
+        const trailingArmPct = num(src.trailingArmPct);
+        if (trailingArmPct !== undefined && trailingArmPct >= 5 && trailingArmPct <= 100) params.trailingArmPct = trailingArmPct;
+        const trailingStepPct = num(src.trailingStepPct);
+        if (trailingStepPct !== undefined && trailingStepPct >= 3 && trailingStepPct <= 50) params.trailingStepPct = trailingStepPct;
+        const maxMultiplierHoldSec = num(src.maxMultiplierHoldSec);
+        if (maxMultiplierHoldSec !== undefined && maxMultiplierHoldSec >= 30 && maxMultiplierHoldSec <= 900) {
+          params.maxMultiplierHoldSec = maxMultiplierHoldSec;
+        }
+        const minConsensusPct = num(src.minConsensusPct);
+        if (minConsensusPct !== undefined && minConsensusPct >= 50 && minConsensusPct <= 90) params.minConsensusPct = minConsensusPct;
+        const minQuorum = num(src.minQuorum);
+        if (minQuorum !== undefined && minQuorum >= 2 && minQuorum <= 5) params.minQuorum = minQuorum;
+        const cycleIntervalSec = num(src.cycleIntervalSec);
+        if (cycleIntervalSec !== undefined && cycleIntervalSec >= 4 && cycleIntervalSec <= 30) params.cycleIntervalSec = cycleIntervalSec;
+        const autoSwitchAsset = bool(src.autoSwitchAsset);
+        if (autoSwitchAsset !== undefined) params.autoSwitchAsset = autoSwitchAsset;
+
+        clean.push({
+          type: 'quant_command',
+          op: rawOp as QuantCommandOperation,
+          ...(Object.keys(params).length > 0 ? { params } : {}),
         });
       }
     } else if (type === 'navigate') {

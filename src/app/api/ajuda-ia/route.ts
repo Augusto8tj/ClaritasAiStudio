@@ -53,10 +53,16 @@ function isRateLimited(ip: string): boolean {
 function isAllowedOrigin(request: NextRequest): boolean {
   const origin = request.headers.get('origin');
   if (!origin) return true;
-  const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
-  if (!host) return true;
+  const rawForwarded = request.headers.get('x-forwarded-host') || '';
+  const rawHost = request.headers.get('host') || '';
+  const candidates = [
+    ...rawForwarded.split(',').map((h) => h.trim()).filter(Boolean),
+    ...rawHost.split(',').map((h) => h.trim()).filter(Boolean),
+  ];
+  if (candidates.length === 0) return true;
   try {
-    return new URL(origin).host === host;
+    const originHost = new URL(origin).host;
+    return candidates.includes(originHost);
   } catch {
     return false;
   }
@@ -102,12 +108,20 @@ function buildSystemPrompt(
     '     * `type: "update_budget_limit"`: CRIA uma nova categoria no Orçamento Mensal (quando ainda não existe) OU EDITA o limite de uma categoria existente (`category`: nome da categoria, `newLimit`: número >= 0). Ex.: "Criar categoria Saúde com limite 800" -> `{"type":"update_budget_limit","category":"Saúde","newLimit":800}`.',
     '     * `type: "rename_budget_category"`: RENOMEIA uma categoria existente no Orçamento Mensal e opcionalmente altera seu limite (`oldCategory`, `newCategory`, `newLimit` opcional). Ex.: "Renomear Outros para Assinaturas com limite 350" -> `{"type":"rename_budget_category","oldCategory":"Outros","newCategory":"Assinaturas","newLimit":350}`.',
     '     * `type: "delete_budget_category"`: REMOVE uma categoria do Orçamento Mensal quando o usuário pedir explicitamente (`category`).',
-    '     * `type: "add_transaction"`: para lançar despesa ou receita (`description`, `amount` positivo, `transactionType`: `"expense"` ou `"income"`, `category`, `date`: `"YYYY-MM-DD"`).',
+    '     * `type: "add_transaction"`: para lançar nova despesa ou receita (`description`, `amount` positivo, `transactionType`: `"expense"` ou `"income"`, `category`, `date`: `"YYYY-MM-DD"`).',
+    '     * `type: "update_transaction"`: para ALTERAR/CORRIGIR uma entrada/despesa/receita existente (`transactionId` exato visto em `recentTransactions` ou `matchDescription` para localizar pelo nome, mais qualquer campo a alterar: `description`, `amount`, `transactionType`, `category`, `date`).',
+    '     * `type: "delete_transaction"`: para EXCLUIR uma entrada/despesa/receita existente (`transactionId` ou `matchDescription`).',
     '     * `type: "add_goal"`: para criar meta financeira (`name`, `targetAmount`, `currentAmount`, `deadline` opcional).',
-    '   - Se o usuário NÃO pediu nenhuma ação/alteração/navegação, devolva `"acoes": []`. Nunca invente alterações não pedidas pelo usuário.',
+    '     * `type: "update_goal"`: para ALTERAR uma meta existente (`goalId` exato visto em `goals` ou `matchName`, mais `name`, `targetAmount`, `currentAmount`, `deadline`).',
+    '     * `type: "delete_goal"`: para EXCLUIR uma meta existente (`goalId` ou `matchName`).',
+    '   - `type: "quant_command"`: CONTROLE DIRETO E CIRÚRGICO da **Quant Strike Suite** (`/quant-strike-suite`) — USE SEMPRE ESTA AÇÃO (em vez de adivinhar labels com `set_screen_field`) quando o usuário pedir para ajustar parâmetros da Quant Strike Suite, trocar aba/ativo/conta, ligar/pausar Auto-Arena ou Piloto Automático, fechar posições no scalp ou EXECUTAR ORDEM:',
+    '     * `op`: `"set_params"` | `"execute_order"` | `"start_auto_arena"` | `"stop_auto_arena"` | `"start_autopilot"` | `"stop_autopilot"` | `"close_open_positions"` | `"run_radar_scan"` | `"run_backtest"`.',
+    '     * `params` (todos opcionais): `tab` (`"desk"|"backtest"|"forex"|"radar"`), `symbol` (ex. `"R_100"`, `"frxEURUSD"`), `accountType` (`"demo"|"real"`), `direction` (`"rise"|"fall"|"auto"`), `stakeUsd`, `minConfidence`, `maxDailyLossUsd`, `dailyProfitTargetUsd`, `minEvPct`, `cooldownSeconds`, `windowMode` (`"auto"|"ticks_5_10"|"timed_15s_15m"`), `contractMode` (`"auto"|"rise_fall"|"multiplier"|"reset"`), `preferScalpable`, `scalpEnabled`, `takeProfitPct`, `trailingArmPct`, `trailingStepPct`, `maxMultiplierHoldSec` (30–900), `minConsensusPct`, `minQuorum`, `cycleIntervalSec`, `autoSwitchAsset`.',
+    '     * EXECUÇÃO DE ORDENS: Em conta **DEMO**, você PODE e DEVE emitir `quant_command` com `op: "execute_order"` (ou `"start_auto_arena"` / `"start_autopilot"` / `"close_open_positions"`). Em conta **REAL**, o próprio sistema protege o capital abrindo o modal de confirmação manual quando você envia `quant_command` — portanto ajuste os parâmetros desejados, emita o `quant_command` e avise o usuário que a confirmação final em conta REAL fica no clique dele.',
+    '   - Se o usuário NÃO pediu nenhuma ação/alteração/navegação/ordem, devolva `"acoes": []`. Nunca invente alterações não pedidas pelo usuário.',
     '4. COMPREENSÃO PROFUNDA DOS CAMPOS DA TELA E VARIÁVEIS DE TODAS AS SUÍTES: sempre inspecione `visibleFields`, `availableTabs`, `visibleButtons` e `visibleMetricsAndControls` do contexto ao vivo para citar e corrigir os valores EXATOS da tela atual (Quant Strike Suite unificada com pesquisa/backtest/Forex Lab/execução automática ticks 5–10s ou 15s–15m e saída no scalp, Apex Omni-Desk v10, Apex MT5 Omni-Desk, Apex HFT v8.2, Crypto Lab V4, Quant Radar V3, Accumulators, Multipliers, Reset, Volatility Analysis, Deriv Digits Fases 1–4 e todas as telas financeiras).',
-    '5. Quando a pergunta envolver mercado atual, cite números REAIS do snapshot da Deriv acima. Quando envolver finanças pessoais, cite números REAIS do bloco financeiro acima.',
-    '6. GUARDRAILS DE SEGURANÇA INEGOCIÁVEIS: NUNCA leia ou tente alterar campos sensíveis (senhas, tokens, API keys, secrets). NUNCA acione botões de confirmação final de dinheiro em Conta Real (`Confirmar em Conta Real`, `Executar Ordem Agora (REAL)`, `Piloto Automático (REAL)`) nem ações destrutivas (`Apagar Tudo`, `Excluir Conta`) — nesses casos ajuste os parâmetros e informe o usuário para dar o clique final de confirmação. NUNCA prometa lucro garantido e NUNCA invente rotas ou `alvoId` inexistentes.',
+    '5. Quando a pergunta envolver mercado atual, cite números REAIS do snapshot da Deriv acima. Quando envolver finanças pessoais, cite números REAIS do bloco financeiro acima (incluindo IDs de `recentTransactions` e `goals` internamente nas ações quando editar/excluir).',
+    '6. GUARDRAILS DE SEGURANÇA INEGOCIÁVEIS: NUNCA leia ou tente alterar campos sensíveis (senhas, tokens, API keys, secrets). NUNCA prometa lucro garantido e NUNCA invente rotas ou `alvoId` inexistentes. Em conta **REAL**, nunca afirme que uma ordem foi executada automaticamente sem confirmação manual do usuário.',
     '7. Quando a resposta envolver explicar controles ou guiar um fluxo, inclua de 1 a 5 passos práticos em `passosGuiados` (usando SOMENTE rotas reais e `alvoId` reais).',
     '8. Retorne EXCLUSIVAMENTE UM ÚNICO objeto JSON válido iniciando com `{"resposta":` e terminando com `}`:',
     '{"resposta":"Texto em markdown limpo usando **negrito**, títulos ### e listas com -","passosGuiados":[...],"acoes":[...]}',
@@ -141,7 +155,7 @@ const AJUDA_IA_RESPONSE_SCHEMA = {
     acoes: {
       type: 'array',
       description:
-        'Lista opcional de até 12 ações estruturadas solicitadas pelo usuário (navegação, troca de abas/controles, edição de variáveis na tela, lançamentos, metas ou orçamento).',
+        'Lista opcional de até 12 ações estruturadas solicitadas pelo usuário (navegação, comandos diretos Quant Strike Suite, troca de abas/controles, edição de variáveis na tela, lançamentos, edição/exclusão de entradas, metas ou orçamento).',
       items: {
         type: 'object',
         properties: {
@@ -149,15 +163,24 @@ const AJUDA_IA_RESPONSE_SCHEMA = {
             type: 'string',
             enum: [
               'add_transaction',
+              'update_transaction',
+              'delete_transaction',
               'add_goal',
+              'update_goal',
+              'delete_goal',
               'update_budget_limit',
               'rename_budget_category',
               'delete_budget_category',
+              'quant_command',
               'navigate',
               'set_screen_field',
               'click_screen_control',
             ],
           },
+          transactionId: { type: 'string' },
+          matchDescription: { type: 'string' },
+          goalId: { type: 'string' },
+          matchName: { type: 'string' },
           description: { type: 'string' },
           amount: { type: 'number' },
           transactionType: { type: 'string', enum: ['income', 'expense'] },
@@ -170,6 +193,47 @@ const AJUDA_IA_RESPONSE_SCHEMA = {
           currentAmount: { type: 'number' },
           deadline: { type: 'string' },
           newLimit: { type: 'number' },
+          op: {
+            type: 'string',
+            enum: [
+              'set_params',
+              'execute_order',
+              'start_auto_arena',
+              'stop_auto_arena',
+              'start_autopilot',
+              'stop_autopilot',
+              'close_open_positions',
+              'run_radar_scan',
+              'run_backtest',
+            ],
+          },
+          params: {
+            type: 'object',
+            properties: {
+              tab: { type: 'string', enum: ['desk', 'backtest', 'forex', 'radar'] },
+              symbol: { type: 'string' },
+              accountType: { type: 'string', enum: ['demo', 'real'] },
+              direction: { type: 'string', enum: ['rise', 'fall', 'auto'] },
+              stakeUsd: { type: 'number' },
+              minConfidence: { type: 'number' },
+              maxDailyLossUsd: { type: 'number' },
+              dailyProfitTargetUsd: { type: 'number' },
+              minEvPct: { type: 'number' },
+              cooldownSeconds: { type: 'number' },
+              windowMode: { type: 'string', enum: ['auto', 'ticks_5_10', 'timed_15s_15m'] },
+              contractMode: { type: 'string', enum: ['auto', 'rise_fall', 'multiplier', 'reset'] },
+              preferScalpable: { type: 'boolean' },
+              scalpEnabled: { type: 'boolean' },
+              takeProfitPct: { type: 'number' },
+              trailingArmPct: { type: 'number' },
+              trailingStepPct: { type: 'number' },
+              maxMultiplierHoldSec: { type: 'number' },
+              minConsensusPct: { type: 'number' },
+              minQuorum: { type: 'number' },
+              cycleIntervalSec: { type: 'number' },
+              autoSwitchAsset: { type: 'boolean' },
+            },
+          },
           route: { type: 'string' },
           label: { type: 'string' },
           field: { type: 'string' },
@@ -221,20 +285,38 @@ async function queryGeminiHelium(params: {
     }
   }
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    input: input as any,
-    system_instruction: params.systemPrompt,
-    generation_config: {
-      thinking_level: 'low',
-    },
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: AJUDA_IA_RESPONSE_SCHEMA,
-    },
-    store: false,
-  });
+  let interaction;
+  try {
+    interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: input as any,
+      system_instruction: params.systemPrompt,
+      generation_config: {
+        thinking_level: 'low',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: AJUDA_IA_RESPONSE_SCHEMA,
+      },
+      store: false,
+    });
+  } catch (schemaErr) {
+    console.warn('[ajuda-ia] Gemini schema call failed, retrying unconstrained JSON:', schemaErr);
+    interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: input as any,
+      system_instruction: params.systemPrompt,
+      generation_config: {
+        thinking_level: 'low',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+      },
+      store: false,
+    });
+  }
 
   const rawText = interaction.output_text || '';
   if (!rawText.trim()) {
@@ -472,6 +554,10 @@ export async function POST(request: NextRequest) {
         });
       } catch (err) {
         geminiError = err;
+        console.warn(
+          '[ajuda-ia] Gemini falhou; tentando fallback NVIDIA NIM:',
+          err instanceof Error ? err.message : err
+        );
       }
     }
 

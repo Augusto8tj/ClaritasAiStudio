@@ -51,6 +51,8 @@ import { useAuth } from '@/features/auth/hooks/use-auth';
 import {
   addTransaction,
   deleteBudgetCategory,
+  deleteGoal,
+  deleteTransaction,
   getBudgetData,
   getFinancialSummary,
   getGoals,
@@ -59,7 +61,14 @@ import {
   renameBudgetCategory,
   saveGoal,
   updateBudgetLimit,
+  updateGoal,
+  updateTransaction,
 } from '@/services/financial-data-service';
+import {
+  dispatchQuantCommand,
+  isQuantBridgeMounted,
+  waitForQuantBridge,
+} from '@/lib/quantCommandBridge';
 import {
   findScreenCatalogItem,
   getScriptedToursForRoute,
@@ -335,6 +344,33 @@ function formatRecordingTimer(sec: number): string {
   return `${m}:${s < 10 ? '0' : ''}${s}`;
 }
 
+function normalizeRoutePath(route: string): string {
+  const clean = (route || '/').split('#')[0].split('?')[0].trim();
+  if (!clean || clean === '/') return '/';
+  return clean.endsWith('/') ? clean.slice(0, -1) : clean;
+}
+
+async function waitForRoute(targetRoute: string, timeoutMs = 6500): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const expected = normalizeRoutePath(targetRoute);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (normalizeRoutePath(window.location.pathname) === expected) {
+      return true;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+  }
+  return normalizeRoutePath(window.location.pathname) === expected;
+}
+
+function normalizeLookupText(value: string): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 export function SuporteIAWidget() {
   const pathname = usePathname() || '/';
   const router = useRouter();
@@ -376,6 +412,10 @@ export function SuporteIAWidget() {
   const [financialSnapshot, setFinancialSnapshot] = useState<AjudaIaFinancialSnapshot | null>(null);
   const [isLoadingFinancial, setIsLoadingFinancial] = useState(false);
   const [autoExecuteActions, setAutoExecuteActions] = useState(true);
+  const autoExecuteActionsRef = useRef(true);
+  useEffect(() => {
+    autoExecuteActionsRef.current = autoExecuteActions;
+  }, [autoExecuteActions]);
   const activeUserId = user?.uid || user?.id || '';
   const [actionFeedback, setActionFeedback] = useState<
     Record<string, { status: 'running' | 'done' | 'error'; message: string }>
@@ -532,18 +572,21 @@ export function SuporteIAWidget() {
       const budgets = budgetsRes.status === 'fulfilled' ? budgetsRes.value.slice(0, 12) : [];
       const goals =
         goalsRes.status === 'fulfilled'
-          ? goalsRes.value.slice(0, 10).map((g) => ({
+          ? goalsRes.value.slice(0, 15).map((g) => ({
+              id: g.id,
               name: g.name,
               currentAmount: g.currentAmount,
               targetAmount: g.targetAmount,
+              ...(g.deadline ? { deadline: g.deadline } : {}),
             }))
           : [];
       const recentTransactions =
         txRes.status === 'fulfilled'
           ? [...txRes.value]
               .sort((a, b) => String(b.date).localeCompare(String(a.date)))
-              .slice(0, 10)
+              .slice(0, 25)
               .map((t) => ({
+                id: t.id,
                 date: t.date,
                 type: t.type,
                 category: t.category,
@@ -631,8 +674,52 @@ export function SuporteIAWidget() {
       try {
         if (action.type === 'navigate') {
           if (action.route.startsWith('/') && !action.route.startsWith('//')) {
+            setActionFeedback((prev) => ({
+              ...prev,
+              [actionKey]: { status: 'running', message: `Abrindo ${action.label || action.route}…` },
+            }));
             router.push(action.route);
-            markExecuted(`Abrindo ${action.label || action.route}…`);
+            const arrived = await waitForRoute(action.route, 5500);
+            markExecuted(
+              arrived
+                ? `Tela aberta: ${action.label || action.route}.`
+                : `Navegando para ${action.label || action.route}…`
+            );
+          }
+          return;
+        }
+
+        if (action.type === 'quant_command') {
+          setActionFeedback((prev) => ({
+            ...prev,
+            [actionKey]: { status: 'running', message: 'Conectando à Quant Strike Suite…' },
+          }));
+          if (!isQuantBridgeMounted()) {
+            router.push('/quant-strike-suite');
+            await waitForRoute('/quant-strike-suite', 6000);
+            const ready = await waitForQuantBridge(6000);
+            if (!ready) {
+              setActionFeedback((prev) => ({
+                ...prev,
+                [actionKey]: {
+                  status: 'error',
+                  message: 'A Quant Strike Suite não carregou a tempo para receber o comando.',
+                },
+              }));
+              return;
+            }
+          }
+          const res = await dispatchQuantCommand({
+            op: action.op,
+            ...(action.params ? { params: action.params } : {}),
+          });
+          if (res.ok) {
+            markExecuted(res.message);
+          } else {
+            setActionFeedback((prev) => ({
+              ...prev,
+              [actionKey]: { status: 'error', message: res.message },
+            }));
           }
           return;
         }
@@ -705,6 +792,47 @@ export function SuporteIAWidget() {
             date: action.date,
           });
           notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+        } else if (action.type === 'update_transaction') {
+          const allTx = await getTransactions(activeUserId);
+          const matchNeedle = normalizeLookupText(action.matchDescription || action.description || '');
+          const targetTx =
+            (action.transactionId ? allTx.find((t) => t.id === action.transactionId) : undefined) ||
+            (matchNeedle
+              ? allTx.find((t) => normalizeLookupText(t.description) === matchNeedle) ||
+                allTx.find((t) => normalizeLookupText(t.description).includes(matchNeedle))
+              : undefined);
+          if (!targetTx) {
+            throw new Error(
+              `Não encontrei o lançamento "${action.matchDescription || action.description || action.transactionId}" para editar.`
+            );
+          }
+          const updated = await updateTransaction(activeUserId, targetTx.id, {
+            ...(action.description !== undefined ? { description: action.description } : {}),
+            ...(action.amount !== undefined ? { amount: action.amount } : {}),
+            ...(action.transactionType !== undefined ? { type: action.transactionType } : {}),
+            ...(action.category !== undefined ? { category: action.category } : {}),
+            ...(action.date !== undefined ? { date: action.date } : {}),
+          });
+          if (!updated) throw new Error('Não foi possível atualizar o lançamento.');
+          confirmationText = `Lançamento "${updated.description}" atualizado (R$ ${updated.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} · ${updated.category}).`;
+          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+        } else if (action.type === 'delete_transaction') {
+          const allTx = await getTransactions(activeUserId);
+          const matchNeedle = normalizeLookupText(action.matchDescription || '');
+          const targetTx =
+            (action.transactionId ? allTx.find((t) => t.id === action.transactionId) : undefined) ||
+            (matchNeedle
+              ? allTx.find((t) => normalizeLookupText(t.description) === matchNeedle) ||
+                allTx.find((t) => normalizeLookupText(t.description).includes(matchNeedle))
+              : undefined);
+          if (!targetTx) {
+            throw new Error(
+              `Não encontrei o lançamento "${action.matchDescription || action.transactionId}" para excluir.`
+            );
+          }
+          await deleteTransaction(activeUserId, targetTx.id);
+          confirmationText = `Lançamento "${targetTx.description}" removido.`;
+          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
         } else if (action.type === 'add_goal') {
           await saveGoal(activeUserId, {
             name: action.name,
@@ -715,6 +843,46 @@ export function SuporteIAWidget() {
             imageHint: 'financial goal',
           });
           confirmationText = `Meta "${action.name}" (R$ ${action.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) criada.`;
+          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+        } else if (action.type === 'update_goal') {
+          const allGoals = await getGoals(activeUserId);
+          const matchNeedle = normalizeLookupText(action.matchName || action.name || '');
+          const targetGoal =
+            (action.goalId ? allGoals.find((g) => g.id === action.goalId) : undefined) ||
+            (matchNeedle
+              ? allGoals.find((g) => normalizeLookupText(g.name) === matchNeedle) ||
+                allGoals.find((g) => normalizeLookupText(g.name).includes(matchNeedle))
+              : undefined);
+          if (!targetGoal) {
+            throw new Error(
+              `Não encontrei a meta "${action.matchName || action.name || action.goalId}" para editar.`
+            );
+          }
+          const updatedGoal = await updateGoal(activeUserId, targetGoal.id, {
+            ...(action.name !== undefined ? { name: action.name } : {}),
+            ...(action.targetAmount !== undefined ? { targetAmount: action.targetAmount } : {}),
+            ...(action.currentAmount !== undefined ? { currentAmount: action.currentAmount } : {}),
+            ...(action.deadline !== undefined ? { deadline: action.deadline } : {}),
+          });
+          if (!updatedGoal) throw new Error('Não foi possível atualizar a meta.');
+          confirmationText = `Meta "${updatedGoal.name}" atualizada (R$ ${updatedGoal.currentAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ ${updatedGoal.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}).`;
+          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+        } else if (action.type === 'delete_goal') {
+          const allGoals = await getGoals(activeUserId);
+          const matchNeedle = normalizeLookupText(action.matchName || '');
+          const targetGoal =
+            (action.goalId ? allGoals.find((g) => g.id === action.goalId) : undefined) ||
+            (matchNeedle
+              ? allGoals.find((g) => normalizeLookupText(g.name) === matchNeedle) ||
+                allGoals.find((g) => normalizeLookupText(g.name).includes(matchNeedle))
+              : undefined);
+          if (!targetGoal) {
+            throw new Error(
+              `Não encontrei a meta "${action.matchName || action.goalId}" para excluir.`
+            );
+          }
+          await deleteGoal(activeUserId, targetGoal.id);
+          confirmationText = `Meta "${targetGoal.name}" removida.`;
           notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
         } else if (action.type === 'update_budget_limit') {
           const saved = await updateBudgetLimit(activeUserId, action.category, action.newLimit);
@@ -1340,25 +1508,26 @@ export function SuporteIAWidget() {
           }));
         }
 
-        // Execução sequencial automática de navegação, alterações de variáveis na tela e lançamentos/categorias
+        // Execução sequencial automática de navegação, comandos Quant, alterações na tela e lançamentos/categorias
         if (returnedActions.length > 0) {
           void (async () => {
             for (let idx = 0; idx < returnedActions.length; idx += 1) {
               const act = returnedActions[idx];
-              const shouldAutoRun = autoExecuteActions || Boolean(options?.fromVoice);
+              const shouldAutoRun = autoExecuteActionsRef.current || Boolean(options?.fromVoice);
 
               if (!shouldAutoRun) continue;
 
               await executeAjudaAction(assistantId, idx, act);
 
-              // Se ainda existem ações encadeadas após navegação ou troca de aba/modal, aguarda o DOM montar
+              // Aguarda rota/DOM estabilizarem antes da próxima ação encadeada
               if (idx < returnedActions.length - 1) {
                 if (act.type === 'navigate') {
-                  await new Promise((r) => window.setTimeout(r, 950));
+                  await waitForRoute(act.route, 6000);
+                  await new Promise((r) => window.setTimeout(r, 280));
                 } else if (act.type === 'click_screen_control') {
                   await new Promise((r) => window.setTimeout(r, 320));
-                } else if (act.type === 'set_screen_field') {
-                  await new Promise((r) => window.setTimeout(r, 120));
+                } else if (act.type === 'set_screen_field' || act.type === 'quant_command') {
+                  await new Promise((r) => window.setTimeout(r, 150));
                 }
               }
             }
@@ -2009,7 +2178,7 @@ export function SuporteIAWidget() {
               </div>
 
               {/* KPIs Financeiros Reais */}
-              {!user?.uid ? (
+              {!activeUserId ? (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
                   Faça login na sua conta Claritas para visualizar seu saldo real, orçamento, metas e salvar lançamentos pelo Copiloto.
                 </div>
@@ -2511,18 +2680,33 @@ export function SuporteIAWidget() {
                   </Button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSuggestions((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground px-1.5 py-1 rounded-md hover:bg-muted/60 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <span>Sugestões</span>
-                  {showSuggestions ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={toggleAutoExecuteActions}
+                    className={`text-[10.5px] px-2 py-1 rounded-md border transition-colors whitespace-nowrap ${
+                      autoExecuteActions
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-medium'
+                        : 'bg-background border-border text-muted-foreground hover:text-foreground'
+                    }`}
+                    title="Quando ativo, a Claritas abre telas, edita variáveis, salva lançamentos e executa comandos Demo automaticamente"
+                  >
+                    {autoExecuteActions ? 'Auto: ON' : 'Auto: OFF'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowSuggestions((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground px-1.5 py-1 rounded-md hover:bg-muted/60 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>Sugestões</span>
+                    {showSuggestions ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               {/* Sugestões Contextuais */}
@@ -2688,9 +2872,43 @@ export function SuporteIAWidget() {
                                       const prefix = act.transactionType === 'income' ? '+' : '-';
                                       title = `${act.transactionType === 'income' ? 'Receita' : 'Despesa'}: ${act.description}`;
                                       subtitle = `${prefix}R$ ${act.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} · ${act.category} · ${act.date}`;
+                                    } else if (act.type === 'update_transaction') {
+                                      title = `Editar lançamento: ${act.description || act.matchDescription || act.transactionId || ''}`;
+                                      const parts: string[] = [];
+                                      if (typeof act.amount === 'number') {
+                                        parts.push(`R$ ${act.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
+                                      }
+                                      if (act.category) parts.push(act.category);
+                                      if (act.date) parts.push(act.date);
+                                      subtitle = parts.join(' · ') || 'Atualizar registro existente';
+                                      ctaLabel = 'Atualizar';
+                                      doneLabel = 'Atualizado';
+                                    } else if (act.type === 'delete_transaction') {
+                                      title = `Excluir lançamento: ${act.matchDescription || act.transactionId || ''}`;
+                                      subtitle = 'Remover registro existente';
+                                      ctaLabel = 'Excluir';
+                                      doneLabel = 'Excluído';
                                     } else if (act.type === 'add_goal') {
                                       title = `Meta: ${act.name}`;
                                       subtitle = `Alvo R$ ${act.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}${act.deadline ? ` · Prazo ${act.deadline}` : ''}`;
+                                    } else if (act.type === 'update_goal') {
+                                      title = `Editar meta: ${act.name || act.matchName || act.goalId || ''}`;
+                                      const parts: string[] = [];
+                                      if (typeof act.currentAmount === 'number') {
+                                        parts.push(`Atual R$ ${act.currentAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
+                                      }
+                                      if (typeof act.targetAmount === 'number') {
+                                        parts.push(`Alvo R$ ${act.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`);
+                                      }
+                                      if (act.deadline) parts.push(`Prazo ${act.deadline}`);
+                                      subtitle = parts.join(' · ') || 'Atualizar meta existente';
+                                      ctaLabel = 'Atualizar';
+                                      doneLabel = 'Atualizada';
+                                    } else if (act.type === 'delete_goal') {
+                                      title = `Excluir meta: ${act.matchName || act.goalId || ''}`;
+                                      subtitle = 'Remover meta existente';
+                                      ctaLabel = 'Excluir';
+                                      doneLabel = 'Excluída';
                                     } else if (act.type === 'update_budget_limit') {
                                       title = `Orçamento: ${act.category}`;
                                       subtitle = `Limite R$ ${act.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
@@ -2707,6 +2925,28 @@ export function SuporteIAWidget() {
                                       subtitle = 'Excluir categoria do orçamento mensal';
                                       ctaLabel = 'Remover';
                                       doneLabel = 'Removida';
+                                    } else if (act.type === 'quant_command') {
+                                      const opLabels: Record<string, string> = {
+                                        set_params: 'Ajustar Quant Strike Suite',
+                                        execute_order: 'Executar ordem na Quant Suite',
+                                        start_auto_arena: 'Iniciar Auto-Arena Quant',
+                                        stop_auto_arena: 'Pausar Auto-Arena Quant',
+                                        start_autopilot: 'Iniciar Piloto Automático',
+                                        stop_autopilot: 'Pausar Piloto Automático',
+                                        close_open_positions: 'Fechar posições (Scalp)',
+                                        run_radar_scan: 'Varredura do Radar Quant',
+                                        run_backtest: 'Rodar Backtest Quant',
+                                      };
+                                      title = opLabels[act.op] || `Quant Suite: ${act.op}`;
+                                      const paramSummary: string[] = [];
+                                      if (act.params?.symbol) paramSummary.push(act.params.symbol);
+                                      if (act.params?.accountType) paramSummary.push(act.params.accountType.toUpperCase());
+                                      if (act.params?.direction) paramSummary.push(act.params.direction.toUpperCase());
+                                      if (typeof act.params?.stakeUsd === 'number') paramSummary.push(`$${act.params.stakeUsd}`);
+                                      if (typeof act.params?.maxDailyLossUsd === 'number') paramSummary.push(`Stop $${act.params.maxDailyLossUsd}`);
+                                      subtitle = paramSummary.join(' · ') || 'Comando direto na Quant Strike Suite';
+                                      ctaLabel = act.op === 'execute_order' ? 'Executar' : 'Aplicar';
+                                      doneLabel = 'Executado';
                                     } else if (act.type === 'navigate') {
                                       title = act.label || `Abrir ${act.route}`;
                                       subtitle = act.route;

@@ -81,7 +81,8 @@ export function AddBudgetCategoryDialog({
   });
 
   const onSubmit: SubmitHandler<FormValues> = async (data) => {
-    if (!user?.uid) {
+    const activeUid = user?.uid || user?.id || "";
+    if (!activeUid) {
       toast({
         variant: "destructive",
         title: "Sessão necessária",
@@ -93,7 +94,7 @@ export function AddBudgetCategoryDialog({
     setLoading(true);
     try {
       const created = await updateBudgetLimit(
-        user.uid,
+        activeUid,
         data.name.trim(),
         data.budgeted
       );
