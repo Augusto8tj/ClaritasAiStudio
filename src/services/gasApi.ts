@@ -75,12 +75,35 @@ export interface EditLockState {
 }
 
 export type SyncStatusMode = 'local' | 'idle' | 'syncing' | 'synced' | 'error';
+export type CloudSyncState =
+  | 'saved_local'
+  | 'sync_pending'
+  | 'syncing'
+  | 'synced'
+  | 'sync_failed';
 
 export interface SyncStatusState {
   mode: SyncStatusMode;
+  cloudState: CloudSyncState;
   lastError: string | null;
   lastSyncedAt: string | null;
   pendingCount: number;
+}
+
+export type SyncQueueAction = 'SALVAR_REGISTRO' | 'EXCLUIR_REGISTRO' | 'SINCRONIZAR_LOTE';
+
+export interface PersistentSyncOperation {
+  id: string; // clientRequestId (idempotente no backend GAS)
+  userId: string;
+  entity: SheetEntity;
+  recordId?: string;
+  action: SyncQueueAction;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  lastError: string | null;
+  status: 'sync_pending' | 'syncing' | 'sync_failed';
 }
 
 export type SheetEntity =
@@ -115,15 +138,19 @@ const DEMO_VERSIONS_KEY = 'claritas_demo_versions_v1';
 const DEMO_DRIVE_KEY = 'claritas_demo_drive_v1';
 const DEMO_DRIVE_CFG_KEY = 'claritas_demo_drive_cfg_v1';
 
+const SYNC_QUEUE_KEY = 'claritas_sync_queue_v1';
 const POST_TIMEOUT_MS = 15000;
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 }
 
+const LOCAL_ONLY_SENTINEL = '__LOCAL__';
+
 export function getGasUrl(): string {
   if (isBrowser()) {
     const saved = window.localStorage.getItem(GAS_URL_KEY)?.trim();
+    if (saved === LOCAL_ONLY_SENTINEL) return '';
     if (saved) return saved;
   }
   return (process.env.NEXT_PUBLIC_GAS_WEBAPP_URL || DEFAULT_GAS_WEBAPP_URL).trim();
@@ -133,11 +160,15 @@ export function setGasUrl(url: string): void {
   if (!isBrowser()) return;
   const cleaned = url.trim();
   if (!cleaned) {
-    window.localStorage.removeItem(GAS_URL_KEY);
-    updateSyncStatus({ mode: 'local', lastError: null });
+    window.localStorage.setItem(GAS_URL_KEY, LOCAL_ONLY_SENTINEL);
+    updateSyncStatus({ mode: 'local', cloudState: 'saved_local', lastError: null });
   } else {
     window.localStorage.setItem(GAS_URL_KEY, cleaned);
-    updateSyncStatus({ mode: 'idle', lastError: null });
+    updateSyncStatus({
+      mode: persistentSyncQueue.length > 0 ? 'error' : 'idle',
+      cloudState: deriveCloudStateFromQueue(),
+      lastError: null,
+    });
   }
 }
 
@@ -197,22 +228,93 @@ export function createClientRequestId(): string {
 }
 
 // ============================================================================
-// STATUS GLOBAL DE SINCRONIZAÇÃO & FILA DE RETRY VISÍVEL
+// STATUS GLOBAL DE SINCRONIZAÇÃO & FILA PERSISTENTE (SOBREVIVE AO RELOAD)
 // ============================================================================
 
 type SyncListener = (state: SyncStatusState) => void;
 const syncListeners = new Set<SyncListener>();
-const failedOpsQueue: Array<{ id: string; payload: Record<string, unknown> }> = [];
+let persistentSyncQueue: PersistentSyncOperation[] = [];
+let inflightRetry: Promise<{
+  synced: number;
+  remaining: number;
+  lastError: string | null;
+  syncedEntities: SheetEntity[];
+}> | null = null;
+let onlineRetryBound = false;
+
+function deriveCloudStateFromQueue(): CloudSyncState {
+  if (!isGasConfigured()) return 'saved_local';
+  if (persistentSyncQueue.length === 0) return 'synced';
+  if (persistentSyncQueue.some((op) => op.status === 'syncing')) return 'syncing';
+  if (persistentSyncQueue.some((op) => op.status === 'sync_failed')) return 'sync_failed';
+  return 'sync_pending';
+}
+
+function deriveModeFromCloudState(cloudState: CloudSyncState): SyncStatusMode {
+  switch (cloudState) {
+    case 'saved_local':
+      return isGasConfigured() ? 'idle' : 'local';
+    case 'syncing':
+      return 'syncing';
+    case 'synced':
+      return 'synced';
+    case 'sync_failed':
+      return 'error';
+    case 'sync_pending':
+      return 'syncing';
+    default:
+      return isGasConfigured() ? 'idle' : 'local';
+  }
+}
+
+function readQueueFromStorage(): PersistentSyncOperation[] {
+  if (!isBrowser()) return [];
+  try {
+    const raw = window.localStorage.getItem(SYNC_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PersistentSyncOperation =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.userId === 'string' &&
+        typeof item.entity === 'string' &&
+        typeof item.action === 'string' &&
+        item.payload &&
+        typeof item.payload === 'object'
+    );
+  } catch {
+    return [];
+  }
+}
+
+function persistQueueToStorage(): void {
+  if (!isBrowser()) return;
+  try {
+    if (persistentSyncQueue.length === 0) {
+      window.localStorage.removeItem(SYNC_QUEUE_KEY);
+    } else {
+      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(persistentSyncQueue));
+    }
+  } catch {
+    // Quota excedida: mantém fila em memória sem quebrar operação local
+  }
+}
 
 let currentSyncState: SyncStatusState = {
   mode: isGasConfigured() ? 'idle' : 'local',
+  cloudState: isGasConfigured() ? 'synced' : 'saved_local',
   lastError: null,
   lastSyncedAt: null,
   pendingCount: 0,
 };
 
 function emitSyncStatus() {
-  const snapshot = { ...currentSyncState, pendingCount: failedOpsQueue.length };
+  const snapshot: SyncStatusState = {
+    ...currentSyncState,
+    pendingCount: persistentSyncQueue.length,
+  };
   syncListeners.forEach((cb) => {
     try {
       cb(snapshot);
@@ -222,17 +324,76 @@ function emitSyncStatus() {
   });
 }
 
+export function hydratePersistentSyncQueue(): PersistentSyncOperation[] {
+  persistentSyncQueue = readQueueFromStorage().map((op) => ({
+    ...op,
+    // Se a aba fechou no meio de um envio, volta para sync_pending para reenvio seguro
+    status: op.status === 'syncing' ? 'sync_pending' : op.status,
+  }));
+
+  const cloudState =
+    persistentSyncQueue.length > 0
+      ? deriveCloudStateFromQueue()
+      : isGasConfigured()
+      ? 'synced'
+      : 'saved_local';
+  const lastOpError =
+    persistentSyncQueue.find((op) => op.lastError)?.lastError ?? null;
+
+  currentSyncState = {
+    ...currentSyncState,
+    mode:
+      persistentSyncQueue.length > 0
+        ? deriveModeFromCloudState(cloudState)
+        : isGasConfigured()
+        ? 'idle'
+        : 'local',
+    cloudState,
+    lastError: lastOpError,
+    pendingCount: persistentSyncQueue.length,
+  };
+  emitSyncStatus();
+  return [...persistentSyncQueue];
+}
+
+// Hidrata fila persistida ao carregar no navegador e agenda retry quando a rede voltar
+if (isBrowser()) {
+  hydratePersistentSyncQueue();
+  if (!onlineRetryBound) {
+    onlineRetryBound = true;
+    window.addEventListener('online', () => {
+      if (persistentSyncQueue.length > 0 && isGasConfigured()) {
+        const session = getStoredSession();
+        void retryPendingSync(session?.user?.id);
+      }
+    });
+  }
+}
+
 export function updateSyncStatus(partial: Partial<SyncStatusState>): void {
+  const nextCloudState =
+    partial.cloudState ||
+    (partial.mode === 'local'
+      ? 'saved_local'
+      : partial.mode === 'syncing'
+      ? 'syncing'
+      : partial.mode === 'synced'
+      ? 'synced'
+      : partial.mode === 'error'
+      ? 'sync_failed'
+      : currentSyncState.cloudState);
+
   currentSyncState = {
     ...currentSyncState,
     ...partial,
-    pendingCount: failedOpsQueue.length,
+    cloudState: nextCloudState,
+    pendingCount: persistentSyncQueue.length,
   };
   emitSyncStatus();
 }
 
 export function getSyncStatus(): SyncStatusState {
-  return { ...currentSyncState, pendingCount: failedOpsQueue.length };
+  return { ...currentSyncState, pendingCount: persistentSyncQueue.length };
 }
 
 export function subscribeSyncStatus(listener: SyncListener): () => void {
@@ -243,12 +404,185 @@ export function subscribeSyncStatus(listener: SyncListener): () => void {
   };
 }
 
-export function clearSyncQueue(): void {
-  failedOpsQueue.length = 0;
-  updateSyncStatus({
-    mode: isGasConfigured() ? 'idle' : 'local',
+export function getPendingSyncQueue(userId?: string): PersistentSyncOperation[] {
+  if (!userId) return persistentSyncQueue.map((op) => ({ ...op }));
+  return persistentSyncQueue
+    .filter((op) => op.userId === userId)
+    .map((op) => ({ ...op }));
+}
+
+export function getPendingDeletedIds(userId: string, entity: SheetEntity): Set<string> {
+  const ids = new Set<string>();
+  for (const op of persistentSyncQueue) {
+    if (op.userId !== userId || op.entity !== entity) continue;
+    if (op.action === 'EXCLUIR_REGISTRO' && op.recordId) {
+      ids.add(String(op.recordId));
+    } else if (op.action === 'SINCRONIZAR_LOTE') {
+      const batch = op.payload?.deletedIds;
+      if (Array.isArray(batch)) {
+        batch.forEach((id) => ids.add(String(id)));
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Enfileira uma operação de forma persistente com deduplicação por (userId, entity, recordId),
+ * garantindo que múltiplas edições ou exclusões nunca gerem duplicatas na nuvem.
+ */
+export function enqueuePersistentSyncOp(input: {
+  id?: string;
+  userId: string;
+  entity: SheetEntity;
+  recordId?: string;
+  action: SyncQueueAction;
+  payload: Record<string, unknown>;
+}): PersistentSyncOperation {
+  const now = new Date().toISOString();
+  const opId =
+    input.id ||
+    (typeof input.payload.clientRequestId === 'string' && input.payload.clientRequestId) ||
+    createClientRequestId();
+
+  const normalizedPayload: Record<string, unknown> = sanitizeData({
+    ...input.payload,
+    clientRequestId: opId,
+  });
+
+  if (input.recordId) {
+    const existingIdx = persistentSyncQueue.findIndex(
+      (item) =>
+        item.userId === input.userId &&
+        item.entity === input.entity &&
+        item.recordId === input.recordId
+    );
+    if (existingIdx >= 0) {
+      const existing = persistentSyncQueue[existingIdx];
+      // Se novo comando é exclusão, substitui qualquer upsert pendente do mesmo registro.
+      // Se novo comando é upsert, coalescer com payload mais recente preservando idempotência.
+      const merged: PersistentSyncOperation = {
+        ...existing,
+        id: opId,
+        action: input.action,
+        payload: normalizedPayload,
+        updatedAt: now,
+        status: 'sync_pending',
+        lastError: null,
+      };
+      persistentSyncQueue[existingIdx] = merged;
+      persistQueueToStorage();
+      updateSyncStatus({
+        mode: 'syncing',
+        cloudState: 'sync_pending',
+      });
+      return merged;
+    }
+  } else {
+    const existingById = persistentSyncQueue.findIndex((item) => item.id === opId);
+    if (existingById >= 0) {
+      persistentSyncQueue[existingById] = {
+        ...persistentSyncQueue[existingById],
+        payload: normalizedPayload,
+        updatedAt: now,
+        status: 'sync_pending',
+      };
+      persistQueueToStorage();
+      emitSyncStatus();
+      return persistentSyncQueue[existingById];
+    }
+  }
+
+  const created: PersistentSyncOperation = {
+    id: opId,
+    userId: input.userId,
+    entity: input.entity,
+    ...(input.recordId ? { recordId: input.recordId } : {}),
+    action: input.action,
+    payload: normalizedPayload,
+    createdAt: now,
+    updatedAt: now,
+    attempts: 0,
     lastError: null,
-    pendingCount: 0,
+    status: 'sync_pending',
+  };
+
+  persistentSyncQueue.push(created);
+  persistQueueToStorage();
+  updateSyncStatus({
+    mode: 'syncing',
+    cloudState: 'sync_pending',
+  });
+  return created;
+}
+
+export function markPersistentSyncOpSyncing(opId: string): void {
+  const op = persistentSyncQueue.find((item) => item.id === opId);
+  if (op) {
+    op.status = 'syncing';
+    op.updatedAt = new Date().toISOString();
+    persistQueueToStorage();
+  }
+  updateSyncStatus({ mode: 'syncing', cloudState: 'syncing' });
+}
+
+export function removePersistentSyncOp(opId: string): void {
+  const before = persistentSyncQueue.length;
+  persistentSyncQueue = persistentSyncQueue.filter((item) => item.id !== opId);
+  if (persistentSyncQueue.length !== before) {
+    persistQueueToStorage();
+  }
+  const nextCloud = deriveCloudStateFromQueue();
+  updateSyncStatus({
+    mode: deriveModeFromCloudState(nextCloud),
+    cloudState: nextCloud,
+    lastError:
+      nextCloud === 'synced'
+        ? null
+        : persistentSyncQueue.find((item) => item.lastError)?.lastError ?? null,
+    lastSyncedAt: new Date().toISOString(),
+  });
+}
+
+export function markPersistentSyncOpFailed(opId: string, errorMessage: string): void {
+  const op = persistentSyncQueue.find((item) => item.id === opId);
+  if (op) {
+    op.status = 'sync_failed';
+    op.attempts += 1;
+    op.lastError = errorMessage;
+    op.updatedAt = new Date().toISOString();
+    persistQueueToStorage();
+  }
+  updateSyncStatus({
+    mode: 'error',
+    cloudState: 'sync_failed',
+    lastError: errorMessage,
+  });
+}
+
+export function clearSyncQueue(userId?: string): void {
+  if (userId) {
+    persistentSyncQueue = persistentSyncQueue.filter((op) => op.userId !== userId);
+  } else {
+    persistentSyncQueue = [];
+  }
+  persistQueueToStorage();
+  const nextCloud =
+    persistentSyncQueue.length > 0
+      ? deriveCloudStateFromQueue()
+      : isGasConfigured()
+      ? 'synced'
+      : 'saved_local';
+  updateSyncStatus({
+    mode:
+      persistentSyncQueue.length > 0
+        ? deriveModeFromCloudState(nextCloud)
+        : isGasConfigured()
+        ? 'idle'
+        : 'local',
+    cloudState: nextCloud,
+    lastError: null,
+    pendingCount: persistentSyncQueue.length,
   });
 }
 
@@ -388,17 +722,19 @@ export async function postGasWithRetry<T = Record<string, unknown>>(
 
       if (!json.success) {
         lastError = json.error || 'O Apps Script rejeitou a operação.';
-        // Erros de negócio / permissão não precisam de retry cego
+        // Erros de negócio / permissão não precisam de retry cego no loop imediato
         if (trackSync) {
-          updateSyncStatus({ mode: 'error', lastError });
+          updateSyncStatus({ mode: 'error', cloudState: 'sync_failed', lastError });
         }
         return json;
       }
 
       if (trackSync) {
+        const nextCloud = persistentSyncQueue.length > 0 ? deriveCloudStateFromQueue() : 'synced';
         updateSyncStatus({
-          mode: failedOpsQueue.length > 0 ? 'error' : 'synced',
-          lastError: failedOpsQueue.length > 0 ? currentSyncState.lastError : null,
+          mode: persistentSyncQueue.length > 0 ? deriveModeFromCloudState(nextCloud) : 'synced',
+          cloudState: nextCloud,
+          lastError: persistentSyncQueue.length > 0 ? currentSyncState.lastError : null,
           lastSyncedAt: new Date().toISOString(),
         });
       }
@@ -415,52 +751,124 @@ export async function postGasWithRetry<T = Record<string, unknown>>(
   }
 
   if (options?.queueOnError) {
-    const exists = failedOpsQueue.some((op) => op.id === clientRequestId);
-    if (!exists) {
-      failedOpsQueue.push({ id: clientRequestId, payload: bodyObj });
-    }
-  }
+    const inferredUserId =
+      (typeof (bodyObj.record as Record<string, unknown> | undefined)?.userId === 'string'
+        ? String((bodyObj.record as Record<string, unknown>).userId)
+        : session?.user?.id || 'unknown');
+    const inferredEntity = (typeof bodyObj.entity === 'string'
+      ? bodyObj.entity
+      : 'Transacoes') as SheetEntity;
+    const inferredRecordId =
+      typeof (bodyObj.record as Record<string, unknown> | undefined)?.id === 'string'
+        ? String((bodyObj.record as Record<string, unknown>).id)
+        : typeof bodyObj.id === 'string'
+        ? bodyObj.id
+        : undefined;
+    const inferredAction = (typeof bodyObj.action === 'string'
+      ? bodyObj.action
+      : 'SALVAR_REGISTRO') as SyncQueueAction;
 
-  if (trackSync || options?.queueOnError) {
-    updateSyncStatus({ mode: 'error', lastError });
+    const queued = enqueuePersistentSyncOp({
+      id: clientRequestId,
+      userId: inferredUserId,
+      entity: inferredEntity,
+      recordId: inferredRecordId,
+      action: inferredAction,
+      payload: bodyObj,
+    });
+    markPersistentSyncOpFailed(queued.id, lastError);
+  } else if (trackSync) {
+    updateSyncStatus({ mode: 'error', cloudState: 'sync_failed', lastError });
   }
 
   return { success: false, error: lastError };
 }
 
-export async function retryPendingSync(): Promise<{ synced: number; remaining: number; lastError: string | null }> {
+export async function retryPendingSync(userId?: string): Promise<{
+  synced: number;
+  remaining: number;
+  lastError: string | null;
+  syncedEntities: SheetEntity[];
+}> {
   if (!isGasConfigured()) {
-    return { synced: 0, remaining: failedOpsQueue.length, lastError: 'Planilha Google não configurada.' };
+    return {
+      synced: 0,
+      remaining: getPendingSyncQueue(userId).length,
+      lastError: 'Planilha Google não configurada.',
+      syncedEntities: [],
+    };
   }
-  if (failedOpsQueue.length === 0) {
-    updateSyncStatus({ mode: 'synced', lastError: null, lastSyncedAt: new Date().toISOString() });
-    return { synced: 0, remaining: 0, lastError: null };
-  }
 
-  updateSyncStatus({ mode: 'syncing' });
-  let synced = 0;
-  let lastError: string | null = null;
-
-  const snapshot = [...failedOpsQueue];
-  failedOpsQueue.length = 0;
-
-  for (const op of snapshot) {
-    const res = await postGasWithRetry(op.payload, { trackSync: false, queueOnError: false });
-    if (res.success) {
-      synced++;
-    } else {
-      lastError = res.error || 'Falha ao reenviar operação.';
-      failedOpsQueue.push(op);
+  if (inflightRetry) {
+    const prev = await inflightRetry;
+    if (getPendingSyncQueue(userId).length === 0) {
+      return prev;
     }
   }
 
-  updateSyncStatus({
-    mode: failedOpsQueue.length === 0 ? 'synced' : 'error',
-    lastError,
-    lastSyncedAt: synced > 0 ? new Date().toISOString() : currentSyncState.lastSyncedAt,
+  const run = (async () => {
+    const candidates = userId
+      ? persistentSyncQueue.filter((op) => op.userId === userId)
+      : [...persistentSyncQueue];
+
+    if (candidates.length === 0) {
+      const nextCloud = deriveCloudStateFromQueue();
+      updateSyncStatus({
+        mode: deriveModeFromCloudState(nextCloud),
+        cloudState: nextCloud,
+        lastError: null,
+        lastSyncedAt: new Date().toISOString(),
+      });
+      return { synced: 0, remaining: 0, lastError: null, syncedEntities: [] as SheetEntity[] };
+    }
+
+    updateSyncStatus({ mode: 'syncing', cloudState: 'syncing' });
+    let synced = 0;
+    let lastError: string | null = null;
+    const syncedEntitiesSet = new Set<SheetEntity>();
+
+    for (const op of candidates) {
+      // Verifica se ainda está na fila (pode ter sido substituída por edição mais nova)
+      const currentOp = persistentSyncQueue.find((item) => item.id === op.id);
+      if (!currentOp) continue;
+
+      markPersistentSyncOpSyncing(currentOp.id);
+      const res = await postGasWithRetry(currentOp.payload, {
+        trackSync: false,
+        queueOnError: false,
+      });
+
+      if (res.success) {
+        synced++;
+        syncedEntitiesSet.add(currentOp.entity);
+        removePersistentSyncOp(currentOp.id);
+      } else {
+        lastError = res.error || 'Falha ao reenviar operação.';
+        markPersistentSyncOpFailed(currentOp.id, lastError);
+      }
+    }
+
+    const remainingForScope = getPendingSyncQueue(userId).length;
+    const nextCloud = deriveCloudStateFromQueue();
+    updateSyncStatus({
+      mode: deriveModeFromCloudState(nextCloud),
+      cloudState: nextCloud,
+      lastError: remainingForScope === 0 ? null : lastError,
+      lastSyncedAt: synced > 0 ? new Date().toISOString() : currentSyncState.lastSyncedAt,
+    });
+
+    return {
+      synced,
+      remaining: remainingForScope,
+      lastError,
+      syncedEntities: Array.from(syncedEntitiesSet),
+    };
+  })().finally(() => {
+    inflightRetry = null;
   });
 
-  return { synced, remaining: failedOpsQueue.length, lastError };
+  inflightRetry = run;
+  return run;
 }
 
 // ============================================================================

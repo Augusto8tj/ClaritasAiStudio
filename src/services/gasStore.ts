@@ -1,14 +1,30 @@
 // /src/services/gasStore.ts
-// Armazenamento reativo de entidades Claritas com cache localStorage + debounce 750ms + sync GAS
+// Armazenamento reativo de entidades Claritas com cache localStorage + fila persistente + sync GAS + sync entre abas
 
 import { useEffect, useState } from 'react';
 import {
+  clearSyncQueue,
+  enqueuePersistentSyncOp,
   getGas,
+  getPendingDeletedIds,
+  getPendingSyncQueue,
   isGasConfigured,
+  markPersistentSyncOpFailed,
+  markPersistentSyncOpSyncing,
   postGasWithRetry,
+  removePersistentSyncOp,
+  retryPendingSync,
+  updateSyncStatus,
+  type CloudSyncState,
   type SheetEntity,
 } from './gasApi';
 import { sanitizeData } from './utils/sanitize-data';
+import {
+  CROSS_TAB_STORAGE_KEY,
+  notifyFinancialDataUpdated,
+  registerFinancialCacheInvalidator,
+  type FinancialDataKind,
+} from '@/lib/ajudaIaEvents';
 
 export interface BaseEntityRecord {
   id: string;
@@ -17,8 +33,25 @@ export interface BaseEntityRecord {
   [key: string]: unknown;
 }
 
+export interface PersistenceOutcome {
+  localSaved: boolean;
+  cloudState: CloudSyncState;
+  pendingCount: number;
+  error: string | null;
+  opId?: string;
+  entity: SheetEntity;
+  recordId?: string;
+}
+
+export interface WriteRecordOptions {
+  immediate?: boolean;
+  backgroundCloud?: boolean;
+  onCloudSettled?: (outcome: PersistenceOutcome) => void;
+}
+
 const DATA_CACHE_PREFIX = 'claritas_data_v1_';
 const DEBOUNCE_MS = 750;
+const FINANCIAL_ENTITIES: SheetEntity[] = ['Transacoes', 'Metas', 'Orcamento'];
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
@@ -37,6 +70,17 @@ const inflightSync = new Map<string, Promise<void>>();
 // Debounce timers por chave (userId + entity + id)
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+let lastPersistenceOutcome: PersistenceOutcome | null = null;
+
+export function getLastPersistenceOutcome(): PersistenceOutcome | null {
+  return lastPersistenceOutcome ? { ...lastPersistenceOutcome } : null;
+}
+
+function setLastPersistenceOutcome(outcome: PersistenceOutcome): PersistenceOutcome {
+  lastPersistenceOutcome = outcome;
+  return outcome;
+}
+
 function notifyEntity(userId: string, entity: SheetEntity): void {
   const key = cacheKey(userId, entity);
   const listeners = entityListeners.get(key);
@@ -49,6 +93,63 @@ function notifyEntity(userId: string, entity: SheetEntity): void {
     }
   });
 }
+
+function entitiesForKind(kind?: FinancialDataKind): SheetEntity[] {
+  switch (kind) {
+    case 'transaction':
+      return ['Transacoes'];
+    case 'goal':
+      return ['Metas'];
+    case 'budget':
+      return ['Orcamento', 'Transacoes'];
+    default:
+      return FINANCIAL_ENTITIES;
+  }
+}
+
+/**
+ * Invalida o cache em memória para forçar releitura fresca do localStorage
+ * (usado ao receber eventos de outras abas, ao voltar o foco para a janela ou em testes de reload).
+ */
+export function invalidateLocalMemoryCache(userId?: string, kind?: FinancialDataKind): void {
+  if (!userId && (!kind || kind === 'all')) {
+    memoryStore.clear();
+    entityListeners.forEach((listeners) => {
+      listeners.forEach((fn) => {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      });
+    });
+    return;
+  }
+
+  const targetEntities = entitiesForKind(kind);
+  const keysToDelete: string[] = [];
+
+  for (const key of memoryStore.keys()) {
+    if (!key.startsWith(DATA_CACHE_PREFIX)) continue;
+    const matchesUser = !userId || key.startsWith(`${DATA_CACHE_PREFIX}${userId}_`);
+    const matchesEntity =
+      !kind || kind === 'all' || targetEntities.some((entity) => key.endsWith(`_${entity}`));
+    if (matchesUser && matchesEntity) {
+      keysToDelete.push(key);
+    }
+  }
+
+  keysToDelete.forEach((k) => memoryStore.delete(k));
+
+  if (userId) {
+    targetEntities.forEach((entity) => notifyEntity(userId, entity));
+  }
+}
+
+// Registra invalidator no barramento de eventos cross-tab (sem import circular)
+registerFinancialCacheInvalidator((userId, kind) => {
+  invalidateLocalMemoryCache(userId, kind);
+});
 
 function readLocalList<T extends BaseEntityRecord>(userId: string, entity: SheetEntity): T[] {
   const key = cacheKey(userId, entity);
@@ -71,7 +172,11 @@ function readLocalList<T extends BaseEntityRecord>(userId: string, entity: Sheet
   }
 }
 
-function writeLocalList<T extends BaseEntityRecord>(userId: string, entity: SheetEntity, items: T[]): void {
+function writeLocalList<T extends BaseEntityRecord>(
+  userId: string,
+  entity: SheetEntity,
+  items: T[]
+): void {
   const key = cacheKey(userId, entity);
   const sanitized = sanitizeData(items);
   memoryStore.set(key, sanitized);
@@ -86,16 +191,25 @@ function writeLocalList<T extends BaseEntityRecord>(userId: string, entity: Shee
 }
 
 /**
- * Mescla segura por id + atualizadoEm (nunca sobrescreve edições mais recentes)
+ * Mescla segura por id + atualizadoEm, ignorando registros pendentes de exclusão local
+ * para impedir que um GET_ALL ressuscite itens excluídos enquanto a fila de sync não conclui.
  */
-function mergeRecordsById<T extends BaseEntityRecord>(local: T[], remote: T[]): T[] {
+function mergeRecordsById<T extends BaseEntityRecord>(
+  local: T[],
+  remote: T[],
+  pendingDeletedIds?: Set<string>
+): T[] {
   const byId = new Map<string, T>();
   for (const item of local) {
-    if (item?.id) byId.set(String(item.id), item);
+    if (!item?.id) continue;
+    const id = String(item.id);
+    if (pendingDeletedIds?.has(id)) continue;
+    byId.set(id, item);
   }
   for (const rItem of remote) {
     if (!rItem?.id) continue;
     const id = String(rItem.id);
+    if (pendingDeletedIds?.has(id)) continue;
     const existing = byId.get(id);
     if (!existing) {
       byId.set(id, rItem);
@@ -111,24 +225,55 @@ function mergeRecordsById<T extends BaseEntityRecord>(local: T[], remote: T[]): 
 }
 
 /**
- * Sincroniza em segundo plano todas as abas do usuário via GET_ALL sem resetar formulários abertos.
+ * Sincroniza em segundo plano todas as abas do usuário via GET_ALL sem resetar formulários abertos,
+ * além de disparar o reenvio automático da fila persistente pendente do usuário.
  */
 export async function syncAllUserData(userId: string, force = false): Promise<void> {
   if (!userId || !isGasConfigured()) return;
   if (!force && syncedUsers.has(userId)) return;
   if (inflightSync.has(userId)) return inflightSync.get(userId);
 
+  // Na carga inicial ou sincronização forçada, reenvia fila persistente pendente (ex: após reabrir navegador)
+  if (getPendingSyncQueue(userId).length > 0) {
+    void retryPendingSync(userId);
+  }
+
   const run = (async () => {
     const res = await getGas<Record<string, BaseEntityRecord[]>>({ action: 'GET_ALL' });
     if (res.success && res.data && typeof res.data === 'object') {
+      let financialChanged = false;
+
       Object.entries(res.data).forEach(([entityName, remoteItems]) => {
         if (!Array.isArray(remoteItems)) return;
         const entity = entityName as SheetEntity;
         const local = readLocalList(userId, entity);
-        const merged = mergeRecordsById(local, remoteItems);
+        const pendingDeleted = getPendingDeletedIds(userId, entity);
+        const merged = mergeRecordsById(local, remoteItems, pendingDeleted);
+
+        if (
+          FINANCIAL_ENTITIES.includes(entity) &&
+          JSON.stringify(local) !== JSON.stringify(merged)
+        ) {
+          financialChanged = true;
+        }
+
         writeLocalList(userId, entity, merged);
       });
+
       syncedUsers.add(userId);
+
+      if (financialChanged) {
+        notifyFinancialDataUpdated(
+          {
+            kind: 'all',
+            action: 'sync',
+            userId,
+            source: 'remote_sync',
+            syncState: 'synced',
+          },
+          { broadcast: true }
+        );
+      }
     }
   })().finally(() => {
     inflightSync.delete(userId);
@@ -173,13 +318,15 @@ export async function upsertRecord<T extends BaseEntityRecord>(
   entity: SheetEntity,
   userId: string,
   record: T,
-  options?: { immediate?: boolean; backgroundCloud?: boolean }
+  options?: WriteRecordOptions
 ): Promise<T> {
   if (!userId) {
     throw new Error('Usuário não autenticado.');
   }
 
-  const id = record.id ? String(record.id) : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const id = record.id
+    ? String(record.id)
+    : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const normalized: T = sanitizeData({
     ...record,
     id,
@@ -198,18 +345,77 @@ export async function upsertRecord<T extends BaseEntityRecord>(
   writeLocalList(userId, entity, next);
 
   if (!isGasConfigured()) {
+    const localOutcome = setLastPersistenceOutcome({
+      localSaved: true,
+      cloudState: 'saved_local',
+      pendingCount: 0,
+      error: null,
+      entity,
+      recordId: id,
+    });
+    updateSyncStatus({ mode: 'local', cloudState: 'saved_local', lastError: null });
+    options?.onCloudSettled?.(localOutcome);
     return normalized;
   }
 
-  const pushToCloud = async () => {
-    await postGasWithRetry(
-      {
-        action: 'SALVAR_REGISTRO',
+  // Enfileira persistentemente ANTES do envio HTTP (sobrevive se navegador fechar no meio)
+  const queuedOp = enqueuePersistentSyncOp({
+    userId,
+    entity,
+    recordId: id,
+    action: 'SALVAR_REGISTRO',
+    payload: {
+      action: 'SALVAR_REGISTRO',
+      entity,
+      record: normalized,
+    },
+  });
+
+  setLastPersistenceOutcome({
+    localSaved: true,
+    cloudState: 'sync_pending',
+    pendingCount: getPendingSyncQueue(userId).length,
+    error: null,
+    opId: queuedOp.id,
+    entity,
+    recordId: id,
+  });
+
+  const pushToCloud = async (): Promise<PersistenceOutcome> => {
+    markPersistentSyncOpSyncing(queuedOp.id);
+    const res = await postGasWithRetry(queuedOp.payload, {
+      trackSync: false,
+      queueOnError: false,
+    });
+
+    if (res.success) {
+      removePersistentSyncOp(queuedOp.id);
+      const outcome = setLastPersistenceOutcome({
+        localSaved: true,
+        cloudState: 'synced',
+        pendingCount: getPendingSyncQueue(userId).length,
+        error: null,
+        opId: queuedOp.id,
         entity,
-        record: normalized,
-      },
-      { trackSync: true, queueOnError: true }
-    );
+        recordId: id,
+      });
+      options?.onCloudSettled?.(outcome);
+      return outcome;
+    }
+
+    const errMsg = res.error || 'Falha ao sincronizar registro com a Planilha Google.';
+    markPersistentSyncOpFailed(queuedOp.id, errMsg);
+    const outcome = setLastPersistenceOutcome({
+      localSaved: true,
+      cloudState: 'sync_failed',
+      pendingCount: getPendingSyncQueue(userId).length,
+      error: errMsg,
+      opId: queuedOp.id,
+      entity,
+      recordId: id,
+    });
+    options?.onCloudSettled?.(outcome);
+    return outcome;
   };
 
   const timerKey = `${userId}_${entity}_${id}`;
@@ -240,28 +446,112 @@ export async function upsertRecord<T extends BaseEntityRecord>(
 export async function deleteRecord(
   entity: SheetEntity,
   userId: string,
-  id: string
-): Promise<void> {
-  if (!userId || !id) return;
+  id: string,
+  options?: Pick<WriteRecordOptions, 'backgroundCloud' | 'onCloudSettled'>
+): Promise<PersistenceOutcome> {
+  if (!userId || !id) {
+    return setLastPersistenceOutcome({
+      localSaved: false,
+      cloudState: 'saved_local',
+      pendingCount: getPendingSyncQueue(userId).length,
+      error: 'Parâmetros inválidos para exclusão.',
+      entity,
+      recordId: id,
+    });
+  }
+
+  // Cancela eventual timer debounced de edição do mesmo registro
+  const timerKey = `${userId}_${entity}_${id}`;
+  const existingTimer = debounceTimers.get(timerKey);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    debounceTimers.delete(timerKey);
+  }
 
   const current = readLocalList(userId, entity);
   const next = current.filter((item) => String(item.id) !== String(id));
   writeLocalList(userId, entity, next);
 
-  if (!isGasConfigured()) return;
+  if (!isGasConfigured()) {
+    const localOutcome = setLastPersistenceOutcome({
+      localSaved: true,
+      cloudState: 'saved_local',
+      pendingCount: 0,
+      error: null,
+      entity,
+      recordId: id,
+    });
+    updateSyncStatus({ mode: 'local', cloudState: 'saved_local', lastError: null });
+    options?.onCloudSettled?.(localOutcome);
+    return localOutcome;
+  }
 
-  const res = await postGasWithRetry(
-    {
+  // Enfileira exclusão na fila persistente (substituindo qualquer SALVAR_REGISTRO pendente do mesmo ID)
+  const queuedOp = enqueuePersistentSyncOp({
+    userId,
+    entity,
+    recordId: id,
+    action: 'EXCLUIR_REGISTRO',
+    payload: {
       action: 'EXCLUIR_REGISTRO',
       entity,
       id,
     },
-    { trackSync: true, queueOnError: true }
-  );
+  });
 
-  if (!res.success) {
-    throw new Error(res.error || 'Falha ao excluir registro na Planilha Google.');
+  const pendingOutcome = setLastPersistenceOutcome({
+    localSaved: true,
+    cloudState: 'sync_pending',
+    pendingCount: getPendingSyncQueue(userId).length,
+    error: null,
+    opId: queuedOp.id,
+    entity,
+    recordId: id,
+  });
+
+  const pushDelete = async (): Promise<PersistenceOutcome> => {
+    markPersistentSyncOpSyncing(queuedOp.id);
+    const res = await postGasWithRetry(queuedOp.payload, {
+      trackSync: false,
+      queueOnError: false,
+    });
+
+    if (res.success) {
+      removePersistentSyncOp(queuedOp.id);
+      const outcome = setLastPersistenceOutcome({
+        localSaved: true,
+        cloudState: 'synced',
+        pendingCount: getPendingSyncQueue(userId).length,
+        error: null,
+        opId: queuedOp.id,
+        entity,
+        recordId: id,
+      });
+      options?.onCloudSettled?.(outcome);
+      return outcome;
+    }
+
+    const errMsg = res.error || 'Falha ao excluir registro na Planilha Google.';
+    markPersistentSyncOpFailed(queuedOp.id, errMsg);
+    const outcome = setLastPersistenceOutcome({
+      localSaved: true,
+      cloudState: 'sync_failed',
+      pendingCount: getPendingSyncQueue(userId).length,
+      error: errMsg,
+      opId: queuedOp.id,
+      entity,
+      recordId: id,
+    });
+    options?.onCloudSettled?.(outcome);
+    return outcome;
+  };
+
+  if (options?.backgroundCloud) {
+    void pushDelete();
+    return pendingOutcome;
   }
+
+  return pushDelete();
 }
 
 export async function clearEntityRecords(
@@ -277,23 +567,38 @@ export async function clearEntityRecords(
 
   if (isGasConfigured() && toDelete.length > 0) {
     const deletedIds = toDelete.map((item) => String(item.id));
-    await postGasWithRetry(
-      {
+    const queuedOp = enqueuePersistentSyncOp({
+      userId,
+      entity,
+      action: 'SINCRONIZAR_LOTE',
+      payload: {
         action: 'SINCRONIZAR_LOTE',
         entity,
         upserts: [],
         deletedIds,
       },
-      { trackSync: true, queueOnError: true }
-    );
+    });
+    markPersistentSyncOpSyncing(queuedOp.id);
+    const res = await postGasWithRetry(queuedOp.payload, {
+      trackSync: false,
+      queueOnError: false,
+    });
+    if (res.success) {
+      removePersistentSyncOp(queuedOp.id);
+    } else {
+      markPersistentSyncOpFailed(
+        queuedOp.id,
+        res.error || 'Falha ao limpar registros em lote na Planilha Google.'
+      );
+    }
   }
 
   return toDelete.length;
 }
 
 /**
- * Limpeza total de memória e caches locais ao sair (LOGOUT) ou trocar de conta
- * (proteção obrigatória para computadores compartilhados)
+ * Limpeza total de memória, caches locais e fila persistente ao sair (LOGOUT) ou trocar de conta
+ * (proteção obrigatória para computadores compartilhados e isolamento entre usuários).
  */
 export function clearAllUserLocalCaches(): void {
   debounceTimers.forEach((timer) => clearTimeout(timer));
@@ -301,6 +606,8 @@ export function clearAllUserLocalCaches(): void {
   memoryStore.clear();
   syncedUsers.clear();
   inflightSync.clear();
+  lastPersistenceOutcome = null;
+  clearSyncQueue();
 
   if (isBrowser()) {
     const keysToRemove: string[] = [];
@@ -311,7 +618,8 @@ export function clearAllUserLocalCaches(): void {
         k.startsWith(DATA_CACHE_PREFIX) ||
         k.startsWith('claritas_draft_') ||
         k.startsWith('deriv_') ||
-        k.startsWith('ollama_')
+        k.startsWith('ollama_') ||
+        k === CROSS_TAB_STORAGE_KEY
       ) {
         keysToRemove.push(k);
       }

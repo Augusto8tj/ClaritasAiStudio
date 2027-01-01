@@ -69,6 +69,7 @@ export function SessionSecurityBar() {
 
   const [syncState, setSyncState] = useState<SyncStatusState>({
     mode: 'local',
+    cloudState: 'saved_local',
     lastError: null,
     lastSyncedAt: null,
     pendingCount: 0,
@@ -98,7 +99,7 @@ export function SessionSecurityBar() {
   const handleRetrySync = async () => {
     setRetrying(true);
     try {
-      const res = await retryPendingSync();
+      const res = await retryPendingSync(user?.uid || user?.id);
       if (res.remaining === 0) {
         toast({
           title: 'Sincronizado na Nuvem',
@@ -189,15 +190,15 @@ export function SessionSecurityBar() {
           </Button>
         )}
 
-        {/* Erro de sincronização visível + botão de retry */}
-        {syncState.mode === 'error' ? (
+        {/* Estado explícito de sincronização (saved_local / sync_pending / syncing / synced / sync_failed) + retry */}
+        {syncState.cloudState === 'sync_failed' || syncState.mode === 'error' ? (
           <Button
             variant="destructive"
             size="sm"
             onClick={handleRetrySync}
             disabled={retrying}
             className="h-9 sm:h-8 px-2 sm:px-2.5 text-xs"
-            title={syncState.lastError || 'Erro ao salvar na Planilha Google'}
+            title={syncState.lastError || 'Falha ao sincronizar com a Planilha Google'}
           >
             {retrying ? (
               <Loader2 className="h-3.5 w-3.5 sm:mr-1.5 animate-spin" />
@@ -207,18 +208,33 @@ export function SessionSecurityBar() {
             <span className="hidden sm:inline">Sincronizar</span>
             {syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}
           </Button>
-        ) : syncState.mode === 'syncing' ? (
-          <div className="hidden sm:flex items-center gap-1.5 text-xs text-muted-foreground px-2 py-1 rounded-md border">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-            <span>Salvando...</span>
-          </div>
-        ) : syncState.mode === 'local' ? (
+        ) : syncState.cloudState === 'syncing' || syncState.cloudState === 'sync_pending' || syncState.mode === 'syncing' ? (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleRetrySync}
+            disabled={retrying || syncState.cloudState === 'syncing'}
+            className="hidden sm:flex h-8 px-2 text-xs text-muted-foreground"
+            title={
+              syncState.cloudState === 'sync_pending'
+                ? `Aguardando sincronização na nuvem (${syncState.pendingCount} pendente(s))`
+                : 'Sincronizando alterações na nuvem...'
+            }
+          >
+            <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin text-primary" />
+            <span>
+              {syncState.cloudState === 'sync_pending'
+                ? `Pendente${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
+                : 'Sincronizando...'}
+            </span>
+          </Button>
+        ) : syncState.cloudState === 'saved_local' || syncState.mode === 'local' ? (
           <Button
             variant="ghost"
             size="sm"
             className="hidden md:flex h-8 text-xs text-muted-foreground"
             onClick={() => router.push('/settings')}
-            title="Planilha Google não configurada. Clique para configurar."
+            title="Salvo localmente (Planilha Google não configurada). Clique para configurar."
           >
             <CloudOff className="mr-1.5 h-3.5 w-3.5" />
             Modo Local
@@ -226,7 +242,7 @@ export function SessionSecurityBar() {
         ) : (
           <div
             className="hidden md:flex items-center gap-1.5 text-xs text-muted-foreground px-2 py-1"
-            title={syncState.lastSyncedAt ? `Último envio: ${syncState.lastSyncedAt}` : 'Planilha conectada'}
+            title={syncState.lastSyncedAt ? `Sincronizado na nuvem: ${syncState.lastSyncedAt}` : 'Planilha conectada'}
           >
             <Cloud className="h-3.5 w-3.5 text-green-600" />
             <span>Nuvem</span>

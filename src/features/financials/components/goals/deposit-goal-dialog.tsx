@@ -20,7 +20,6 @@ import { updateGoalProgress } from "@/services/financial-data-service";
 import type { Goal } from "@/lib/types";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
-import { notifyFinancialDataUpdated } from "@/lib/ajudaIaEvents";
 
 const QUICK_AMOUNTS = [100, 250, 500, 1000];
 
@@ -54,7 +53,8 @@ export function DepositGoalDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user?.uid) {
+    const activeUid = user?.uid || user?.id || "";
+    if (!activeUid) {
       toast({
         variant: "destructive",
         title: "Sessão necessária",
@@ -73,13 +73,9 @@ export function DepositGoalDialog({
 
     setLoading(true);
     try {
-      const updated = await updateGoalProgress(user.uid, goal.id, previewTotal);
+      const updated = await updateGoalProgress(activeUid, goal.id, previewTotal);
       if (updated) {
         onGoalUpdated?.(updated);
-        notifyFinancialDataUpdated({
-          kind: "goal",
-          summary: `Progresso da meta "${goal.name}" atualizado`,
-        });
         toast({
           title: mode === "add" ? "Aporte Registrado!" : "Saldo Atualizado!",
           description: `"${goal.name}" agora está com ${brlFormatter.format(updated.currentAmount)}.`,

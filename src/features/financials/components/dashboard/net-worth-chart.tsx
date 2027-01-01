@@ -10,7 +10,7 @@ import {
   YAxis,
   CartesianGrid,
 } from "recharts";
-import { FINANCIAL_DATA_UPDATED_EVENT, openAjudaIa } from "@/lib/ajudaIaEvents";
+import { openAjudaIa, subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getTransactions } from "@/services/financial-data-service";
 import type { Transaction } from "@/lib/types";
@@ -76,16 +76,18 @@ export function NetWorthChart() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchData = useCallback(async () => {
-    if (!user) {
+  const activeUid = user?.uid || user?.id || "";
+
+  const fetchData = useCallback(async (silent = false) => {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
 
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     try {
-      const transactions = await getTransactions(user.uid);
+      const transactions = await getTransactions(activeUid);
       setData(processData(transactions));
     } catch (err) {
       console.error("[NetWorthChart] Data Error:", err);
@@ -94,16 +96,17 @@ export function NetWorthChart() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   useEffect(() => {
-    fetchData();
-    const handleUpdated = () => {
-      void fetchData();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-  }, [fetchData]);
+    void fetchData(false);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchData(true);
+      },
+      { userId: activeUid || undefined, kinds: ["transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchData]);
 
   const latestValue = data[data.length - 1]?.netWorth ?? 0;
 
@@ -133,7 +136,7 @@ export function NetWorthChart() {
             <p className="text-sm text-muted-foreground max-w-sm">
               Verifique sua conexão com a planilha ou tente recarregar os lançamentos.
             </p>
-            <Button variant="outline" size="sm" onClick={fetchData}>
+            <Button variant="outline" size="sm" onClick={() => void fetchData(false)}>
               Tentar novamente
             </Button>
           </div>

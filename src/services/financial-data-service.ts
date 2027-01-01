@@ -14,12 +14,27 @@ import type { EvolutionEvent } from '@/features/trading/hooks/use-strategy-evolu
 import {
   clearEntityRecords,
   deleteRecord,
+  getLastPersistenceOutcome,
   getRecord,
   listRecords,
   upsertRecord,
   type BaseEntityRecord,
+  type PersistenceOutcome,
 } from './gasStore';
 import { sanitizeData } from './utils/sanitize-data';
+import {
+  notifyFinancialDataUpdated,
+  type FinancialDataKind,
+  type FinancialMutationAction,
+} from '@/lib/ajudaIaEvents';
+
+export interface FinancialWriteOptions {
+  awaitCloudSync?: boolean;
+  onCloudSettled?: (outcome: PersistenceOutcome) => void;
+}
+
+export { getLastPersistenceOutcome as getLastFinancialSyncOutcome };
+export type { PersistenceOutcome as FinancialSyncOutcome };
 
 const DEFAULT_BUDGET_LIMITS: Record<string, number> = {
   Moradia: 2000,
@@ -30,6 +45,26 @@ const DEFAULT_BUDGET_LIMITS: Record<string, number> = {
   Outros: 300,
   Contas: 800,
 };
+
+function emitFinancialMutation(params: {
+  kind: FinancialDataKind;
+  action: FinancialMutationAction;
+  userId: string;
+  entityId?: string;
+  summary?: string;
+}): void {
+  const outcome = getLastPersistenceOutcome();
+  notifyFinancialDataUpdated({
+    kind: params.kind,
+    action: params.action,
+    userId: params.userId,
+    entityId: params.entityId,
+    summary: params.summary,
+    syncState: outcome?.cloudState || 'saved_local',
+    syncError: outcome?.error || null,
+    source: 'service',
+  });
+}
 
 // --- Transactions ---
 
@@ -49,30 +84,82 @@ export async function getTransactions(userId: string): Promise<Transaction[]> {
 
 export async function addTransaction(
   userId: string,
-  data: Omit<Transaction, 'id' | 'userId'>
+  data: Omit<Transaction, 'id' | 'userId'>,
+  options?: FinancialWriteOptions
 ): Promise<string> {
   if (!userId) throw new Error('User not authenticated.');
+
+  const description = typeof data.description === 'string' ? data.description.trim() : '';
+  if (!description) {
+    throw new Error('Informe uma descrição válida para o lançamento.');
+  }
+
+  const amount = Number(data.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Informe um valor numérico maior que zero.');
+  }
+
+  const type: Transaction['type'] = data.type === 'income' ? 'income' : 'expense';
+  const category =
+    (typeof data.category === 'string' ? data.category.trim() : '') ||
+    (type === 'income' ? 'Receita' : 'Outros');
+  const date =
+    typeof data.date === 'string' && data.date.trim()
+      ? data.date.trim()
+      : new Date().toISOString().slice(0, 10);
+
+  const normalizedAmount = Math.round(amount * 100) / 100;
+  const id = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
   await upsertRecord(
     'Transacoes',
     userId,
     {
-      id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      ...data,
+      id,
+      description,
+      amount: normalizedAmount,
+      type,
+      category,
+      date,
       userId,
     },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
-  return `Transação "${data.description}" de R$${data.amount.toFixed(2)} foi salva com sucesso.`;
+
+  const message = `Transação "${description}" de R$${normalizedAmount.toFixed(2)} foi salva com sucesso.`;
+  emitFinancialMutation({
+    kind: 'transaction',
+    action: 'create',
+    userId,
+    entityId: id,
+    summary: message,
+  });
+  return message;
 }
 
 export async function updateTransaction(
   userId: string,
   transactionId: string,
-  patch: Partial<Omit<Transaction, 'id' | 'userId'>>
+  patch: Partial<Omit<Transaction, 'id' | 'userId'>>,
+  options?: FinancialWriteOptions
 ): Promise<Transaction | null> {
   if (!userId || !transactionId) throw new Error('User ID e Transaction ID são obrigatórios.');
   const existing = await getRecord<BaseEntityRecord>('Transacoes', userId, transactionId);
   if (!existing) return null;
+
+  if (patch.amount !== undefined) {
+    const num = Number(patch.amount);
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new Error('O valor do lançamento deve ser maior que zero.');
+    }
+  }
+  if (patch.description !== undefined && !patch.description.trim()) {
+    throw new Error('A descrição do lançamento não pode ficar vazia.');
+  }
 
   const ownerUserId = String(existing.userId || userId);
   const updated: Transaction = {
@@ -103,17 +190,40 @@ export async function updateTransaction(
     'Transacoes',
     userId,
     { ...updated, userId: ownerUserId },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
+
+  emitFinancialMutation({
+    kind: 'transaction',
+    action: 'update',
+    userId,
+    entityId: updated.id,
+    summary: `Lançamento "${updated.description}" atualizado.`,
+  });
   return updated;
 }
 
 export async function deleteTransaction(
   userId: string,
-  transactionId: string
+  transactionId: string,
+  options?: FinancialWriteOptions
 ): Promise<void> {
   if (!userId || !transactionId) throw new Error('User ID e Transaction ID são obrigatórios.');
-  await deleteRecord('Transacoes', userId, transactionId);
+  await deleteRecord('Transacoes', userId, transactionId, {
+    backgroundCloud: !options?.awaitCloudSync,
+    onCloudSettled: options?.onCloudSettled,
+  });
+  emitFinancialMutation({
+    kind: 'transaction',
+    action: 'delete',
+    userId,
+    entityId: transactionId,
+    summary: `Lançamento removido.`,
+  });
 }
 
 // --- Financial Summary ---
@@ -147,22 +257,60 @@ export async function getGoals(userId: string): Promise<Goal[]> {
   }));
 }
 
-export async function saveGoal(userId: string, goalData: Omit<Goal, 'id'>): Promise<Goal> {
+export async function saveGoal(
+  userId: string,
+  goalData: Omit<Goal, 'id'>,
+  options?: FinancialWriteOptions
+): Promise<Goal> {
   if (!userId) throw new Error('User not authenticated.');
+  const name = typeof goalData.name === 'string' ? goalData.name.trim() : '';
+  if (!name) throw new Error('O nome da meta é obrigatório.');
+
+  const targetAmount = Number(goalData.targetAmount);
+  if (!Number.isFinite(targetAmount) || targetAmount <= 0) {
+    throw new Error('O valor alvo da meta deve ser maior que zero.');
+  }
+
+  const currentAmount = Math.max(0, Number(goalData.currentAmount || 0));
+  if (!Number.isFinite(currentAmount)) {
+    throw new Error('O valor acumulado inicial da meta é inválido.');
+  }
+
+  const normalizedGoal: Omit<Goal, 'id'> = {
+    ...goalData,
+    name,
+    targetAmount: Math.round(targetAmount * 100) / 100,
+    currentAmount: Math.round(currentAmount * 100) / 100,
+  };
+
   const id = `goal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   await upsertRecord(
     'Metas',
     userId,
-    { id, userId, ...goalData },
-    { immediate: true, backgroundCloud: true }
+    { id, userId, ...normalizedGoal },
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
-  return { id, ...goalData };
+
+  const created: Goal = { id, ...normalizedGoal };
+  emitFinancialMutation({
+    kind: 'goal',
+    action: 'create',
+    userId,
+    entityId: id,
+    summary: `Meta "${created.name}" criada.`,
+  });
+  return created;
 }
 
 export async function updateGoalImage(
   userId: string,
   goalId: string,
-  imageUrl: string
+  imageUrl: string,
+  options?: FinancialWriteOptions
 ): Promise<void> {
   if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
   const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
@@ -171,26 +319,46 @@ export async function updateGoalImage(
     'Metas',
     userId,
     { ...existing, id: goalId, imageUrl },
-    { immediate: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
+  emitFinancialMutation({
+    kind: 'goal',
+    action: 'update',
+    userId,
+    entityId: goalId,
+    summary: `Capa da meta atualizada.`,
+  });
 }
 
 export async function updateGoalProgress(
   userId: string,
   goalId: string,
-  currentAmount: number
+  currentAmount: number,
+  options?: FinancialWriteOptions
 ): Promise<Goal | null> {
   if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
-  const safeAmount = Math.max(0, Number(currentAmount) || 0);
+  const parsedAmount = Number(currentAmount);
+  if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+    throw new Error('O valor acumulado da meta deve ser um número válido maior ou igual a zero.');
+  }
+  const safeAmount = Math.round(parsedAmount * 100) / 100;
   const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
   if (!existing) return null;
   await upsertRecord(
     'Metas',
     userId,
     { ...existing, id: goalId, currentAmount: safeAmount },
-    { immediate: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
-  return {
+  const updated: Goal = {
     id: goalId,
     name: String(existing.name || ''),
     targetAmount: Number(existing.targetAmount || 0),
@@ -199,16 +367,41 @@ export async function updateGoalProgress(
     imageUrl: String(existing.imageUrl || 'https://placehold.co/600x400.png'),
     imageHint: String(existing.imageHint || 'financial goal'),
   };
+  emitFinancialMutation({
+    kind: 'goal',
+    action: 'update',
+    userId,
+    entityId: goalId,
+    summary: `Progresso da meta "${updated.name}" atualizado.`,
+  });
+  return updated;
 }
 
 export async function updateGoal(
   userId: string,
   goalId: string,
-  patch: Partial<Pick<Goal, 'name' | 'targetAmount' | 'currentAmount' | 'deadline'>>
+  patch: Partial<Pick<Goal, 'name' | 'targetAmount' | 'currentAmount' | 'deadline'>>,
+  options?: FinancialWriteOptions
 ): Promise<Goal | null> {
   if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
   const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
   if (!existing) return null;
+
+  if (patch.name !== undefined && !patch.name.trim()) {
+    throw new Error('O nome da meta não pode ficar vazio.');
+  }
+  if (
+    patch.targetAmount !== undefined &&
+    (!Number.isFinite(patch.targetAmount) || patch.targetAmount <= 0)
+  ) {
+    throw new Error('O valor alvo da meta deve ser maior que zero.');
+  }
+  if (
+    patch.currentAmount !== undefined &&
+    (!Number.isFinite(patch.currentAmount) || patch.currentAmount < 0)
+  ) {
+    throw new Error('O valor acumulado da meta não pode ser negativo.');
+  }
 
   const updated: Goal = {
     id: goalId,
@@ -238,23 +431,49 @@ export async function updateGoal(
     'Metas',
     userId,
     { ...existing, ...updated, id: goalId, userId },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
+  emitFinancialMutation({
+    kind: 'goal',
+    action: 'update',
+    userId,
+    entityId: goalId,
+    summary: `Meta "${updated.name}" atualizada.`,
+  });
   return updated;
 }
 
-export async function deleteGoal(userId: string, goalId: string): Promise<void> {
+export async function deleteGoal(
+  userId: string,
+  goalId: string,
+  options?: FinancialWriteOptions
+): Promise<void> {
   if (!goalId || !userId) throw new Error('User ID e Goal ID são obrigatórios.');
-  await deleteRecord('Metas', userId, goalId);
+  await deleteRecord('Metas', userId, goalId, {
+    backgroundCloud: !options?.awaitCloudSync,
+    onCloudSettled: options?.onCloudSettled,
+  });
+  emitFinancialMutation({
+    kind: 'goal',
+    action: 'delete',
+    userId,
+    entityId: goalId,
+    summary: `Meta removida.`,
+  });
 }
 
 // --- Budget ---
 
-function normalizeCategoryKey(value: string): string {
+export function normalizeCategoryKey(value: string): string {
   return value
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
@@ -306,37 +525,76 @@ async function getBudgetLimits(userId: string): Promise<Record<string, number>> 
   return { ...DEFAULT_BUDGET_LIMITS };
 }
 
+/**
+ * Retorna a união deduplicada das categorias configuradas em budgetLimits
+ * com todas as categorias presentes nas despesas registradas (incluindo novas
+ * categorias lançadas pelo Ajuda IA), evitando duplicatas por caixa/espaços/acentos.
+ * Categorias com despesa e sem limite cadastrado aparecem com budgeted: 0.
+ */
 export async function getBudgetData(userId: string): Promise<BudgetCategory[]> {
   const [transactions, budgetLimits] = await Promise.all([
     getTransactions(userId),
     getBudgetLimits(userId),
   ]);
 
-  const expensesByCategory = transactions
-    .filter((t) => t.type === 'expense')
-    .reduce((acc, t) => {
-      const category = t.category || 'Outros';
-      const norm = normalizeCategoryKey(category);
-      acc[norm] = (acc[norm] || 0) + t.amount;
-      return acc;
-    }, {} as Record<string, number>);
+  const expensesByNormKey: Record<string, number> = {};
+  const expenseDisplayNameByNormKey: Record<string, string> = {};
 
-  return Object.entries(budgetLimits).map(([name, budgeted]) => ({
-    name,
-    budgeted: Number(budgeted || 0),
-    spent: expensesByCategory[normalizeCategoryKey(name)] || 0,
-  }));
+  for (const t of transactions) {
+    if (t.type !== 'expense') continue;
+    const displayName = (t.category || 'Outros').trim() || 'Outros';
+    const norm = normalizeCategoryKey(displayName);
+    if (!norm) continue;
+    expensesByNormKey[norm] = (expensesByNormKey[norm] || 0) + t.amount;
+    if (!expenseDisplayNameByNormKey[norm]) {
+      expenseDisplayNameByNormKey[norm] = displayName;
+    }
+  }
+
+  const seenNormKeys = new Set<string>();
+  const result: BudgetCategory[] = [];
+
+  // 1. Preserva todas as categorias já cadastradas nos limites de orçamento
+  for (const [rawName, budgeted] of Object.entries(budgetLimits)) {
+    const cleanName = rawName.trim();
+    const norm = normalizeCategoryKey(cleanName);
+    if (!norm || seenNormKeys.has(norm)) continue;
+    seenNormKeys.add(norm);
+    result.push({
+      name: cleanName,
+      budgeted: Number(budgeted || 0),
+      spent: expensesByNormKey[norm] || 0,
+    });
+  }
+
+  // 2. União com categorias presentes em despesas ainda sem limite cadastrado (budgeted: 0)
+  for (const [norm, spent] of Object.entries(expensesByNormKey)) {
+    if (seenNormKeys.has(norm)) continue;
+    seenNormKeys.add(norm);
+    result.push({
+      name: expenseDisplayNameByNormKey[norm] || 'Outros',
+      budgeted: 0,
+      spent,
+    });
+  }
+
+  return result;
 }
 
 export async function updateBudgetLimit(
   userId: string,
   name: string,
-  newLimit: number
+  newLimit: number,
+  options?: FinancialWriteOptions
 ): Promise<BudgetCategory | null> {
   if (!userId) throw new Error('User not authenticated.');
   const trimmed = name.trim();
   if (!trimmed) throw new Error('Nome da categoria é obrigatório.');
-  const safeLimit = Math.max(0, Number(newLimit) || 0);
+  const numericLimit = Number(newLimit);
+  if (!Number.isFinite(numericLimit) || numericLimit < 0) {
+    throw new Error('O limite mensal deve ser um valor numérico maior ou igual a zero.');
+  }
+  const safeLimit = Math.round(numericLimit * 100) / 100;
 
   const currentLimits = await getBudgetLimits(userId);
   const existingKey = findMatchingCategoryKey(currentLimits, trimmed);
@@ -347,21 +605,35 @@ export async function updateBudgetLimit(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
   const transactions = await getTransactions(userId);
   const normResolved = normalizeCategoryKey(resolvedName);
   const spent = transactions
     .filter((t) => t.type === 'expense' && normalizeCategoryKey(t.category || '') === normResolved)
     .reduce((sum, t) => sum + t.amount, 0);
-  return { name: resolvedName, budgeted: safeLimit, spent };
+
+  const saved: BudgetCategory = { name: resolvedName, budgeted: safeLimit, spent };
+  emitFinancialMutation({
+    kind: 'budget',
+    action: existingKey ? 'update' : 'create',
+    userId,
+    entityId: resolvedName,
+    summary: `Limite de "${resolvedName}" definido para R$ ${safeLimit.toFixed(2)}.`,
+  });
+  return saved;
 }
 
 export async function renameBudgetCategory(
   userId: string,
   oldName: string,
   newName: string,
-  newLimit?: number
+  newLimit?: number,
+  options?: FinancialWriteOptions
 ): Promise<BudgetCategory | null> {
   if (!userId) throw new Error('User not authenticated.');
   const trimmedOld = oldName.trim();
@@ -369,13 +641,16 @@ export async function renameBudgetCategory(
   if (!trimmedOld || !trimmedNew) {
     throw new Error('Informe o nome atual e o novo nome da categoria.');
   }
+  if (newLimit !== undefined && (!Number.isFinite(newLimit) || newLimit < 0)) {
+    throw new Error('O novo limite deve ser maior ou igual a zero.');
+  }
 
   const currentLimits = await getBudgetLimits(userId);
   const existingOldKey = findMatchingCategoryKey(currentLimits, trimmedOld);
   const existingNewKey = findMatchingCategoryKey(currentLimits, trimmedNew);
   const inheritedLimit =
     typeof newLimit === 'number' && Number.isFinite(newLimit) && newLimit >= 0
-      ? newLimit
+      ? Math.round(newLimit * 100) / 100
       : existingOldKey
         ? currentLimits[existingOldKey]
         : existingNewKey
@@ -403,7 +678,11 @@ export async function renameBudgetCategory(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
 
   // Atualiza lançamentos da categoria antiga para manter gastos sincronizados
@@ -419,7 +698,7 @@ export async function renameBudgetCategory(
         'Transacoes',
         userId,
         { ...tx, category: trimmedNew, userId },
-        { immediate: true, backgroundCloud: true }
+        { immediate: true, backgroundCloud: !options?.awaitCloudSync }
       );
       if (tx.type === 'expense') spent += tx.amount;
     } else if (txNorm === normNew && tx.type === 'expense') {
@@ -427,12 +706,21 @@ export async function renameBudgetCategory(
     }
   }
 
-  return { name: trimmedNew, budgeted: inheritedLimit, spent };
+  const renamed: BudgetCategory = { name: trimmedNew, budgeted: inheritedLimit, spent };
+  emitFinancialMutation({
+    kind: 'all',
+    action: 'rename',
+    userId,
+    entityId: trimmedNew,
+    summary: `Categoria "${trimmedOld}" renomeada para "${trimmedNew}".`,
+  });
+  return renamed;
 }
 
 export async function deleteBudgetCategory(
   userId: string,
-  name: string
+  name: string,
+  options?: FinancialWriteOptions
 ): Promise<void> {
   if (!userId) throw new Error('User not authenticated.');
   const trimmed = name.trim();
@@ -448,13 +736,47 @@ export async function deleteBudgetCategory(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: true, backgroundCloud: true }
+    {
+      immediate: true,
+      backgroundCloud: !options?.awaitCloudSync,
+      onCloudSettled: options?.onCloudSettled,
+    }
   );
+  emitFinancialMutation({
+    kind: 'budget',
+    action: 'delete',
+    userId,
+    entityId: keyToRemove,
+    summary: `Categoria "${keyToRemove}" removida do orçamento.`,
+  });
 }
 
 export async function getExpenseCategories(userId: string): Promise<string[]> {
-  const limits = await getBudgetLimits(userId);
-  return Object.keys(limits);
+  const [limits, transactions] = await Promise.all([
+    getBudgetLimits(userId),
+    getTransactions(userId),
+  ]);
+  const seen = new Set<string>();
+  const categories: string[] = [];
+
+  for (const key of Object.keys(limits)) {
+    const clean = key.trim();
+    const norm = normalizeCategoryKey(clean);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    categories.push(clean);
+  }
+
+  for (const tx of transactions) {
+    if (tx.type !== 'expense') continue;
+    const clean = (tx.category || '').trim();
+    const norm = normalizeCategoryKey(clean);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    categories.push(clean);
+  }
+
+  return categories;
 }
 
 // --- TRADING SERVICES ---

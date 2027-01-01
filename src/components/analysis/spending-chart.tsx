@@ -6,6 +6,7 @@ import { Label, Pie, PieChart, Cell } from "recharts";
 import {
   getTransactions,
   getExpenseCategories,
+  normalizeCategoryKey,
 } from "@/services/financial-data-service";
 import type { Transaction } from "@/lib/types";
 import { useAuth } from "@/features/auth/hooks/use-auth";
@@ -18,7 +19,7 @@ import { useToast } from "@/hooks/use-toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
-import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -86,13 +87,15 @@ export function AnalysisSummaryStrip() {
     count: 0,
   });
 
+  const activeUid = user?.uid || user?.id || "";
+
   const loadSummary = React.useCallback(async () => {
-    if (!user) {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
     try {
-      const transactions = await getTransactions(user.uid);
+      const transactions = await getTransactions(activeUid);
       const income = transactions
         .filter((t) => t.type === "income")
         .reduce((acc, curr) => acc + curr.amount, 0);
@@ -111,17 +114,20 @@ export function AnalysisSummaryStrip() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   React.useEffect(() => {
-    loadSummary();
+    void loadSummary();
   }, [loadSummary]);
 
   React.useEffect(() => {
-    const onUpdate = () => loadSummary();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-  }, [loadSummary]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void loadSummary();
+      },
+      { userId: activeUid || undefined, kinds: ["transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, loadSummary]);
 
   if (loading) {
     return (
@@ -214,29 +220,44 @@ export function SpendingChart() {
   const [totalAmount, setTotalAmount] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
 
+  const activeUid = user?.uid || user?.id || "";
+
   const fetchData = React.useCallback(async () => {
-    if (!user) {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
     try {
       const [transactions, categories] = await Promise.all([
-        getTransactions(user.uid),
-        getExpenseCategories(user.uid),
+        getTransactions(activeUid),
+        getExpenseCategories(activeUid),
       ]);
 
       const expenses = transactions.filter((t: Transaction) => t.type === "expense");
       const total = expenses.reduce((acc, curr) => acc + curr.amount, 0);
       setTotalAmount(total);
 
-      const categorySet = new Set<string>(categories);
-      expenses.forEach((e) => {
-        if (e.category) categorySet.add(e.category);
-      });
+      const displayByNorm = new Map<string, string>();
+      for (const cat of categories) {
+        const clean = cat.trim();
+        const norm = normalizeCategoryKey(clean);
+        if (norm && !displayByNorm.has(norm)) {
+          displayByNorm.set(norm, clean);
+        }
+      }
+      for (const e of expenses) {
+        const clean = (e.category || "Outros").trim() || "Outros";
+        const norm = normalizeCategoryKey(clean);
+        if (norm && !displayByNorm.has(norm)) {
+          displayByNorm.set(norm, clean);
+        }
+      }
 
-      const dataByCategory: CategoryDatum[] = Array.from(categorySet)
-        .map((category) => {
-          const matching = expenses.filter((t) => t.category === category);
+      const dataByCategory: CategoryDatum[] = Array.from(displayByNorm.entries())
+        .map(([norm, category]) => {
+          const matching = expenses.filter(
+            (t) => normalizeCategoryKey(t.category || "Outros") === norm
+          );
           const amount = matching.reduce((acc, curr) => acc + curr.amount, 0);
           const colorKey = category as ChartConfigKey;
           const configEntry = (chartConfig[colorKey] || chartConfig.Outros) as {
@@ -265,17 +286,20 @@ export function SpendingChart() {
     } finally {
       setLoading(false);
     }
-  }, [user, toast]);
+  }, [activeUid, toast]);
 
   React.useEffect(() => {
-    fetchData();
+    void fetchData();
   }, [fetchData]);
 
   React.useEffect(() => {
-    const onUpdate = () => fetchData();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-  }, [fetchData]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchData();
+      },
+      { userId: activeUid || undefined, kinds: ["transaction", "budget"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchData]);
 
   return (
     <section className="rounded-2xl border border-border/80 bg-card p-5 sm:p-6">

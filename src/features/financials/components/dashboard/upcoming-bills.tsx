@@ -24,7 +24,7 @@ import { getTransactions } from "@/services/financial-data-service";
 import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
-import { FINANCIAL_DATA_UPDATED_EVENT, openAjudaIa } from "@/lib/ajudaIaEvents";
+import { openAjudaIa, subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 function getBills(transactions: Transaction[]) {
   const bills = transactions.filter((t) => t.category === "Contas" && t.type === "expense");
@@ -49,15 +49,17 @@ export function UpcomingBills() {
   const [bills, setBills] = useState<ReturnType<typeof getBills>>([]);
   const [loading, setLoading] = useState(true);
 
-  const fetchBills = useCallback(async () => {
-    if (!user) {
+  const activeUid = user?.uid || user?.id || "";
+
+  const fetchBills = useCallback(async (silent = false) => {
+    if (!activeUid) {
       setLoading(false);
       setBills([]);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
-      const transactions = await getTransactions(user.uid);
+      const transactions = await getTransactions(activeUid);
       setBills(getBills(transactions));
     } catch (error) {
       console.error("Failed to fetch transactions for bills:", error);
@@ -65,16 +67,17 @@ export function UpcomingBills() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   useEffect(() => {
-    fetchBills();
-    const onUpdated = () => {
-      void fetchBills();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-  }, [fetchBills]);
+    void fetchBills(false);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchBills(true);
+      },
+      { userId: activeUid || undefined, kinds: ["transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchBills]);
 
   if (loading) {
     return <Skeleton className="h-60 w-full rounded-2xl" />;

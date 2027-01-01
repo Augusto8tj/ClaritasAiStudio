@@ -31,7 +31,6 @@ import {
 } from "@/services/financial-data-service";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { generateGoalImage } from "@/ai/flows/goal-image-generation";
-import { notifyFinancialDataUpdated } from "@/lib/ajudaIaEvents";
 import { DepositGoalDialog } from "./deposit-goal-dialog";
 
 interface GoalCardProps {
@@ -54,14 +53,21 @@ export function GoalCard({ goal, onGoalDeleted, onGoalUpdated }: GoalCardProps) 
   const [imageUrl, setImageUrl] = React.useState(goal.imageUrl || "");
   const [imageError, setImageError] = React.useState(false);
 
+  React.useEffect(() => {
+    setImageUrl(goal.imageUrl || "");
+    setImageError(false);
+  }, [goal.imageUrl]);
+
   const rawProgress =
     goal.targetAmount > 0 ? (goal.currentAmount / goal.targetAmount) * 100 : 0;
   const clampedProgress = Math.min(Math.max(rawProgress, 0), 100);
   const remaining = Math.max(goal.targetAmount - goal.currentAmount, 0);
   const isCompleted = goal.targetAmount > 0 && goal.currentAmount >= goal.targetAmount;
 
+  const activeUid = user?.uid || user?.id || "";
+
   const handleDelete = async () => {
-    if (!user) {
+    if (!activeUid) {
       toast({
         variant: "destructive",
         title: "Erro",
@@ -71,16 +77,12 @@ export function GoalCard({ goal, onGoalDeleted, onGoalUpdated }: GoalCardProps) 
     }
     setIsDeleting(true);
     try {
-      await deleteGoal(user.uid, goal.id);
+      await deleteGoal(activeUid, goal.id);
       toast({
         title: "Meta Removida",
         description: `A meta "${goal.name}" foi removida com sucesso.`,
       });
       onGoalDeleted(goal.id);
-      notifyFinancialDataUpdated({
-        kind: "goal",
-        summary: `Meta ${goal.name} removida`,
-      });
     } catch (error: any) {
       console.error("[GoalCard] Erro ao deletar meta:", error);
       toast({
@@ -94,14 +96,14 @@ export function GoalCard({ goal, onGoalDeleted, onGoalUpdated }: GoalCardProps) 
   };
 
   const handleGenerateImage = async () => {
-    if (!user) return;
+    if (!activeUid) return;
     setIsGeneratingImage(true);
     try {
       const result = await generateGoalImage({ goalName: goal.name });
       if (result.imageUrl) {
         setImageUrl(result.imageUrl);
         setImageError(false);
-        await updateGoalImage(user.uid, goal.id, result.imageUrl);
+        await updateGoalImage(activeUid, goal.id, result.imageUrl);
         toast({
           title: "Capa Atualizada",
           description: "Uma nova imagem inspiradora foi gerada para sua meta.",

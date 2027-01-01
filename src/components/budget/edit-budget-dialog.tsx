@@ -57,14 +57,15 @@ export function EditBudgetDialog({ category, onBudgetUpdated, children }: EditBu
   });
 
   const onSubmit: SubmitHandler<FormValues> = async (data) => {
-    if (!user) {
+    const activeUid = user?.uid || user?.id || "";
+    if (!activeUid) {
       toast({ variant: "destructive", title: "Erro", description: "Utilizador não autenticado." });
       return;
     }
 
     setLoading(true);
     try {
-      const updatedBudget = await updateBudgetLimit(user.uid, category.name, data.budgeted);
+      const updatedBudget = await updateBudgetLimit(activeUid, category.name, data.budgeted);
       if (updatedBudget) {
         toast({
           title: "Orçamento Atualizado!",
@@ -89,11 +90,9 @@ export function EditBudgetDialog({ category, onBudgetUpdated, children }: EditBu
 
   const handleOpenChange = (isOpen: boolean) => {
     setOpen(isOpen);
-    if (!isOpen) {
-      form.reset({
-        budgeted: category.budgeted,
-      });
-    }
+    form.reset({
+      budgeted: category.budgeted,
+    });
   }
 
   return (

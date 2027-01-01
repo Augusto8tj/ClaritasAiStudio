@@ -55,10 +55,7 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
-import {
-  FINANCIAL_DATA_UPDATED_EVENT,
-  notifyFinancialDataUpdated,
-} from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 const categoryIcons: Record<string, React.ReactNode> = {
   Alimentação: <Utensils className="h-3.5 w-3.5" />,
@@ -88,13 +85,15 @@ export function TransactionsTable() {
   const [typeFilter, setTypeFilter] = React.useState<TypeFilter>("all");
   const [categoryFilter, setCategoryFilter] = React.useState<string>("all");
 
+  const activeUid = user?.uid || user?.id || "";
+
   const fetchData = React.useCallback(async () => {
-    if (!user) {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
     try {
-      const data = await getTransactions(user.uid);
+      const data = await getTransactions(activeUid);
       data.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       setTransactions(data);
     } catch (err) {
@@ -107,31 +106,30 @@ export function TransactionsTable() {
     } finally {
       setLoading(false);
     }
-  }, [user, toast]);
+  }, [activeUid, toast]);
 
   React.useEffect(() => {
-    fetchData();
+    void fetchData();
   }, [fetchData]);
 
   React.useEffect(() => {
-    const onUpdate = () => fetchData();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-  }, [fetchData]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchData();
+      },
+      { userId: activeUid || undefined, kinds: ["transaction", "budget"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchData]);
 
   const handleDelete = async (tx: Transaction) => {
-    if (!user?.uid) return;
+    if (!activeUid) return;
     setDeletingId(tx.id);
     try {
-      await deleteTransaction(user.uid, tx.id);
+      await deleteTransaction(activeUid, tx.id);
       setTransactions((prev) => prev.filter((item) => item.id !== tx.id));
       toast({
         title: "Lançamento Removido",
         description: `"${tx.description}" foi removido do histórico.`,
-      });
-      notifyFinancialDataUpdated({
-        kind: "transaction",
-        summary: `Lançamento ${tx.description} removido`,
       });
     } catch (err: any) {
       toast({

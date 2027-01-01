@@ -23,7 +23,7 @@ import {
 import { GoalProgressChart } from "./goal-progress-chart";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { FINANCIAL_DATA_UPDATED_EVENT, openAjudaIa } from "@/lib/ajudaIaEvents";
+import { openAjudaIa, subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 import { ArrowUpRight, Mic, Target } from "lucide-react";
 
 function MainGoalSkeleton() {
@@ -46,17 +46,19 @@ export function MainGoal() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchGoals = useCallback(async () => {
-    if (!user) {
+  const activeUid = user?.uid || user?.id || "";
+
+  const fetchGoals = useCallback(async (silent = false) => {
+    if (!activeUid) {
       setLoading(false);
       setGoals([]);
       return;
     }
 
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     try {
-      const userGoals = await getGoals(user.uid);
+      const userGoals = await getGoals(activeUid);
       setGoals(userGoals);
     } catch (err) {
       console.error("[MainGoal] Data Error:", err);
@@ -65,16 +67,17 @@ export function MainGoal() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   useEffect(() => {
-    fetchGoals();
-    const onUpdated = () => {
-      void fetchGoals();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-  }, [fetchGoals]);
+    void fetchGoals(false);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchGoals(true);
+      },
+      { userId: activeUid || undefined, kinds: ["goal"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchGoals]);
 
   if (loading) {
     return <MainGoalSkeleton />;
@@ -99,7 +102,7 @@ export function MainGoal() {
           <CardDescription>{error}</CardDescription>
         </CardHeader>
         <CardContent>
-          <Button variant="outline" size="sm" onClick={fetchGoals}>
+          <Button variant="outline" size="sm" onClick={() => void fetchGoals(false)}>
             Tentar novamente
           </Button>
         </CardContent>

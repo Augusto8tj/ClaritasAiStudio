@@ -14,7 +14,7 @@ import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
 import { useEffect, useState, useCallback } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 import { ArrowUpRight } from "lucide-react";
 
 const formatBRL = (v: number) =>
@@ -41,15 +41,17 @@ export function MonthlyBalance() {
   const [summary, setSummary] = useState({ income: 0, expenses: 0, balance: 0 });
   const [loading, setLoading] = useState(true);
 
-  const fetchSummary = useCallback(async () => {
-    if (!user) {
+  const activeUid = user?.uid || user?.id || "";
+
+  const fetchSummary = useCallback(async (silent = false) => {
+    if (!activeUid) {
       setLoading(false);
       setSummary({ income: 0, expenses: 0, balance: 0 });
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
-      const data = await getFinancialSummary(user.uid);
+      const data = await getFinancialSummary(activeUid);
       setSummary(data);
     } catch (error) {
       console.error("Failed to fetch financial summary:", error);
@@ -57,16 +59,17 @@ export function MonthlyBalance() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   useEffect(() => {
-    fetchSummary();
-    const handleUpdated = () => {
-      void fetchSummary();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-  }, [fetchSummary]);
+    void fetchSummary(false);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchSummary(true);
+      },
+      { userId: activeUid || undefined, kinds: ["transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchSummary]);
 
   if (loading) {
     return <BalanceSkeleton />;

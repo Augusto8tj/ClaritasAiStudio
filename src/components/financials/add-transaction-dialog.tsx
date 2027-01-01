@@ -44,10 +44,7 @@ import {
 } from "@/services/financial-data-service";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
-import {
-  FINANCIAL_DATA_UPDATED_EVENT,
-  notifyFinancialDataUpdated,
-} from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 const DEFAULT_CATEGORIES = [
   "Alimentação",
@@ -109,17 +106,19 @@ export function AddTransactionDialog({
 
   const watchedType = form.watch("type");
 
+  const activeUid = user?.uid || user?.id || "";
+
   const loadCategories = React.useCallback(async () => {
-    if (!user?.uid) return;
+    if (!activeUid) return;
     try {
-      const list = await getExpenseCategories(user.uid);
+      const list = await getExpenseCategories(activeUid);
       if (list.length > 0) {
         setCategories(Array.from(new Set([...list, ...DEFAULT_CATEGORIES])));
       }
     } catch {
       // mantém lista padrão
     }
-  }, [user?.uid]);
+  }, [activeUid]);
 
   React.useEffect(() => {
     if (open) {
@@ -128,10 +127,13 @@ export function AddTransactionDialog({
   }, [open, loadCategories]);
 
   React.useEffect(() => {
-    const onUpdated = () => void loadCategories();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
-  }, [loadCategories]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void loadCategories();
+      },
+      { userId: activeUid || undefined, kinds: ["budget", "transaction"], revalidateOnFocus: false }
+    );
+  }, [activeUid, loadCategories]);
 
   const handleTypeChange = (nextType: "expense" | "income") => {
     form.setValue("type", nextType);
@@ -143,7 +145,7 @@ export function AddTransactionDialog({
   };
 
   const onSubmit: SubmitHandler<FormValues> = async (data) => {
-    if (!user?.uid) {
+    if (!activeUid) {
       toast({
         variant: "destructive",
         title: "Sessão necessária",
@@ -154,7 +156,7 @@ export function AddTransactionDialog({
 
     setLoading(true);
     try {
-      const message = await addTransaction(user.uid, {
+      const message = await addTransaction(activeUid, {
         description: data.description,
         amount: data.amount,
         type: data.type,
@@ -165,11 +167,6 @@ export function AddTransactionDialog({
       toast({
         title: data.type === "income" ? "Receita Registrada" : "Despesa Registrada",
         description: message,
-      });
-
-      notifyFinancialDataUpdated({
-        kind: "transaction",
-        summary: message,
       });
 
       onCreated?.();

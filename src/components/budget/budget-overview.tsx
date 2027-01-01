@@ -49,10 +49,7 @@ import { AddBudgetCategoryDialog } from "./add-budget-category-dialog";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
 import { useToast } from "@/hooks/use-toast";
 import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
-import {
-  FINANCIAL_DATA_UPDATED_EVENT,
-  notifyFinancialDataUpdated,
-} from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 const categoryIcons: Record<string, LucideIcon> = {
   Moradia: Home,
@@ -107,14 +104,17 @@ export function BudgetOverview() {
   }, [activeUid, toast]);
 
   React.useEffect(() => {
-    fetchBudgetData();
+    void fetchBudgetData();
   }, [fetchBudgetData]);
 
   React.useEffect(() => {
-    const onUpdate = () => fetchBudgetData();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-  }, [fetchBudgetData]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchBudgetData();
+      },
+      { userId: activeUid || undefined, kinds: ["budget", "transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchBudgetData]);
 
   const handleBudgetUpdated = (updatedCategory: BudgetCategory) => {
     setBudgetData((currentData) => {
@@ -123,10 +123,6 @@ export function BudgetOverview() {
       return currentData.map((cat) =>
         cat.name === updatedCategory.name ? updatedCategory : cat
       );
-    });
-    notifyFinancialDataUpdated({
-      kind: "budget",
-      summary: `Limite de ${updatedCategory.name} atualizado`,
     });
   };
 
@@ -139,10 +135,6 @@ export function BudgetOverview() {
       toast({
         title: "Categoria Removida",
         description: `"${categoryName}" foi removida do seu orçamento mensal.`,
-      });
-      notifyFinancialDataUpdated({
-        kind: "budget",
-        summary: `Categoria ${categoryName} removida`,
       });
     } catch (err: any) {
       toast({
@@ -166,7 +158,15 @@ export function BudgetOverview() {
     return { totalBudgeted, totalSpent, remaining, pct, alertCount };
   }, [budgetData]);
 
-  const getStatusMeta = (progress: number) => {
+  const getStatusMeta = (progress: number, isUnbudgetedWithSpend = false) => {
+    if (isUnbudgetedWithSpend) {
+      return {
+        label: "Sem limite definido",
+        barClass: "bg-amber-500",
+        textClass: "text-amber-600 dark:text-amber-400",
+        Icon: AlertTriangle,
+      };
+    }
     if (progress > 100) {
       return {
         label: "Limite excedido",
@@ -343,6 +343,7 @@ export function BudgetOverview() {
         ) : (
           <div className="divide-y divide-border/60">
             {budgetData.map((category) => {
+              const isUnbudgetedWithSpend = category.budgeted === 0 && category.spent > 0;
               const progress =
                 category.budgeted > 0
                   ? (category.spent / category.budgeted) * 100
@@ -351,7 +352,7 @@ export function BudgetOverview() {
                     : 0;
               const diff = category.budgeted - category.spent;
               const Icon = categoryIcons[category.name] || MoreHorizontal;
-              const status = getStatusMeta(progress);
+              const status = getStatusMeta(progress, isUnbudgetedWithSpend);
               const StatusIcon = status.Icon;
               const isRemoving = deletingName === category.name;
 
@@ -378,9 +379,11 @@ export function BudgetOverview() {
                           </span>
                         </div>
                         <p className="text-xs text-muted-foreground tabular-nums">
-                          {diff >= 0
-                            ? `Restam ${formatBrl(diff)} neste mês`
-                            : `Excedeu em ${formatBrl(Math.abs(diff))}`}
+                          {isUnbudgetedWithSpend
+                            ? "Gasto registrado sem teto mensal — clique em Ajustar para definir limite"
+                            : diff >= 0
+                              ? `Restam ${formatBrl(diff)} neste mês`
+                              : `Excedeu em ${formatBrl(Math.abs(diff))}`}
                         </p>
                       </div>
                     </div>
@@ -394,7 +397,7 @@ export function BudgetOverview() {
                           </span>
                         </p>
                         <p className="text-xs text-muted-foreground">
-                          {Math.round(progress)}% utilizado
+                          {isUnbudgetedWithSpend ? "Sem teto" : `${Math.round(progress)}% utilizado`}
                         </p>
                       </div>
 

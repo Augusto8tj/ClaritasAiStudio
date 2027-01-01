@@ -58,7 +58,8 @@ export function AddGoalDialog({ onGoalAdded }: AddGoalDialogProps) {
   });
 
   const onSubmit: SubmitHandler<FormValues> = async (data) => {
-    if (!user) {
+    const activeUid = user?.uid || user?.id || "";
+    if (!activeUid) {
       toast({ variant: "destructive", title: "Erro", description: "Utilizador não autenticado." });
       return;
     }
@@ -66,7 +67,7 @@ export function AddGoalDialog({ onGoalAdded }: AddGoalDialogProps) {
     
     try {
         // 1. Chama a Server Action para gerar dados da imagem
-        const imageResponse = await generateGoalDataWithAIImage({ userId: user.uid, name: data.name });
+        const imageResponse = await generateGoalDataWithAIImage({ userId: activeUid, name: data.name });
 
         if (imageResponse.error || !imageResponse.success) {
             throw new Error(imageResponse.error || "A IA não conseguiu gerar uma imagem para a meta.");
@@ -83,8 +84,8 @@ export function AddGoalDialog({ onGoalAdded }: AddGoalDialogProps) {
             imageHint,
         };
 
-        // 3. Chama a função do serviço (no cliente) para salvar no Firestore
-        const newGoal = await saveGoal(user.uid, goalData);
+        // 3. Chama a função do serviço (no cliente) para salvar com persistência local + nuvem
+        const newGoal = await saveGoal(activeUid, goalData);
 
         toast({
             title: "Meta Adicionada!",

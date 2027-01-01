@@ -30,7 +30,6 @@ import { updateBudgetLimit } from "@/services/financial-data-service";
 import type { BudgetCategory } from "@/lib/types";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
-import { notifyFinancialDataUpdated } from "@/lib/ajudaIaEvents";
 
 const SUGGESTED_CATEGORIES = [
   "Saúde",
@@ -108,10 +107,6 @@ export function AddBudgetCategoryDialog({
       });
 
       onCategoryAdded?.(created);
-      notifyFinancialDataUpdated({
-        kind: "budget",
-        summary: `Nova categoria ${created.name} criada`,
-      });
 
       setOpen(false);
       form.reset({ name: "", budgeted: 500 });

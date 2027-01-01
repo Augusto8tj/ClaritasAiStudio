@@ -7,7 +7,7 @@ import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
 import { Skeleton } from "@/components/ui/skeleton";
-import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 const formatBRL = (value: number) =>
   value.toLocaleString("pt-BR", {
@@ -21,14 +21,16 @@ export function FinancialKpiStrip() {
   const [summary, setSummary] = useState({ income: 0, expenses: 0, balance: 0 });
   const [loading, setLoading] = useState(true);
 
-  const loadSummary = useCallback(async () => {
-    if (!user) {
+  const activeUid = user?.uid || user?.id || "";
+
+  const loadSummary = useCallback(async (silent = false) => {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
-      const data = await getFinancialSummary(user.uid);
+      const data = await getFinancialSummary(activeUid);
       setSummary(data);
     } catch (error) {
       console.error("[FinancialKpiStrip] Failed to fetch summary:", error);
@@ -36,16 +38,17 @@ export function FinancialKpiStrip() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [activeUid]);
 
   useEffect(() => {
-    loadSummary();
-    const handleUpdated = () => {
-      void loadSummary();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
-  }, [loadSummary]);
+    void loadSummary(false);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void loadSummary(true);
+      },
+      { userId: activeUid || undefined, kinds: ["transaction"], revalidateOnFocus: true }
+    );
+  }, [activeUid, loadSummary]);
 
   const savingsRate =
     summary.income > 0 ? ((summary.income - summary.expenses) / summary.income) * 100 : 0;

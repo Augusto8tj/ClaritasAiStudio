@@ -18,7 +18,8 @@ export function AIInsightCard() {
   const [error, setError] = useState<string | null>(null);
 
   const fetchInsights = async () => {
-    if (!user) {
+    const activeUid = user?.uid || user?.id || "";
+    if (!activeUid) {
       setError("Usuário não autenticado.");
       return;
     }
@@ -26,7 +27,7 @@ export function AIInsightCard() {
     setLoading(true);
     setError(null);
     try {
-      const summary = await getFinancialSummary(user.uid);
+      const summary = await getFinancialSummary(activeUid);
       const financialDataString = `Renda: ${summary.income.toFixed(2)}, Despesas: ${summary.expenses.toFixed(2)}, Saldo: ${summary.balance.toFixed(2)}`;
       const savedGeminiKey = localStorage.getItem('geminiApiKey');
       const result = await getFinancialInsights(financialDataString, savedGeminiKey || undefined);

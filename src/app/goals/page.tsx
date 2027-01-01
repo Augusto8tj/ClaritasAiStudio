@@ -12,10 +12,7 @@ import { useAuth } from "@/features/auth/hooks/use-auth";
 import { PiggyBank, Target, Trophy } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { OpenAjudaIaButton } from "@/components/help/OpenAjudaIaButton";
-import {
-  FINANCIAL_DATA_UPDATED_EVENT,
-  notifyFinancialDataUpdated,
-} from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 const brlFormatter = new Intl.NumberFormat("pt-BR", {
   style: "currency",
@@ -29,14 +26,16 @@ export default function GoalsPage() {
   const [goals, setGoals] = useState<Goal[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const activeUid = user?.uid || user?.id || "";
+
   const fetchGoals = useCallback(async () => {
-    if (!user) {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
 
     try {
-      const fetchedGoals = await getGoals(user.uid);
+      const fetchedGoals = await getGoals(activeUid);
       setGoals(fetchedGoals);
     } catch (error) {
       console.error("Erro ao buscar metas:", error);
@@ -49,23 +48,25 @@ export default function GoalsPage() {
     } finally {
       setLoading(false);
     }
-  }, [user, toast]);
+  }, [activeUid, toast]);
 
   useEffect(() => {
-    fetchGoals();
+    void fetchGoals();
   }, [fetchGoals]);
 
   useEffect(() => {
-    const onUpdate = () => fetchGoals();
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdate);
-  }, [fetchGoals]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchGoals();
+      },
+      { userId: activeUid || undefined, kinds: ["goal"], revalidateOnFocus: true }
+    );
+  }, [activeUid, fetchGoals]);
 
   const handleGoalAdded = (newGoal: Goal) => {
-    setGoals((prevGoals) => [...prevGoals, newGoal]);
-    notifyFinancialDataUpdated({
-      kind: "goal",
-      summary: `Meta ${newGoal.name} criada`,
+    setGoals((prevGoals) => {
+      if (prevGoals.some((g) => g.id === newGoal.id)) return prevGoals;
+      return [...prevGoals, newGoal];
     });
   };
 

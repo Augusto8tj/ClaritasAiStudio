@@ -56,6 +56,7 @@ import {
   getBudgetData,
   getFinancialSummary,
   getGoals,
+  getLastFinancialSyncOutcome,
   getTradeDecisionLogs,
   getTransactions,
   renameBudgetCategory,
@@ -63,6 +64,7 @@ import {
   updateBudgetLimit,
   updateGoal,
   updateTransaction,
+  type FinancialSyncOutcome,
 } from '@/services/financial-data-service';
 import {
   dispatchQuantCommand,
@@ -80,8 +82,7 @@ import { applyScreenFieldChange, clickScreenControl } from '@/lib/claritasScreen
 import { redactSensitiveText } from '@/lib/privacyRedactor';
 import {
   AJUDA_IA_OPEN_EVENT,
-  FINANCIAL_DATA_UPDATED_EVENT,
-  notifyFinancialDataUpdated,
+  subscribeFinancialDataUpdates,
   type AjudaIaWidgetTab,
   type OpenAjudaIaOptions,
 } from '@/lib/ajudaIaEvents';
@@ -782,16 +783,56 @@ export function SuporteIAWidget() {
           [actionKey]: { status: 'running', message: 'Salvando…' },
         }));
 
-        let confirmationText = 'Ação executada.';
+        const formatSyncSuffix = (outcome: FinancialSyncOutcome | null): string => {
+          if (!outcome) return ' (salvo localmente)';
+          switch (outcome.cloudState) {
+            case 'synced':
+              return ' · Salvo localmente e sincronizado na nuvem.';
+            case 'sync_pending':
+            case 'syncing':
+              return ' · Salvo localmente (sincronização com a nuvem em andamento…).';
+            case 'sync_failed':
+              return ` · Salvo localmente (falha ao sincronizar na nuvem: ${outcome.error || 'erro de conexão'} — na fila automática para reenvio).`;
+            case 'saved_local':
+            default:
+              return ' · Salvo localmente.';
+          }
+        };
+
+        let baseConfirmation = 'Ação executada';
+        let readyForCloudUpdate = false;
+        let deferredOutcome: FinancialSyncOutcome | null = null;
+        const onCloudSettled = (outcome: FinancialSyncOutcome) => {
+          if (!readyForCloudUpdate) {
+            deferredOutcome = outcome;
+            return;
+          }
+          const nextMsg = `${baseConfirmation}${formatSyncSuffix(outcome)}`;
+          setActionFeedback((prev) => ({
+            ...prev,
+            [actionKey]: {
+              status: 'done',
+              message: nextMsg,
+            },
+          }));
+        };
+
+        const writeOpts = { onCloudSettled };
+
         if (action.type === 'add_transaction') {
-          confirmationText = await addTransaction(activeUserId, {
-            description: action.description,
-            amount: action.amount,
-            type: action.transactionType,
-            category: action.category,
-            date: action.date,
-          });
-          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+          baseConfirmation = (
+            await addTransaction(
+              activeUserId,
+              {
+                description: action.description,
+                amount: action.amount,
+                type: action.transactionType,
+                category: action.category,
+                date: action.date,
+              },
+              writeOpts
+            )
+          ).replace(/\.$/, '');
         } else if (action.type === 'update_transaction') {
           const allTx = await getTransactions(activeUserId);
           const matchNeedle = normalizeLookupText(action.matchDescription || action.description || '');
@@ -806,16 +847,20 @@ export function SuporteIAWidget() {
               `Não encontrei o lançamento "${action.matchDescription || action.description || action.transactionId}" para editar.`
             );
           }
-          const updated = await updateTransaction(activeUserId, targetTx.id, {
-            ...(action.description !== undefined ? { description: action.description } : {}),
-            ...(action.amount !== undefined ? { amount: action.amount } : {}),
-            ...(action.transactionType !== undefined ? { type: action.transactionType } : {}),
-            ...(action.category !== undefined ? { category: action.category } : {}),
-            ...(action.date !== undefined ? { date: action.date } : {}),
-          });
+          const updated = await updateTransaction(
+            activeUserId,
+            targetTx.id,
+            {
+              ...(action.description !== undefined ? { description: action.description } : {}),
+              ...(action.amount !== undefined ? { amount: action.amount } : {}),
+              ...(action.transactionType !== undefined ? { type: action.transactionType } : {}),
+              ...(action.category !== undefined ? { category: action.category } : {}),
+              ...(action.date !== undefined ? { date: action.date } : {}),
+            },
+            writeOpts
+          );
           if (!updated) throw new Error('Não foi possível atualizar o lançamento.');
-          confirmationText = `Lançamento "${updated.description}" atualizado (R$ ${updated.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} · ${updated.category}).`;
-          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+          baseConfirmation = `Lançamento "${updated.description}" atualizado (R$ ${updated.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} · ${updated.category})`;
         } else if (action.type === 'delete_transaction') {
           const allTx = await getTransactions(activeUserId);
           const matchNeedle = normalizeLookupText(action.matchDescription || '');
@@ -830,20 +875,22 @@ export function SuporteIAWidget() {
               `Não encontrei o lançamento "${action.matchDescription || action.transactionId}" para excluir.`
             );
           }
-          await deleteTransaction(activeUserId, targetTx.id);
-          confirmationText = `Lançamento "${targetTx.description}" removido.`;
-          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+          await deleteTransaction(activeUserId, targetTx.id, writeOpts);
+          baseConfirmation = `Lançamento "${targetTx.description}" removido`;
         } else if (action.type === 'add_goal') {
-          await saveGoal(activeUserId, {
-            name: action.name,
-            targetAmount: action.targetAmount,
-            currentAmount: action.currentAmount,
-            ...(action.deadline ? { deadline: action.deadline } : {}),
-            imageUrl: 'https://placehold.co/600x400.png',
-            imageHint: 'financial goal',
-          });
-          confirmationText = `Meta "${action.name}" (R$ ${action.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) criada.`;
-          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+          await saveGoal(
+            activeUserId,
+            {
+              name: action.name,
+              targetAmount: action.targetAmount,
+              currentAmount: action.currentAmount,
+              ...(action.deadline ? { deadline: action.deadline } : {}),
+              imageUrl: 'https://placehold.co/600x400.png',
+              imageHint: 'financial goal',
+            },
+            writeOpts
+          );
+          baseConfirmation = `Meta "${action.name}" (R$ ${action.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) criada`;
         } else if (action.type === 'update_goal') {
           const allGoals = await getGoals(activeUserId);
           const matchNeedle = normalizeLookupText(action.matchName || action.name || '');
@@ -858,15 +905,19 @@ export function SuporteIAWidget() {
               `Não encontrei a meta "${action.matchName || action.name || action.goalId}" para editar.`
             );
           }
-          const updatedGoal = await updateGoal(activeUserId, targetGoal.id, {
-            ...(action.name !== undefined ? { name: action.name } : {}),
-            ...(action.targetAmount !== undefined ? { targetAmount: action.targetAmount } : {}),
-            ...(action.currentAmount !== undefined ? { currentAmount: action.currentAmount } : {}),
-            ...(action.deadline !== undefined ? { deadline: action.deadline } : {}),
-          });
+          const updatedGoal = await updateGoal(
+            activeUserId,
+            targetGoal.id,
+            {
+              ...(action.name !== undefined ? { name: action.name } : {}),
+              ...(action.targetAmount !== undefined ? { targetAmount: action.targetAmount } : {}),
+              ...(action.currentAmount !== undefined ? { currentAmount: action.currentAmount } : {}),
+              ...(action.deadline !== undefined ? { deadline: action.deadline } : {}),
+            },
+            writeOpts
+          );
           if (!updatedGoal) throw new Error('Não foi possível atualizar a meta.');
-          confirmationText = `Meta "${updatedGoal.name}" atualizada (R$ ${updatedGoal.currentAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ ${updatedGoal.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}).`;
-          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+          baseConfirmation = `Meta "${updatedGoal.name}" atualizada (R$ ${updatedGoal.currentAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ ${updatedGoal.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`;
         } else if (action.type === 'delete_goal') {
           const allGoals = await getGoals(activeUserId);
           const matchNeedle = normalizeLookupText(action.matchName || '');
@@ -881,32 +932,37 @@ export function SuporteIAWidget() {
               `Não encontrei a meta "${action.matchName || action.goalId}" para excluir.`
             );
           }
-          await deleteGoal(activeUserId, targetGoal.id);
-          confirmationText = `Meta "${targetGoal.name}" removida.`;
-          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+          await deleteGoal(activeUserId, targetGoal.id, writeOpts);
+          baseConfirmation = `Meta "${targetGoal.name}" removida`;
         } else if (action.type === 'update_budget_limit') {
-          const saved = await updateBudgetLimit(activeUserId, action.category, action.newLimit);
+          const saved = await updateBudgetLimit(
+            activeUserId,
+            action.category,
+            action.newLimit,
+            writeOpts
+          );
           const resolvedName = saved?.name || action.category;
-          confirmationText = `Categoria "${resolvedName}" salva com limite de R$ ${action.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}.`;
-          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+          baseConfirmation = `Categoria "${resolvedName}" salva com limite de R$ ${action.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
         } else if (action.type === 'rename_budget_category') {
           const renamed = await renameBudgetCategory(
             activeUserId,
             action.oldCategory,
             action.newCategory,
-            action.newLimit
+            action.newLimit,
+            writeOpts
           );
           const limitInfo = renamed
             ? ` (limite R$ ${renamed.budgeted.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
             : '';
-          confirmationText = `Categoria "${action.oldCategory}" renomeada para "${action.newCategory}"${limitInfo}.`;
-          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+          baseConfirmation = `Categoria "${action.oldCategory}" renomeada para "${action.newCategory}"${limitInfo}`;
         } else if (action.type === 'delete_budget_category') {
-          await deleteBudgetCategory(activeUserId, action.category);
-          confirmationText = `Categoria "${action.category}" removida do orçamento mensal.`;
-          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+          await deleteBudgetCategory(activeUserId, action.category, writeOpts);
+          baseConfirmation = `Categoria "${action.category}" removida do orçamento mensal`;
         }
 
+        readyForCloudUpdate = true;
+        const initialOutcome = deferredOutcome || getLastFinancialSyncOutcome();
+        const confirmationText = `${baseConfirmation}${formatSyncSuffix(initialOutcome)}`;
         markExecuted(confirmationText);
         void fetchFinancialSnapshot();
       } catch (err) {
@@ -1034,15 +1090,15 @@ export function SuporteIAWidget() {
     }
   }, [isOpen, activeTab, marketPulse, fetchMarketPulse, financialSnapshot, fetchFinancialSnapshot]);
 
-  // Mantém snapshot sincronizado quando há atualizações financeiras em outras telas
+  // Mantém snapshot sincronizado quando há atualizações financeiras nesta ou em outras abas
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onFinUpdated = () => {
-      void fetchFinancialSnapshot();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onFinUpdated);
-    return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onFinUpdated);
-  }, [fetchFinancialSnapshot]);
+    return subscribeFinancialDataUpdates(
+      () => {
+        void fetchFinancialSnapshot();
+      },
+      { userId: activeUserId || undefined, revalidateOnFocus: true }
+    );
+  }, [activeUserId, fetchFinancialSnapshot]);
 
   // Re-clamp automático ao redimensionar a tela
   useEffect(() => {

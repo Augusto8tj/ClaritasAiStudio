@@ -9,14 +9,16 @@ import { getTransactions } from "@/services/financial-data-service";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
 import { AddBudgetCategoryDialog } from "@/components/budget/add-budget-category-dialog";
-import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
+import { subscribeFinancialDataUpdates } from "@/lib/ajudaIaEvents";
 
 export function FirstTransactionGuide() {
   const { user } = useAuth();
   const [hasTransactions, setHasTransactions] = useState<boolean | null>(null);
 
+  const activeUid = user?.uid || user?.id || "";
+
   useEffect(() => {
-    if (!user) {
+    if (!activeUid) {
       setHasTransactions(false);
       return;
     }
@@ -25,11 +27,11 @@ export function FirstTransactionGuide() {
 
     async function checkTransactions() {
       try {
-        if (!user) {
+        if (!activeUid) {
           if (isMounted) setHasTransactions(false);
           return;
         }
-        const transactions = await getTransactions(user.uid);
+        const transactions = await getTransactions(activeUid);
         if (isMounted) {
           setHasTransactions(transactions.length > 0);
         }
@@ -42,16 +44,18 @@ export function FirstTransactionGuide() {
     }
 
     void checkTransactions();
-    const onUpdated = () => {
-      void checkTransactions();
-    };
-    window.addEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
+    const unsubscribe = subscribeFinancialDataUpdates(
+      () => {
+        void checkTransactions();
+      },
+      { userId: activeUid, kinds: ["transaction"], revalidateOnFocus: true }
+    );
 
     return () => {
       isMounted = false;
-      window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, onUpdated);
+      unsubscribe();
     };
-  }, [user]);
+  }, [activeUid]);
 
   if (hasTransactions === null || hasTransactions === true) {
     return null;

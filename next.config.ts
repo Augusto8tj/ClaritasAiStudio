@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
   serverExternalPackages: ['ws', 'msedge-tts'],
   experimental: {
     cpus: 1,
+    optimizePackageImports: ['lucide-react', 'recharts', 'date-fns'],
   },
   typescript: {
     ignoreBuildErrors: true,

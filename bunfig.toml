@@ -1,6 +1,5 @@
 [install]
-prefer = "offline"
 dev = false
 peer = false
-networkConcurrency = 24
+network-concurrency = 6
 
