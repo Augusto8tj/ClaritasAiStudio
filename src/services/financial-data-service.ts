@@ -60,7 +60,7 @@ export async function addTransaction(
       ...data,
       userId,
     },
-    { immediate: true }
+    { immediate: true, backgroundCloud: true }
   );
   return `Transação "${data.description}" de R$${data.amount.toFixed(2)} foi salva com sucesso.`;
 }
@@ -111,7 +111,7 @@ export async function saveGoal(userId: string, goalData: Omit<Goal, 'id'>): Prom
     'Metas',
     userId,
     { id, userId, ...goalData },
-    { immediate: true }
+    { immediate: true, backgroundCloud: true }
   );
   return { id, ...goalData };
 }
@@ -165,15 +165,59 @@ export async function deleteGoal(userId: string, goalId: string): Promise<void> 
 
 // --- Budget ---
 
+function normalizeCategoryKey(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function parseLimitsPayload(raw: unknown): Record<string, number> | null {
+  if (!raw) return null;
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const result: Record<string, number> = {};
+  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    const num = Number(val);
+    if (cleanKey && Number.isFinite(num) && num >= 0) {
+      result[cleanKey] = num;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+function findMatchingCategoryKey(
+  limits: Record<string, number>,
+  targetName: string
+): string | null {
+  const trimmed = targetName.trim();
+  if (!trimmed) return null;
+  if (Object.prototype.hasOwnProperty.call(limits, trimmed)) return trimmed;
+  const normTarget = normalizeCategoryKey(trimmed);
+  for (const existing of Object.keys(limits)) {
+    if (normalizeCategoryKey(existing) === normTarget) {
+      return existing;
+    }
+  }
+  return null;
+}
+
 async function getBudgetLimits(userId: string): Promise<Record<string, number>> {
   if (!userId) throw new Error('User ID is required.');
   const doc = await getRecord<BaseEntityRecord>('Orcamento', userId, 'budget');
-  if (doc?.limitsJSON && typeof doc.limitsJSON === 'object') {
-    return doc.limitsJSON as Record<string, number>;
-  }
-  if (doc?.limits && typeof doc.limits === 'object') {
-    return doc.limits as Record<string, number>;
-  }
+  const fromJson = parseLimitsPayload(doc?.limitsJSON);
+  if (fromJson) return fromJson;
+  const fromLegacy = parseLimitsPayload(doc?.limits);
+  if (fromLegacy) return fromLegacy;
   return { ...DEFAULT_BUDGET_LIMITS };
 }
 
@@ -187,14 +231,15 @@ export async function getBudgetData(userId: string): Promise<BudgetCategory[]> {
     .filter((t) => t.type === 'expense')
     .reduce((acc, t) => {
       const category = t.category || 'Outros';
-      acc[category] = (acc[category] || 0) + t.amount;
+      const norm = normalizeCategoryKey(category);
+      acc[norm] = (acc[norm] || 0) + t.amount;
       return acc;
     }, {} as Record<string, number>);
 
   return Object.entries(budgetLimits).map(([name, budgeted]) => ({
     name,
     budgeted: Number(budgeted || 0),
-    spent: expensesByCategory[name] || 0,
+    spent: expensesByCategory[normalizeCategoryKey(name)] || 0,
   }));
 }
 
@@ -204,19 +249,100 @@ export async function updateBudgetLimit(
   newLimit: number
 ): Promise<BudgetCategory | null> {
   if (!userId) throw new Error('User not authenticated.');
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error('Nome da categoria é obrigatório.');
+  const safeLimit = Math.max(0, Number(newLimit) || 0);
+
   const currentLimits = await getBudgetLimits(userId);
-  const updatedLimits = { ...currentLimits, [name]: newLimit };
+  const existingKey = findMatchingCategoryKey(currentLimits, trimmed);
+  const resolvedName = existingKey || trimmed;
+  const updatedLimits = { ...currentLimits, [resolvedName]: safeLimit };
+
   await upsertRecord(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: true }
+    { immediate: true, backgroundCloud: true }
   );
   const transactions = await getTransactions(userId);
+  const normResolved = normalizeCategoryKey(resolvedName);
   const spent = transactions
-    .filter((t) => t.type === 'expense' && t.category === name)
+    .filter((t) => t.type === 'expense' && normalizeCategoryKey(t.category || '') === normResolved)
     .reduce((sum, t) => sum + t.amount, 0);
-  return { name, budgeted: newLimit, spent };
+  return { name: resolvedName, budgeted: safeLimit, spent };
+}
+
+export async function renameBudgetCategory(
+  userId: string,
+  oldName: string,
+  newName: string,
+  newLimit?: number
+): Promise<BudgetCategory | null> {
+  if (!userId) throw new Error('User not authenticated.');
+  const trimmedOld = oldName.trim();
+  const trimmedNew = newName.trim();
+  if (!trimmedOld || !trimmedNew) {
+    throw new Error('Informe o nome atual e o novo nome da categoria.');
+  }
+
+  const currentLimits = await getBudgetLimits(userId);
+  const existingOldKey = findMatchingCategoryKey(currentLimits, trimmedOld);
+  const existingNewKey = findMatchingCategoryKey(currentLimits, trimmedNew);
+  const inheritedLimit =
+    typeof newLimit === 'number' && Number.isFinite(newLimit) && newLimit >= 0
+      ? newLimit
+      : existingOldKey
+        ? currentLimits[existingOldKey]
+        : existingNewKey
+          ? currentLimits[existingNewKey]
+          : 500;
+
+  const updatedLimits: Record<string, number> = {};
+  let inserted = false;
+  for (const [key, val] of Object.entries(currentLimits)) {
+    if (existingOldKey && key === existingOldKey) {
+      updatedLimits[trimmedNew] = inheritedLimit;
+      inserted = true;
+    } else if (existingNewKey && key === existingNewKey && existingNewKey !== existingOldKey) {
+      // mescla para evitar duplicata
+      continue;
+    } else {
+      updatedLimits[key] = val;
+    }
+  }
+  if (!inserted) {
+    updatedLimits[trimmedNew] = inheritedLimit;
+  }
+
+  await upsertRecord(
+    'Orcamento',
+    userId,
+    { id: 'budget', userId, limitsJSON: updatedLimits },
+    { immediate: true, backgroundCloud: true }
+  );
+
+  // Atualiza lançamentos da categoria antiga para manter gastos sincronizados
+  const transactions = await getTransactions(userId);
+  const normOld = normalizeCategoryKey(existingOldKey || trimmedOld);
+  const normNew = normalizeCategoryKey(trimmedNew);
+  let spent = 0;
+
+  for (const tx of transactions) {
+    const txNorm = normalizeCategoryKey(tx.category || '');
+    if (txNorm === normOld && normOld !== normNew) {
+      await upsertRecord(
+        'Transacoes',
+        userId,
+        { ...tx, category: trimmedNew, userId },
+        { immediate: true, backgroundCloud: true }
+      );
+      if (tx.type === 'expense') spent += tx.amount;
+    } else if (txNorm === normNew && tx.type === 'expense') {
+      spent += tx.amount;
+    }
+  }
+
+  return { name: trimmedNew, budgeted: inheritedLimit, spent };
 }
 
 export async function deleteBudgetCategory(
@@ -227,15 +353,17 @@ export async function deleteBudgetCategory(
   const trimmed = name.trim();
   if (!trimmed) return;
   const currentLimits = await getBudgetLimits(userId);
+  const matchedKey = findMatchingCategoryKey(currentLimits, trimmed);
+  const keyToRemove = matchedKey || trimmed;
   const updatedLimits: Record<string, number> = {};
   for (const [key, val] of Object.entries(currentLimits)) {
-    if (key !== trimmed) updatedLimits[key] = val;
+    if (key !== keyToRemove) updatedLimits[key] = val;
   }
   await upsertRecord(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: true }
+    { immediate: true, backgroundCloud: true }
   );
 }
 

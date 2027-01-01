@@ -2,12 +2,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
-import { Mic, Sparkles } from "lucide-react";
+import { Target } from "lucide-react";
 import { getTransactions } from "@/services/financial-data-service";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
-import { FINANCIAL_DATA_UPDATED_EVENT, openAjudaIa } from "@/lib/ajudaIaEvents";
+import { AddBudgetCategoryDialog } from "@/components/budget/add-budget-category-dialog";
+import { FINANCIAL_DATA_UPDATED_EVENT } from "@/lib/ajudaIaEvents";
 
 export function FirstTransactionGuide() {
   const { user } = useAuth();
@@ -58,44 +60,48 @@ export function FirstTransactionGuide() {
   return (
     <section
       aria-label="Primeiros passos no Claritas"
-      className="rounded-2xl border border-primary/25 bg-primary/[0.04] p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+      className="rounded-2xl border border-primary/20 bg-gradient-to-br from-primary/[0.06] via-card to-card p-5 sm:p-6 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4"
     >
       <div className="space-y-1.5 max-w-2xl">
-        <p className="text-xs font-medium text-primary">Primeiros passos · Lançamento inteligente</p>
+        <p className="text-xs font-medium text-primary">Primeiros passos · Comece em segundos</p>
         <h2 className="text-base sm:text-lg font-semibold font-headline text-foreground">
-          Comece registrando sua primeira receita ou despesa por voz
+          Configure sua base financeira com um toque ou por voz
         </h2>
         <p className="text-sm text-muted-foreground leading-relaxed">
-          Fale ou digite naturalmente na Ajuda IA — por exemplo:{" "}
-          <span className="text-foreground font-medium">&ldquo;Gastei 85 reais no mercado hoje&rdquo;</span> ou{" "}
+          Registre sua primeira entrada ou despesa abaixo, ou fale com a Ajuda IA no canto inferior direito:{" "}
           <span className="text-foreground font-medium">&ldquo;Recebi salário de 5.000 reais&rdquo;</span>.
         </p>
       </div>
       <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0 w-full lg:w-auto">
         <AddTransactionDialog
+          defaultType="income"
+          triggerLabel="Registrar Receita"
           variant="default"
           size="sm"
-          className="h-10 sm:h-9 px-4 whitespace-nowrap"
+          className="h-10 sm:h-9 px-3.5 rounded-xl whitespace-nowrap"
+        />
+        <AddTransactionDialog
+          defaultType="expense"
+          triggerLabel="Registrar Despesa"
+          variant="outline"
+          size="sm"
+          className="h-10 sm:h-9 px-3.5 rounded-xl bg-card whitespace-nowrap"
+        />
+        <AddBudgetCategoryDialog
+          variant="outline"
+          size="sm"
+          className="h-10 sm:h-9 px-3.5 rounded-xl bg-card whitespace-nowrap"
         />
         <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="h-10 sm:h-9 px-4 whitespace-nowrap"
-          onClick={() => openAjudaIa({ tab: "chat", startVoice: true })}
-        >
-          <Mic className="h-4 w-4" />
-          Lançar por Voz
-        </Button>
-        <Button
-          type="button"
+          asChild
           size="sm"
           variant="ghost"
-          className="h-10 sm:h-9 px-3 col-span-2 sm:col-span-1 whitespace-nowrap"
-          onClick={() => openAjudaIa({ tab: "copiloto" })}
+          className="h-10 sm:h-9 px-3 rounded-xl whitespace-nowrap"
         >
-          <Sparkles className="h-4 w-4" />
-          Abrir Copiloto IA
+          <Link href="/goals">
+            <Target className="h-3.5 w-3.5 text-primary" />
+            Criar Meta
+          </Link>
         </Button>
       </div>
     </section>

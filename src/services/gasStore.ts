@@ -173,7 +173,7 @@ export async function upsertRecord<T extends BaseEntityRecord>(
   entity: SheetEntity,
   userId: string,
   record: T,
-  options?: { immediate?: boolean }
+  options?: { immediate?: boolean; backgroundCloud?: boolean }
 ): Promise<T> {
   if (!userId) {
     throw new Error('Usuário não autenticado.');
@@ -219,9 +219,13 @@ export async function upsertRecord<T extends BaseEntityRecord>(
     debounceTimers.delete(timerKey);
   }
 
-  // Criação ou escrita explícita imediata vai na hora; edições contínuas usam debounce de 750ms
+  // Criação ou escrita explícita imediata vai na hora; com backgroundCloud não trava a UI se o GAS demorar
   if (options?.immediate || idx === -1) {
-    await pushToCloud();
+    if (options?.backgroundCloud) {
+      void pushToCloud();
+    } else {
+      await pushToCloud();
+    }
   } else {
     const timer = setTimeout(() => {
       debounceTimers.delete(timerKey);

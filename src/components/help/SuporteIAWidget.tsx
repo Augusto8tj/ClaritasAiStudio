@@ -23,7 +23,9 @@ import {
   ImagePlus,
   Loader2,
   MapPin,
+  Maximize2,
   Mic,
+  Minimize2,
   MousePointerClick,
   PiggyBank,
   PlusCircle,
@@ -48,11 +50,13 @@ import { Button } from '@/components/ui/button';
 import { useAuth } from '@/features/auth/hooks/use-auth';
 import {
   addTransaction,
+  deleteBudgetCategory,
   getBudgetData,
   getFinancialSummary,
   getGoals,
   getTradeDecisionLogs,
   getTransactions,
+  renameBudgetCategory,
   saveGoal,
   updateBudgetLimit,
 } from '@/services/financial-data-service';
@@ -63,6 +67,7 @@ import {
   type SuggestionTheme,
 } from '@/lib/claritasHelpCatalog';
 import { collectLiveScreenContext, detectFocusedSymbolInDom } from '@/lib/claritasLiveContext';
+import { applyScreenFieldChange, clickScreenControl } from '@/lib/claritasScreenController';
 import { redactSensitiveText } from '@/lib/privacyRedactor';
 import {
   AJUDA_IA_OPEN_EVENT,
@@ -116,11 +121,19 @@ interface Point {
   y: number;
 }
 
+interface Size {
+  width: number;
+  height: number;
+}
+
+type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
 type WidgetTab = AjudaIaWidgetTab;
 
 const STORAGE_KEY_HISTORY = 'claritas_help_history_v1';
 const STORAGE_KEY_BTN_POS = 'claritas_help_btn_pos_v1';
 const STORAGE_KEY_WIN_POS = 'claritas_help_win_pos_v1';
+const STORAGE_KEY_WIN_SIZE = 'claritas_help_win_size_v1';
 const STORAGE_KEY_AUTO_EXEC = 'claritas_help_auto_exec_v1';
 
 const MAX_STORED_MESSAGES = 30;
@@ -128,6 +141,8 @@ const DRAG_THRESHOLD_PX = 5;
 const VIEWPORT_MARGIN = 12;
 const BTN_EST_WIDTH = 148;
 const BTN_EST_HEIGHT = 44;
+const MIN_WIN_WIDTH = 320;
+const MIN_WIN_HEIGHT = 360;
 
 const THEME_TABS: Array<{ id: SuggestionTheme; label: string }> = [
   { id: 'uso', label: 'Uso' },
@@ -192,14 +207,56 @@ function clampPoint(
   };
 }
 
-function getWindowDimensions(vw: number, vh: number) {
+function getWindowDimensions(vw: number, vh: number): Size {
   const isMobile = vw < 768;
   const width = isMobile
     ? Math.max(300, vw - 16)
-    : Math.min(460, Math.max(320, vw - 16));
+    : Math.min(460, Math.max(MIN_WIN_WIDTH, vw - 24));
   const maxHeight = isMobile ? vh - 96 : vh - 28;
-  const height = Math.min(680, Math.max(380, maxHeight));
+  const height = Math.min(680, Math.max(MIN_WIN_HEIGHT, maxHeight));
   return { width, height };
+}
+
+function clampSize(width: number, height: number, vw: number, vh: number): Size {
+  const bottomReserve = getBottomReserve(vw);
+  const maxW = Math.max(300, vw - VIEWPORT_MARGIN * 2);
+  const maxH = Math.max(MIN_WIN_HEIGHT, vh - VIEWPORT_MARGIN - bottomReserve);
+  const minW = Math.min(MIN_WIN_WIDTH, maxW);
+  const minH = Math.min(MIN_WIN_HEIGHT, maxH);
+  return {
+    width: Math.round(Math.min(maxW, Math.max(minW, width))),
+    height: Math.round(Math.min(maxH, Math.max(minH, height))),
+  };
+}
+
+function readStoredSize(key: string): Size | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Size>;
+    if (
+      typeof parsed.width === 'number' &&
+      typeof parsed.height === 'number' &&
+      Number.isFinite(parsed.width) &&
+      Number.isFinite(parsed.height)
+    ) {
+      return { width: parsed.width, height: parsed.height };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeStoredSize(key: string, size: Size | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!size) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(size));
+  } catch {
+    // ignore
+  }
 }
 
 function readStoredPoint(key: string): Point | null {
@@ -293,9 +350,20 @@ export function SuporteIAWidget() {
   const [activeTab, setActiveTab] = useState<WidgetTab>('chat');
   const [viewport, setViewport] = useState({ width: 1280, height: 800 });
 
-  // Posições persistidas e sempre limitadas à viewport
+  // Posições e dimensões persistidas e sempre limitadas à viewport
   const [btnPos, setBtnPos] = useState<Point>({ x: 1100, y: 730 });
   const [winPos, setWinPos] = useState<Point>({ x: 800, y: 110 });
+  const [winSize, setWinSize] = useState<Size>({ width: 460, height: 680 });
+  const winSizeRef = useRef<Size>({ width: 460, height: 680 });
+  const winPosRef = useRef<Point>({ x: 800, y: 110 });
+
+  useEffect(() => {
+    winSizeRef.current = winSize;
+  }, [winSize]);
+
+  useEffect(() => {
+    winPosRef.current = winPos;
+  }, [winPos]);
 
   // Estado do servidor IA (Gemini / NVIDIA NIM + Áudio + Mercado)
   const [status, setStatus] = useState<AjudaIaStatusPayload | null>(null);
@@ -308,9 +376,11 @@ export function SuporteIAWidget() {
   const [financialSnapshot, setFinancialSnapshot] = useState<AjudaIaFinancialSnapshot | null>(null);
   const [isLoadingFinancial, setIsLoadingFinancial] = useState(false);
   const [autoExecuteActions, setAutoExecuteActions] = useState(true);
+  const activeUserId = user?.uid || user?.id || '';
   const [actionFeedback, setActionFeedback] = useState<
     Record<string, { status: 'running' | 'done' | 'error'; message: string }>
   >({});
+  const runningActionsRef = useRef<Set<string>>(new Set());
 
   // Conversa e entrada
   const [messages, setMessages] = useState<StoredChatMessage[]>([]);
@@ -390,6 +460,21 @@ export function SuporteIAWidget() {
     moved: boolean;
   } | null>(null);
 
+  const winResizeRef = useRef<{
+    pointerId: number;
+    dir: ResizeDir;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origW: number;
+    origH: number;
+    lastX: number;
+    lastY: number;
+    lastW: number;
+    lastH: number;
+  } | null>(null);
+
   // Busca pulso de mercado ao vivo da Deriv
   const fetchMarketPulse = useCallback(
     async (forceRefresh = false) => {
@@ -417,7 +502,7 @@ export function SuporteIAWidget() {
   // Carrega snapshot real de finanças + logs de trading do usuário logado
   const fetchFinancialSnapshot = useCallback(async (): Promise<AjudaIaFinancialSnapshot> => {
     const todayIso = new Date().toISOString().slice(0, 10);
-    if (!user?.uid) {
+    if (!activeUserId) {
       const empty: AjudaIaFinancialSnapshot = {
         authenticated: false,
         todayIso,
@@ -433,11 +518,11 @@ export function SuporteIAWidget() {
     setIsLoadingFinancial(true);
     try {
       const [summaryRes, budgetsRes, goalsRes, txRes, logsRes] = await Promise.allSettled([
-        getFinancialSummary(user.uid),
-        getBudgetData(user.uid),
-        getGoals(user.uid),
-        getTransactions(user.uid),
-        getTradeDecisionLogs(user.uid, 'v2'),
+        getFinancialSummary(activeUserId),
+        getBudgetData(activeUserId),
+        getGoals(activeUserId),
+        getTransactions(activeUserId),
+        getTradeDecisionLogs(activeUserId, 'v2'),
       ]);
 
       const summary =
@@ -517,69 +602,16 @@ export function SuporteIAWidget() {
     } finally {
       setIsLoadingFinancial(false);
     }
-  }, [user?.uid]);
+  }, [activeUserId]);
 
-  // Executa ações estruturadas retornadas pela Ajuda IA (lançamentos, metas, orçamento, navegação)
+  // Executa ações estruturadas retornadas pela Ajuda IA (navegação, edição de variáveis na tela, cliques, lançamentos, metas e orçamento)
   const executeAjudaAction = useCallback(
     async (msgId: string, actionIdx: number, action: AjudaIaAction) => {
       const actionKey = `${msgId}:${actionIdx}`;
-      if (actionFeedback[actionKey]?.status === 'running') return;
+      if (runningActionsRef.current.has(actionKey)) return;
+      runningActionsRef.current.add(actionKey);
 
-      if (action.type === 'navigate') {
-        if (action.route.startsWith('/') && !action.route.startsWith('//')) {
-          setActionFeedback((prev) => ({
-            ...prev,
-            [actionKey]: { status: 'done', message: `Abrindo ${action.label || action.route}…` },
-          }));
-          router.push(action.route);
-        }
-        return;
-      }
-
-      if (!user?.uid) {
-        setActionFeedback((prev) => ({
-          ...prev,
-          [actionKey]: {
-            status: 'error',
-            message: 'Faça login na sua conta Claritas para salvar este lançamento.',
-          },
-        }));
-        return;
-      }
-
-      setActionFeedback((prev) => ({
-        ...prev,
-        [actionKey]: { status: 'running', message: 'Salvando…' },
-      }));
-
-      try {
-        let confirmationText = 'Ação executada.';
-        if (action.type === 'add_transaction') {
-          confirmationText = await addTransaction(user.uid, {
-            description: action.description,
-            amount: action.amount,
-            type: action.transactionType,
-            category: action.category,
-            date: action.date,
-          });
-          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
-        } else if (action.type === 'add_goal') {
-          await saveGoal(user.uid, {
-            name: action.name,
-            targetAmount: action.targetAmount,
-            currentAmount: action.currentAmount,
-            ...(action.deadline ? { deadline: action.deadline } : {}),
-            imageUrl: 'https://placehold.co/600x400.png',
-            imageHint: 'financial goal',
-          });
-          confirmationText = `Meta "${action.name}" (R$ ${action.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) criada.`;
-          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
-        } else if (action.type === 'update_budget_limit') {
-          await updateBudgetLimit(user.uid, action.category, action.newLimit);
-          confirmationText = `Orçamento de "${action.category}" ajustado para R$ ${action.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}.`;
-          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
-        }
-
+      const markExecuted = (message: string) => {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === msgId
@@ -592,20 +624,136 @@ export function SuporteIAWidget() {
         );
         setActionFeedback((prev) => ({
           ...prev,
-          [actionKey]: { status: 'done', message: confirmationText },
+          [actionKey]: { status: 'done', message },
         }));
+      };
+
+      try {
+        if (action.type === 'navigate') {
+          if (action.route.startsWith('/') && !action.route.startsWith('//')) {
+            router.push(action.route);
+            markExecuted(`Abrindo ${action.label || action.route}…`);
+          }
+          return;
+        }
+
+        if (action.type === 'set_screen_field') {
+          setActionFeedback((prev) => ({
+            ...prev,
+            [actionKey]: { status: 'running', message: `Ajustando "${action.field}"…` },
+          }));
+          const res = await applyScreenFieldChange({
+            field: action.field,
+            value: action.value,
+            fieldId: action.fieldId,
+            kind: action.kind,
+          });
+          if (res.ok) {
+            markExecuted(res.message);
+          } else {
+            setActionFeedback((prev) => ({
+              ...prev,
+              [actionKey]: { status: 'error', message: res.message },
+            }));
+          }
+          return;
+        }
+
+        if (action.type === 'click_screen_control') {
+          setActionFeedback((prev) => ({
+            ...prev,
+            [actionKey]: { status: 'running', message: `Acionando "${action.target}"…` },
+          }));
+          const res = await clickScreenControl({
+            target: action.target,
+            controlKind: action.controlKind,
+          });
+          if (res.ok) {
+            markExecuted(res.message);
+          } else {
+            setActionFeedback((prev) => ({
+              ...prev,
+              [actionKey]: { status: 'error', message: res.message },
+            }));
+          }
+          return;
+        }
+
+        if (!activeUserId) {
+          setActionFeedback((prev) => ({
+            ...prev,
+            [actionKey]: {
+              status: 'error',
+              message: 'Faça login na sua conta Claritas para salvar este lançamento ou categoria.',
+            },
+          }));
+          return;
+        }
+
+        setActionFeedback((prev) => ({
+          ...prev,
+          [actionKey]: { status: 'running', message: 'Salvando…' },
+        }));
+
+        let confirmationText = 'Ação executada.';
+        if (action.type === 'add_transaction') {
+          confirmationText = await addTransaction(activeUserId, {
+            description: action.description,
+            amount: action.amount,
+            type: action.transactionType,
+            category: action.category,
+            date: action.date,
+          });
+          notifyFinancialDataUpdated({ kind: 'transaction', summary: confirmationText });
+        } else if (action.type === 'add_goal') {
+          await saveGoal(activeUserId, {
+            name: action.name,
+            targetAmount: action.targetAmount,
+            currentAmount: action.currentAmount,
+            ...(action.deadline ? { deadline: action.deadline } : {}),
+            imageUrl: 'https://placehold.co/600x400.png',
+            imageHint: 'financial goal',
+          });
+          confirmationText = `Meta "${action.name}" (R$ ${action.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) criada.`;
+          notifyFinancialDataUpdated({ kind: 'goal', summary: confirmationText });
+        } else if (action.type === 'update_budget_limit') {
+          const saved = await updateBudgetLimit(activeUserId, action.category, action.newLimit);
+          const resolvedName = saved?.name || action.category;
+          confirmationText = `Categoria "${resolvedName}" salva com limite de R$ ${action.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}.`;
+          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+        } else if (action.type === 'rename_budget_category') {
+          const renamed = await renameBudgetCategory(
+            activeUserId,
+            action.oldCategory,
+            action.newCategory,
+            action.newLimit
+          );
+          const limitInfo = renamed
+            ? ` (limite R$ ${renamed.budgeted.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
+            : '';
+          confirmationText = `Categoria "${action.oldCategory}" renomeada para "${action.newCategory}"${limitInfo}.`;
+          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+        } else if (action.type === 'delete_budget_category') {
+          await deleteBudgetCategory(activeUserId, action.category);
+          confirmationText = `Categoria "${action.category}" removida do orçamento mensal.`;
+          notifyFinancialDataUpdated({ kind: 'budget', summary: confirmationText });
+        }
+
+        markExecuted(confirmationText);
         void fetchFinancialSnapshot();
       } catch (err) {
         setActionFeedback((prev) => ({
           ...prev,
           [actionKey]: {
             status: 'error',
-            message: err instanceof Error ? err.message : 'Falha ao salvar lançamento.',
+            message: err instanceof Error ? err.message : 'Falha ao salvar alteração.',
           },
         }));
+      } finally {
+        runningActionsRef.current.delete(actionKey);
       }
     },
-    [actionFeedback, fetchFinancialSnapshot, router, user?.uid]
+    [activeUserId, fetchFinancialSnapshot, router]
   );
 
   // Inicializa posições, histórico e status do backend
@@ -631,21 +779,28 @@ export function SuporteIAWidget() {
         : defaultBtn
     );
 
-    const dims = getWindowDimensions(vw, vh);
+    const savedSize = readStoredSize(STORAGE_KEY_WIN_SIZE);
+    const defaultDims = getWindowDimensions(vw, vh);
+    const initialSize = savedSize
+      ? clampSize(savedSize.width, savedSize.height, vw, vh)
+      : defaultDims;
+    setWinSize(initialSize);
+    winSizeRef.current = initialSize;
+
     const defaultWin = clampPoint(
-      vw - dims.width - (vw < 768 ? 8 : 20),
-      vh - dims.height - bottomPad,
-      dims.width,
-      dims.height,
+      vw - initialSize.width - (vw < 768 ? 8 : 20),
+      vh - initialSize.height - bottomPad,
+      initialSize.width,
+      initialSize.height,
       vw,
       vh
     );
     const savedWin = readStoredPoint(STORAGE_KEY_WIN_POS);
-    setWinPos(
-      savedWin
-        ? clampPoint(savedWin.x, savedWin.y, dims.width, dims.height, vw, vh)
-        : defaultWin
-    );
+    const initialWinPos = savedWin
+      ? clampPoint(savedWin.x, savedWin.y, initialSize.width, initialSize.height, vw, vh)
+      : defaultWin;
+    setWinPos(initialWinPos);
+    winPosRef.current = initialWinPos;
 
     try {
       const rawHistory = window.localStorage.getItem(STORAGE_KEY_HISTORY);
@@ -733,8 +888,10 @@ export function SuporteIAWidget() {
       const btnH = btnRef.current?.offsetHeight || BTN_EST_HEIGHT;
       setBtnPos((prev) => clampPoint(prev.x, prev.y, btnW, btnH, vw, vh));
 
-      const dims = getWindowDimensions(vw, vh);
-      setWinPos((prev) => clampPoint(prev.x, prev.y, dims.width, dims.height, vw, vh));
+      const nextSize = clampSize(winSizeRef.current.width, winSizeRef.current.height, vw, vh);
+      winSizeRef.current = nextSize;
+      setWinSize(nextSize);
+      setWinPos((prev) => clampPoint(prev.x, prev.y, nextSize.width, nextSize.height, vw, vh));
     };
 
     window.addEventListener('resize', handleResize);
@@ -794,9 +951,40 @@ export function SuporteIAWidget() {
     );
 
     setBtnPos(defBtn);
+    setWinSize(dims);
+    winSizeRef.current = dims;
     setWinPos(defWin);
+    winPosRef.current = defWin;
     writeStoredPoint(STORAGE_KEY_BTN_POS, null);
     writeStoredPoint(STORAGE_KEY_WIN_POS, null);
+    writeStoredSize(STORAGE_KEY_WIN_SIZE, null);
+  }, [viewport.width, viewport.height]);
+
+  const handleCycleWindowSize = useCallback(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : viewport.width;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : viewport.height;
+    const bottomReserve = getBottomReserve(vw);
+    const def = getWindowDimensions(vw, vh);
+    const wide = clampSize(Math.min(720, vw - 28), Math.min(780, vh - bottomReserve - 20), vw, vh);
+    const expanded = clampSize(Math.min(1040, vw - 24), vh - bottomReserve - 20, vw, vh);
+
+    const curr = winSizeRef.current;
+    let target: Size;
+    if (curr.width < wide.width - 30 || curr.height < wide.height - 30) {
+      target = wide;
+    } else if (curr.width < expanded.width - 30 || curr.height < expanded.height - 30) {
+      target = expanded;
+    } else {
+      target = def;
+    }
+
+    const nextPos = clampPoint(winPosRef.current.x, winPosRef.current.y, target.width, target.height, vw, vh);
+    setWinSize(target);
+    winSizeRef.current = target;
+    setWinPos(nextPos);
+    winPosRef.current = nextPos;
+    writeStoredSize(STORAGE_KEY_WIN_SIZE, target);
+    writeStoredPoint(STORAGE_KEY_WIN_POS, nextPos);
   }, [viewport.width, viewport.height]);
 
   // --- Pointer Events: Botão Flutuante ---
@@ -850,7 +1038,14 @@ export function SuporteIAWidget() {
     if (drag.moved) {
       writeStoredPoint(STORAGE_KEY_BTN_POS, { x: drag.lastX, y: drag.lastY });
     } else {
-      const dims = getWindowDimensions(window.innerWidth, window.innerHeight);
+      const dims = clampSize(
+        winSizeRef.current.width,
+        winSizeRef.current.height,
+        window.innerWidth,
+        window.innerHeight
+      );
+      setWinSize(dims);
+      winSizeRef.current = dims;
       setWinPos((prev) =>
         clampPoint(prev.x, prev.y, dims.width, dims.height, window.innerWidth, window.innerHeight)
       );
@@ -884,7 +1079,7 @@ export function SuporteIAWidget() {
     const dy = e.clientY - drag.startY;
     if (!drag.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) drag.moved = true;
     if (drag.moved) {
-      const dims = getWindowDimensions(window.innerWidth, window.innerHeight);
+      const dims = winSizeRef.current;
       const next = clampPoint(
         drag.origX + dx,
         drag.origY + dy,
@@ -911,6 +1106,96 @@ export function SuporteIAWidget() {
     if (drag.moved) {
       writeStoredPoint(STORAGE_KEY_WIN_POS, { x: drag.lastX, y: drag.lastY });
     }
+  };
+
+  // --- Pointer Events: Redimensionamento em 8 direções (Largura e Altura livres) ---
+  const onWinResizePointerDown = (dir: ResizeDir) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const curSize = winSizeRef.current;
+    const curPos = winPosRef.current;
+    winResizeRef.current = {
+      pointerId: e.pointerId,
+      dir,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: curPos.x,
+      origY: curPos.y,
+      origW: curSize.width,
+      origH: curSize.height,
+      lastX: curPos.x,
+      lastY: curPos.y,
+      lastW: curSize.width,
+      lastH: curSize.height,
+    };
+  };
+
+  const onWinResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rz = winResizeRef.current;
+    if (!rz || rz.pointerId !== e.pointerId) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const bottomReserve = getBottomReserve(vw);
+    const minW = Math.min(MIN_WIN_WIDTH, Math.max(300, vw - VIEWPORT_MARGIN * 2));
+    const minH = Math.min(MIN_WIN_HEIGHT, Math.max(300, vh - VIEWPORT_MARGIN - bottomReserve));
+
+    const dx = e.clientX - rz.startX;
+    const dy = e.clientY - rz.startY;
+
+    let nextX = rz.origX;
+    let nextY = rz.origY;
+    let nextW = rz.origW;
+    let nextH = rz.origH;
+
+    if (rz.dir.includes('e')) {
+      const maxW = Math.max(minW, vw - rz.origX - VIEWPORT_MARGIN);
+      nextW = Math.round(Math.min(maxW, Math.max(minW, rz.origW + dx)));
+    }
+    if (rz.dir.includes('w')) {
+      const maxExpandLeft = Math.max(0, rz.origX - VIEWPORT_MARGIN);
+      const maxShrink = Math.max(0, rz.origW - minW);
+      const deltaW = Math.min(maxExpandLeft, Math.max(-maxShrink, -dx));
+      nextW = Math.round(rz.origW + deltaW);
+      nextX = Math.round(rz.origX - deltaW);
+    }
+    if (rz.dir.includes('s')) {
+      const maxH = Math.max(minH, vh - rz.origY - bottomReserve);
+      nextH = Math.round(Math.min(maxH, Math.max(minH, rz.origH + dy)));
+    }
+    if (rz.dir.includes('n')) {
+      const maxExpandTop = Math.max(0, rz.origY - VIEWPORT_MARGIN);
+      const maxShrink = Math.max(0, rz.origH - minH);
+      const deltaH = Math.min(maxExpandTop, Math.max(-maxShrink, -dy));
+      nextH = Math.round(rz.origH + deltaH);
+      nextY = Math.round(rz.origY - deltaH);
+    }
+
+    rz.lastX = nextX;
+    rz.lastY = nextY;
+    rz.lastW = nextW;
+    rz.lastH = nextH;
+
+    const nextSize = { width: nextW, height: nextH };
+    const nextPos = { x: nextX, y: nextY };
+    winSizeRef.current = nextSize;
+    winPosRef.current = nextPos;
+    setWinSize(nextSize);
+    setWinPos(nextPos);
+  };
+
+  const onWinResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rz = winResizeRef.current;
+    if (!rz || rz.pointerId !== e.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    winResizeRef.current = null;
+    writeStoredSize(STORAGE_KEY_WIN_SIZE, { width: rz.lastW, height: rz.lastH });
+    writeStoredPoint(STORAGE_KEY_WIN_POS, { x: rz.lastX, y: rz.lastY });
   };
 
   // --- Imagem / Print ---
@@ -993,7 +1278,7 @@ export function SuporteIAWidget() {
       try {
         const liveContext = collectLiveScreenContext(pathname);
         const latestFinancial =
-          financialSnapshot && financialSnapshot.authenticated === Boolean(user?.uid)
+          financialSnapshot && financialSnapshot.authenticated === Boolean(activeUserId)
             ? financialSnapshot
             : await fetchFinancialSnapshot();
         const response = await fetch('/api/ajuda-ia', {
@@ -1055,15 +1340,29 @@ export function SuporteIAWidget() {
           }));
         }
 
-        // Auto-executa lançamentos financeiros se o modo automático estiver ligado e usuário autenticado
+        // Execução sequencial automática de navegação, alterações de variáveis na tela e lançamentos/categorias
         if (returnedActions.length > 0) {
-          returnedActions.forEach((act, idx) => {
-            if (act.type === 'navigate' && options?.fromVoice) {
-              void executeAjudaAction(assistantId, idx, act);
-            } else if (act.type !== 'navigate' && autoExecuteActions && user?.uid) {
-              void executeAjudaAction(assistantId, idx, act);
+          void (async () => {
+            for (let idx = 0; idx < returnedActions.length; idx += 1) {
+              const act = returnedActions[idx];
+              const shouldAutoRun = autoExecuteActions || Boolean(options?.fromVoice);
+
+              if (!shouldAutoRun) continue;
+
+              await executeAjudaAction(assistantId, idx, act);
+
+              // Se ainda existem ações encadeadas após navegação ou troca de aba/modal, aguarda o DOM montar
+              if (idx < returnedActions.length - 1) {
+                if (act.type === 'navigate') {
+                  await new Promise((r) => window.setTimeout(r, 950));
+                } else if (act.type === 'click_screen_control') {
+                  await new Promise((r) => window.setTimeout(r, 320));
+                } else if (act.type === 'set_screen_field') {
+                  await new Promise((r) => window.setTimeout(r, 120));
+                }
+              }
             }
-          });
+          })();
         }
 
         // Auto-fala resposta se o usuário enviou por voz, ativou Auto-Voz ou está em conversa sem mãos
@@ -1099,7 +1398,7 @@ export function SuporteIAWidget() {
       isSending,
       messages,
       pathname,
-      user?.uid,
+      activeUserId,
       voice,
     ]
   );
@@ -1281,7 +1580,10 @@ export function SuporteIAWidget() {
 
   if (!mounted) return null;
 
-  const winDims = getWindowDimensions(viewport.width, viewport.height);
+  const winDims = clampSize(winSize.width, winSize.height, viewport.width, viewport.height);
+  const isExpandedWindow =
+    winDims.width >= Math.min(680, viewport.width - 40) ||
+    winDims.height >= viewport.height - getBottomReserve(viewport.width) - 48;
   const topMarketOpenCount = marketPulse
     ? marketPulse.openMarketsSummary.openForex +
       marketPulse.openMarketsSummary.openCommodities +
@@ -1356,7 +1658,7 @@ export function SuporteIAWidget() {
           style={{ left: btnPos.x, top: btnPos.y }}
           aria-label="Abrir Ajuda IA Claritas com Voz, Mercado ao Vivo e Guia Interativo"
           title="Ajuda IA Claritas — clique para abrir ou arraste para mover"
-          className="fixed z-50 h-11 px-4 rounded-full bg-primary text-primary-foreground border border-primary/20 shadow-lg hover:shadow-xl hover:bg-primary/95 active:scale-[0.98] transition-shadow flex items-center gap-2 select-none touch-none cursor-grab active:cursor-grabbing"
+          className="fixed z-[70] pointer-events-auto h-11 px-4 rounded-full bg-primary text-primary-foreground border border-primary/20 shadow-lg hover:shadow-xl hover:bg-primary/95 active:scale-[0.98] transition-shadow flex items-center gap-2 select-none touch-none cursor-grab active:cursor-grabbing"
         >
           <Sparkles className="h-4 w-4 shrink-0" />
           <span className="font-headline text-[13.5px] font-semibold tracking-tight whitespace-nowrap">
@@ -1379,7 +1681,7 @@ export function SuporteIAWidget() {
             width: winDims.width,
             height: winDims.height,
           }}
-          className="fixed z-50 flex flex-col rounded-2xl border border-border bg-card text-card-foreground shadow-2xl overflow-hidden"
+          className="fixed z-[70] pointer-events-auto flex flex-col rounded-2xl border border-border bg-card text-card-foreground shadow-2xl overflow-hidden"
         >
           {/* Cabeçalho Arrastável */}
           <div
@@ -1466,10 +1768,29 @@ export function SuporteIAWidget() {
                 type="button"
                 variant="ghost"
                 size="icon"
+                onClick={handleCycleWindowSize}
+                className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
+                title={
+                  isExpandedWindow
+                    ? 'Alternar tamanho da janela (restaurar / expandir)'
+                    : 'Ampliar largura e altura da janela de Ajuda IA'
+                }
+                aria-label="Alternar tamanho da janela de Ajuda IA"
+              >
+                {isExpandedWindow ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
                 onClick={handleResetPositions}
                 className="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
-                title="Restaurar posição padrão"
-                aria-label="Restaurar posição padrão"
+                title="Restaurar posição e tamanho padrão"
+                aria-label="Restaurar posição e tamanho padrão"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </Button>
@@ -2361,6 +2682,8 @@ export function SuporteIAWidget() {
 
                                     let title = '';
                                     let subtitle = '';
+                                    let ctaLabel = 'Salvar';
+                                    let doneLabel = 'Salvo';
                                     if (act.type === 'add_transaction') {
                                       const prefix = act.transactionType === 'income' ? '+' : '-';
                                       title = `${act.transactionType === 'income' ? 'Receita' : 'Despesa'}: ${act.description}`;
@@ -2370,10 +2693,36 @@ export function SuporteIAWidget() {
                                       subtitle = `Alvo R$ ${act.targetAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}${act.deadline ? ` · Prazo ${act.deadline}` : ''}`;
                                     } else if (act.type === 'update_budget_limit') {
                                       title = `Orçamento: ${act.category}`;
-                                      subtitle = `Novo limite R$ ${act.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
+                                      subtitle = `Limite R$ ${act.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`;
+                                    } else if (act.type === 'rename_budget_category') {
+                                      title = `Renomear: ${act.oldCategory} → ${act.newCategory}`;
+                                      subtitle =
+                                        typeof act.newLimit === 'number'
+                                          ? `Novo limite R$ ${act.newLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                          : 'Atualizar nome da categoria no orçamento';
+                                      ctaLabel = 'Renomear';
+                                      doneLabel = 'Renomeada';
+                                    } else if (act.type === 'delete_budget_category') {
+                                      title = `Remover categoria: ${act.category}`;
+                                      subtitle = 'Excluir categoria do orçamento mensal';
+                                      ctaLabel = 'Remover';
+                                      doneLabel = 'Removida';
                                     } else if (act.type === 'navigate') {
                                       title = act.label || `Abrir ${act.route}`;
                                       subtitle = act.route;
+                                    } else if (act.type === 'set_screen_field') {
+                                      title = `Variável: ${act.field}`;
+                                      subtitle = `Novo valor: ${act.value}`;
+                                      ctaLabel = 'Aplicar';
+                                      doneLabel = 'Aplicado';
+                                    } else if (act.type === 'click_screen_control') {
+                                      title = `${act.controlKind === 'tab' ? 'Aba' : 'Controle'}: ${act.target}`;
+                                      subtitle =
+                                        act.controlKind === 'tab'
+                                          ? 'Alternar aba na tela'
+                                          : 'Acionar controle na tela';
+                                      ctaLabel = 'Acionar';
+                                      doneLabel = 'Executado';
                                     }
 
                                     return (
@@ -2386,7 +2735,7 @@ export function SuporteIAWidget() {
                                             <p className="text-[11.5px] font-semibold text-foreground truncate">
                                               {title}
                                             </p>
-                                            <p className="text-[10.5px] text-muted-foreground">
+                                            <p className="text-[10.5px] text-muted-foreground truncate">
                                               {subtitle}
                                             </p>
                                           </div>
@@ -2404,7 +2753,7 @@ export function SuporteIAWidget() {
                                           ) : alreadyDone ? (
                                             <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
                                               <CheckCircle2 className="h-3.5 w-3.5" />
-                                              Salvo
+                                              {doneLabel}
                                             </span>
                                           ) : (
                                             <Button
@@ -2417,11 +2766,16 @@ export function SuporteIAWidget() {
                                               {isRunning ? (
                                                 <Loader2 className="h-3 w-3 animate-spin" />
                                               ) : (
-                                                'Salvar'
+                                                ctaLabel
                                               )}
                                             </Button>
                                           )}
                                         </div>
+                                        {fb?.status === 'done' && fb.message && (
+                                          <p className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                                            {fb.message}
+                                          </p>
+                                        )}
                                         {fb?.status === 'error' && (
                                           <p className="text-[10.5px] text-destructive">{fb.message}</p>
                                         )}
@@ -2844,6 +3198,97 @@ export function SuporteIAWidget() {
               </div>
             </>
           )}
+
+          {/* Alças de Redimensionamento Livre (Largura e Altura — 4 bordas + 4 cantos) */}
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste para ajustar altura"
+            onPointerDown={onWinResizePointerDown('n')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute top-0 left-3 right-3 h-1.5 cursor-ns-resize touch-none z-20 hover:bg-primary/25 transition-colors"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste para ajustar altura"
+            onPointerDown={onWinResizePointerDown('s')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute bottom-0 left-3 right-3 h-1.5 cursor-ns-resize touch-none z-20 hover:bg-primary/25 transition-colors"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste para ajustar largura"
+            onPointerDown={onWinResizePointerDown('w')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute left-0 top-3 bottom-3 w-1.5 cursor-ew-resize touch-none z-20 hover:bg-primary/25 transition-colors"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste para ajustar largura"
+            onPointerDown={onWinResizePointerDown('e')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute right-0 top-3 bottom-3 w-1.5 cursor-ew-resize touch-none z-20 hover:bg-primary/25 transition-colors"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste o canto para ajustar largura e altura"
+            onPointerDown={onWinResizePointerDown('nw')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute top-0 left-0 h-3.5 w-3.5 cursor-nwse-resize touch-none z-30"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste o canto para ajustar largura e altura"
+            onPointerDown={onWinResizePointerDown('ne')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute top-0 right-0 h-3.5 w-3.5 cursor-nesw-resize touch-none z-30"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste o canto para ajustar largura e altura"
+            onPointerDown={onWinResizePointerDown('sw')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute bottom-0 left-0 h-3.5 w-3.5 cursor-nesw-resize touch-none z-30"
+          />
+          <div
+            role="presentation"
+            aria-hidden="true"
+            title="Arraste o canto para ajustar largura e altura"
+            onPointerDown={onWinResizePointerDown('se')}
+            onPointerMove={onWinResizePointerMove}
+            onPointerUp={onWinResizePointerUp}
+            onPointerCancel={onWinResizePointerUp}
+            className="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize touch-none z-30 flex items-end justify-end p-0.5 text-muted-foreground/55 hover:text-primary transition-colors"
+          >
+            <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" aria-hidden="true">
+              <path
+                d="M11 3L3 11M11 7L7 11"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
         </section>
       )}
     </div>

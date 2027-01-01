@@ -11,6 +11,10 @@ export interface LiveScreenField {
   label: string;
   value: string;
   kind: 'input' | 'select' | 'slider' | 'switch' | 'radio' | 'metric';
+  fieldId?: string;
+  options?: string[];
+  min?: string;
+  max?: string;
 }
 
 export interface LiveScreenContext {
@@ -21,6 +25,7 @@ export interface LiveScreenContext {
   screenSummary: string;
   focusedSymbol?: string;
   activeTabs: string[];
+  availableTabs: string[];
   visibleHeadings: string[];
   visibleButtons: string[];
   visibleFields: LiveScreenField[];
@@ -77,19 +82,37 @@ function resolveFieldLabel(el: Element): string {
 
   const wrappingLabel = el.closest('label');
   if (wrappingLabel?.textContent) {
-    return cleanText(wrappingLabel.textContent, 48);
+    return cleanText(wrappingLabel.textContent, 56);
   }
 
-  // Busca label irmão dentro do mesmo bloco de campo (comum em formulários Tailwind/Radix)
-  const container = el.parentElement;
-  if (container) {
-    const siblingLabel = container.querySelector('label, span.text-xs, p.text-xs');
-    if (siblingLabel && siblingLabel !== el && !siblingLabel.contains(el) && siblingLabel.textContent) {
-      return cleanText(siblingLabel.textContent, 48);
+  // Sobe até 3 níveis de container para encontrar o rótulo real mesmo quando o input está em wrapper <div className="relative">
+  const controlSelector =
+    'select, input:not([type="hidden"]), textarea, [role="combobox"], [role="slider"], [role="switch"]';
+  let parent = el.parentElement;
+  for (let depth = 0; depth < 3 && parent; depth += 1) {
+    if (parent === document.body || parent.tagName === 'MAIN' || parent.tagName === 'FORM') {
+      break;
     }
+    const controlCount = parent.querySelectorAll(controlSelector).length;
+    if (controlCount > 1 && depth > 0) break;
+
+    const explicit = parent.querySelector('label, legend, [data-slot="form-label"]');
+    if (explicit && (!explicit.contains(el) || explicit.tagName === 'LABEL') && explicit.textContent) {
+      const txt = cleanText(explicit.textContent, 56);
+      if (txt && !/^[\s$%€£R+-.,:/]+$/i.test(txt)) return txt;
+    }
+
+    if (controlCount <= 1) {
+      const siblingLabel = parent.querySelector(':scope > span, :scope > p, :scope > div > label, :scope > div > span');
+      if (siblingLabel && siblingLabel !== el && !siblingLabel.contains(el) && siblingLabel.textContent) {
+        const txt = cleanText(siblingLabel.textContent, 56);
+        if (txt && txt.length >= 2 && !/^[\s$%€£R+-.,:/]+$/i.test(txt)) return txt;
+      }
+    }
+    parent = parent.parentElement;
   }
 
-  return cleanText(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title'), 48);
+  return cleanText(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title'), 56);
 }
 
 /**
@@ -141,6 +164,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
       stage: catalog.stage,
       screenSummary: catalog.purpose,
       activeTabs: [],
+      availableTabs: [],
       visibleHeadings: [],
       visibleButtons: [],
       visibleFields: [],
@@ -155,26 +179,33 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
   const mainRoot = document.querySelector('main') || document.body;
   const focusedSymbol = detectFocusedSymbolInDom();
 
-  // 1. Abas ativas visíveis
+  // 1. Abas ativas e todas as abas disponiveis na tela
   const activeTabs: string[] = [];
-  mainRoot.querySelectorAll('[role="tab"][data-state="active"], [role="tab"][aria-selected="true"]').forEach((tab) => {
+  const availableTabs: string[] = [];
+  mainRoot.querySelectorAll('[role="tab"]').forEach((tab) => {
     if (isInsideHelpWidget(tab)) return;
     const txt = cleanText(tab.textContent, 80);
-    if (txt && !activeTabs.includes(txt)) activeTabs.push(txt);
+    if (!txt) return;
+    if (!availableTabs.includes(txt)) availableTabs.push(txt);
+    const isActive =
+      tab.getAttribute('data-state') === 'active' || tab.getAttribute('aria-selected') === 'true';
+    if (isActive && !activeTabs.includes(txt)) activeTabs.push(txt);
   });
 
-  // 2. Títulos visíveis (h1..h3)
+  // 2. Títulos visíveis (h1..h3 na tela e em modais abertos)
   const visibleHeadings: string[] = [];
-  mainRoot.querySelectorAll('h1, h2, h3').forEach((h) => {
-    if (isInsideHelpWidget(h) || visibleHeadings.length >= 12) return;
+  document.querySelectorAll('h1, h2, h3').forEach((h) => {
+    if (isInsideHelpWidget(h) || visibleHeadings.length >= 14) return;
+    if (!mainRoot.contains(h) && !h.closest('[role="dialog"]')) return;
     const txt = cleanText(h.textContent, 90);
     if (txt && !visibleHeadings.includes(txt)) visibleHeadings.push(txt);
   });
 
-  // 3. Botões principais visíveis na página (para a IA conhecer exatamente os controles na tela)
+  // 3. Botões principais visíveis na página e em modais abertos
   const visibleButtons: string[] = [];
-  mainRoot.querySelectorAll('button, [role="switch"]').forEach((btn) => {
-    if (isInsideHelpWidget(btn) || visibleButtons.length >= 22) return;
+  document.querySelectorAll('button, [role="switch"]').forEach((btn) => {
+    if (isInsideHelpWidget(btn) || visibleButtons.length >= 28) return;
+    if (!mainRoot.contains(btn) && !btn.closest('[role="dialog"]')) return;
     const rect = btn.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
     const label = cleanText(
@@ -206,18 +237,18 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     }
   });
 
-  // 5. Campos estruturados da tela atual (inputs, selects nativos e Radix, sliders, switches e radios — sem dados sensíveis)
+  // 5. Campos estruturados da tela atual e de modais abertos (inputs, textareas, selects nativos e Radix, sliders, switches e radios — sem dados sensíveis)
   const visibleFields: LiveScreenField[] = [];
   const visibleMetricsAndControls: string[] = [];
   const seenFieldKeys = new Set<string>();
 
   const pushField = (field: LiveScreenField) => {
-    if (!field.label || !field.value || visibleFields.length >= 34) return;
-    const key = `${field.kind}:${field.label}:${field.value}`;
+    if (!field.label || visibleFields.length >= 60) return;
+    const key = `${field.kind}:${field.fieldId || ''}:${field.label}:${field.value}`;
     if (seenFieldKeys.has(key)) return;
     seenFieldKeys.add(key);
     visibleFields.push(field);
-    if (visibleMetricsAndControls.length < 24) {
+    if (visibleMetricsAndControls.length < 28) {
       const line = cleanText(`${field.label}: ${field.value}`, 96);
       if (line && !visibleMetricsAndControls.includes(line)) {
         visibleMetricsAndControls.push(line);
@@ -225,12 +256,19 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     }
   };
 
-  mainRoot
+  const getFieldId = (el: Element): string | undefined => {
+    const raw = el.getAttribute('id') || el.getAttribute('name') || el.getAttribute('data-tip') || '';
+    const cleaned = raw.trim().slice(0, 64);
+    return cleaned || undefined;
+  };
+
+  document
     .querySelectorAll(
-      'select, input, [role="combobox"], [role="slider"], [role="switch"], [role="radiogroup"] [data-state="on"]'
+      'select, input, textarea, [role="combobox"], [role="slider"], [role="switch"], [role="radiogroup"] [data-state="on"]'
     )
     .forEach((el) => {
-      if (isInsideHelpWidget(el) || visibleFields.length >= 34) return;
+      if (isInsideHelpWidget(el) || visibleFields.length >= 60) return;
+      if (!mainRoot.contains(el) && !el.closest('[role="dialog"]')) return;
       if (isSensitiveInput(el)) return;
 
       const rect = el.getBoundingClientRect();
@@ -238,46 +276,106 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
         return;
       }
 
+      const fieldId = getFieldId(el);
+
       if (el instanceof HTMLSelectElement) {
-        const selectedLabel = cleanText(el.options[el.selectedIndex]?.text || el.value, 50);
+        const selectedLabel = cleanText(el.options[el.selectedIndex]?.text || el.value, 55);
         const label = resolveFieldLabel(el) || 'Seletor';
-        pushField({ label, value: selectedLabel, kind: 'select' });
+        const options = Array.from(el.options)
+          .slice(0, 16)
+          .map((opt) => cleanText(opt.text || opt.value, 45))
+          .filter(Boolean);
+        pushField({
+          label,
+          value: selectedLabel || '(vazio)',
+          kind: 'select',
+          ...(fieldId ? { fieldId } : {}),
+          ...(options.length > 0 ? { options } : {}),
+        });
+      } else if (el instanceof HTMLTextAreaElement) {
+        const label = resolveFieldLabel(el);
+        if (label) {
+          pushField({
+            label,
+            value: el.value ? cleanText(el.value, 60) : '(vazio)',
+            kind: 'input',
+            ...(fieldId ? { fieldId } : {}),
+          });
+        }
       } else if (el instanceof HTMLInputElement) {
         if (el.type === 'checkbox' || el.type === 'radio') {
           const label = resolveFieldLabel(el);
           if (label) {
-            pushField({ label, value: el.checked ? 'Marcado (ON)' : 'Desmarcado (OFF)', kind: 'radio' });
+            pushField({
+              label,
+              value: el.checked ? 'Marcado (ON)' : 'Desmarcado (OFF)',
+              kind: 'radio',
+              ...(fieldId ? { fieldId } : {}),
+            });
           }
-        } else if (el.value && el.value.length <= 45) {
+        } else {
           const label = resolveFieldLabel(el);
           if (label) {
-            pushField({ label, value: cleanText(el.value, 45), kind: 'input' });
+            const min = el.getAttribute('min') || undefined;
+            const max = el.getAttribute('max') || undefined;
+            pushField({
+              label,
+              value: el.value ? cleanText(el.value, 55) : '(vazio)',
+              kind: el.type === 'range' ? 'slider' : 'input',
+              ...(fieldId ? { fieldId } : {}),
+              ...(min ? { min } : {}),
+              ...(max ? { max } : {}),
+            });
           }
         }
       } else if (el.getAttribute('role') === 'combobox') {
         const label = resolveFieldLabel(el) || 'Seleção';
-        const val = cleanText(el.textContent, 50);
-        if (val) pushField({ label, value: val, kind: 'select' });
+        const val = cleanText(el.textContent, 55);
+        if (val) {
+          pushField({
+            label,
+            value: val,
+            kind: 'select',
+            ...(fieldId ? { fieldId } : {}),
+          });
+        }
       } else if (el.getAttribute('role') === 'slider') {
         const label = resolveFieldLabel(el) || 'Slider';
         const nowVal = el.getAttribute('aria-valuenow');
-        const minVal = el.getAttribute('aria-valuemin');
-        const maxVal = el.getAttribute('aria-valuemax');
+        const minVal = el.getAttribute('aria-valuemin') || undefined;
+        const maxVal = el.getAttribute('aria-valuemax') || undefined;
         if (nowVal !== null) {
-          const bounds = minVal !== null && maxVal !== null ? ` (faixa ${minVal}–${maxVal})` : '';
-          pushField({ label, value: `${nowVal}${bounds}`, kind: 'slider' });
+          const bounds = minVal !== undefined && maxVal !== undefined ? ` (faixa ${minVal}–${maxVal})` : '';
+          pushField({
+            label,
+            value: `${nowVal}${bounds}`,
+            kind: 'slider',
+            ...(fieldId ? { fieldId } : {}),
+            ...(minVal ? { min: minVal } : {}),
+            ...(maxVal ? { max: maxVal } : {}),
+          });
         }
       } else if (el.getAttribute('role') === 'switch') {
         const label = resolveFieldLabel(el);
         const checked = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked';
         if (label) {
-          pushField({ label, value: checked ? 'ON' : 'OFF', kind: 'switch' });
+          pushField({
+            label,
+            value: checked ? 'ON' : 'OFF',
+            kind: 'switch',
+            ...(fieldId ? { fieldId } : {}),
+          });
         }
       } else {
         const txt = cleanText(el.textContent, 35);
         if (txt) {
           const groupLabel = resolveFieldLabel(el.closest('[role="radiogroup"]') || el) || 'Opção ativa';
-          pushField({ label: groupLabel, value: txt, kind: 'radio' });
+          pushField({
+            label: groupLabel,
+            value: txt,
+            kind: 'radio',
+            ...(fieldId ? { fieldId } : {}),
+          });
         }
       }
     });
@@ -357,6 +455,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     screenSummary: catalog.purpose,
     ...(focusedSymbol ? { focusedSymbol } : {}),
     activeTabs,
+    availableTabs,
     visibleHeadings,
     visibleButtons,
     visibleFields,

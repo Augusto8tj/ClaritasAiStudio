@@ -47,9 +47,31 @@ export type AjudaIaAction =
       newLimit: number;
     }
   | {
+      type: 'rename_budget_category';
+      oldCategory: string;
+      newCategory: string;
+      newLimit?: number;
+    }
+  | {
+      type: 'delete_budget_category';
+      category: string;
+    }
+  | {
       type: 'navigate';
       route: string;
       label?: string;
+    }
+  | {
+      type: 'set_screen_field';
+      field: string;
+      value: string;
+      fieldId?: string;
+      kind?: 'input' | 'select' | 'switch' | 'slider' | 'checkbox';
+    }
+  | {
+      type: 'click_screen_control';
+      target: string;
+      controlKind?: 'tab' | 'button' | 'toggle';
     };
 
 export interface AjudaIaFinancialSnapshot {
@@ -130,6 +152,10 @@ export function resolveAjudaIaModel(): string {
 }
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SENSITIVE_FIELD_RE =
+  /password|passwd|senha|token|secret|api[_\s-]?key|chave|credential|bearer|private[_\s-]?key|oauth|auth[_\s-]?code|seed|mnemonic|cvv|card[_\s-]?number/i;
+const BLOCKED_CONTROL_RE =
+  /apagar\s+tudo|excluir\s+tudo|deletar\s+conta|excluir\s+conta|limpar\s+banco|resetar\s+tudo|confirmar\s+em\s+conta\s+real|executar\s+ordem\s+agora\s*\(\s*real\s*\)|piloto\s+autom[aá]tico\s*\(\s*real\s*\)|confirmar\s+piloto\s+real|enviar\s+ordem\s+real/i;
 
 function sanitizeAmount(val: unknown, allowZero = false): number | null {
   const n = typeof val === 'number' ? val : Number(String(val ?? '').replace(',', '.'));
@@ -192,12 +218,37 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
       }
     } else if (type === 'update_budget_limit') {
       const category = typeof rec.category === 'string' ? rec.category.trim().slice(0, 48) : '';
-      const newLimit = sanitizeAmount(rec.newLimit, false);
+      const newLimit = sanitizeAmount(rec.newLimit, true);
       if (category && newLimit !== null) {
         clean.push({
           type: 'update_budget_limit',
           category,
           newLimit,
+        });
+      }
+    } else if (type === 'rename_budget_category') {
+      const oldCategory =
+        typeof rec.oldCategory === 'string' ? rec.oldCategory.trim().slice(0, 48) : '';
+      const newCategory =
+        typeof rec.newCategory === 'string' ? rec.newCategory.trim().slice(0, 48) : '';
+      const newLimit =
+        rec.newLimit !== undefined && rec.newLimit !== null
+          ? sanitizeAmount(rec.newLimit, true)
+          : null;
+      if (oldCategory && newCategory) {
+        clean.push({
+          type: 'rename_budget_category',
+          oldCategory,
+          newCategory,
+          ...(newLimit !== null ? { newLimit } : {}),
+        });
+      }
+    } else if (type === 'delete_budget_category') {
+      const category = typeof rec.category === 'string' ? rec.category.trim().slice(0, 48) : '';
+      if (category) {
+        clean.push({
+          type: 'delete_budget_category',
+          category,
         });
       }
     } else if (type === 'navigate') {
@@ -213,9 +264,60 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
           ...(label ? { label } : {}),
         });
       }
+    } else if (type === 'set_screen_field') {
+      const field = typeof rec.field === 'string' ? rec.field.trim().slice(0, 120) : '';
+      const fieldId =
+        typeof rec.fieldId === 'string' && rec.fieldId.trim()
+          ? rec.fieldId.trim().slice(0, 80)
+          : undefined;
+      const rawVal = rec.value;
+      const value =
+        typeof rawVal === 'string'
+          ? rawVal.trim().slice(0, 240)
+          : typeof rawVal === 'number' || typeof rawVal === 'boolean'
+            ? String(rawVal)
+            : '';
+      const rawKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : '';
+      const kind =
+        rawKind === 'input' ||
+        rawKind === 'select' ||
+        rawKind === 'switch' ||
+        rawKind === 'slider' ||
+        rawKind === 'checkbox'
+          ? rawKind
+          : undefined;
+
+      const isSensitive =
+        SENSITIVE_FIELD_RE.test(field) || (fieldId ? SENSITIVE_FIELD_RE.test(fieldId) : false);
+
+      if ((field || fieldId) && value !== '' && !isSensitive) {
+        clean.push({
+          type: 'set_screen_field',
+          field: field || fieldId || '',
+          value,
+          ...(fieldId ? { fieldId } : {}),
+          ...(kind ? { kind } : {}),
+        });
+      }
+    } else if (type === 'click_screen_control') {
+      const target = typeof rec.target === 'string' ? rec.target.trim().slice(0, 100) : '';
+      const rawCtrlKind =
+        typeof rec.controlKind === 'string' ? rec.controlKind.trim().toLowerCase() : '';
+      const controlKind =
+        rawCtrlKind === 'tab' || rawCtrlKind === 'button' || rawCtrlKind === 'toggle'
+          ? rawCtrlKind
+          : undefined;
+
+      if (target && !BLOCKED_CONTROL_RE.test(target)) {
+        clean.push({
+          type: 'click_screen_control',
+          target,
+          ...(controlKind ? { controlKind } : {}),
+        });
+      }
     }
 
-    if (clean.length >= 6) break;
+    if (clean.length >= 12) break;
   }
 
   return clean;

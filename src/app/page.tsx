@@ -85,7 +85,7 @@ export default function DashboardPage() {
               <span aria-hidden="true">·</span>
               <span className="capitalize">{formattedDate}</span>
               <span aria-hidden="true">·</span>
-              <span>Claritas v6.0</span>
+              <span>Claritas v6.1</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground text-balance">
               Painel Executivo
@@ -99,13 +99,13 @@ export default function DashboardPage() {
             <AddTransactionDialog
               variant="default"
               size="sm"
-              className="h-10 sm:h-9 px-4 whitespace-nowrap shrink-0"
+              className="h-10 sm:h-9 px-4 rounded-xl shadow-xs whitespace-nowrap shrink-0"
             />
             <OpenAjudaIaButton
               size="sm"
               variant="outline"
               icon="mic"
-              className="h-10 sm:h-9 px-4 whitespace-nowrap shrink-0"
+              className="h-10 sm:h-9 px-4 rounded-xl bg-card whitespace-nowrap shrink-0"
               data-tip="dashboard-new-entry"
               options={{ tab: "chat", startVoice: true }}
             >
@@ -113,14 +113,15 @@ export default function DashboardPage() {
             </OpenAjudaIaButton>
             <Button
               asChild
-              variant="ghost"
+              variant="secondary"
               size="sm"
-              className="h-10 sm:h-9 px-3 col-span-2 sm:col-span-1 whitespace-nowrap shrink-0"
-              data-tip="dashboard-backtest-cta"
+              className="h-10 sm:h-9 px-3.5 rounded-xl col-span-2 sm:col-span-1 border border-border/70 whitespace-nowrap shrink-0"
+              data-tip="dashboard-quant-cta"
             >
-              <Link href="/backtesting">
-                <FlaskConical className="h-4 w-4" />
-                Backtesting
+              <Link href="/quant-strike-suite">
+                <Zap className="h-3.5 w-3.5 text-primary" />
+                <span>Quant Strike</span>
+                <ArrowUpRight className="h-3.5 w-3.5 opacity-70" />
               </Link>
             </Button>
           </div>

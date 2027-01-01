@@ -84,13 +84,15 @@ export function BudgetOverview() {
   const [loading, setLoading] = React.useState(true);
   const [deletingName, setDeletingName] = React.useState<string | null>(null);
 
+  const activeUid = user?.uid || user?.id || "";
+
   const fetchBudgetData = React.useCallback(async () => {
-    if (!user) {
+    if (!activeUid) {
       setLoading(false);
       return;
     }
     try {
-      const data = await getBudgetData(user.uid);
+      const data = await getBudgetData(activeUid);
       setBudgetData(data);
     } catch (err) {
       console.error("Error fetching budget data:", err);
@@ -102,7 +104,7 @@ export function BudgetOverview() {
     } finally {
       setLoading(false);
     }
-  }, [user, toast]);
+  }, [activeUid, toast]);
 
   React.useEffect(() => {
     fetchBudgetData();
@@ -129,10 +131,10 @@ export function BudgetOverview() {
   };
 
   const handleDeleteCategory = async (categoryName: string) => {
-    if (!user?.uid) return;
+    if (!activeUid) return;
     setDeletingName(categoryName);
     try {
-      await deleteBudgetCategory(user.uid, categoryName);
+      await deleteBudgetCategory(activeUid, categoryName);
       setBudgetData((prev) => prev.filter((c) => c.name !== categoryName));
       toast({
         title: "Categoria Removida",
