@@ -113,6 +113,22 @@ export interface DerivApiContextTypeV2 {
   makeRequest: <T>(request: object, noResponse?: boolean) => Promise<T>;
   getContractsFor: (symbol: string) => Promise<any>;
   getProposal: (params: any) => Promise<any>;
+  liveContractSnapshots: Record<number, {
+    contractId: number;
+    isSold: boolean;
+    status: 'open' | 'won' | 'lost';
+    profit: number | null;
+    entrySpot: number | null;
+    exitSpot: number | null;
+    isValidToSell?: boolean;
+    bidPrice?: number | null;
+    buyPrice?: number | null;
+    payout?: number | null;
+    currentSpot?: number | null;
+    dateExpiry?: number | null;
+    contractType?: string | null;
+    updatedAt: number;
+  }>;
   getContractSnapshot: (contractId: number) => Promise<{
     contractId: number;
     isSold: boolean;
@@ -255,6 +271,10 @@ export function useDerivApiV2State() {
   const historyQueueRef = useRef<Promise<void>>(Promise.resolve());
   const nextHistoryAllowedAtRef = useRef<number>(0);
 
+  const [liveContractSnapshots, setLiveContractSnapshots] = useState<DerivApiContextTypeV2['liveContractSnapshots']>({});
+  const priceTicksRef = useRef<TickData[]>(priceTicks);
+  const accountBalanceRef = useRef<AccountBalance>(accountBalance);
+
   const activeToken = accountType === 'demo' ? demoToken : realToken;
   const hasServerSecretForAccount =
     serverDerivSecrets.hasApiKey ||
@@ -267,6 +287,14 @@ export function useDerivApiV2State() {
     useEffect(() => {
         operationsLogRef.current = operationsLog;
     }, [operationsLog]);
+
+    useEffect(() => {
+        priceTicksRef.current = priceTicks;
+    }, [priceTicks]);
+
+    useEffect(() => {
+        accountBalanceRef.current = accountBalance;
+    }, [accountBalance]);
 
     useEffect(() => {
         watchedTickSymbolsRef.current = watchedTickSymbols;
@@ -289,11 +317,15 @@ export function useDerivApiV2State() {
     const setAndPersistOperationsLog = useCallback((updater: React.SetStateAction<Operation[]>) => {
         setOperationsLog(prevLog => {
             const newLogWithPotentialDuplicates = typeof updater === 'function' ? updater(prevLog) : updater;
+            // CRÍTICO: se o updater devolveu a mesma referência (nenhuma alteração real), não aloca nem regrava localStorage!
+            if (newLogWithPotentialDuplicates === prevLog) {
+                return prevLog;
+            }
             const uniqueOpsMap = new Map<number, Operation>();
             for(const op of newLogWithPotentialDuplicates) {
                 if(op && op.id) uniqueOpsMap.set(op.id, op);
             }
-            const newLog = Array.from(uniqueOpsMap.values());
+            const newLog = Array.from(uniqueOpsMap.values()).slice(0, 200);
             try {
                 localStorage.setItem(DERIV_V2_LOG_KEY, JSON.stringify(newLog));
             } catch (error) {
@@ -433,10 +465,10 @@ export function useDerivApiV2State() {
   const getContractSnapshot = useCallback(async (contractId: number) => {
     if (!Number.isFinite(contractId) || contractId <= 0) return null;
     try {
+      // Deriv WS API: omitir `subscribe` faz snapshot único sem causar InputValidationFailed
       const resp: any = await makeRequest({
         proposal_open_contract: 1,
         contract_id: contractId,
-        subscribe: 0,
       });
       if (!resp || resp.error || !resp.proposal_open_contract) {
         return null;
@@ -904,43 +936,45 @@ export function useDerivApiV2State() {
 
           const sanitizedStake = parseFloat(stake.toFixed(2));
           let buyResult: any = null;
+          const activeCurrency = accountBalanceRef.current.currency || 'USD';
 
-          // Execução em 1 RTT (Direct Buy) para contratos padrão CALL/PUT — reduz latência pela metade
-          const canDirectBuy =
-            (contractType === 'CALL' || contractType === 'PUT') &&
-            (!extraParams || Object.keys(extraParams).length === 0);
+          // Se já recebemos um `proposalId` validado (ex.: Quant Strike / Auto-Arena), compramos diretamente em 1 RTT
+          const prevalidatedProposalId =
+            typeof extraParams?.__proposalId === 'string' && extraParams.__proposalId.trim()
+              ? extraParams.__proposalId.trim()
+              : null;
+          const prevalidatedAskPrice =
+            Number.isFinite(Number(extraParams?.__askPrice)) && Number(extraParams?.__askPrice) > 0
+              ? Number(extraParams?.__askPrice)
+              : sanitizedStake;
 
-          if (canDirectBuy) {
-            const directBuyRes: any = await makeRequest({
-              buy: 1,
-              price: sanitizedStake,
-              parameters: {
-                amount: sanitizedStake,
-                basis: 'stake',
-                contract_type: contractType,
-                currency: accountBalance.currency || 'USD',
-                duration: Math.round(duration),
-                duration_unit: durationUnit,
-                underlying_symbol: symbol,
-              },
+          const cleanExtraParams: Record<string, any> = {};
+          if (extraParams) {
+            for (const [k, v] of Object.entries(extraParams)) {
+              if (!k.startsWith('__')) cleanExtraParams[k] = v;
+            }
+          }
+
+          if (prevalidatedProposalId) {
+            const directPropBuy: any = await makeRequest({
+              buy: prevalidatedProposalId,
+              price: prevalidatedAskPrice,
             });
-
-            if (!directBuyRes?.error && directBuyRes?.buy?.contract_id) {
-              buyResult = directBuyRes.buy;
-            } else if (directBuyRes?.error) {
-              const errCode = String(directBuyRes.error.code || '');
+            if (!directPropBuy?.error && directPropBuy?.buy?.contract_id) {
+              buyResult = directPropBuy.buy;
+            } else if (directPropBuy?.error) {
+              const errCode = String(directPropBuy.error.code || '');
               const fatalCodes = new Set([
                 'InsufficientBalance',
                 'MarketIsClosed',
                 'RateLimit',
                 'AuthorizationRequired',
                 'DisabledClient',
-                'ContractCreationFailure',
               ]);
               if (fatalCodes.has(errCode)) {
-                throw new Error(directBuyRes.error.message);
+                throw new Error(directPropBuy.error.message);
               }
-              // Fallback seguro para fluxo clássico proposal -> buy caso o símbolo exija cotação prévia
+              // Se a cotação expirou (ex.: ContractBuyValidationError / PriceMoved), segue para nova proposal limpa
             }
           }
 
@@ -950,22 +984,31 @@ export function useDerivApiV2State() {
                 "amount": sanitizedStake,
                 "basis": "stake",
                 "contract_type": contractType,
-                "currency": "USD",
+                "currency": activeCurrency,
                 "underlying_symbol": symbol,
-                ...extraParams
+                ...cleanExtraParams
             };
 
             if (contractType === 'ACCU') {
                 proposalPayload.growth_rate = 0.03;
             } else if (contractType.startsWith('MULT')) {
-                const defaultMult = symbol.startsWith('frx') ? 400 : 400; 
-                proposalPayload.multiplier = extraParams?.multiplier || defaultMult;
+                const defaultMult = symbol.startsWith('frx') ? 40 : 40;
+                proposalPayload.multiplier = cleanExtraParams?.multiplier || defaultMult;
             } else {
                 proposalPayload.duration = Math.round(duration);
                 proposalPayload.duration_unit = durationUnit;
             }
 
-            const proposalResponse: any = await makeRequest(proposalPayload);
+            let proposalResponse: any = await makeRequest(proposalPayload);
+            if (
+              proposalResponse?.error &&
+              /underlying_symbol|InputValidationFailed/i.test(
+                `${proposalResponse.error.code || ''} ${proposalResponse.error.message || ''}`
+              )
+            ) {
+              const { underlying_symbol: _u, ...fallbackPayload } = proposalPayload;
+              proposalResponse = await makeRequest({ ...fallbackPayload, symbol });
+            }
             if (proposalResponse.error) throw new Error(proposalResponse.error.message);
 
             const proposal = proposalResponse.proposal;
@@ -989,11 +1032,12 @@ export function useDerivApiV2State() {
           }, 5000);
 
           const symbolTicks = multiAssetTicksRef.current[symbol];
+          const currentPriceTicks = priceTicksRef.current;
           const latestSymbolTick =
             symbolTicks && symbolTicks.length > 0
               ? symbolTicks[symbolTicks.length - 1].price
-              : priceTicks.length > 0
-                ? priceTicks[priceTicks.length - 1].price
+              : currentPriceTicks.length > 0
+                ? currentPriceTicks[currentPriceTicks.length - 1].price
                 : 0;
           const entryPrice = buyResult.entry_tick_display_value 
             ? parseFloat(buyResult.entry_tick_display_value) 
@@ -1048,7 +1092,7 @@ export function useDerivApiV2State() {
            const message = error instanceof Error ? error.message : "Um erro desconhecido.";
            return { success: false, message };
         }
-      }, [isConnected, makeRequest, addTradeAnnotation, priceTicks, setAndPersistOperationsLog]);
+      }, [isConnected, makeRequest, addTradeAnnotation, setAndPersistOperationsLog]);
 
   const sellContract = useCallback(async (contractId: number): Promise<TradeResult> => {
     if (!wsRef.current || !isConnected) {
@@ -1091,7 +1135,7 @@ export function useDerivApiV2State() {
                 console.error('[Ping] Failed:', error);
             }
         }
-    }, 30000);
+    }, 20000);
   }, []);
   
   useEffect(() => {
@@ -1229,8 +1273,52 @@ export function useDerivApiV2State() {
                         break;
                     case 'proposal_open_contract':
                         const contract = response.proposal_open_contract;
-                        if (!contract) return;
-                    
+                        if (!contract || !contract.contract_id) return;
+
+                        // Atualiza telemetria em tempo real via push global (elimina polling excessivo de Auto-Scalp)
+                        {
+                            const cid = Number(contract.contract_id);
+                            const isSoldPush = Boolean(contract.is_sold === 1 || contract.is_settled === 1 || contract.status === 'won' || contract.status === 'lost');
+                            const pushProfit = contract.profit !== undefined && contract.profit !== null && Number.isFinite(Number(contract.profit))
+                                ? Number(contract.profit)
+                                : null;
+                            const pushStatus: 'open' | 'won' | 'lost' =
+                                contract.status === 'won' || (isSoldPush && pushProfit !== null && pushProfit >= 0)
+                                    ? 'won'
+                                    : contract.status === 'lost' || (isSoldPush && pushProfit !== null && pushProfit < 0)
+                                        ? 'lost'
+                                        : 'open';
+                            if (Number.isFinite(cid) && cid > 0) {
+                                setLiveContractSnapshots(prev => {
+                                    if (isSoldPush) {
+                                        if (!(cid in prev)) return prev;
+                                        const next = { ...prev };
+                                        delete next[cid];
+                                        return next;
+                                    }
+                                    return {
+                                        ...prev,
+                                        [cid]: {
+                                            contractId: cid,
+                                            isSold: false,
+                                            status: pushStatus,
+                                            profit: pushProfit,
+                                            isValidToSell: Boolean(contract.is_valid_to_sell),
+                                            bidPrice: contract.bid_price !== undefined && Number.isFinite(Number(contract.bid_price)) ? Number(contract.bid_price) : null,
+                                            buyPrice: contract.buy_price !== undefined && Number.isFinite(Number(contract.buy_price)) ? Number(contract.buy_price) : null,
+                                            payout: contract.payout !== undefined && Number.isFinite(Number(contract.payout)) ? Number(contract.payout) : null,
+                                            currentSpot: contract.current_spot !== undefined && Number.isFinite(Number(contract.current_spot)) ? Number(contract.current_spot) : null,
+                                            dateExpiry: contract.date_expiry !== undefined && Number.isFinite(Number(contract.date_expiry)) ? Number(contract.date_expiry) : null,
+                                            contractType: typeof contract.contract_type === 'string' ? contract.contract_type : null,
+                                            entrySpot: contract.entry_spot !== undefined && Number.isFinite(Number(contract.entry_spot)) ? Number(contract.entry_spot) : null,
+                                            exitSpot: null,
+                                            updatedAt: Date.now(),
+                                        },
+                                    };
+                                });
+                            }
+                        }
+
                         setAndPersistOperationsLog(prevLog => {
                             const existingOpIndex = prevLog.findIndex(op => op.id === contract.contract_id);
                             const isSold = contract.is_sold === 1;
@@ -1546,7 +1634,7 @@ export function useDerivApiV2State() {
       multiSubscriptionIdsRef.current = {};
       multiTickSubIdsRef.current = {};
     };
-  }, [activeToken, hasServerSecretForAccount, isLoading, triggerReconnect, user, addEvent, accountType, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
+  }, [activeToken, hasServerSecretForAccount, isLoading, triggerReconnect, addEvent, accountType, makeRequest, startConnectionMonitor, setAndPersistOperationsLog, updateTradeAnnotation, addTradeAnnotation]);
 
   
   useEffect(() => {
@@ -1618,8 +1706,8 @@ export function useDerivApiV2State() {
     connectionEvents, rawErrorCode, tokenSource, maskedToken, appId: DERIV_APP_ID, hookVersion: 'v2.5.0-otp',
     watchedSymbols, setWatchedSymbols, multiAssetCandles,
     watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks,
-    makeRequest, getContractsFor, getProposal, getContractSnapshot
-  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal, getContractSnapshot]);
+    makeRequest, getContractsFor, getProposal, liveContractSnapshots, getContractSnapshot
+  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal, liveContractSnapshots, getContractSnapshot]);
 
   return contextValue;
 }

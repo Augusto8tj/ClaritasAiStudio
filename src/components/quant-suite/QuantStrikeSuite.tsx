@@ -21,7 +21,9 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Swords,
   TestTube,
+  Trophy,
   X,
   Zap,
 } from 'lucide-react';
@@ -54,7 +56,7 @@ import { AssetSelectorV2 } from '@/features/trading/components/deriv-trader/asse
 import { ApiStatusIndicatorV2 } from '@/features/trading/components/deriv-trader/ApiStatusIndicatorV2';
 import { MarketChart } from '@/features/trading/components/deriv-trader/market-chart';
 import { useHFStrikeZone } from '@/features/trading/hooks/use-hf-strike-zone';
-import { HFExecutionLog } from '@/features/trading/components/hf-trader/hf-execution-log';
+import { QuantUnifiedLogPanel } from '@/components/quant-suite/QuantUnifiedLogPanel';
 import type { HFConfig } from '@/features/trading/components/hf-trader/hf-config-panel';
 import { HFAutoCalibrator } from '@/features/trading/components/hf-trader/HFAutoCalibrator';
 import { BacktestPanel } from '@/features/trading/components/hf-trader/BacktestPanel';
@@ -88,19 +90,35 @@ import {
   type QuantRiskPolicy,
   type ScalpPolicy,
 } from '@/features/trading/services/quant-strike-orchestrator';
+import {
+  DEFAULT_ARENA_CONFIG,
+  extractBacktestChampion,
+  INITIAL_ARENA_PERFORMANCE,
+  resolveArenaConsensus,
+  scoreAssetCandidate,
+  type ArenaAssetCandidate,
+  type ArenaBacktestChampion,
+  type ArenaConfig,
+  type ArenaEngineId,
+  type ArenaPerformanceMap,
+  type ArenaPhase,
+  type ArenaRoundResult,
+  type ArenaVoteDirection,
+} from '@/features/trading/services/quant-arena-engine';
 import { BacktestingInterface } from '@/components/backtesting/backtesting-interface';
 import { ForexLabWorkspace } from '@/components/quant-suite/ForexLabWorkspace';
+import {
+  mergeOperationsWithAuditRecords,
+  QUANT_STUDY_EVENTS_STORAGE_KEY,
+  QUANT_STUDY_TRADES_STORAGE_KEY,
+  type QuantAuditEvent,
+  type QuantAuditEventKind,
+  type QuantTradeAuditRecord,
+  type QuantTradeEngineVoteSnapshot,
+} from '@/features/trading/services/quant-study-report';
 import { openAjudaIa } from '@/lib/ajudaIaEvents';
 
 export type QuantStrikeTab = 'desk' | 'backtest' | 'forex' | 'radar';
-
-interface AuditDecisionEntry {
-  id: string;
-  time: string;
-  kind: 'entry' | 'scalp' | 'gate' | 'research';
-  summary: string;
-  detail: string;
-}
 
 interface RadarScanRow {
   symbol: string;
@@ -139,6 +157,26 @@ const REGIME_LABELS: Record<string, string> = {
   COMPRESSION: 'Compressão',
   NOISE: 'Ruído / Neutro',
 };
+
+const ARENA_PHASE_LABELS: Record<ArenaPhase, string> = {
+  idle: 'Em espera',
+  scanning_assets: 'Varrendo ativos & Forex',
+  competing_backtest: 'Competindo estratégias (Backtest)',
+  evaluating_consensus: 'Calculando consenso ponderado',
+  verifying_broker_ev: 'Validando payout & EV na Deriv',
+  executing: 'Disparando ordem ótima',
+  monitoring_scalp: 'Monitorando posição & Auto-Scalp',
+  waiting_consensus: 'Aguardando consenso mínimo',
+};
+
+const ARENA_FAST_COHORT = [
+  { symbol: '1HZ100V', label: 'Volatility 100 (1s)', category: 'Sintéticos' },
+  { symbol: '1HZ75V', label: 'Volatility 75 (1s)', category: 'Sintéticos' },
+  { symbol: 'R_100', label: 'Volatility 100', category: 'Sintéticos' },
+  { symbol: 'frxEURUSD', label: 'EUR/USD', category: 'Forex' },
+  { symbol: 'frxGBPUSD', label: 'GBP/USD', category: 'Forex' },
+  { symbol: 'frxXAUUSD', label: 'Ouro (XAU/USD)', category: 'Metais' },
+];
 
 function formatUsd(val: number, signed = false): string {
   const abs = Math.abs(val);
@@ -184,6 +222,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     getHistoricalData,
     getContractsFor,
     getProposal,
+    liveContractSnapshots,
     getContractSnapshot,
   } = useDerivApiV2();
 
@@ -193,8 +232,19 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
   const [riskPolicy, setRiskPolicy] = useState<QuantRiskPolicy>(DEFAULT_QUANT_RISK_POLICY);
   const [scalpPolicy, setScalpPolicy] = useState<ScalpPolicy>(DEFAULT_SCALP_POLICY);
 
-  // Piloto Automático & Segurança Real
+  // Piloto Automático, Auto-Arena Unificada & Segurança Real
   const [autoPilotEnabled, setAutoPilotEnabled] = useState(false);
+  const [autoArenaEnabled, setAutoArenaEnabled] = useState(false);
+  const [arenaPhase, setArenaPhase] = useState<ArenaPhase>('idle');
+  const [arenaConfig, setArenaConfig] = useState<ArenaConfig>(DEFAULT_ARENA_CONFIG);
+  const [arenaRound, setArenaRound] = useState<ArenaRoundResult | null>(null);
+  const [arenaPerformance, setArenaPerformance] = useState<ArenaPerformanceMap>(
+    INITIAL_ARENA_PERFORMANCE
+  );
+  const [arenaCandidates, setArenaCandidates] = useState<ArenaAssetCandidate[]>([]);
+  const [arenaRoundCount, setArenaRoundCount] = useState(0);
+  const [pendingRealArmMode, setPendingRealArmMode] = useState<'pilot' | 'arena'>('pilot');
+
   const [realConfirmOpen, setRealConfirmOpen] = useState(false);
   const [isPlacingOrder, setIsPlacingOrder] = useState(false);
   const [lastOrderAtMs, setLastOrderAtMs] = useState(0);
@@ -212,27 +262,105 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     checkedAt: string;
   } | null>(null);
 
-  // Monitor em tempo real de contratos abertos (Auto-Scalp)
+  // Monitor em tempo real de contratos abertos (Push-first Auto-Scalp)
   const [liveContracts, setLiveContracts] = useState<Record<number, LiveContractMonitorItem>>({});
+  const liveContractsRef = useRef<Record<number, LiveContractMonitorItem>>({});
+  liveContractsRef.current = liveContracts;
   const sellingContractIdsRef = useRef<Set<number>>(new Set());
   const contractMetaRef = useRef<Record<number, { maxHoldSeconds: number; openedAtMs: number }>>({});
+  const isFallbackPollingRef = useRef(false);
 
-  // Trilha de auditoria das decisões automáticas
-  const [decisionLog, setDecisionLog] = useState<AuditDecisionEntry[]>([]);
+  // Caches & locks da Auto-Arena (nunca bloqueia UI nem causa storm de WS)
+  const arenaBacktestCacheRef = useRef<Record<string, ArenaBacktestChampion>>({});
+  const arenaLastRadarScanRef = useRef<number>(0);
+  const arenaCycleInFlightRef = useRef<boolean>(false);
+  const autoArenaEnabledRef = useRef<boolean>(false);
+  autoArenaEnabledRef.current = autoArenaEnabled;
+  const contractArenaVotesRef = useRef<
+    Record<number, { direction: ArenaVoteDirection; votes: { id: ArenaEngineId; vote: ArenaVoteDirection }[] }>
+  >({});
+  const processedSettledArenaIdsRef = useRef<Set<number>>(new Set());
+
+  // Diário Forense Persistido (Entradas, Saídas, MFE/MAE, Votos dos Motores & Linha do Tempo de Estudos)
+  const [studyAuditRecords, setStudyAuditRecords] = useState<Record<number, QuantTradeAuditRecord>>({});
+  const [studyEvents, setStudyEvents] = useState<QuantAuditEvent[]>([]);
+  const studyAuditRecordsRef = useRef<Record<number, QuantTradeAuditRecord>>({});
+  studyAuditRecordsRef.current = studyAuditRecords;
+  const processedExitEventIdsRef = useRef<Set<number>>(new Set());
+
+  // Carrega histórico persistido de estudos ao montar
+  useEffect(() => {
+    try {
+      const rawTrades = localStorage.getItem(QUANT_STUDY_TRADES_STORAGE_KEY);
+      if (rawTrades) {
+        const parsed = JSON.parse(rawTrades);
+        if (parsed && typeof parsed === 'object') {
+          setStudyAuditRecords(parsed);
+          for (const rec of Object.values(parsed) as QuantTradeAuditRecord[]) {
+            if (rec && (rec.status === 'won' || rec.status === 'lost')) {
+              processedExitEventIdsRef.current.add(rec.contractId);
+            }
+          }
+        }
+      }
+      const rawEvents = localStorage.getItem(QUANT_STUDY_EVENTS_STORAGE_KEY);
+      if (rawEvents) {
+        const parsed = JSON.parse(rawEvents);
+        if (Array.isArray(parsed)) setStudyEvents(parsed.slice(0, 200));
+      }
+    } catch {
+      // Ignora storage indisponível
+    }
+  }, []);
+
+  const persistStudyTradeRecord = useCallback(
+    (contractId: number, updater: (prev?: QuantTradeAuditRecord) => QuantTradeAuditRecord | null) => {
+      setStudyAuditRecords((prev) => {
+        const nextRec = updater(prev[contractId]);
+        if (!nextRec) return prev;
+        const nextMap = { ...prev, [contractId]: nextRec };
+        // Mantém até 250 registros mais recentes para nunca pesar no localStorage
+        const keys = Object.keys(nextMap);
+        if (keys.length > 250) {
+          const sorted = Object.values(nextMap)
+            .sort((a, b) => (Date.parse(b.entryTimestamp) || 0) - (Date.parse(a.entryTimestamp) || 0))
+            .slice(0, 250);
+          const trimmed: Record<number, QuantTradeAuditRecord> = {};
+          for (const item of sorted) trimmed[item.contractId] = item;
+          try {
+            localStorage.setItem(QUANT_STUDY_TRADES_STORAGE_KEY, JSON.stringify(trimmed));
+          } catch { /* ignore */ }
+          return trimmed;
+        }
+        try {
+          localStorage.setItem(QUANT_STUDY_TRADES_STORAGE_KEY, JSON.stringify(nextMap));
+        } catch { /* ignore */ }
+        return nextMap;
+      });
+    },
+    []
+  );
+
   const pushDecision = useCallback(
-    (kind: AuditDecisionEntry['kind'], summary: string, detail: string) => {
-      setDecisionLog((prev) =>
-        [
-          {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            time: new Date().toLocaleTimeString('pt-BR'),
-            kind,
-            summary,
-            detail,
-          },
-          ...prev,
-        ].slice(0, 40)
-      );
+    (kind: QuantAuditEventKind, summary: string, detail: string, meta?: { symbol?: string; contractId?: number }) => {
+      const now = new Date();
+      const entry: QuantAuditEvent = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: now.toISOString(),
+        timeLabel: now.toLocaleTimeString('pt-BR'),
+        kind,
+        symbol: meta?.symbol,
+        contractId: meta?.contractId,
+        summary,
+        detail,
+      };
+      setStudyEvents((prev) => {
+        const next = [entry, ...prev].slice(0, 200);
+        try {
+          localStorage.setItem(QUANT_STUDY_EVENTS_STORAGE_KEY, JSON.stringify(next));
+        } catch { /* ignore */ }
+        return next;
+      });
     },
     []
   );
@@ -262,26 +390,30 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
   const [isScanningRadar, setIsScanningRadar] = useState(false);
   const [radarRows, setRadarRows] = useState<RadarScanRow[]>([]);
 
-  // Desarma piloto automaticamente ao alternar Demo <-> Real
+  // Desarma piloto e Auto-Arena automaticamente ao alternar Demo <-> Real
   const prevAccountTypeRef = useRef(accountType);
   useEffect(() => {
     if (prevAccountTypeRef.current !== accountType) {
       prevAccountTypeRef.current = accountType;
-      if (autoPilotEnabled) {
+      if (autoPilotEnabled || autoArenaEnabled) {
         setAutoPilotEnabled(false);
+        setAutoArenaEnabled(false);
+        setArenaPhase('idle');
         toast({
-          title: 'Piloto pausado por segurança',
+          title: 'Automação pausada por segurança',
           description: `Alternou para conta ${accountType === 'real' ? 'REAL' : 'DEMO'}. Revise os limites antes de reativar.`,
         });
       }
     }
-  }, [accountType, autoPilotEnabled, toast]);
+  }, [accountType, autoPilotEnabled, autoArenaEnabled, toast]);
 
-  // Busca `contracts_for` real sempre que o ativo muda e estamos conectados
+  // Busca `contracts_for` real apenas quando o ativo ou conexão mudam (evita duplicação por durationLimits)
+  const durationLimitsRef = useRef(durationLimits);
+  durationLimitsRef.current = durationLimits;
   useEffect(() => {
     if (!activeSymbol || !isConnected) {
       setCapabilities(
-        activeSymbol ? parseBrokerCapabilities(activeSymbol, null, durationLimits) : null
+        activeSymbol ? parseBrokerCapabilities(activeSymbol, null, durationLimitsRef.current) : null
       );
       return;
     }
@@ -289,17 +421,17 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     getContractsFor(activeSymbol)
       .then((res) => {
         if (cancelled) return;
-        setCapabilities(parseBrokerCapabilities(activeSymbol, res, durationLimits));
+        setCapabilities(parseBrokerCapabilities(activeSymbol, res, durationLimitsRef.current));
       })
       .catch(() => {
         if (!cancelled) {
-          setCapabilities(parseBrokerCapabilities(activeSymbol, null, durationLimits));
+          setCapabilities(parseBrokerCapabilities(activeSymbol, null, durationLimitsRef.current));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeSymbol, isConnected, getContractsFor, durationLimits]);
+  }, [activeSymbol, isConnected, getContractsFor]);
 
   // Operações filtradas da suíte
   const suiteOperations = useMemo(
@@ -335,6 +467,26 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     };
   }, [suiteOperations]);
 
+  // Callbacks e configs memoizados para evitar re-render storm no useHFStrikeZone
+  const handleHFConfigChange = useCallback((updates: Partial<HFConfig>) => {
+    setHFConfig((prev) => ({ ...prev, ...updates }));
+  }, []);
+
+  const hfSessionConfig = useMemo(
+    () => ({
+      dailyBalance: riskPolicy.maxDailyLossUsd,
+      dailyTarget: riskPolicy.dailyProfitTargetUsd,
+      operationsLog: suiteOperations,
+      manualStake: riskPolicy.stakeUsd,
+    }),
+    [
+      riskPolicy.maxDailyLossUsd,
+      riskPolicy.dailyProfitTargetUsd,
+      riskPolicy.stakeUsd,
+      suiteOperations,
+    ]
+  );
+
   // Motor de sinais HF Strike Zone (em tempo real)
   const {
     activeStrikeZone,
@@ -354,13 +506,8 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     botCandleData,
     timePeriod,
     hfConfig,
-    (updates: Partial<HFConfig>) => setHFConfig((prev) => ({ ...prev, ...updates })),
-    {
-      dailyBalance: riskPolicy.maxDailyLossUsd,
-      dailyTarget: riskPolicy.dailyProfitTargetUsd,
-      operationsLog: suiteOperations,
-      manualStake: riskPolicy.stakeUsd,
-    }
+    handleHFConfigChange,
+    hfSessionConfig
   );
 
   // Microestrutura em tempo real
@@ -460,125 +607,280 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     [activeSymbol, setActiveSymbol, pushDecision, toast]
   );
 
-  // Função central de execução real (Manual ou Automática) com validação de proposal & EV
-  const dispatchOrder = useCallback(
-    async (mode: 'manual' | 'auto') => {
-      if (isPlacingOrder) return;
-      if (!activeSymbol || !isConnected) {
-        toast({
-          title: 'Sem conexão Deriv',
-          description: 'Conecte sua conta Demo ou Real para enviar ordens.',
-          variant: 'destructive',
+  // Atualiza pontuação adaptativa dos 5 motores da Arena E registra evento de saída no Diário de Estudos quando uma ordem liquida
+  useEffect(() => {
+    for (const op of suiteOperations) {
+      if (op.status !== 'won' && op.status !== 'lost') continue;
+
+      if (!processedExitEventIdsRef.current.has(op.id)) {
+        processedExitEventIdsRef.current.add(op.id);
+        const numericPnl =
+          op.result !== undefined && Number.isFinite(Number(op.result))
+            ? Number(op.result)
+            : op.status === 'lost'
+              ? -(Number(op.stake) || 0)
+              : 0;
+        const audit = studyAuditRecordsRef.current[op.id];
+        const entryMs = Date.parse(audit?.entryTimestamp || op.timestamp || '') || Date.now();
+        const exitMs = op.exitTimestamp ? Date.parse(op.exitTimestamp) : Date.now();
+        const holdSec = Math.max(1, Math.round((exitMs - entryMs) / 1000));
+        const exitReason =
+          audit?.exitReason ||
+          (op.resolvedBy === 'timeout'
+            ? 'Expiração / Timeout'
+            : op.status === 'won'
+              ? 'Liquidação Deriv (Ganho)'
+              : 'Liquidação Deriv (Perda)');
+
+        persistStudyTradeRecord(op.id, (prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            status: op.status,
+            exitTimestamp: op.exitTimestamp || new Date().toISOString(),
+            exitPrice: op.exitPrice !== undefined ? Number(op.exitPrice) : prev.exitPrice,
+            holdSeconds: holdSec,
+            exitReason,
+            pnl: numericPnl,
+            roiPct: prev.stake > 0 ? Number(((numericPnl / prev.stake) * 100).toFixed(1)) : 0,
+          };
         });
-        return;
+
+        pushDecision(
+          'exit',
+          `SAÍDA ${op.status === 'won' ? 'GANHO' : 'PERDA'} #${op.id} · ${op.asset} (${formatUsd(numericPnl, true)})`,
+          `${exitReason} · Duração ${holdSec}s · Preço ${op.entryPrice ? Number(op.entryPrice).toFixed(4) : '—'} → ${op.exitPrice ? Number(op.exitPrice).toFixed(4) : '—'}${audit ? ` · MFE +${audit.peakProfitPct.toFixed(1)}% / MAE ${audit.minProfitPct.toFixed(1)}%` : ''}`,
+          { symbol: op.asset, contractId: op.id }
+        );
       }
 
-      if (mode === 'auto' && !sessionGate.allowed) {
-        return;
+      if (processedSettledArenaIdsRef.current.has(op.id)) continue;
+      const recorded = contractArenaVotesRef.current[op.id];
+      if (!recorded) continue;
+
+      processedSettledArenaIdsRef.current.add(op.id);
+      const tradeWon = op.status === 'won';
+      setArenaPerformance((prev) => {
+        const next: ArenaPerformanceMap = { ...prev };
+        for (const v of recorded.votes) {
+          if (v.vote === 'neutral') continue;
+          const agreedWithTrade = v.vote === recorded.direction;
+          const engineWasRight = agreedWithTrade ? tradeWon : !tradeWon;
+          const cur = next[v.id] || { wins: 0, losses: 0 };
+          next[v.id] = {
+            wins: cur.wins + (engineWasRight ? 1 : 0),
+            losses: cur.losses + (engineWasRight ? 0 : 1),
+          };
+        }
+        return next;
+      });
+    }
+  }, [suiteOperations, persistStudyTradeRecord, pushDecision]);
+
+  // Função central de execução real (Manual, Piloto ou Auto-Arena) com reuso de proposalId em 1 RTT
+  const dispatchOrder = useCallback(
+    async (
+      mode: 'manual' | 'auto' | 'arena',
+      override?: {
+        plan?: typeof executionPlan;
+        proposalId?: string;
+        askPrice?: number;
+        evSummary?: string;
+        quotedPayoutPct?: number;
+        quotedEvPct?: number;
+        consensusPct?: number;
+        quorumCount?: number;
+        arenaVotes?: { id: ArenaEngineId; vote: ArenaVoteDirection }[];
+        engineVoteSnapshots?: QuantTradeEngineVoteSnapshot[];
+        championLabel?: string | null;
+      }
+    ): Promise<boolean> => {
+      if (isPlacingOrder) return false;
+      if (!activeSymbol || !isConnected) {
+        if (mode === 'manual') {
+          toast({
+            title: 'Sem conexão Deriv',
+            description: 'Conecte sua conta Demo ou Real para enviar ordens.',
+            variant: 'destructive',
+          });
+        }
+        return false;
       }
 
-      if (mode === 'auto' && !executionPlan.ready) {
-        return;
+      const plan = override?.plan ?? executionPlan;
+
+      if (mode !== 'manual' && !sessionGate.allowed) {
+        return false;
+      }
+
+      if (mode === 'auto' && !plan.ready) {
+        return false;
       }
 
       const now = Date.now();
-      if (mode === 'auto' && now - lastOrderAtMs < riskPolicy.cooldownSeconds * 1000) {
-        return;
+      if (mode !== 'manual' && now - lastOrderAtMs < riskPolicy.cooldownSeconds * 1000) {
+        return false;
       }
 
       const safeStake = Math.max(0.35, Number(riskPolicy.stakeUsd) || 1);
       setIsPlacingOrder(true);
 
       try {
-        // 1. Consulta cotação real ao vivo (`proposal`) para checar payout e EV
-        const proposalParams: Record<string, any> = {
-          amount: safeStake,
-          basis: 'stake',
-          contract_type: executionPlan.contractType,
-          currency: accountBalance.currency || 'USD',
-          underlying_symbol: activeSymbol,
-        };
-        if (executionPlan.contractType.startsWith('MULT')) {
-          proposalParams.multiplier = executionPlan.multiplier || 40;
-        } else {
-          proposalParams.duration = executionPlan.duration;
-          proposalParams.duration_unit = executionPlan.durationUnit;
-        }
+        let proposalId = override?.proposalId;
+        let askPrice = override?.askPrice;
+        let evReason = override?.evSummary || '';
+        let quotedPayoutPct = override?.quotedPayoutPct;
+        let quotedEvPct = override?.quotedEvPct;
 
-        const propRes = await getProposal(proposalParams);
-        const evCheck = evaluateProposalEv({
-          proposalResponse: propRes,
-          stake: safeStake,
-          estimatedWinProb: executionPlan.estimatedWinProb,
-          contractType: executionPlan.contractType,
-        });
-
-        setLiveQuoteInfo({
-          payoutPct: evCheck.payoutPct,
-          evPct: evCheck.evPct,
-          valid: evCheck.valid,
-          reason: evCheck.reason,
-          checkedAt: new Date().toLocaleTimeString('pt-BR'),
-        });
-
-        if (!evCheck.valid) {
-          pushDecision('gate', `Ordem vetada (${activeSymbol})`, evCheck.reason);
-          if (mode === 'manual') {
-            toast({
-              title: 'Cotação recusada pela Deriv',
-              description: evCheck.reason,
-              variant: 'destructive',
-            });
+        // 1. Se não veio proposta pré-validada da Arena, consulta cotação real ao vivo (`proposal`)
+        if (!proposalId) {
+          const proposalParams: Record<string, any> = {
+            amount: safeStake,
+            basis: 'stake',
+            contract_type: plan.contractType,
+            currency: accountBalance.currency || 'USD',
+            underlying_symbol: activeSymbol,
+          };
+          if (plan.contractType.startsWith('MULT')) {
+            proposalParams.multiplier = plan.multiplier || 40;
+          } else {
+            proposalParams.duration = plan.duration;
+            proposalParams.duration_unit = plan.durationUnit;
           }
-          return;
+
+          const propRes = await getProposal(proposalParams);
+          const evCheck = evaluateProposalEv({
+            proposalResponse: propRes,
+            stake: safeStake,
+            estimatedWinProb: plan.estimatedWinProb,
+            contractType: plan.contractType,
+          });
+
+          setLiveQuoteInfo({
+            payoutPct: evCheck.payoutPct,
+            evPct: evCheck.evPct,
+            valid: evCheck.valid,
+            reason: evCheck.reason,
+            checkedAt: new Date().toLocaleTimeString('pt-BR'),
+          });
+
+          if (!evCheck.valid) {
+            pushDecision('gate', `Ordem vetada (${activeSymbol})`, evCheck.reason, { symbol: activeSymbol });
+            if (mode === 'manual') {
+              toast({
+                title: 'Cotação recusada pela Deriv',
+                description: evCheck.reason,
+                variant: 'destructive',
+              });
+            }
+            return false;
+          }
+
+          if (mode !== 'manual' && evCheck.evPct < riskPolicy.minEvPct) {
+            pushDecision(
+              'gate',
+              `EV abaixo do piso (${evCheck.evPct.toFixed(1)}% < ${riskPolicy.minEvPct}%)`,
+              `${plan.contractType} ${plan.horizonLabel} · ${evCheck.reason}`,
+              { symbol: activeSymbol }
+            );
+            return false;
+          }
+
+          proposalId = propRes?.proposal?.id;
+          askPrice = Number(propRes?.proposal?.ask_price) || safeStake;
+          evReason = evCheck.reason;
+          quotedPayoutPct = evCheck.payoutPct;
+          quotedEvPct = evCheck.evPct;
         }
 
-        if (mode === 'auto' && evCheck.evPct < riskPolicy.minEvPct) {
-          pushDecision(
-            'gate',
-            `EV abaixo do piso (${evCheck.evPct.toFixed(1)}% < ${riskPolicy.minEvPct}%)`,
-            `${executionPlan.contractType} ${executionPlan.horizonLabel} · ${evCheck.reason}`
-          );
-          return;
+        // 2. Dispara ordem real em 1 RTT reaproveitando proposalId validado (evita duplicação no WS)
+        const extraParams: Record<string, any> = {};
+        if (plan.contractType.startsWith('MULT')) {
+          extraParams.multiplier = plan.multiplier || 40;
         }
-
-        // 2. Dispara ordem real na corretora Deriv (Demo ou Real)
-        const extraParams = executionPlan.contractType.startsWith('MULT')
-          ? { multiplier: executionPlan.multiplier || 40 }
-          : undefined;
+        if (proposalId) {
+          extraParams.__proposalId = proposalId;
+          extraParams.__askPrice = askPrice || safeStake;
+        }
 
         const strategyTag =
-          mode === 'auto'
-            ? `QuantStrike Auto (${executionPlan.contractType} · ${executionPlan.horizonLabel})`
-            : `QuantStrike Manual (${executionPlan.contractType} · ${executionPlan.horizonLabel})`;
+          mode === 'arena'
+            ? `Auto-Arena (${override?.championLabel || plan.contractType} · ${plan.horizonLabel})`
+            : mode === 'auto'
+              ? `QuantStrike Auto (${plan.contractType} · ${plan.horizonLabel})`
+              : `QuantStrike Manual (${plan.contractType} · ${plan.horizonLabel})`;
 
         const result = await executeTrade(
-          executionPlan.contractType,
+          plan.contractType,
           safeStake,
           activeSymbol,
-          executionPlan.direction,
-          executionPlan.duration,
-          executionPlan.durationUnit,
-          mode === 'auto' ? 'Piloto' : 'HF_Strike',
+          plan.direction,
+          plan.duration,
+          plan.durationUnit,
+          mode === 'manual' ? 'HF_Strike' : 'Piloto',
           strategyTag,
-          extraParams
+          Object.keys(extraParams).length > 0 ? extraParams : undefined
         );
 
         if (result.success && result.contractId) {
+          const cid = result.contractId;
           setLastOrderAtMs(Date.now());
-          contractMetaRef.current[result.contractId] = {
-            maxHoldSeconds: executionPlan.maxHoldSeconds,
+          contractMetaRef.current[cid] = {
+            maxHoldSeconds: plan.maxHoldSeconds,
             openedAtMs: Date.now(),
           };
+          if (override?.arenaVotes && override.arenaVotes.length > 0) {
+            contractArenaVotesRef.current[cid] = {
+              direction: plan.direction,
+              votes: override.arenaVotes,
+            };
+          }
+
+          // Registra ficha forense completa de entrada no Diário de Estudos
+          const microNow = microstructure;
+          persistStudyTradeRecord(cid, () => ({
+            contractId: cid,
+            accountType,
+            symbol: activeSymbol,
+            direction: plan.direction,
+            contractType: plan.contractType,
+            duration: plan.duration,
+            durationUnit: plan.durationUnit,
+            horizonLabel: plan.horizonLabel,
+            origin: mode === 'arena' ? 'auto_arena' : mode === 'auto' ? 'autopilot' : 'manual',
+            strategyTag,
+            championStrategy: override?.championLabel ?? null,
+            entryTimestamp: new Date().toISOString(),
+            entryPrice: result.entryPrice || 0,
+            stake: safeStake,
+            regime: microNow.regime,
+            kaufmanER: microNow.kaufmanER,
+            varianceRatio4: microNow.varianceRatio4,
+            rsi14: microNow.rsi14,
+            atrBps: microNow.atrBps,
+            tickImpulseZ: microNow.tickImpulseZ,
+            consensusPct: override?.consensusPct,
+            quorumCount: override?.quorumCount,
+            quotedPayoutPct,
+            quotedEvPct,
+            engineVotes: override?.engineVoteSnapshots,
+            peakProfitPct: 0,
+            minProfitPct: 0,
+            status: 'pending',
+          }));
+
+          const badge = mode === 'arena' ? 'AUTO-ARENA' : mode === 'auto' ? 'AUTO' : 'MANUAL';
           pushDecision(
             'entry',
-            `${mode === 'auto' ? 'AUTO' : 'MANUAL'} ${executionPlan.contractType} · ${activeSymbol} (${executionPlan.horizonLabel})`,
-            `Conta ${accountType.toUpperCase()} · Stake ${formatUsd(safeStake)} · ${evCheck.reason} · ${executionPlan.rationale}`
+            `${badge} ${plan.contractType} · ${activeSymbol} (${plan.horizonLabel}) #${cid}`,
+            `Conta ${accountType.toUpperCase()} · Stake ${formatUsd(safeStake)} · ${evReason || plan.rationale}`,
+            { symbol: activeSymbol, contractId: cid }
           );
           toast({
-            title: `Ordem enviada (${accountType === 'real' ? 'REAL' : 'DEMO'})`,
-            description: `${executionPlan.contractType} em ${activeSymbol} (${executionPlan.horizonLabel}) · Stake ${formatUsd(safeStake)}`,
+            title: `Ordem ${badge} enviada (${accountType === 'real' ? 'REAL' : 'DEMO'})`,
+            description: `${plan.contractType} em ${activeSymbol} (${plan.horizonLabel}) · Stake ${formatUsd(safeStake)}`,
           });
+          return true;
         } else {
           pushDecision(
             'gate',
@@ -590,11 +892,13 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             description: result.message || 'A corretora retornou um erro.',
             variant: 'destructive',
           });
+          return false;
         }
       } catch (err: any) {
         const msg = err?.message || 'Erro inesperado ao enviar ordem.';
         pushDecision('gate', 'Erro de execução', msg);
         toast({ title: 'Erro de execução', description: msg, variant: 'destructive' });
+        return false;
       } finally {
         setIsPlacingOrder(false);
       }
@@ -609,16 +913,342 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       riskPolicy,
       accountBalance.currency,
       accountType,
+      microstructure,
       getProposal,
       executeTrade,
+      persistStudyTradeRecord,
       pushDecision,
       toast,
     ]
   );
 
-  // Loop do Piloto Automático (avalia quando há sinal pronto + gate liberado)
+  // Refs estáveis para o ciclo assíncrono da Auto-Arena (nunca reinicia a cada tick)
+  const arenaDepsRef = useRef({
+    activeSymbol,
+    isConnected,
+    isPlacingOrder,
+    allSignals,
+    activeStrikeZone,
+    microstructure,
+    botCandleData,
+    hfConfig,
+    strategyParams,
+    promotedEdge,
+    effectiveCapabilities,
+    riskPolicy,
+    scalpPolicy,
+    arenaConfig,
+    arenaPerformance,
+    arenaCandidates,
+    sessionGate,
+    sessionStats,
+    accountBalance,
+    lastOrderAtMs,
+    dispatchOrder,
+    getContractsFor,
+    getHistoricalData,
+    getProposal,
+    setActiveSymbol,
+    pushDecision,
+  });
+  arenaDepsRef.current = {
+    activeSymbol,
+    isConnected,
+    isPlacingOrder,
+    allSignals,
+    activeStrikeZone,
+    microstructure,
+    botCandleData,
+    hfConfig,
+    strategyParams,
+    promotedEdge,
+    effectiveCapabilities,
+    riskPolicy,
+    scalpPolicy,
+    arenaConfig,
+    arenaPerformance,
+    arenaCandidates,
+    sessionGate,
+    sessionStats,
+    accountBalance,
+    lastOrderAtMs,
+    dispatchOrder,
+    getContractsFor,
+    getHistoricalData,
+    getProposal,
+    setActiveSymbol,
+    pushDecision,
+  };
+
+  // Ciclo Unificado da Auto-Arena: Varredura Multi-Ativos -> Torneio Backtest -> Consenso 5 Motores -> Validação EV Deriv -> Execução + Auto-Scalp
+  const runArenaCycle = useCallback(async (allowAutoExecute: boolean) => {
+    if (arenaCycleInFlightRef.current) return;
+    const deps = arenaDepsRef.current;
+    if (!deps.isConnected || !deps.activeSymbol) return;
+
+    arenaCycleInFlightRef.current = true;
+    const symbol = deps.activeSymbol;
+
+    try {
+      // Se já há posição aberta no limite, apenas acompanha Auto-Scalp sem bombardear a Deriv
+      if (deps.sessionStats.pendingOps.length >= deps.riskPolicy.maxConcurrentTrades) {
+        setArenaPhase('monitoring_scalp');
+        return;
+      }
+
+      // ETAPA 1: Radar Multi-Ativos & Forex (a cada 45s, espaçado para respeitar rate-limit)
+      let candidates = deps.arenaCandidates;
+      const now = Date.now();
+      if (
+        candidates.length === 0 ||
+        now - arenaLastRadarScanRef.current >= deps.arenaConfig.scanRadarEverySec * 1000
+      ) {
+        setArenaPhase('scanning_assets');
+        arenaLastRadarScanRef.current = now;
+        const cohort = [...ARENA_FAST_COHORT];
+        if (!cohort.some((c) => c.symbol === symbol)) {
+          cohort.unshift({ symbol, label: symbol, category: 'Ativo Atual' });
+        }
+        const scored: ArenaAssetCandidate[] = [];
+        for (const item of cohort.slice(0, 6)) {
+          if (allowAutoExecute && !autoArenaEnabledRef.current) return;
+          try {
+            const [cfRes, candlesRaw] = await Promise.all([
+              deps.getContractsFor(item.symbol),
+              deps.getHistoricalData(item.symbol, 'candles', 48, '1m'),
+            ]);
+            const caps = parseBrokerCapabilities(item.symbol, cfRes, null);
+            const candles = (candlesRaw as CandleData[]) || [];
+            if (candles.length >= 16) {
+              scored.push(
+                scoreAssetCandidate({
+                  symbol: item.symbol,
+                  label: item.label,
+                  category: item.category,
+                  candles,
+                  capabilities: caps,
+                  risk: deps.riskPolicy,
+                  scalp: deps.scalpPolicy,
+                })
+              );
+            }
+          } catch {
+            // Ignora ativo fechado no momento
+          }
+          // Pausa breve entre ativos para manter WS fluido e zero rate-limit
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        if (scored.length > 0) {
+          scored.sort((a, b) => b.score - a.score);
+          candidates = scored;
+          setArenaCandidates(scored);
+
+          // Rotação automática opcional para o ativo com edge claramente superior (+12 pts)
+          const top = scored[0];
+          const current = scored.find((c) => c.symbol === symbol);
+          if (
+            deps.arenaConfig.autoSwitchAsset &&
+            top &&
+            top.symbol !== symbol &&
+            top.direction !== 'neutral' &&
+            top.score >= (current?.score ?? 0) + 12 &&
+            deps.sessionStats.pendingOps.length === 0
+          ) {
+            deps.pushDecision(
+              'research',
+              `Auto-Arena rotacionou para ${top.label} (${top.score} pts)`,
+              `Superou ${symbol} (${current?.score ?? 0} pts) · ${top.bestContract} ${top.bestHorizon}.`
+            );
+            deps.setActiveSymbol(top.symbol);
+            setArenaPhase('waiting_consensus');
+            return;
+          }
+        }
+      }
+
+      // ETAPA 2: Torneio de Backtesting Rápido (cache 180s por ativo, cedendo frame para nunca travar a UI)
+      let champion = arenaBacktestCacheRef.current[symbol] ?? null;
+      const cacheExpired =
+        !champion ||
+        Date.now() - champion.computedAt >= deps.arenaConfig.refreshBacktestEverySec * 1000;
+
+      if (cacheExpired) {
+        setArenaPhase('competing_backtest');
+        let sampleCandles = deps.botCandleData;
+        if (sampleCandles.length < 180) {
+          try {
+            const fetched = (await deps.getHistoricalData(symbol, 'candles', 360, '1m')) as CandleData[];
+            if (fetched.length >= 120) sampleCandles = fetched;
+          } catch {
+            // segue com velas já em buffer
+          }
+        }
+        if (sampleCandles.length >= 120) {
+          // Cede controle ao navegador antes do cálculo estatístico para garantir 0ms de congelamento
+          await new Promise((r) => setTimeout(r, 16));
+          const sliced = sampleCandles.length > 360 ? sampleCandles.slice(-360) : sampleCandles;
+          try {
+            const btRes = runAllStrategiesBacktest(sliced, deps.hfConfig, symbol, deps.strategyParams);
+            const extracted = extractBacktestChampion(symbol, btRes);
+            if (extracted) {
+              arenaBacktestCacheRef.current[symbol] = extracted;
+              champion = extracted;
+              setHfBacktestResults(btRes);
+            }
+          } catch (btErr) {
+            console.warn('[Auto-Arena] Backtest rápido ignorado nesta rodada:', btErr);
+          }
+        }
+      }
+
+      // ETAPA 3: Consenso Preliminar dos 5 Motores
+      setArenaPhase('evaluating_consensus');
+      const fresh = arenaDepsRef.current;
+      const prelimRound = resolveArenaConsensus({
+        symbol,
+        allSignals: fresh.allSignals,
+        activeStrikeZone: fresh.activeStrikeZone,
+        micro: fresh.microstructure,
+        backtestChampion: champion,
+        radarCandidates: candidates,
+        promotedEdge: fresh.promotedEdge,
+        capabilities: fresh.effectiveCapabilities,
+        risk: fresh.riskPolicy,
+        scalp: fresh.scalpPolicy,
+        arenaConfig: fresh.arenaConfig,
+        performance: fresh.arenaPerformance,
+      });
+
+      let finalRound = prelimRound;
+
+      // ETAPA 4: Validação de Cotação & EV Real na Deriv (sempre que o consenso preliminar passou ou rodada manual)
+      if (
+        prelimRound.direction !== 'neutral' &&
+        (prelimRound.verdict === 'EXECUTE' || !allowAutoExecute)
+      ) {
+        setArenaPhase('verifying_broker_ev');
+        const safeStake = Math.max(0.35, Number(fresh.riskPolicy.stakeUsd) || 1);
+        const plan = prelimRound.executionPlan;
+        const pParams: Record<string, any> = {
+          amount: safeStake,
+          basis: 'stake',
+          contract_type: plan.contractType,
+          currency: fresh.accountBalance.currency || 'USD',
+          underlying_symbol: symbol,
+        };
+        if (plan.contractType.startsWith('MULT')) {
+          pParams.multiplier = plan.multiplier || 40;
+        } else {
+          pParams.duration = plan.duration;
+          pParams.duration_unit = plan.durationUnit;
+        }
+
+        const propRes = await fresh.getProposal(pParams);
+        const evCheck = evaluateProposalEv({
+          proposalResponse: propRes,
+          stake: safeStake,
+          estimatedWinProb: plan.estimatedWinProb,
+          contractType: plan.contractType,
+        });
+
+        setLiveQuoteInfo({
+          payoutPct: evCheck.payoutPct,
+          evPct: evCheck.evPct,
+          valid: evCheck.valid,
+          reason: evCheck.reason,
+          checkedAt: new Date().toLocaleTimeString('pt-BR'),
+        });
+
+        finalRound = resolveArenaConsensus({
+          symbol,
+          allSignals: fresh.allSignals,
+          activeStrikeZone: fresh.activeStrikeZone,
+          micro: fresh.microstructure,
+          backtestChampion: champion,
+          radarCandidates: candidates,
+          promotedEdge: fresh.promotedEdge,
+          capabilities: fresh.effectiveCapabilities,
+          risk: fresh.riskPolicy,
+          scalp: fresh.scalpPolicy,
+          arenaConfig: fresh.arenaConfig,
+          performance: fresh.arenaPerformance,
+          liveQuote: {
+            payoutPct: evCheck.payoutPct,
+            evPct: evCheck.evPct,
+            valid: evCheck.valid,
+            reason: evCheck.reason,
+            proposalId: propRes?.proposal?.id,
+            askPrice: Number(propRes?.proposal?.ask_price) || safeStake,
+          },
+        });
+      }
+
+      setArenaRound(finalRound);
+      setArenaRoundCount((c) => c + 1);
+
+      // ETAPA 5: Execução Automática Unificada (quando Auto-Arena armado + veredito EXECUTE + gates livres)
+      const latest = arenaDepsRef.current;
+      const cooldownOk =
+        Date.now() - latest.lastOrderAtMs >= latest.riskPolicy.cooldownSeconds * 1000;
+
+      if (
+        allowAutoExecute &&
+        autoArenaEnabledRef.current &&
+        finalRound.verdict === 'EXECUTE' &&
+        latest.sessionGate.allowed &&
+        cooldownOk &&
+        !latest.isPlacingOrder
+      ) {
+        setArenaPhase('executing');
+        const executed = await latest.dispatchOrder('arena', {
+          plan: finalRound.executionPlan,
+          proposalId: finalRound.liveQuote?.proposalId,
+          askPrice: finalRound.liveQuote?.askPrice,
+          evSummary: finalRound.liveQuote?.reason || finalRound.verdictReason,
+          quotedPayoutPct: finalRound.liveQuote?.payoutPct,
+          quotedEvPct: finalRound.liveQuote?.evPct,
+          consensusPct: finalRound.consensusPct,
+          quorumCount: finalRound.quorumCount,
+          arenaVotes: finalRound.votes.map((v) => ({ id: v.id, vote: v.vote })),
+          engineVoteSnapshots: finalRound.votes.map((v) => ({
+            id: v.id,
+            shortName: v.shortName,
+            vote: v.vote,
+            score: v.score,
+          })),
+          championLabel: finalRound.championStrategyLabel,
+        });
+        setArenaPhase(executed ? 'monitoring_scalp' : 'waiting_consensus');
+      } else {
+        setArenaPhase(
+          latest.sessionStats.pendingOps.length > 0 ? 'monitoring_scalp' : 'waiting_consensus'
+        );
+      }
+    } catch (err) {
+      console.error('[Auto-Arena] Erro no ciclo:', err);
+      setArenaPhase('waiting_consensus');
+    } finally {
+      arenaCycleInFlightRef.current = false;
+    }
+  }, []);
+
+  // Scheduler limpo e estável da Auto-Arena (sem depender de priceTicks!)
   useEffect(() => {
-    if (!autoPilotEnabled || !isConnected || isPlacingOrder) return;
+    if (!autoArenaEnabled || !isConnected) {
+      if (!autoArenaEnabled) setArenaPhase('idle');
+      return;
+    }
+    void runArenaCycle(true);
+    const intervalMs = Math.max(4000, arenaConfig.cycleIntervalSec * 1000);
+    const id = setInterval(() => {
+      void runArenaCycle(true);
+    }, intervalMs);
+    return () => clearInterval(id);
+  }, [autoArenaEnabled, isConnected, arenaConfig.cycleIntervalSec, runArenaCycle]);
+
+  // Loop do Piloto Automático clássico (somente quando Auto-Arena NÃO está no comando)
+  useEffect(() => {
+    if (!autoPilotEnabled || autoArenaEnabled || !isConnected || isPlacingOrder) return;
     if (!sessionGate.allowed || !executionPlan.ready) return;
 
     const timer = setTimeout(() => {
@@ -627,6 +1257,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     return () => clearTimeout(timer);
   }, [
     autoPilotEnabled,
+    autoArenaEnabled,
     isConnected,
     isPlacingOrder,
     sessionGate.allowed,
@@ -636,7 +1267,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     dispatchOrder,
   ]);
 
-  // Motor de Auto-Scalp em tempo real (polling 1.8s via `getContractSnapshot`)
+  // Motor de Auto-Scalp em tempo real (PUSH-FIRST via liveContractSnapshots — elimina polling storm no WebSocket!)
   const handleManualScalpSell = useCallback(
     async (contractId: number, reasonLabel = 'Scalp manual acionado pelo usuário') => {
       if (sellingContractIdsRef.current.has(contractId)) return;
@@ -647,7 +1278,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       try {
         const res = await sellContract(contractId);
         if (res.success) {
-          pushDecision('scalp', `Saída Scalp #${contractId}`, `${reasonLabel} · ${res.message}`);
+          persistStudyTradeRecord(contractId, (prev) =>
+            prev ? { ...prev, exitReason: `Scalp: ${reasonLabel}` } : null
+          );
+          pushDecision('scalp', `Saída Scalp #${contractId}`, `${reasonLabel} · ${res.message}`, {
+            contractId,
+          });
           toast({
             title: 'Saída antecipada (Scalp)',
             description: res.message,
@@ -666,82 +1302,196 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         );
       }
     },
-    [sellContract, pushDecision, toast]
+    [sellContract, persistStudyTradeRecord, pushDecision, toast]
   );
 
+  // Chave estável dos contratos abertos (evita recriar effect quando operationsLog muda por outros motivos)
+  const pendingOpsRef = useRef(sessionStats.pendingOps);
+  pendingOpsRef.current = sessionStats.pendingOps;
+  const pendingIdsKey = useMemo(
+    () => sessionStats.pendingOps.map((op) => op.id).join(','),
+    [sessionStats.pendingOps]
+  );
+
+  // Aplica snapshot (push ou fallback) e avalia Auto-Scalp de forma determinística (sem bug de batching React 18)
+  const applyContractTelemetryAndEvaluateScalp = useCallback(
+    (
+      op: Operation,
+      snap: {
+        status: 'open' | 'won' | 'lost';
+        profit: number | null;
+        isValidToSell?: boolean;
+        bidPrice?: number | null;
+        buyPrice?: number | null;
+        dateExpiry?: number | null;
+        contractType?: string | null;
+      }
+    ) => {
+      const stake = snap.buyPrice && snap.buyPrice > 0 ? snap.buyPrice : op.stake || 1;
+      const profit = snap.profit ?? 0;
+      const profitPct = stake > 0 ? (profit / stake) * 100 : 0;
+      const meta = contractMetaRef.current[op.id];
+      const openedAtMs = meta?.openedAtMs ?? (Date.parse(op.timestamp) || Date.now());
+      const maxHoldSeconds = meta?.maxHoldSeconds ?? scalpPolicy.maxMultiplierHoldSec;
+
+      const existing = liveContractsRef.current[op.id];
+      const peakProfitPct = Math.max(existing?.peakProfitPct ?? profitPct, profitPct);
+
+      const candidateItem: LiveContractMonitorItem = {
+        contractId: op.id,
+        symbol: op.asset,
+        contractType: snap.contractType || op.contractType || 'CALL',
+        direction: op.direction,
+        stake,
+        openedAtMs,
+        expirationTimeMs: snap.dateExpiry ? snap.dateExpiry * 1000 : op.expirationTime,
+        maxHoldSeconds,
+        isValidToSell: Boolean(snap.isValidToSell),
+        bidPrice: snap.bidPrice ?? null,
+        profit: snap.profit,
+        profitPct,
+        peakProfitPct,
+        status: snap.status,
+        lastCheckedAt: Date.now(),
+        selling: existing?.selling,
+      };
+
+      let scalpReason = existing?.scalpReason;
+      if (snap.status === 'open') {
+        const decision = evaluateScalpDecision(candidateItem, scalpPolicy, Date.now());
+        scalpReason = decision.message;
+        if (decision.action === 'SELL' && !sellingContractIdsRef.current.has(op.id)) {
+          void handleManualScalpSell(op.id, decision.message);
+        }
+      }
+
+      // Atualiza MFE (pico favorável) e MAE (pior drawdown) na ficha forense apenas quando há novo extremo (>= 0.5%)
+      const auditRec = studyAuditRecordsRef.current[op.id];
+      if (auditRec && snap.status === 'open') {
+        const nextPeak = Math.max(auditRec.peakProfitPct, peakProfitPct);
+        const nextMin = Math.min(auditRec.minProfitPct, profitPct);
+        if (
+          nextPeak - auditRec.peakProfitPct >= 0.5 ||
+          auditRec.minProfitPct - nextMin >= 0.5
+        ) {
+          persistStudyTradeRecord(op.id, (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  peakProfitPct: Number(nextPeak.toFixed(1)),
+                  minProfitPct: Number(nextMin.toFixed(1)),
+                }
+              : null
+          );
+        }
+      }
+
+      const finalItem: LiveContractMonitorItem = { ...candidateItem, scalpReason };
+      setLiveContracts((prev) => ({ ...prev, [op.id]: finalItem }));
+    },
+    [scalpPolicy, handleManualScalpSell, persistStudyTradeRecord]
+  );
+
+  // 1) Reage instantaneamente aos pushes globais de `proposal_open_contract` (zero requisições extras!)
   useEffect(() => {
-    if (!isConnected) return;
-    const openOps = sessionStats.pendingOps;
+    const openOps = pendingOpsRef.current;
     if (openOps.length === 0) {
-      setLiveContracts({});
+      if (Object.keys(liveContractsRef.current).length > 0) {
+        setLiveContracts({});
+      }
       return;
     }
 
+    // Remove contratos já liquidados do monitor
+    const openIds = new Set(openOps.map((o) => o.id));
+    setLiveContracts((prev) => {
+      let changed = false;
+      const next: Record<number, LiveContractMonitorItem> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (openIds.has(Number(k))) next[Number(k)] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    for (const op of openOps) {
+      const pushSnap = liveContractSnapshots[op.id];
+      if (pushSnap) {
+        applyContractTelemetryAndEvaluateScalp(op, pushSnap);
+      }
+    }
+  }, [pendingIdsKey, liveContractSnapshots, applyContractTelemetryAndEvaluateScalp]);
+
+  // 2) Fallback leve (a cada 4.5s) SOMENTE para contratos que não receberam push recente
+  const liveContractSnapshotsRef = useRef(liveContractSnapshots);
+  liveContractSnapshotsRef.current = liveContractSnapshots;
+  useEffect(() => {
+    if (!isConnected || !pendingIdsKey) return;
+
     let cancelled = false;
-    const pollContracts = async () => {
-      for (const op of openOps) {
-        if (cancelled) return;
-        const snap = await getContractSnapshot(op.id);
-        if (!snap || cancelled) continue;
-
-        const stake = snap.buyPrice && snap.buyPrice > 0 ? snap.buyPrice : op.stake || 1;
-        const profit = snap.profit ?? 0;
-        const profitPct = stake > 0 ? (profit / stake) * 100 : 0;
-        const meta = contractMetaRef.current[op.id];
-        const openedAtMs = meta?.openedAtMs ?? (Date.parse(op.timestamp) || Date.now());
-        const maxHoldSeconds = meta?.maxHoldSeconds ?? scalpPolicy.maxMultiplierHoldSec;
-
-        let nextItem: LiveContractMonitorItem | null = null;
-        setLiveContracts((prev) => {
-          const existing = prev[op.id];
-          const peakProfitPct = Math.max(existing?.peakProfitPct ?? profitPct, profitPct);
-          nextItem = {
-            contractId: op.id,
-            symbol: op.asset,
-            contractType: snap.contractType || op.contractType || 'CALL',
-            direction: op.direction,
-            stake,
-            openedAtMs,
-            expirationTimeMs: snap.dateExpiry ? snap.dateExpiry * 1000 : op.expirationTime,
-            maxHoldSeconds,
-            isValidToSell: Boolean(snap.isValidToSell),
-            bidPrice: snap.bidPrice ?? null,
-            profit: snap.profit,
-            profitPct,
-            peakProfitPct,
-            status: snap.status,
-            lastCheckedAt: Date.now(),
-            selling: existing?.selling,
-          };
-          return { ...prev, [op.id]: nextItem };
-        });
-
-        if (nextItem && snap.status === 'open') {
-          const decision = evaluateScalpDecision(nextItem, scalpPolicy, Date.now());
-          setLiveContracts((prev) =>
-            prev[op.id]
-              ? { ...prev, [op.id]: { ...prev[op.id], scalpReason: decision.message } }
-              : prev
-          );
-          if (decision.action === 'SELL' && !sellingContractIdsRef.current.has(op.id)) {
-            void handleManualScalpSell(op.id, decision.message);
-          }
+    const runFallback = async () => {
+      if (isFallbackPollingRef.current || cancelled) return;
+      isFallbackPollingRef.current = true;
+      try {
+        const now = Date.now();
+        for (const op of pendingOpsRef.current) {
+          if (cancelled) return;
+          const push = liveContractSnapshotsRef.current[op.id];
+          if (push && now - push.updatedAt < 4500) continue;
+          const snap = await getContractSnapshot(op.id);
+          if (!snap || cancelled) continue;
+          applyContractTelemetryAndEvaluateScalp(op, snap);
         }
+      } finally {
+        isFallbackPollingRef.current = false;
       }
     };
 
-    void pollContracts();
     const intervalId = setInterval(() => {
-      void pollContracts();
-    }, 1800);
+      void runFallback();
+    }, 4500);
 
     return () => {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [isConnected, sessionStats.pendingOps, getContractSnapshot, scalpPolicy, handleManualScalpSell]);
+  }, [isConnected, pendingIdsKey, getContractSnapshot, applyContractTelemetryAndEvaluateScalp]);
 
-  // Toggle Piloto Automático com confirmação obrigatória em Conta Real
+  // Toggle Auto-Arena Unificada com confirmação obrigatória em Conta Real
+  const handleToggleAutoArena = (checked: boolean) => {
+    if (!checked) {
+      setAutoArenaEnabled(false);
+      setArenaPhase('idle');
+      pushDecision('research', 'Auto-Arena pausada', 'Competição e execução unificada desarmadas.');
+      return;
+    }
+    if (!isConnected) {
+      toast({
+        title: 'Conecte-se primeiro',
+        description: 'A conexão WebSocket com a Deriv precisa estar ativa para iniciar a Auto-Arena.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    if (accountType === 'real') {
+      setPendingRealArmMode('arena');
+      setRealConfirmOpen(true);
+      return;
+    }
+    setAutoPilotEnabled(false);
+    setAutoArenaEnabled(true);
+    pushDecision(
+      'research',
+      'Auto-Arena Unificada iniciada (DEMO)',
+      `Competindo 5 motores · Quórum ${arenaConfig.minQuorum}/5 · Consenso ≥ ${arenaConfig.minConsensusPct}% · Auto-Scalp ${scalpPolicy.enabled ? `ON (+${scalpPolicy.takeProfitPct}%)` : 'OFF'}.`
+    );
+    toast({
+      title: 'Auto-Arena Unificada iniciada',
+      description: 'Todos os motores estão competindo ao vivo em busca do melhor consenso e entrada ótima.',
+    });
+  };
+
+  // Toggle Piloto Automático clássico com confirmação obrigatória em Conta Real
   const handleToggleAutoPilot = (checked: boolean) => {
     if (!checked) {
       setAutoPilotEnabled(false);
@@ -756,9 +1506,11 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       return;
     }
     if (accountType === 'real') {
+      setPendingRealArmMode('pilot');
       setRealConfirmOpen(true);
       return;
     }
+    setAutoArenaEnabled(false);
     setAutoPilotEnabled(true);
     pushDecision(
       'research',
@@ -955,6 +1707,41 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     [liveOpenList]
   );
 
+  const unifiedStudyRecords = useMemo(
+    () => mergeOperationsWithAuditRecords(suiteOperations, studyAuditRecords, accountType),
+    [suiteOperations, studyAuditRecords, accountType]
+  );
+
+  const liveSpotsByContract = useMemo(() => {
+    const map: Record<number, number | null> = {};
+    for (const [id, snap] of Object.entries(liveContractSnapshots)) {
+      map[Number(id)] = snap.currentSpot ?? null;
+    }
+    return map;
+  }, [liveContractSnapshots]);
+
+  const activeSpotPrice = useMemo(
+    () => (priceTicks.length > 0 ? priceTicks[priceTicks.length - 1].price : null),
+    [priceTicks]
+  );
+
+  const handleClearAllStudyData = useCallback(() => {
+    clearActiveContracts();
+    setStudyAuditRecords({});
+    setStudyEvents([]);
+    processedExitEventIdsRef.current.clear();
+    try {
+      localStorage.removeItem(QUANT_STUDY_TRADES_STORAGE_KEY);
+      localStorage.removeItem(QUANT_STUDY_EVENTS_STORAGE_KEY);
+    } catch {
+      // Ignora storage indisponível
+    }
+    toast({
+      title: 'Diário de estudos limpo',
+      description: 'Ordens gravadas e linha do tempo foram reiniciadas para nova sessão.',
+    });
+  }, [clearActiveContracts, toast]);
+
   return (
     <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-5">
       {/* Cabeçalho Executivo */}
@@ -1037,12 +1824,37 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           <Button
             type="button"
             size="sm"
+            variant={autoArenaEnabled ? 'destructive' : 'default'}
+            className={cn(
+              'h-9 rounded-xl font-semibold gap-1.5 shadow-sm',
+              !autoArenaEnabled &&
+                'bg-emerald-600 hover:bg-emerald-700 text-white dark:bg-emerald-600 dark:hover:bg-emerald-500'
+            )}
+            disabled={!isConnected}
+            onClick={() => handleToggleAutoArena(!autoArenaEnabled)}
+          >
+            {autoArenaEnabled ? (
+              <>
+                <Square className="h-3.5 w-3.5" />
+                Pausar Auto-Arena
+              </>
+            ) : (
+              <>
+                <Swords className="h-3.5 w-3.5" />
+                Iniciar Auto-Arena
+              </>
+            )}
+          </Button>
+
+          <Button
+            type="button"
+            size="sm"
             variant="outline"
             className="h-9 rounded-xl"
             onClick={() =>
               openAjudaIa({
                 prefill:
-                  'Explique o plano atual da Quant Strike Suite, os parâmetros de 5–10 ticks vs 15s–15m e como configurar o Auto-Scalp com segurança.',
+                  'Explique como funciona a Auto-Arena Unificada da Quant Strike Suite, como os 5 motores competem por consenso e como ajustar quórum, EV mínimo e Auto-Scalp com segurança.',
               })
             }
           >
@@ -1057,7 +1869,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         <div className="p-4 space-y-1">
           <p className="text-xs text-muted-foreground">Regime &amp; Consenso Ao Vivo</p>
           <p className="text-base sm:text-lg font-semibold font-headline flex items-center gap-1.5">
-            {executionPlan.direction === 'rise' ? (
+            {(arenaRound?.direction || executionPlan.direction) === 'rise' ? (
               <ArrowUpRight className="h-4 w-4 text-emerald-500 shrink-0" />
             ) : (
               <ArrowDownRight className="h-4 w-4 text-rose-500 shrink-0" />
@@ -1065,18 +1877,22 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             <span className="truncate">{REGIME_LABELS[microstructure.regime]}</span>
           </p>
           <p className="text-[11px] text-muted-foreground tabular-nums">
-            Confiança {executionPlan.confidence.toFixed(0)}% · ER {microstructure.kaufmanER.toFixed(2)} · RSI{' '}
-            {microstructure.rsi14.toFixed(0)}
+            {arenaRound
+              ? `Consenso ${arenaRound.consensusPct}% (${arenaRound.quorumCount}/5) · ER ${microstructure.kaufmanER.toFixed(2)}`
+              : `Confiança ${executionPlan.confidence.toFixed(0)}% · ER ${microstructure.kaufmanER.toFixed(2)} · RSI ${microstructure.rsi14.toFixed(0)}`}
           </p>
         </div>
 
         <div className="p-4 space-y-1">
           <p className="text-xs text-muted-foreground">Contrato &amp; Duração (Auto)</p>
           <p className="text-base sm:text-lg font-semibold font-headline tabular-nums truncate">
-            {executionPlan.contractType} · {executionPlan.horizonLabel}
+            {(arenaRound?.executionPlan ?? executionPlan).contractType} ·{' '}
+            {(arenaRound?.executionPlan ?? executionPlan).horizonLabel}
           </p>
           <p className="text-[11px] text-muted-foreground tabular-nums">
-            {executionPlan.scalpable ? 'Scalp antecipado ativo' : 'Minicontrato rápido (ticks)'}
+            {(arenaRound?.executionPlan ?? executionPlan).scalpable
+              ? 'Scalp antecipado ativo'
+              : 'Minicontrato rápido (ticks)'}
             {liveQuoteInfo ? ` · Payout ${liveQuoteInfo.payoutPct.toFixed(0)}%` : ''}
           </p>
         </div>
@@ -1102,13 +1918,15 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         </div>
 
         <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Monitor Auto-Scalp</p>
+          <p className="text-xs text-muted-foreground">Automação &amp; Auto-Scalp</p>
           <p className="text-base sm:text-lg font-semibold font-headline tabular-nums">
             {sessionStats.pendingOps.length > 0
               ? `${sessionStats.pendingOps.length} aberto · ${formatUsd(totalOpenUnrealized, true)}`
-              : autoPilotEnabled
-                ? 'Piloto Armado'
-                : 'Em Espera'}
+              : autoArenaEnabled
+                ? 'Auto-Arena Ativa'
+                : autoPilotEnabled
+                  ? 'Piloto Armado'
+                  : 'Em Espera'}
           </p>
           <p className="text-[11px] text-muted-foreground tabular-nums">
             Alvo +{scalpPolicy.takeProfitPct}% · Trail +{scalpPolicy.trailingArmPct}% / -{scalpPolicy.trailingStepPct}%
@@ -1188,6 +2006,308 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             </div>
           )}
 
+          {/* PAINEL UNIFICADO: AUTO-ARENA DE CONSENSO & COMPETIÇÃO ENTRE OS 5 MOTORES */}
+          <Card
+            className={cn(
+              'rounded-2xl bg-card shadow-sm transition-colors',
+              autoArenaEnabled
+                ? 'border-emerald-500/50 ring-1 ring-emerald-500/20'
+                : 'border-border/80'
+            )}
+          >
+            <CardHeader className="pb-3">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <CardTitle className="text-base sm:text-lg font-headline flex items-center gap-2">
+                    <Swords className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    Auto-Arena Unificada · Consenso &amp; Competição dos 5 Motores
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Integra e faz competir ao vivo HF Strike, Microestrutura, Backtest Rápido, Radar Forex e Árbitro EV Deriv — disparando automaticamente a entrada ótima e monitorando o Auto-Scalp.
+                  </CardDescription>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-9 rounded-xl text-xs"
+                    disabled={!isConnected || arenaCycleInFlightRef.current}
+                    onClick={() => void runArenaCycle(false)}
+                  >
+                    <RefreshCw
+                      className={cn(
+                        'h-3.5 w-3.5 mr-1.5',
+                        arenaPhase !== 'idle' &&
+                          arenaPhase !== 'waiting_consensus' &&
+                          arenaPhase !== 'monitoring_scalp' &&
+                          'animate-spin'
+                      )}
+                    />
+                    Competir Agora
+                  </Button>
+
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={autoArenaEnabled ? 'destructive' : 'default'}
+                    className={cn(
+                      'h-9 rounded-xl text-xs font-semibold gap-1.5',
+                      !autoArenaEnabled &&
+                        'bg-emerald-600 hover:bg-emerald-700 text-white dark:bg-emerald-600 dark:hover:bg-emerald-500'
+                    )}
+                    disabled={!isConnected}
+                    onClick={() => handleToggleAutoArena(!autoArenaEnabled)}
+                  >
+                    {autoArenaEnabled ? (
+                      <>
+                        <Square className="h-3.5 w-3.5" />
+                        Pausar Auto-Arena
+                      </>
+                    ) : (
+                      <>
+                        <Swords className="h-3.5 w-3.5" />
+                        Automação Total ({accountType === 'real' ? 'REAL' : 'DEMO'})
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              {/* Barra de Estado & Consenso da Rodada */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 rounded-xl border border-border/75 bg-muted/20 p-3.5">
+                <div className="md:col-span-5 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-muted-foreground font-medium">
+                      Fase: <strong className="text-foreground">{ARENA_PHASE_LABELS[arenaPhase]}</strong>
+                    </span>
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      Rodada #{arenaRoundCount}
+                      {arenaRound ? ` · ${arenaRound.timestamp}` : ''}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs tabular-nums">
+                      <span className="text-muted-foreground">
+                        Consenso Ponderado (Quórum {arenaRound?.quorumCount ?? 0}/{arenaConfig.minQuorum})
+                      </span>
+                      <span
+                        className={cn(
+                          'font-bold',
+                          (arenaRound?.consensusPct ?? 0) >= arenaConfig.minConsensusPct
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-foreground'
+                        )}
+                      >
+                        {arenaRound?.consensusPct ?? 0}% / mín {arenaConfig.minConsensusPct}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className={cn(
+                          'h-full transition-all duration-300',
+                          arenaRound?.verdict === 'EXECUTE'
+                            ? 'bg-emerald-500'
+                            : arenaRound?.verdict === 'VETO'
+                              ? 'bg-rose-500'
+                              : 'bg-primary/70'
+                        )}
+                        style={{ width: `${Math.min(100, arenaRound?.consensusPct ?? 0)}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="md:col-span-4 flex flex-col justify-center space-y-1 text-xs border-t md:border-t-0 md:border-l border-border/60 pt-2.5 md:pt-0 md:pl-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Veredito</span>
+                    <span
+                      className={cn(
+                        'font-bold tabular-nums',
+                        arenaRound?.verdict === 'EXECUTE'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : arenaRound?.verdict === 'VETO'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      )}
+                    >
+                      {arenaRound?.verdict === 'EXECUTE'
+                        ? `EXECUTAR ${arenaRound.direction === 'rise' ? 'ALTA' : 'QUEDA'}`
+                        : arenaRound?.verdict === 'VETO'
+                          ? 'VETADO'
+                          : 'AGUARDANDO CONSENSO'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-snug">
+                    {arenaRound?.verdictReason ||
+                      'Clique em Competir Agora ou Iniciar Auto-Arena para unificar e disputar todos os motores ao vivo.'}
+                  </p>
+                </div>
+
+                <div className="md:col-span-3 flex flex-col justify-center space-y-1 text-xs border-t md:border-t-0 md:border-l border-border/60 pt-2.5 md:pt-0 md:pl-3.5">
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <Trophy className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                    <span className="truncate font-medium text-foreground">
+                      {arenaRound?.championStrategyLabel || 'Sem campeã ainda'}
+                    </span>
+                  </div>
+                  {arenaRound?.recommendedAsset ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground truncate">
+                        Radar #1: <strong>{arenaRound.recommendedAsset.label}</strong> ({arenaRound.recommendedAsset.score})
+                      </span>
+                      {arenaRound.recommendedAsset.symbol !== activeSymbol && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 px-2 text-[11px] text-primary"
+                          onClick={() => setActiveSymbol(arenaRound.recommendedAsset!.symbol)}
+                        >
+                          Trocar
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">
+                      Radar multi-ativos pronto para varredura.
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Placar Competitivo dos 5 Motores */}
+              {arenaRound && (
+                <div className="overflow-x-auto rounded-xl border border-border/70">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-border/70 bg-muted/30 text-left text-[11px] text-muted-foreground">
+                        <th className="py-2 px-3 font-medium">Motor Competidor</th>
+                        <th className="py-2 px-2.5 font-medium">Voto</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Score</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Peso</th>
+                        <th className="py-2 px-3 font-medium">Diagnóstico em Tempo Real</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/60">
+                      {arenaRound.votes.map((v) => {
+                        const perf = arenaPerformance[v.id];
+                        const totalCalls = (perf?.wins ?? 0) + (perf?.losses ?? 0);
+                        return (
+                          <tr
+                            key={v.id}
+                            className={cn(
+                              'hover:bg-muted/20',
+                              arenaRound.winningEngine === v.id && 'bg-emerald-500/[0.04]'
+                            )}
+                          >
+                            <td className="py-2 px-3 font-medium text-foreground whitespace-nowrap">
+                              {v.shortName}
+                              {arenaRound.winningEngine === v.id && (
+                                <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  LÍDER
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 font-semibold whitespace-nowrap">
+                              {v.status === 'veto' ? (
+                                <span className="text-rose-600 dark:text-rose-400">VETO</span>
+                              ) : v.vote === 'rise' ? (
+                                <span className="text-emerald-600 dark:text-emerald-400">ALTA</span>
+                              ) : v.vote === 'fall' ? (
+                                <span className="text-rose-600 dark:text-rose-400">QUEDA</span>
+                              ) : (
+                                <span className="text-muted-foreground font-normal">NEUTRO</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 text-right tabular-nums font-semibold">
+                              {v.score > 0 ? `${v.score}%` : '—'}
+                            </td>
+                            <td className="py-2 px-2.5 text-right tabular-nums text-muted-foreground whitespace-nowrap">
+                              {(v.effectiveWeight * 100).toFixed(0)}%
+                              {totalCalls > 0 ? ` (${perf.wins}V/${perf.losses}D)` : ''}
+                            </td>
+                            <td className="py-2 px-3 text-[11px] text-muted-foreground min-w-[220px]">
+                              {v.rationale}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Ajustes Rápidos da Competição */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 items-end">
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">Consenso Mín (%)</Label>
+                  <Input
+                    type="number"
+                    min={50}
+                    max={90}
+                    value={arenaConfig.minConsensusPct}
+                    onChange={(e) =>
+                      setArenaConfig((p) => ({
+                        ...p,
+                        minConsensusPct: Math.max(50, Math.min(90, Number(e.target.value) || 62)),
+                      }))
+                    }
+                    className="h-9 text-xs tabular-nums"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">Quórum Mín (de 5)</Label>
+                  <Input
+                    type="number"
+                    min={2}
+                    max={5}
+                    value={arenaConfig.minQuorum}
+                    onChange={(e) =>
+                      setArenaConfig((p) => ({
+                        ...p,
+                        minQuorum: Math.max(2, Math.min(5, Number(e.target.value) || 3)),
+                      }))
+                    }
+                    className="h-9 text-xs tabular-nums"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">Intervalo Rodada (s)</Label>
+                  <Input
+                    type="number"
+                    min={4}
+                    max={30}
+                    value={arenaConfig.cycleIntervalSec}
+                    onChange={(e) =>
+                      setArenaConfig((p) => ({
+                        ...p,
+                        cycleIntervalSec: Math.max(4, Math.min(30, Number(e.target.value) || 6)),
+                      }))
+                    }
+                    className="h-9 text-xs tabular-nums"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 h-9 px-3 rounded-lg border border-border/70 bg-muted/20">
+                  <Label
+                    htmlFor="arena-auto-switch"
+                    className="text-[11px] text-muted-foreground cursor-pointer"
+                  >
+                    Auto-trocar ativo
+                  </Label>
+                  <Switch
+                    id="arena-auto-switch"
+                    checked={arenaConfig.autoSwitchAsset}
+                    onCheckedChange={(v) => setArenaConfig((p) => ({ ...p, autoSwitchAsset: v }))}
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Coluna Principal (Gráfico + Monitor de Scalp + Log) */}
             <div className="lg:col-span-8 space-y-5">
@@ -1236,7 +2356,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                         Monitor de Posições &amp; Saída Antecipada (Scalp)
                       </CardTitle>
                       <CardDescription className="text-xs">
-                        Avalia `bid_price` real a cada 1,8s e encerra automaticamente ao atingir lucro-alvo, trailing ou proteção.
+                        Recebe marcação `proposal_open_contract` via push em tempo real (com fallback leve) e encerra automaticamente no lucro-alvo, trailing ou proteção.
                       </CardDescription>
                     </div>
                     <div className="flex items-center gap-2">
@@ -1388,47 +2508,21 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 </CardContent>
               </Card>
 
-              {/* Trilha de Auditoria Inteligente */}
-              {decisionLog.length > 0 && (
-                <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-                  <CardHeader className="pb-2">
-                    <div className="flex items-center justify-between">
-                      <CardTitle className="text-sm font-headline">
-                        Auditoria de Decisões &amp; Scalp
-                      </CardTitle>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 text-xs"
-                        onClick={() => setDecisionLog([])}
-                      >
-                        Limpar
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-2 max-h-60 overflow-y-auto">
-                    {decisionLog.map((d) => (
-                      <div
-                        key={d.id}
-                        className="text-xs border-b border-border/60 pb-2 last:border-0 space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-foreground">{d.summary}</span>
-                          <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
-                            {d.time}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-muted-foreground">{d.detail}</p>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
-              )}
-
-              {/* Histórico de Operações */}
-              <HFExecutionLog
-                operations={suiteOperations}
-                clearActiveContracts={clearActiveContracts}
+              {/* Diário Unificado, Monitor Visual de Ordens em Tempo Real & Relatório de Estudos */}
+              <QuantUnifiedLogPanel
+                records={unifiedStudyRecords}
+                events={studyEvents}
+                liveContracts={liveContracts}
+                liveSpotsByContract={liveSpotsByContract}
+                activeSymbol={activeSymbol}
+                activeSpotPrice={activeSpotPrice}
+                accountType={accountType}
+                riskPolicy={riskPolicy}
+                scalpPolicy={scalpPolicy}
+                arenaConfig={arenaConfig}
+                arenaPerformance={arenaPerformance}
+                onManualScalpSell={handleManualScalpSell}
+                onClearAll={handleClearAllStudyData}
               />
 
               {/* Backtesting HF Rápido + Auto-Calibrador (retrátil para manter a tela limpa) */}
@@ -1918,13 +3012,15 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         </TabsContent>
       </Tabs>
 
-      {/* Modal de Confirmação Obrigatória para Piloto Automático em CONTA REAL */}
+      {/* Modal de Confirmação Obrigatória para Automação em CONTA REAL */}
       <AlertDialog open={realConfirmOpen} onOpenChange={setRealConfirmOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
               <ShieldAlert className="h-5 w-5" />
-              Confirmar Piloto Automático em Conta REAL
+              {pendingRealArmMode === 'arena'
+                ? 'Confirmar Auto-Arena Unificada em Conta REAL'
+                : 'Confirmar Piloto Automático em Conta REAL'}
             </AlertDialogTitle>
             <AlertDialogDescription className="space-y-2 text-xs leading-relaxed">
               <p>
@@ -1933,7 +3029,11 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
               <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-1 text-foreground tabular-nums">
                 <p>Ativo: <strong>{activeSymbol}</strong> · Stake: <strong>{formatUsd(riskPolicy.stakeUsd)}</strong></p>
                 <p>Stop-Loss Diário: <strong>{formatUsd(riskPolicy.maxDailyLossUsd)}</strong> · Alvo Diário: <strong>{formatUsd(riskPolicy.dailyProfitTargetUsd)}</strong></p>
-                <p>Janela: <strong>{riskPolicy.windowMode}</strong> · Auto-Scalp: <strong>{scalpPolicy.enabled ? `Ativo (+${scalpPolicy.takeProfitPct}%)` : 'Desativado'}</strong></p>
+                <p>
+                  {pendingRealArmMode === 'arena'
+                    ? `Consenso Mín: ${arenaConfig.minConsensusPct}% · Quórum: ${arenaConfig.minQuorum}/5 · Auto-trocar ativo: ${arenaConfig.autoSwitchAsset ? 'SIM' : 'NÃO'}`
+                    : `Janela: ${riskPolicy.windowMode} · Auto-Scalp: ${scalpPolicy.enabled ? `Ativo (+${scalpPolicy.takeProfitPct}%)` : 'Desativado'}`}
+                </p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -1942,12 +3042,23 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             <AlertDialogAction
               className="bg-rose-600 hover:bg-rose-700 text-white"
               onClick={() => {
-                setAutoPilotEnabled(true);
-                pushDecision(
-                  'research',
-                  'Piloto Automático armado em CONTA REAL',
-                  `Stake ${formatUsd(riskPolicy.stakeUsd)} · Stop ${formatUsd(riskPolicy.maxDailyLossUsd)} · EV mín ${riskPolicy.minEvPct}%.`
-                );
+                if (pendingRealArmMode === 'arena') {
+                  setAutoPilotEnabled(false);
+                  setAutoArenaEnabled(true);
+                  pushDecision(
+                    'research',
+                    'Auto-Arena Unificada armada em CONTA REAL',
+                    `Consenso ≥ ${arenaConfig.minConsensusPct}% · Quórum ${arenaConfig.minQuorum}/5 · Stake ${formatUsd(riskPolicy.stakeUsd)} · Stop ${formatUsd(riskPolicy.maxDailyLossUsd)}.`
+                  );
+                } else {
+                  setAutoArenaEnabled(false);
+                  setAutoPilotEnabled(true);
+                  pushDecision(
+                    'research',
+                    'Piloto Automático armado em CONTA REAL',
+                    `Stake ${formatUsd(riskPolicy.stakeUsd)} · Stop ${formatUsd(riskPolicy.maxDailyLossUsd)} · EV mín ${riskPolicy.minEvPct}%.`
+                  );
+                }
               }}
             >
               Confirmar em Conta Real

@@ -142,18 +142,26 @@ export function useStochasticModels(
         setAssertivenessStats(initialStats);
     }, [horizons, initialPerformance]);
 
+    const lastComputeAtRef = useRef<number>(0);
+
     useEffect(() => {
+        const now = Date.now();
+        if (now - lastComputeAtRef.current < 3000) return;
+
         const candleData = realData.filter(isCandle);
         if (candleData.length < 50) return;
-        
-        const prices = candleData.map(d => d.close);
+        lastComputeAtRef.current = now;
+
+        // Usa janela recente de 240 velas para evitar travar a thread principal a cada tick
+        const recentCandles = candleData.length > 240 ? candleData.slice(-240) : candleData;
+        const prices = recentCandles.map(d => d.close);
         const logReturns: number[] = [];
         for (let i = 1; i < prices.length; i++) if(prices[i-1] > 0) logReturns.push(Math.log(prices[i] / prices[i - 1]));
         
         if (logReturns.length > 1) {
             const mean = logReturns.reduce((a, b) => a + b, 0) / logReturns.length;
             const variance = logReturns.reduce((sum, r) => sum + Math.pow(r - mean, 2), 0) / (logReturns.length - 1);
-            const stdDev = Math.sqrt(variance);
+            const stdDev = Math.sqrt(variance) || 1e-8;
             const skewness = logReturns.reduce((sum, r) => sum + Math.pow((r - mean) / stdDev, 3), 0) / logReturns.length;
             const kurtosis = logReturns.reduce((sum, r) => sum + Math.pow((r - mean) / stdDev, 4), 0) / logReturns.length - 3;
             const annualizedVol = stdDev * Math.sqrt(31536000) * 100;
@@ -161,17 +169,18 @@ export function useStochasticModels(
         }
         
         if (priceTicks.length >= 20) {
-            const zscoreResult = calculateZScore(priceTicks, 20);
+            const recentTicks = priceTicks.length > 60 ? priceTicks.slice(-60) : priceTicks;
+            const zscoreResult = calculateZScore(recentTicks, 20);
             const zscore = zscoreResult[zscoreResult.length-1];
             if (zscore > 2.0) setMeanReversionSignal({ zscore, threshold: 2.0, direction: 'SHORT', confidence: Math.min(Math.abs(zscore) / 3 * 100, 95) });
             else if (zscore < -2.0) setMeanReversionSignal({ zscore, threshold: -2.0, direction: 'LONG', confidence: Math.min(Math.abs(zscore) / 3 * 100, 95) });
             else setMeanReversionSignal({ zscore, threshold: 0, direction: 'HOLD', confidence: 0 });
         }
 
-        const atr = calculateATR(candleData, 14);
-        const avgATR = calculateATR(candleData, 50); 
-        const bbWidth = calculateBBWidth(candleData, 20, 2);
-        const avgBBWidth = calculateBBWidth(candleData.slice(0, -20), 20, 2); 
+        const atr = calculateATR(recentCandles, 14);
+        const avgATR = calculateATR(recentCandles, 50); 
+        const bbWidth = calculateBBWidth(recentCandles, 20, 2);
+        const avgBBWidth = calculateBBWidth(recentCandles.slice(0, -20), 20, 2); 
 
         let regimeType: 'LOW' | 'NORMAL' | 'HIGH' = 'NORMAL';
         if (atr > avgATR * 1.5 || bbWidth > avgBBWidth * 1.3) regimeType = 'HIGH';
@@ -179,39 +188,40 @@ export function useStochasticModels(
         setVolatilityRegime({ type: regimeType, atr, bbWidth });
 
         const lastPriceValue = prices[prices.length - 1];
-        const lastTime = candleData[candleData.length - 1].epoch;
+        const lastTime = recentCandles[recentCandles.length - 1].epoch;
         const horizonsToUpdateStats = new Set<string>(), newVotes: Record<string, any> = {};
 
         horizons.forEach(h => {
             const predictionsToProcess = pendingPredictionsRef.current[h.name] || [];
             const updatedPending: any[] = [];
+            const horizonSec = h.type === 'second' ? h.ticks : h.ticks * 2;
             
             for (const pred of predictionsToProcess) {
-                if (prices.length - 1 >= pred.startTimeIndex + h.ticks) {
-                    const actualEndPrice = prices[pred.startTimeIndex + h.ticks];
-                    if (actualEndPrice !== undefined) {
-                        const predictionError = actualEndPrice - pred.predictedEndPrice;
-                        errorEmaRef.current[h.name] = updateDrift(errorEmaRef.current[h.name] || 0, predictionError);
-                        adaptiveDriftRef.current[h.name] = (adaptiveDriftRef.current[h.name] * getDecayFactor(h.name)) + (ADAPTIVE_DRIFT_LEARNING_RATE * errorEmaRef.current[h.name]);
-                        const isWin = (pred.predictedEndPrice > pred.startPrice) === (actualEndPrice > pred.startPrice);
-                        assertivenessHistoryRef.current[h.name] = [...(assertivenessHistoryRef.current[h.name] || []), isWin].slice(-ASSERTIVENESS_HISTORY_LIMIT);
-                        horizonsToUpdateStats.add(h.name);
-                    }
-                } else updatedPending.push(pred);
+                if (lastTime >= pred.startTimeIndex + horizonSec) {
+                    const actualEndPrice = lastPriceValue;
+                    const predictionError = actualEndPrice - pred.predictedEndPrice;
+                    errorEmaRef.current[h.name] = updateDrift(errorEmaRef.current[h.name] || 0, predictionError);
+                    adaptiveDriftRef.current[h.name] = (adaptiveDriftRef.current[h.name] * getDecayFactor(h.name)) + (ADAPTIVE_DRIFT_LEARNING_RATE * errorEmaRef.current[h.name]);
+                    const isWin = (pred.predictedEndPrice > pred.startPrice) === (actualEndPrice > pred.startPrice);
+                    assertivenessHistoryRef.current[h.name] = [...(assertivenessHistoryRef.current[h.name] || []), isWin].slice(-ASSERTIVENESS_HISTORY_LIMIT);
+                    horizonsToUpdateStats.add(h.name);
+                } else {
+                    updatedPending.push(pred);
+                }
             }
-            pendingPredictionsRef.current[h.name] = updatedPending;
+            pendingPredictionsRef.current[h.name] = updatedPending.slice(-12);
             
             const projectPath = (steps: number) => {
-                let currentSimPrice = lastPriceValue; let path = [{ time: lastTime, price: lastPriceValue }];
+                let currentSimPrice = lastPriceValue;
                 const drift = Math.max(-DRIFT_LIMIT, Math.min(DRIFT_LIMIT, adaptiveDriftRef.current[h.name] || 0));
                 for (let i = 1; i <= steps; i++) {
                     currentSimPrice *= Math.exp(((GBM_DRIFT_TERM + drift)) + (GBM_SIGMA * normalRandom()));
-                    path.push({ time: lastTime + i, price: currentSimPrice });
-                } return path;
+                }
+                return currentSimPrice;
             };
-            const newPath = projectPath(h.ticks);
-            newVotes[h.name] = newPath.length > 1 ? (newPath[newPath.length - 1].price > newPath[0].price ? 'RISE' : 'FALL') : 'HOLD';
-            pendingPredictionsRef.current[h.name].push({ startTimeIndex: prices.length - 1, startPrice: newPath[0].price, predictedEndPrice: newPath[h.ticks].price });
+            const endPrice = projectPath(h.ticks);
+            newVotes[h.name] = endPrice !== lastPriceValue ? (endPrice > lastPriceValue ? 'RISE' : 'FALL') : 'HOLD';
+            pendingPredictionsRef.current[h.name].push({ startTimeIndex: lastTime, startPrice: lastPriceValue, predictedEndPrice: endPrice });
         });
         
         setExpertVotes(newVotes);
@@ -222,8 +232,9 @@ export function useStochasticModels(
                 horizonsToUpdateStats.forEach(h => {
                     const history = assertivenessHistoryRef.current[h] || [];
                     const lastResult = history[history.length - 1];
-                    let { consecutiveLosses, consecutiveWins, status, totalSuspensions } = prev[h];
-                    if (status === 'permanently_disabled') { newStats[h] = prev[h]; return; }
+                    const existing = prev[h] || { wins: 0, total: 0, consecutiveLosses: 0, consecutiveWins: 0, status: 'active' as const, totalSuspensions: 0 };
+                    let { consecutiveLosses, consecutiveWins, status, totalSuspensions } = existing;
+                    if (status === 'permanently_disabled') { newStats[h] = existing; return; }
                     if (lastResult) { consecutiveWins++; consecutiveLosses = 0; if (status === 'suspended' && consecutiveWins >= CONSECUTIVE_WIN_REACTIVATION) status = (totalSuspensions < MAX_SUSPENSIONS_ALLOWED) ? 'active' : 'permanently_disabled'; }
                     else { consecutiveLosses++; consecutiveWins = 0; if (status === 'active' && consecutiveLosses >= CONSECUTIVE_LOSS_LIMIT) { status = 'suspended'; totalSuspensions++; } }
                     newStats[h] = { wins: history.filter(v => v).length, total: history.length, consecutiveLosses, consecutiveWins, status, totalSuspensions };

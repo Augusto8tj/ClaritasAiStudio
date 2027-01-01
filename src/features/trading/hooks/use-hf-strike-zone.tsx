@@ -91,12 +91,29 @@ export function useHFStrikeZone(
   
   const [lastCalibrationTime, setLastCalibrationTime] = useState(0);
 
+  const pilotOperations = useMemo(
+    () => operationsLog.filter(op => op.initiator === 'Piloto'),
+    [operationsLog]
+  );
+
   const { projectionExperts } = useStochasticModels(
-    botCandleData, 
-    priceTicks, 
-    operationsLog.filter(op => op.initiator === 'Piloto'),
+    botCandleData,
+    priceTicks,
+    pilotOperations,
     null
   );
+
+  const operationsLogRef = useRef(operationsLog);
+  operationsLogRef.current = operationsLog;
+  const priceTicksRef = useRef(priceTicks);
+  priceTicksRef.current = priceTicks;
+  const botCandleDataRef = useRef(botCandleData);
+  botCandleDataRef.current = botCandleData;
+  const onConfigChangeRef = useRef(onConfigChange);
+  onConfigChangeRef.current = onConfigChange;
+  const executeTradeRef = useRef(executeTrade);
+  executeTradeRef.current = executeTrade;
+  const lastCycleRunRef = useRef<number>(0);
   
   const [marketRegime, setMarketRegime] = useState<RegimeCharacteristics | null>(null);
   const [activeStrikeZone, setActiveStrikeZone] = useState<StrikeZone | null>(null);
@@ -261,7 +278,7 @@ export function useHFStrikeZone(
             setConsecutiveLosses(newLossCount);
             if (newLossCount >= maxConsecutiveLosses) {
                 toast({ title: '🛑 Stop de Perdas Consecutivas', description: `Limite de ${maxConsecutiveLosses} perdas atingido. Autopilot pausado.`, variant: 'destructive' });
-                onConfigChange({ autoExecute: false });
+                onConfigChangeRef.current({ autoExecute: false });
             } else if (cooldownSeconds > 0) {
                 setIsCooldownActive(true);
                 toast({ title: '❄️ Cooldown Ativado', description: `Pausa de ${cooldownSeconds}s após perda.`, variant: 'default' });
@@ -271,7 +288,7 @@ export function useHFStrikeZone(
             setConsecutiveLosses(0);
         }
     }
-  }, [operationsLog, consecutiveLosses, maxConsecutiveLosses, cooldownSeconds, toast, onConfigChange]);
+  }, [operationsLog, consecutiveLosses, maxConsecutiveLosses, cooldownSeconds, toast]);
 
   useEffect(() => {
     const timeoutId = setTimeout(() => {
@@ -280,6 +297,11 @@ export function useHFStrikeZone(
         setActiveStrikeZone(null);
         return;
       }
+      const nowMs = Date.now();
+      if (nowMs - lastCycleRunRef.current < Math.max(1200, TRADER_CONFIG.THROTTLE_MS)) {
+        return;
+      }
+      lastCycleRunRef.current = nowMs;
       executionLockRef.current = true;
       
       const runCycle = async () => {
@@ -288,8 +310,8 @@ export function useHFStrikeZone(
             executionLockRef.current = false;
             return;
           }
-          const candles = botCandleData;
-          const ticks = priceTicks;
+          const candles = botCandleDataRef.current;
+          const ticks = priceTicksRef.current;
           
           const currentIndicators = indicators;
 
@@ -465,7 +487,7 @@ export function useHFStrikeZone(
             
             setPositionSizing({...sizing, recommendedStake: finalStake});
     
-            const openCouncilTrades = operationsLog.filter(op => op.status === 'pending' && op.initiator === 'HF_Strike').length;
+            const openCouncilTrades = operationsLogRef.current.filter(op => op.status === 'pending' && op.initiator === 'HF_Strike').length;
     
             if (openCouncilTrades >= maxConcurrentTrades) {
                 setActiveStrikeZone(prev => prev ? { ...prev, triggers: [...prev.triggers, `VETO: Limite de ${maxConcurrentTrades} ordens ativas atingido.`] } : null);
@@ -507,7 +529,7 @@ export function useHFStrikeZone(
                 console.error(`[HF-STRIKE] FALLBACK ABSOLUTO: Nenhuma unidade de duração disponível. Enviando 5 ticks.`);
               }
 
-              const tradeResult = await executeTrade(
+              const tradeResult = await executeTradeRef.current(
                   consensusSignal.type === 'LONG_ENTRY' ? 'CALL' : 'PUT', 
                   finalStake, 
                   activeSymbol!, 
@@ -557,14 +579,13 @@ export function useHFStrikeZone(
 
   }, [
       dataVersion, enabled, isCooldownActive, isExecuting,
-      botCandleData, priceTicks, user, isConnected,
-      config, activeSymbol, strategyParams, getIsRandom, 
-      applyOptimalDuration, toast, 
-      getHistoricalData,
+      user, isConnected,
+      activeSymbol, strategyParams, getIsRandom,
+      applyOptimalDuration, toast,
       indicators,
-      minConfidence, minConsensusSignals, operationsLog, autoExecute, 
-      saveHFTradeLog, riskManager, manualStake, consecutiveLosses, 
-      martingaleMultiplier, maxConcurrentTrades, durationLimits, gbmConfidenceThreshold, executeTrade, projectionExperts
+      minConfidence, minConsensusSignals, autoExecute,
+      riskManager, manualStake, consecutiveLosses,
+      martingaleMultiplier, maxConcurrentTrades, durationLimits, gbmConfidenceThreshold
   ]);
   
   return {
