@@ -65,6 +65,14 @@ export async function addTransaction(
   return `Transação "${data.description}" de R$${data.amount.toFixed(2)} foi salva com sucesso.`;
 }
 
+export async function deleteTransaction(
+  userId: string,
+  transactionId: string
+): Promise<void> {
+  if (!userId || !transactionId) throw new Error('User ID e Transaction ID são obrigatórios.');
+  await deleteRecord('Transacoes', userId, transactionId);
+}
+
 // --- Financial Summary ---
 
 export async function getFinancialSummary(
@@ -124,6 +132,32 @@ export async function updateGoalImage(
   );
 }
 
+export async function updateGoalProgress(
+  userId: string,
+  goalId: string,
+  currentAmount: number
+): Promise<Goal | null> {
+  if (!userId || !goalId) throw new Error('User ID e Goal ID são obrigatórios.');
+  const safeAmount = Math.max(0, Number(currentAmount) || 0);
+  const existing = await getRecord<BaseEntityRecord>('Metas', userId, goalId);
+  if (!existing) return null;
+  await upsertRecord(
+    'Metas',
+    userId,
+    { ...existing, id: goalId, currentAmount: safeAmount },
+    { immediate: true }
+  );
+  return {
+    id: goalId,
+    name: String(existing.name || ''),
+    targetAmount: Number(existing.targetAmount || 0),
+    currentAmount: safeAmount,
+    deadline: existing.deadline ? String(existing.deadline) : undefined,
+    imageUrl: String(existing.imageUrl || 'https://placehold.co/600x400.png'),
+    imageHint: String(existing.imageHint || 'financial goal'),
+  };
+}
+
 export async function deleteGoal(userId: string, goalId: string): Promise<void> {
   if (!goalId || !userId) throw new Error('User ID e Goal ID são obrigatórios.');
   await deleteRecord('Metas', userId, goalId);
@@ -176,13 +210,33 @@ export async function updateBudgetLimit(
     'Orcamento',
     userId,
     { id: 'budget', userId, limitsJSON: updatedLimits },
-    { immediate: false }
+    { immediate: true }
   );
   const transactions = await getTransactions(userId);
   const spent = transactions
     .filter((t) => t.type === 'expense' && t.category === name)
     .reduce((sum, t) => sum + t.amount, 0);
   return { name, budgeted: newLimit, spent };
+}
+
+export async function deleteBudgetCategory(
+  userId: string,
+  name: string
+): Promise<void> {
+  if (!userId) throw new Error('User not authenticated.');
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  const currentLimits = await getBudgetLimits(userId);
+  const updatedLimits: Record<string, number> = {};
+  for (const [key, val] of Object.entries(currentLimits)) {
+    if (key !== trimmed) updatedLimits[key] = val;
+  }
+  await upsertRecord(
+    'Orcamento',
+    userId,
+    { id: 'budget', userId, limitsJSON: updatedLimits },
+    { immediate: true }
+  );
 }
 
 export async function getExpenseCategories(userId: string): Promise<string[]> {

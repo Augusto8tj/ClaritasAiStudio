@@ -7,6 +7,12 @@
 import { findScreenCatalogItem } from './claritasHelpCatalog';
 import { redactSensitiveText } from './privacyRedactor';
 
+export interface LiveScreenField {
+  label: string;
+  value: string;
+  kind: 'input' | 'select' | 'slider' | 'switch' | 'radio' | 'metric';
+}
+
 export interface LiveScreenContext {
   route: string;
   activeSection: string;
@@ -17,6 +23,7 @@ export interface LiveScreenContext {
   activeTabs: string[];
   visibleHeadings: string[];
   visibleButtons: string[];
+  visibleFields: LiveScreenField[];
   visibleMetricsAndControls: string[];
   visibleAlerts: string[];
   visibleTipIds: string[];
@@ -40,13 +47,49 @@ function cleanText(raw: string | null | undefined, maxLen = 140): string {
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 1)}…` : redacted;
 }
 
-function isSensitiveInput(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): boolean {
+function isSensitiveInput(el: Element): boolean {
   if (el instanceof HTMLInputElement) {
     const t = (el.type || '').toLowerCase();
     if (t === 'password' || t === 'hidden' || t === 'file') return true;
   }
-  const combined = `${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`.toLowerCase();
-  return /(key|token|secret|senha|password|cpf|cnpj|email|auth|bearer|credential)/.test(combined);
+  const combined = `${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`.toLowerCase();
+  return /(key|token|secret|senha|passcode|password|cpf|cnpj|email|auth|bearer|credential)/.test(combined);
+}
+
+function resolveFieldLabel(el: Element): string {
+  const ariaLabel = el.getAttribute('aria-label');
+  if (ariaLabel) return cleanText(ariaLabel, 48);
+
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const target = document.getElementById(labelledBy);
+    if (target?.textContent) return cleanText(target.textContent, 48);
+  }
+
+  if (el.id) {
+    try {
+      const explicitLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (explicitLabel?.textContent) return cleanText(explicitLabel.textContent, 48);
+    } catch {
+      // ignore invalid selector
+    }
+  }
+
+  const wrappingLabel = el.closest('label');
+  if (wrappingLabel?.textContent) {
+    return cleanText(wrappingLabel.textContent, 48);
+  }
+
+  // Busca label irmão dentro do mesmo bloco de campo (comum em formulários Tailwind/Radix)
+  const container = el.parentElement;
+  if (container) {
+    const siblingLabel = container.querySelector('label, span.text-xs, p.text-xs');
+    if (siblingLabel && siblingLabel !== el && !siblingLabel.contains(el) && siblingLabel.textContent) {
+      return cleanText(siblingLabel.textContent, 48);
+    }
+  }
+
+  return cleanText(el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('title'), 48);
 }
 
 /**
@@ -100,6 +143,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
       activeTabs: [],
       visibleHeadings: [],
       visibleButtons: [],
+      visibleFields: [],
       visibleMetricsAndControls: [],
       visibleAlerts: [],
       visibleTipIds: [],
@@ -162,47 +206,81 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     }
   });
 
-  // 5. Parâmetros selecionados e métricas leves visíveis (sem dados sensíveis)
+  // 5. Campos estruturados da tela atual (inputs, selects nativos e Radix, sliders, switches e radios — sem dados sensíveis)
+  const visibleFields: LiveScreenField[] = [];
   const visibleMetricsAndControls: string[] = [];
-  mainRoot.querySelectorAll('select, input, [role="radiogroup"] [data-state="on"]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 16) return;
-    if (el instanceof HTMLSelectElement) {
-      if (isSensitiveInput(el)) return;
-      const selectedLabel = el.options[el.selectedIndex]?.text || el.value;
-      const label =
-        el.getAttribute('aria-label') ||
-        (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent : '') ||
-        el.name ||
-        'Seletor';
-      const item = cleanText(`${cleanText(label, 35)}: ${cleanText(selectedLabel, 45)}`, 90);
-      if (item && !visibleMetricsAndControls.includes(item)) visibleMetricsAndControls.push(item);
-    } else if (el instanceof HTMLInputElement) {
-      if (isSensitiveInput(el)) return;
-      if (el.type === 'checkbox' || el.type === 'radio') {
-        if (!el.checked) return;
-        const label =
-          (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent : '') ||
-          el.getAttribute('aria-label');
-        const item = cleanText(`Marcado: ${cleanText(label, 60)}`, 80);
-        if (item && !visibleMetricsAndControls.includes(item)) visibleMetricsAndControls.push(item);
-      } else if (el.value && el.value.length <= 40) {
-        const label =
-          (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent : '') ||
-          el.getAttribute('aria-label') ||
-          el.placeholder;
-        if (label) {
-          const item = cleanText(`${cleanText(label, 35)}=${cleanText(el.value, 35)}`, 80);
-          if (item && !visibleMetricsAndControls.includes(item)) visibleMetricsAndControls.push(item);
-        }
-      }
-    } else {
-      const txt = cleanText(el.textContent, 30);
-      if (txt) {
-        const item = `Toggle ativo: ${txt}`;
-        if (!visibleMetricsAndControls.includes(item)) visibleMetricsAndControls.push(item);
+  const seenFieldKeys = new Set<string>();
+
+  const pushField = (field: LiveScreenField) => {
+    if (!field.label || !field.value || visibleFields.length >= 34) return;
+    const key = `${field.kind}:${field.label}:${field.value}`;
+    if (seenFieldKeys.has(key)) return;
+    seenFieldKeys.add(key);
+    visibleFields.push(field);
+    if (visibleMetricsAndControls.length < 24) {
+      const line = cleanText(`${field.label}: ${field.value}`, 96);
+      if (line && !visibleMetricsAndControls.includes(line)) {
+        visibleMetricsAndControls.push(line);
       }
     }
-  });
+  };
+
+  mainRoot
+    .querySelectorAll(
+      'select, input, [role="combobox"], [role="slider"], [role="switch"], [role="radiogroup"] [data-state="on"]'
+    )
+    .forEach((el) => {
+      if (isInsideHelpWidget(el) || visibleFields.length >= 34) return;
+      if (isSensitiveInput(el)) return;
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0 && !(el instanceof HTMLInputElement && el.type === 'checkbox')) {
+        return;
+      }
+
+      if (el instanceof HTMLSelectElement) {
+        const selectedLabel = cleanText(el.options[el.selectedIndex]?.text || el.value, 50);
+        const label = resolveFieldLabel(el) || 'Seletor';
+        pushField({ label, value: selectedLabel, kind: 'select' });
+      } else if (el instanceof HTMLInputElement) {
+        if (el.type === 'checkbox' || el.type === 'radio') {
+          const label = resolveFieldLabel(el);
+          if (label) {
+            pushField({ label, value: el.checked ? 'Marcado (ON)' : 'Desmarcado (OFF)', kind: 'radio' });
+          }
+        } else if (el.value && el.value.length <= 45) {
+          const label = resolveFieldLabel(el);
+          if (label) {
+            pushField({ label, value: cleanText(el.value, 45), kind: 'input' });
+          }
+        }
+      } else if (el.getAttribute('role') === 'combobox') {
+        const label = resolveFieldLabel(el) || 'Seleção';
+        const val = cleanText(el.textContent, 50);
+        if (val) pushField({ label, value: val, kind: 'select' });
+      } else if (el.getAttribute('role') === 'slider') {
+        const label = resolveFieldLabel(el) || 'Slider';
+        const nowVal = el.getAttribute('aria-valuenow');
+        const minVal = el.getAttribute('aria-valuemin');
+        const maxVal = el.getAttribute('aria-valuemax');
+        if (nowVal !== null) {
+          const bounds = minVal !== null && maxVal !== null ? ` (faixa ${minVal}–${maxVal})` : '';
+          pushField({ label, value: `${nowVal}${bounds}`, kind: 'slider' });
+        }
+      } else if (el.getAttribute('role') === 'switch') {
+        const label = resolveFieldLabel(el);
+        const checked = el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked';
+        if (label) {
+          pushField({ label, value: checked ? 'ON' : 'OFF', kind: 'switch' });
+        }
+      } else {
+        const txt = cleanText(el.textContent, 35);
+        if (txt) {
+          const groupLabel = resolveFieldLabel(el.closest('[role="radiogroup"]') || el) || 'Opção ativa';
+          pushField({ label: groupLabel, value: txt, kind: 'radio' });
+        }
+      }
+    });
 
   // Captura KPIs e painéis ao vivo visíveis em todos os laboratórios e telas financeiras
   const richDataTipIds = new Set([
@@ -223,16 +301,23 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     'multipliers-header',
     'reset-header',
     'digits-header',
+    'digits-historian',
+    'digits-recovery',
+    'digits-controls',
     'trader-v2-header',
     'forex-config-generate',
+    'analysis-kpis',
     'analysis-chart',
+    'budget-summary',
     'budget-overview',
+    'goals-summary',
+    'portfolio-summary',
     'portfolio-positions',
     'audit-filters',
     'status-services',
   ]);
   mainRoot.querySelectorAll('[data-tip]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 26) return;
+    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 30) return;
     const tipId = el.getAttribute('data-tip');
     if (tipId && richDataTipIds.has(tipId)) {
       const snippet = cleanText(el.textContent, 240);
@@ -244,7 +329,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
 
   // Captura métricas numéricas em tempo real (tabular-nums)
   mainRoot.querySelectorAll('.tabular-nums, [data-status], [role="status"]').forEach((el) => {
-    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 32) return;
+    if (isInsideHelpWidget(el) || visibleMetricsAndControls.length >= 36) return;
     const parentCard = el.closest('[class*="card"], [class*="surface-panel"], section, tr');
     const rawSnippet =
       parentCard && parentCard.textContent && parentCard.textContent.length <= 160
@@ -274,6 +359,7 @@ export function collectLiveScreenContext(pathname: string): LiveScreenContext {
     activeTabs,
     visibleHeadings,
     visibleButtons,
+    visibleFields,
     visibleMetricsAndControls,
     visibleAlerts,
     visibleTipIds,

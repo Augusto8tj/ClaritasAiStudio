@@ -42,7 +42,7 @@ interface SimPhase {
 
 const CANDLE_INTERVAL_MS = 60_000;
 const MAX_STORED_CANDLES = 120;
-const DERIV_PUBLIC_WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
+const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 
 export class MT5BridgeAdapter {
   private config: Mt5BridgeConfig;

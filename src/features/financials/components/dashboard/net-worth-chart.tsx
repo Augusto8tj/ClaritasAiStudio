@@ -18,7 +18,8 @@ import { useEffect, useState, useCallback } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { ArrowUpRight } from "lucide-react";
+import { AddTransactionDialog } from "@/components/financials/add-transaction-dialog";
+import { Mic, TrendingUp } from "lucide-react";
 
 interface ChartDataPoint {
   name: string;
@@ -108,13 +109,13 @@ export function NetWorthChart() {
 
   if (loading) {
     return (
-      <Card className="lg:col-span-4">
+      <Card className="lg:col-span-7 rounded-2xl border-border/80">
         <CardHeader>
           <Skeleton className="h-5 w-44" />
           <Skeleton className="h-4 w-64" />
         </CardHeader>
         <CardContent>
-          <Skeleton className="h-[320px] w-full rounded-lg" />
+          <Skeleton className="h-[320px] w-full rounded-xl" />
         </CardContent>
       </Card>
     );
@@ -122,7 +123,7 @@ export function NetWorthChart() {
 
   if (error) {
     return (
-      <Card className="lg:col-span-4">
+      <Card className="lg:col-span-7 rounded-2xl border-border/80">
         <CardHeader>
           <CardTitle className="text-destructive">Falha ao carregar patrimônio</CardTitle>
           <CardDescription>{error}</CardDescription>
@@ -143,27 +144,33 @@ export function NetWorthChart() {
 
   if (data.every((d) => d.netWorth === 0)) {
     return (
-      <Card className="lg:col-span-4 flex flex-col">
+      <Card className="lg:col-span-7 rounded-2xl border-border/80 flex flex-col">
         <CardHeader>
-          <CardTitle>Evolução Patrimonial</CardTitle>
+          <CardTitle className="font-headline text-lg">Evolução Patrimonial</CardTitle>
           <CardDescription>Acumulado mensal de receitas menos despesas no ano corrente.</CardDescription>
         </CardHeader>
         <CardContent className="flex-1 flex items-center justify-center">
-          <div className="flex h-[300px] w-full flex-col items-center justify-center gap-3 text-center px-4">
-            <p className="text-sm font-medium text-foreground">Sem histórico patrimonial neste ano</p>
-            <p className="text-xs text-muted-foreground max-w-sm">
-              Registre sua primeira receita ou despesa por voz ou texto na Ajuda IA Claritas para visualizar a curva acumulada.
+          <div className="flex h-[310px] w-full flex-col items-center justify-center gap-3 text-center px-4">
+            <div className="h-11 w-11 rounded-xl bg-muted/70 flex items-center justify-center text-muted-foreground">
+              <TrendingUp className="h-5 w-5" />
+            </div>
+            <p className="text-sm font-semibold text-foreground">Sem histórico patrimonial neste ano</p>
+            <p className="text-xs text-muted-foreground max-w-sm leading-relaxed">
+              Fale ou digite sua primeira receita ou despesa na Ajuda IA Claritas para acompanhar sua curva de evolução mês a mês.
             </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-1"
-              onClick={() => openAjudaIa({ tab: "copiloto" })}
-            >
-              Registrar lançamento com Ajuda IA
-              <ArrowUpRight className="ml-1.5 h-3.5 w-3.5" />
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <AddTransactionDialog variant="default" size="sm" className="h-9 px-4 whitespace-nowrap" />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 px-4 whitespace-nowrap"
+                onClick={() => openAjudaIa({ tab: "chat", startVoice: true })}
+              >
+                <Mic className="mr-1.5 h-3.5 w-3.5" />
+                Lançar por voz
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -171,21 +178,26 @@ export function NetWorthChart() {
   }
 
   return (
-    <Card className="lg:col-span-4 flex flex-col">
+    <Card className="lg:col-span-7 rounded-2xl border-border/80 flex flex-col">
       <CardHeader className="flex flex-row items-start justify-between gap-4 pb-4">
-        <div>
-          <CardTitle>Evolução Patrimonial</CardTitle>
+        <div className="space-y-1">
+          <CardTitle className="font-headline text-lg">Evolução Patrimonial</CardTitle>
           <CardDescription>Saldo acumulado mensal em {new Date().getFullYear()}.</CardDescription>
         </div>
         <div className="text-right shrink-0">
-          <div className="text-xs text-muted-foreground">Acumulado</div>
-          <div className="text-lg font-semibold font-headline tabular-nums text-foreground">
+          <div className="text-xs text-muted-foreground">Acumulado no ano</div>
+          <div
+            className={`text-xl font-bold font-headline tabular-nums ${
+              latestValue < 0 ? "text-destructive" : "text-foreground"
+            }`}
+          >
             {latestValue.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
           </div>
         </div>
       </CardHeader>
-      <CardContent className="flex-1 pl-2 pr-4 pb-5">
-        <ResponsiveContainer width="100%" height={310}>
+      <CardContent className="flex-1 pl-1 sm:pl-2 pr-3 sm:pr-4 pb-5">
+        <div className="h-[240px] sm:h-[330px] w-full">
+        <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
             <defs>
               <linearGradient id="claritasNetWorthFill" x1="0" y1="0" x2="0" y2="1">
@@ -207,7 +219,7 @@ export function NetWorthChart() {
               fontSize={11}
               tickLine={false}
               axisLine={false}
-              width={58}
+              width={54}
               tickFormatter={(value) =>
                 Math.abs(value) >= 1000 ? `R$${(value / 1000).toFixed(1)}k` : `R$${value}`
               }
@@ -221,7 +233,7 @@ export function NetWorthChart() {
               contentStyle={{
                 backgroundColor: "hsl(var(--popover))",
                 borderColor: "hsl(var(--border))",
-                borderRadius: "0.625rem",
+                borderRadius: "0.75rem",
                 fontSize: 13,
                 boxShadow: "0 4px 12px rgba(15, 23, 42, 0.08)",
               }}
@@ -236,6 +248,7 @@ export function NetWorthChart() {
             />
           </AreaChart>
         </ResponsiveContainer>
+        </div>
       </CardContent>
     </Card>
   );

@@ -7,7 +7,7 @@
 import WebSocket from 'ws';
 import { isWithinForexRolloverWindow } from '@/features/trading/services/apex-market-adapter';
 
-const DERIV_PUBLIC_WS_URL = 'wss://ws.derivws.com/websockets/v3?app_id=1089';
+const DERIV_PUBLIC_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 const CACHE_TTL_MS = 20_000;
 const WS_TIMEOUT_MS = 6_500;
 
@@ -338,7 +338,6 @@ export async function fetchDerivMarketPulse(options?: {
         ws.send(
           JSON.stringify({
             active_symbols: 'brief',
-            product_type: 'basic',
             req_id: activeReqId,
           })
         );
@@ -372,9 +371,9 @@ export async function fetchDerivMarketPulse(options?: {
             for (const entry of list) {
               if (!entry || typeof entry !== 'object') continue;
               const rec = entry as Record<string, unknown>;
-              const sym = String(rec.symbol || '');
-              const isOpen = Number(rec.exchange_is_open) === 1;
-              const displayName = String(rec.display_name || sym);
+              const sym = String(rec.underlying_symbol || rec.symbol || '');
+              const isOpen = rec.exchange_is_open === 1 || rec.exchange_is_open === true;
+              const displayName = String(rec.underlying_symbol_name || rec.display_name || sym);
               const market = String(rec.market || '').toLowerCase();
               if (sym) openMap.set(sym, { isOpen, displayName });
               if (isOpen) {

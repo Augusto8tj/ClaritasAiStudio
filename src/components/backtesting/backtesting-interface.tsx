@@ -19,6 +19,7 @@ import {
   Play,
   ShieldAlert,
   TrendingUp,
+  Zap,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -75,6 +76,7 @@ import {
   runBankrollSimulation,
   type BankrollCfg,
 } from "@/features/trading/services/bankroll-sim";
+import type { PromotedResearchEdge } from "@/features/trading/services/quant-strike-orchestrator";
 
 const mqlSchema = z.object({
   mqlCode: z.string().min(50, "O código MQL5 precisa ter pelo menos 50 caracteres."),
@@ -133,7 +135,11 @@ function downloadTextFile(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-export function BacktestingInterface() {
+export interface BacktestingInterfaceProps {
+  onPromoteEdge?: (edge: PromotedResearchEdge) => void;
+}
+
+export function BacktestingInterface({ onPromoteEdge }: BacktestingInterfaceProps = {}) {
   const { user } = useAuth();
   const { toast } = useToast();
   const { isConnected, getHistoricalData } = useDerivApiV2();
@@ -640,7 +646,41 @@ export function BacktestingInterface() {
                   </CardDescription>
                 </div>
                 {fullReportText && (
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    {onPromoteEdge && topRules.length > 0 && (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          const best = topRules[0];
+                          const pRatio = Math.max(0.55, (payoutPct || 85) / 100);
+                          const evPct = (best.stats.winRate * pRatio - (1 - best.stats.winRate)) * 100;
+                          const labelUpper = best.rule.label.toUpperCase();
+                          const directionBias: 'rise' | 'fall' | 'both' =
+                            labelUpper.includes('CALL') || labelUpper.includes('ALTA')
+                              ? 'rise'
+                              : labelUpper.includes('PUT') || labelUpper.includes('QUEDA')
+                                ? 'fall'
+                                : 'both';
+                          onPromoteEdge({
+                            id: `bt-${best.rule.id}-${Date.now()}`,
+                            source: 'backtest',
+                            symbol: targetSymbol,
+                            displayLabel: `${refName} → ${targetName}`,
+                            ruleLabel: best.rule.label,
+                            directionBias,
+                            recommendedMinutes: Math.max(1, Math.min(15, best.rule.horizon || 5)),
+                            winRate: best.stats.winRate,
+                            measuredPayoutPct: payoutPct || 85,
+                            evPct,
+                            sampleSize: best.stats.n,
+                            promotedAt: new Date().toISOString(),
+                          });
+                        }}
+                      >
+                        <Zap className="mr-1.5 h-3.5 w-3.5" />
+                        Promover ao Desk
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="outline"

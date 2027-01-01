@@ -84,6 +84,70 @@ export const GLOBAL_LAYOUT_TIPS: HelpTipAnchor[] = [
 
 export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
   {
+    route: '/quant-strike-suite',
+    section: 'Suíte Quant',
+    title: 'Quant Strike Suite (Pesquisa, Forex Lab & Auto-Execução)',
+    stage: 'Execução Deriv & Quant',
+    purpose:
+      'Suíte unificada que funde Backtesting Estatístico (Super Relatório Holm, OOS, Monte Carlo, MQL5), Forex Lab (cesta USD, 190 regras, sondas de payout e skew) e HF Strike Zone (execução ao vivo corrigida) em um único pipeline de Pesquisa -> Validação -> Execução Automática com Auto-Scalp para contas Demo e Real da Deriv.',
+    inputs: [
+      'Conta Deriv (Demo ou Real, com confirmação explícita obrigatória antes de armar Piloto Automático em Conta Real)',
+      'Janela de Duração Permitida: Automático, Somente Minicontratos Rápidos (5–10 ticks) ou Somente Temporizados/Scalp (15s–15m)',
+      'Seleção de Contrato: Automático (CALL/PUT, MULTUP/MULTDOWN ou RESETCALL/RESETPUT), Rise/Fall, Multipliers ou Reset',
+      'Gestão de Risco: Stake (USD), Confiança Mínima (%), EV Mínimo Auto (%), Stop-Loss Diário ($), Alvo Diário ($) e Cooldown (seg)',
+      'Auto-Scalp: Alvo Scalp (%), Arma Trailing (%), Recuo Trailing (%) e Teto de Tempo Multiplier (máximo 15 min)',
+    ],
+    outputs: [
+      'Plano de Execução Adaptativo ao vivo com justificativa matemática, regime (Kaufman ER, VR(4), RSI, Impulso Z) e capacidades reais do ativo (`contracts_for`)',
+      'Validação de Payout e EV em tempo real via `proposal` antes de disparar ordens',
+      'Monitor de Posições Abertas com `bid_price` ao vivo, lucro não realizado, pico de lucro e saída antecipada automática (`sell` com `price: 0`)',
+      'Radar Multi-Ativos Deriv e promoção em 1 clique de regras validadas no Backtesting ou Forex Lab direto para o Desk',
+    ],
+    strategies: [
+      'Minicontratos Rápidos (5–10 ticks): ativados em explosões de micro-impulso (|Z| >= 1.85) quando o ativo suporta ticks curtos',
+      'Temporizados & Multipliers (15s–15m) com Auto-Scalp: preferidos quando o modo scalp está ativo, travando lucros via Alvo Direto ou Trailing antes da reversão',
+      'Confluência Pesquisa + Ao Vivo: promove regras sobreviventes do Super Relatório/Forex Lab para reforçar direção e horizonte no Desk',
+    ],
+    nextRecommendedRoutes: ['/apex-omni-desk-v10', '/ai-quant-terminal-v4', '/deriv-trader-digits'],
+    calibrationPlaybook:
+      '1) Comece em conta Demo. 2) Use a aba Radar para encontrar ativos com bom payout e tendência limpa, ou rode o Super Relatório na aba Pesquisa/Forex Lab e clique em "Promover ao Desk". 3) Deixe Janela e Contrato em Automático com Auto-Scalp ligado (+35% a +40% alvo, trailing +22%/-10%). 4) Só avance para Conta Real após validar consistência em Demo e sempre com Stop Diário conservador.',
+    controls: [
+      {
+        name: 'Piloto Automático (Demo / Real)',
+        whatItDoes: 'Monitora o sinal ao vivo + cotação `proposal` da Deriv e executa automaticamente o contrato e duração ótimos dentro da faixa 5–10 ticks ou 15s–15m.',
+        howToCalibrate: 'Em Conta Real exige confirmação explícita em modal e pausa automaticamente se você trocar entre Demo e Real.',
+      },
+      {
+        name: 'Monitor Auto-Scalp',
+        whatItDoes: 'Consulta `proposal_open_contract` a cada 1,8s e vende antecipadamente (`sell`, `price: 0`) ao atingir lucro-alvo, recuo do trailing, corte protetor ou teto de 15 min em Multipliers.',
+        howToCalibrate: 'Mantenha "Priorizar contratos vendáveis no scalp" ligado para favorecer contratos temporizados (15s–15m) e Multipliers.',
+      },
+      {
+        name: 'Promover ao Desk',
+        whatItDoes: 'Transfere o ativo, horizonte e estatísticas da melhor regra encontrada em Pesquisa & Backtesting ou Forex Lab diretamente para o Desk.',
+        howToCalibrate: 'Promova preferencialmente regras com EV positivo e amostra estatística robusta.',
+      },
+    ],
+    tips: [],
+    quickSuggestions: [
+      {
+        theme: 'uso',
+        label: 'Como funciona 5–10 ticks vs 15s–15m?',
+        prompt: 'Explique quando a Quant Strike Suite escolhe 5–10 ticks e quando escolhe contratos de 15s a 15m com Auto-Scalp.',
+      },
+      {
+        theme: 'estrategias',
+        label: 'Como promover um estudo ao Desk?',
+        prompt: 'Como faço para pesquisar no Backtesting ou Forex Lab e enviar a melhor oportunidade para o Desk de Auto-Execução?',
+      },
+      {
+        theme: 'risco',
+        label: 'Travas de segurança em Conta Real',
+        prompt: 'Quais travas de proteção existem antes de ativar o Piloto Automático em Conta Real na Quant Strike Suite?',
+      },
+    ],
+  },
+  {
     route: '/apex-omni-desk-v10',
     section: 'Suíte Quant',
     title: 'Apex Omni-Desk v10',
@@ -1206,27 +1270,115 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
   {
     route: '/deriv-trader-digits',
     section: 'Laboratórios Deriv',
-    title: 'Deriv Digits',
+    title: 'Deriv Digits (Suíte Completa Fases 1–4)',
     stage: 'Execução Deriv & Quant',
     purpose:
-      'Laboratório de contratos de último dígito (Matches/Differs, Over/Under, Even/Odd). Possui distribuição estatística de dígitos, detector de repetições e Smart Stake Manager com bloqueio de escalada em contratos de payout assimétrico (como DIGITDIFF) e teto de risco <= 5% da banca.',
-    inputs: ['Ativo sintético', 'Tipo de contrato de dígito', 'Dígito alvo / barreira', 'Stake base e travas do gestor'],
-    outputs: ['Frequência observada dos dígitos 0–9', 'Dashboard de anomalias/repetições', 'Log de operações'],
-    strategies: ['Entender independência dos dígitos em índices sintéticos e respeitar o teto estrito de stake'],
-    nextRecommendedRoutes: ['/backtesting', '/volatility-analysis'],
+      'Suíte estatística completa de contratos de último dígito (Differs, Matches, Over/Under, Even/Odd) com Auditoria Histórica em Web Worker (Historian), validação OOS + Holm-Bonferroni + Teste Controle/Placebo, aprovação válida por 10 minutos a partir do endEpoch (com recalibração sem cache), entrada G0 dinâmica com payout real, recuperação condicional em Demo (desligada por padrão em G0 dinâmica, meta fixa em USD, Matches excluído e exposição máxima exibida antes de iniciar), trava rígida sem G1+ em Conta Real, Arena multi-horizonte, Pulso Adaptativo, Trailing Profit Lock, Monte Carlo e exportação de relatório de estudo CSV/Markdown.',
+    inputs: [
+      'Ativo sintético (1HZ10V, 1HZ25V, 1HZ50V, 1HZ75V, 1HZ100V, R_100)',
+      'Conta (Demo ou Real — Real tem trava estrita sem G1+ e política de servidor maxStakeUsd/dailyLossLimitUsd)',
+      'Perfil/Modo de direção (Historian Dinâmico G0, Par/Ímpar, Over/Under, Differs, Matches)',
+      'Stake base (>= $0.35), Stop-Loss, Meta de Lucro, Trailing Profit Lock e Modo de Recuperação (em Demo)',
+      'Configuração do Historian (sensibilidade, buckets de contrato, teto de house edge, recalibração sem cache)',
+    ],
+    outputs: [
+      'Distribuição observada dos dígitos 0–9 e eficiência do stake',
+      'Relatório do Historian (hipóteses aprovadas por Holm-Bonferroni, OOS, modelo Markov de 1ª ordem, status e validade de 10 min a partir de report.endEpoch)',
+      'Prévia da escada de recuperação e exposição máxima em USD antes de iniciar',
+      'Placar da Arena multi-horizonte por tick, Pulso Adaptativo, Simulação Monte Carlo e Exportação CSV/Markdown',
+    ],
+    strategies: [
+      'Auditar ticks frescos no Historian (Web Worker) antes de operar — nunca operar com aprovação expirada (>10 min desde endEpoch)',
+      'Usar payout real do contrato enviado na G0 para calcular a meta do ciclo (sem misturar payout de Par/Ímpar)',
+      'Manter recuperação desligada por padrão em G0 dinâmica; em Demo só ligar após revisar a exposição máxima em USD (Matches excluído)',
+      'Respeitar a trava absoluta de Conta Real (sem G1+ / sem escalada de Martingale) e limites do gateway de servidor',
+    ],
+    nextRecommendedRoutes: ['/backtesting', '/volatility-analysis', '/audit-log'],
     calibrationPlaybook:
-      'Lembre-se de que dígitos sintéticos são independentes (sem memória). Nunca use Martingale em DIGITDIFF (uma perda exige ~10 vitórias para recuperar); mantenha o Smart Stake Manager com teto rígido <= 2% da banca e use principalmente para fins didáticos/estatísticos.',
+      '1) Comece sempre em Demo e rode a Auditoria do Historian (validade de 10 min contada a partir do último tick auditado, report.endEpoch; ao expirar, clique em "Recalibrar" para baixar ticks novos sem cache). 2) Na G0 dinâmica, a meta usa o payout real do contrato enviado e a recuperação fica desligada por padrão; se ativar em Demo, confira a exposição máxima em USD antes de iniciar (Matches nunca entra em recuperação). 3) Em Conta Real, a trava bloqueia qualquer G1+ — opere apenas com stake conservador dentro do limite diário e Trailing Profit Lock ativo.',
+    controls: [
+      {
+        name: 'Cabeçalho de Ativo, Conta e Segurança',
+        alvoId: 'digits-header',
+        whatItDoes: 'Seleciona índice sintético (1HZ10V–1HZ100V, R_100), alterna Demo/Real e exibe status de conexão e trava de Conta Real.',
+        howToCalibrate: 'Valide em Demo antes de qualquer teste Real; lembre-se de que em Conta Real G1+ é bloqueado por arquitetura.',
+      },
+      {
+        name: 'Auditoria Histórica (Historian & Recalibrar)',
+        alvoId: 'digits-historian',
+        whatItDoes: 'Executa em Web Worker o teste de 33+ hipóteses + Markov de 1ª ordem com Holm-Bonferroni, OOS e teste placebo. A aprovação vale 10 min a partir de report.endEpoch e exibe motivo + botão "Recalibrar" (sem cache) ao expirar ou invalidar.',
+        howToCalibrate: 'Mantenha house edge controlado e só habilite operação guiada quando houver aprovação válida e dentro dos 10 minutos.',
+      },
+      {
+        name: 'Gestor de Stake, Recuperação Dinâmica & Exposição',
+        alvoId: 'digits-recovery',
+        whatItDoes: 'Calcula a meta do ciclo pelo payout real do contrato G0, desliga recuperação por padrão em G0 dinâmica na Demo, exclui Matches da recuperação e mostra a escada e exposição máxima em USD antes de iniciar.',
+        howToCalibrate: 'Use stake base baixo ($0.35–$1.00), Trailing Profit Lock ativo e nunca ultrapasse 2%–5% da banca na exposição máxima.',
+      },
+      {
+        name: 'Arena, Monte Carlo & Relatório de Estudo',
+        alvoId: 'digits-controls',
+        whatItDoes: 'Acompanha placar multi-horizonte da Arena tick a tick, roda simulação Monte Carlo do risco de ruína e exporta toda a sessão em CSV ou Markdown.',
+        howToCalibrate: 'Exporte o relatório de estudo ao final da sessão para comparar EV teórico vs. resultado realizado.',
+      },
+    ],
+    scriptedTours: [
+      {
+        id: 'tour-deriv-digits-v6',
+        title: 'Calibração Segura do Deriv Digits (Fases 1–4)',
+        subtitle: 'Como auditar ticks no Historian, respeitar os 10 min de validade e controlar a exposição.',
+        route: '/deriv-trader-digits',
+        estimatedMinutes: 3,
+        level: 'Calibração',
+        steps: [
+          {
+            alvoId: 'digits-header',
+            rotaOuAba: '/deriv-trader-digits',
+            titulo: '1. Escolha o Ativo Sintético e a Conta Demo',
+            descricao: 'Selecione o índice de ticks (ex.: 1HZ10V ou 1HZ100V) e garanta que está em Demo durante estudos e calibrações.',
+            dicaCalibracao: 'Em Conta Real, a trava do sistema impede qualquer G1+ (recuperação escalonada).',
+          },
+          {
+            alvoId: 'digits-historian',
+            rotaOuAba: '/deriv-trader-digits',
+            titulo: '2. Auditar Ticks no Historian (Validade 10 min)',
+            descricao: 'Rode a auditoria estatística (Holm + OOS + Markov). A validade de 10 minutos conta a partir do último tick auditado (endEpoch).',
+            dicaCalibracao: 'Se expirar ou for invalidada, use "Recalibrar" para baixar ticks frescos ignorando cache.',
+          },
+          {
+            alvoId: 'digits-recovery',
+            rotaOuAba: '/deriv-trader-digits',
+            titulo: '3. Revisar Payout Real da G0 e Exposição Máxima',
+            descricao: 'Em G0 dinâmica, a meta usa o payout real do contrato enviado e a recuperação inicia desligada na Demo; Matches fica sempre fora da recuperação.',
+            dicaCalibracao: 'Confira sempre a exposição máxima em USD e ative o Trailing Profit Lock antes de iniciar.',
+          },
+        ],
+      },
+    ],
     tips: [
       {
         alvoId: 'digits-header',
-        label: 'Ativo e Conta Digits',
-        description: 'Selecione o índice sintético de ticks e escolha Demo ou Real.',
-        howToCalibrate: 'Respeite o bloqueio de escalada em contratos assimétricos (DIGITDIFF) e limite o stake.',
+        label: 'Ativo, Conta e Trava Real',
+        description: 'Selecione o índice sintético de ticks e alterne entre Demo e Real (Conta Real bloqueia G1+).',
+        howToCalibrate: 'Use Demo para estudos com Historian e recuperação; em Real opere apenas G0 sem escalada.',
+      },
+      {
+        alvoId: 'digits-historian',
+        label: 'Historian & Validade 10 min',
+        description: 'Auditoria estatística em Web Worker válida por 10 minutos desde o último tick (endEpoch), com recalibração sem cache.',
+        howToCalibrate: 'Nunca opere com aprovação expirada; clique em Recalibrar para baixar ticks novos.',
+      },
+      {
+        alvoId: 'digits-recovery',
+        label: 'Recuperação Dinâmica & Exposição',
+        description: 'Meta pelo payout real da G0, recuperação desligada por padrão em G0 dinâmica (Demo), Matches excluído e exposição máxima visível.',
+        howToCalibrate: 'Valide a exposição máxima em USD na prévia antes de ligar o ciclo.',
       },
     ],
     quickSuggestions: [
-      { theme: 'risco', label: 'Perigo do payout assimétrico (DIGITDIFF)', prompt: 'Por que contratos como DIGITDIFF têm risco extremo em recuperação de perdas e como o Smart Stake Manager protege minha banca?' },
-      { theme: 'metricas', label: 'Interpretar frequência de dígitos', prompt: 'Uma sequência de dígitos repetidos muda a probabilidade do próximo tick? Como interpretar o gráfico de dígitos sem cair na falácia do apostador?' },
+      { theme: 'uso', label: 'Como funcionam as Fases 1 a 4 do Digits?', prompt: 'Explique passo a passo como funcionam o Historian (validade 10 min desde endEpoch), a recuperação dinâmica na G0, a exclusão de Matches e a trava de Conta Real no Deriv Digits.' },
+      { theme: 'risco', label: 'Por que Matches é excluído da recuperação?', prompt: 'Por que a recuperação dinâmica exclui contratos Matches, como a meta fixa em USD usa o payout real da G0 e por que a Conta Real trava G1+?' },
+      { theme: 'metricas', label: 'Interpretar Arena e Monte Carlo', prompt: 'Como ler o placar da Arena, o Pulso Adaptativo, o Trailing Profit Lock e a simulação Monte Carlo no Deriv Digits?' },
     ],
   },
   {
@@ -1484,16 +1636,92 @@ export const CLARITAS_HELP_CATALOG: ClaritasScreenCatalogItem[] = [
   {
     route: '/help',
     section: 'Sistema & Governança',
-    title: 'Central de Ajuda & Changelog',
+    title: 'Central de Ajuda & Histórico v6.0',
     stage: 'Governança & Infraestrutura',
-    purpose: 'Documentação de referência do Claritas, perguntas frequentes e histórico completo de versões.',
-    inputs: ['Busca por tópico e leitura de guias'],
-    outputs: ['FAQ e notas de evolução'],
-    strategies: ['Consultar sempre que quiser entender um conceito em profundidade'],
-    nextRecommendedRoutes: ['/', '/apex-hft-lab', '/backtesting'],
+    purpose:
+      'Manual de referência pesquisável do Claritas v6.0, cobrindo Principal & Finanças, Ajuda IA Unificada com conversa natural sem mãos (pausa de 2s), Suíte Quant, Laboratórios Deriv (incluindo Deriv Digits Fases 1–4) e histórico completo de versões (Changelog).',
+    inputs: ['Busca por tópico, abas de categoria e leitura do histórico v6.0'],
+    outputs: ['Guias interativos, FAQ e Changelog completo até v6.0'],
+    strategies: ['Use a Central de Ajuda para consulta detalhada e a Ajuda IA flutuante (voz/texto) para ação imediata em qualquer tela'],
+    nextRecommendedRoutes: ['/', '/deriv-trader-digits', '/apex-hft-lab', '/backtesting'],
     tips: [],
     quickSuggestions: [
-      { theme: 'uso', label: 'Resumo das novidades do Claritas', prompt: 'Resuma as principais capacidades atuais do Claritas e da suíte Apex HFT Desk v8.2.' },
+      { theme: 'uso', label: 'Novidades do Claritas v6.0', prompt: 'Resuma todas as novidades da versão v6.0 do Claritas (Ajuda IA unificada com voz sem mãos, Deriv Digits Fases 1–4 e redesign de Principal & Finanças).' },
+    ],
+  },
+  {
+    route: '/ai-quant-terminal',
+    section: 'Arquivo & Legado',
+    title: 'Terminal Quant V1 (Arquivo)',
+    stage: 'Pesquisa Estatística',
+    purpose: 'Primeira geração do terminal quantitativo com conselho de sinais e análise técnica histórica. Mantido para referência; para uso atual prefira Crypto Lab V4 ou Apex HFT Desk.',
+    inputs: ['Ativo', 'Timeframe', 'Parâmetros técnicos V1'],
+    outputs: ['Sinais técnicos e histórico do terminal V1'],
+    strategies: ['Referência histórica; migre validações reais para Backtesting e Apex HFT Desk'],
+    nextRecommendedRoutes: ['/ai-quant-terminal-v4', '/apex-hft-lab', '/backtesting'],
+    tips: [],
+    quickSuggestions: [
+      { theme: 'uso', label: 'Qual versão usar hoje?', prompt: 'Qual a diferença entre este Terminal Quant V1 arquivado e o Crypto Lab V4 / Apex HFT Desk atuais?' },
+    ],
+  },
+  {
+    route: '/ai-quant-terminal-v2',
+    section: 'Arquivo & Legado',
+    title: 'Quant Radar V2 (Arquivo)',
+    stage: 'Pesquisa Estatística',
+    purpose: 'Segunda geração do radar quantitativo multi-ativo. Substituído pelo Quant Radar V3 e Crypto Lab V4.',
+    inputs: ['Seleção de ativos e filtros V2'],
+    outputs: ['Radar de sinais V2'],
+    strategies: ['Usar apenas para comparação histórica; prefira Quant Radar V3 ou Crypto Lab V4'],
+    nextRecommendedRoutes: ['/ai-quant-terminal-v3', '/ai-quant-terminal-v4'],
+    tips: [],
+    quickSuggestions: [
+      { theme: 'uso', label: 'Diferença para o V3 e V4', prompt: 'O que evoluiu do Quant Radar V2 para o Quant Radar V3 e Crypto Lab V4?' },
+    ],
+  },
+  {
+    route: '/deriv-trader',
+    section: 'Arquivo & Legado',
+    title: 'Deriv Trader V1 (Arquivo)',
+    stage: 'Execução Deriv & Quant',
+    purpose: 'Fundação cognitiva original do conselho de 22 robôs analistas com Arena Virtual e AssetProfileV1. Mantido para referência; prefira Deriv Trader 2.5 ou Apex HFT Desk.',
+    inputs: ['Ativo Deriv', 'Stake', 'Duração', 'Auditoria Cognitiva'],
+    outputs: ['Consenso dos 22 robôs, Arena Virtual e logs V1'],
+    strategies: ['Referência arquitetural; utilize Deriv Trader 2.5 ou Apex HFT Desk para operações atuais'],
+    nextRecommendedRoutes: ['/deriv-trader-v2', '/apex-hft-lab'],
+    tips: [],
+    quickSuggestions: [
+      { theme: 'uso', label: 'Como funciona o V1?', prompt: 'Explique a arquitetura do Deriv Trader V1 e quando devo usar o V2.5 ou Apex HFT Desk em vez dele.' },
+    ],
+  },
+  {
+    route: '/deriv-trader-v3',
+    section: 'Arquivo & Legado',
+    title: 'Deriv Trader 3.0 Lab (Arquivo)',
+    stage: 'Execução Deriv & Quant',
+    purpose: 'Laboratório experimental com detecção hierárquica de regime (Macro/Meso/Micro). Consolidado na suíte atual.',
+    inputs: ['Ativo', 'Parâmetros hierárquicos Macro/Meso/Micro'],
+    outputs: ['Leitura de regime em 3 camadas e consenso experimental'],
+    strategies: ['Uso experimental/histórico; prefira Apex Omni-Desk v10 ou Apex HFT Desk'],
+    nextRecommendedRoutes: ['/apex-omni-desk-v10', '/apex-hft-lab'],
+    tips: [],
+    quickSuggestions: [
+      { theme: 'uso', label: 'Regime Macro/Meso/Micro', prompt: 'Como funciona a detecção de regime em 3 níveis (Macro, Meso e Micro) no Trader 3.0 Lab?' },
+    ],
+  },
+  {
+    route: '/trader',
+    section: 'Arquivo & Legado',
+    title: 'Plataformas Futuras (Arquivo)',
+    stage: 'Execução Deriv & Quant',
+    purpose: 'Hub legado de acesso a experimentos de trading. Use o menu lateral organizado por Suíte Quant Oficial e Laboratórios Deriv.',
+    inputs: ['Navegação entre módulos'],
+    outputs: ['Atalhos para laboratórios'],
+    strategies: ['Preferir a navegação principal para acessar as suítes oficiais'],
+    nextRecommendedRoutes: ['/', '/apex-hft-lab', '/deriv-trader-digits'],
+    tips: [],
+    quickSuggestions: [
+      { theme: 'uso', label: 'Qual laboratório escolher?', prompt: 'Qual laboratório devo escolher hoje de acordo com o mercado aberto agora na Deriv?' },
     ],
   },
   {
@@ -1702,15 +1930,25 @@ export function buildCatalogPromptDigest(currentPathname?: string): string {
     );
   }
 
-  // Se soubermos a tela atual do usuário, inclui o detalhamento granular de TODOS os botões/controles dessa página!
+  // Se soubermos a tela atual do usuário, inclui o detalhamento granular de variáveis, entradas, saídas, estratégias e controles!
   if (currentPathname) {
     const active = findScreenCatalogItem(currentPathname);
+    lines.push('');
+    lines.push(`DETALHAMENTO COMPLETO DA TELA ATUAL (${active.title} · ${active.route}):`);
+    if (active.inputs.length > 0) {
+      lines.push(`  • Variáveis e Entradas: ${active.inputs.join(' | ')}`);
+    }
+    if (active.outputs.length > 0) {
+      lines.push(`  • Saídas e Painéis: ${active.outputs.join(' | ')}`);
+    }
+    if (active.strategies.length > 0) {
+      lines.push(`  • Mecânicas e Boas Práticas: ${active.strategies.join(' | ')}`);
+    }
     if (active.controls && active.controls.length > 0) {
-      lines.push('');
-      lines.push(`DETALHAMENTO DOS BOTÕES E FUNÇÕES DA TELA ATUAL (${active.title} · ${active.route}):`);
+      lines.push('  • Controles, Botões e Calibração:');
       for (const ctrl of active.controls) {
         const tipRef = ctrl.alvoId ? ` [data-tip="${ctrl.alvoId}"]` : '';
-        lines.push(`  * ${ctrl.name}${tipRef}: ${ctrl.whatItDoes} | Como calibrar: ${ctrl.howToCalibrate}`);
+        lines.push(`    * ${ctrl.name}${tipRef}: ${ctrl.whatItDoes} | Como calibrar: ${ctrl.howToCalibrate}`);
       }
     }
   }

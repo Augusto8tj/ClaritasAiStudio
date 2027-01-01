@@ -177,7 +177,7 @@ export function OmniV10Chart({
 
       <svg
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-        className="block h-[330px] w-full"
+        className="block h-[230px] sm:h-[330px] w-full touch-pan-y"
         onMouseLeave={() => setHoverIdx(null)}
         onMouseMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
@@ -186,6 +186,16 @@ export function OmniV10Chart({
           if (idx >= 0 && idx < visible.length) setHoverIdx(idx);
           else setHoverIdx(null);
         }}
+        onTouchMove={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const xNorm = ((touch.clientX - rect.left) / Math.max(1, rect.width)) * VIEW_W;
+          const idx = Math.floor((xNorm - PAD_LEFT) / Math.max(1, stepX));
+          if (idx >= 0 && idx < visible.length) setHoverIdx(idx);
+          else setHoverIdx(null);
+        }}
+        onTouchEnd={() => setHoverIdx(null)}
       >
         {/* Grid horizontal e eixo Y */}
         {yTicks.map((tick, idx) => {

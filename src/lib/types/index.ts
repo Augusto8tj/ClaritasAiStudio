@@ -47,6 +47,7 @@ export type Goal = {
   name: string;
   currentAmount: number;
   targetAmount: number;
+  deadline?: string;
   imageUrl: string;
   imageHint: string;
 };

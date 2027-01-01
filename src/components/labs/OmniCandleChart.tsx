@@ -158,7 +158,7 @@ export function OmniCandleChart({
 
       <svg
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-        className="w-full h-[300px] sm:h-[340px] block bg-background/60 dark:bg-[#090E18]"
+        className="w-full h-[230px] sm:h-[340px] block bg-background/60 dark:bg-[#090E18] touch-pan-y"
         onMouseLeave={() => setHoverIdx(null)}
         onMouseMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
@@ -171,6 +171,20 @@ export function OmniCandleChart({
             setHoverIdx(null);
           }
         }}
+        onTouchMove={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0 || visible.length === 0) return;
+          const relX = ((touch.clientX - rect.left) / rect.width) * VIEW_W;
+          const idx = Math.floor((relX - PAD_LEFT) / stepX);
+          if (idx >= 0 && idx < visible.length) {
+            setHoverIdx(idx);
+          } else {
+            setHoverIdx(null);
+          }
+        }}
+        onTouchEnd={() => setHoverIdx(null)}
       >
         {/* Linhas de grade horizontais + eixo de preço à direita */}
         {yTicks.map((val, i) => {

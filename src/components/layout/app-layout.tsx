@@ -93,13 +93,12 @@ const primaryNavItems: NavItem[] = [
 ];
 
 const quantSuiteNavItems: NavItem[] = [
+  { href: "/quant-strike-suite", icon: Zap, label: "Quant Strike Suite", section: "Suíte Quant" },
   { href: "/apex-omni-desk-v10", icon: Radar, label: "Apex Omni-Desk v10", section: "Suíte Quant" },
   { href: "/apex-mt5-omni-desk", icon: Cpu, label: "Apex MT5 Omni-Desk", section: "Suíte Quant" },
   { href: "/apex-hft-lab", icon: Gauge, label: "Apex HFT Desk", section: "Suíte Quant" },
-  { href: "/forex-lab", icon: Globe, label: "Forex Lab", section: "Suíte Quant" },
-  { href: "/ai-quant-terminal-v4", icon: Zap, label: "Crypto Lab V4", section: "Suíte Quant" },
+  { href: "/ai-quant-terminal-v4", icon: FlaskConical, label: "Crypto Lab V4", section: "Suíte Quant" },
   { href: "/ai-quant-terminal-v3", icon: TestTube, label: "Quant Radar V3", section: "Suíte Quant" },
-  { href: "/backtesting", icon: FlaskConical, label: "Backtesting Estatístico", section: "Suíte Quant" },
 ];
 
 const derivLabsNavItems: NavItem[] = [
@@ -114,7 +113,6 @@ const derivLabsNavItems: NavItem[] = [
 const legacyNavItems: NavItem[] = [
   { href: "/ai-quant-terminal", icon: Terminal, label: "Terminal Quant V1", section: "Arquivo" },
   { href: "/ai-quant-terminal-v2", icon: Radar, label: "Quant Radar V2", section: "Arquivo" },
-  { href: "/hf-strike-zone", icon: Zap, label: "HF Strike Zone", section: "Arquivo" },
   { href: "/deriv-trader", icon: CandlestickChart, label: "Deriv Trader V1", section: "Arquivo" },
   { href: "/deriv-trader-v3", icon: TestTube, label: "Trader 3.0 Lab", section: "Arquivo" },
   { href: "/trader", icon: Layers, label: "Plataformas Futuras", section: "Arquivo" },
@@ -161,7 +159,12 @@ function NavGroupSection({
       <SidebarGroupContent>
         <SidebarMenu className="gap-0.5">
           {visibleItems.map((item) => {
-            const active = pathname === item.href;
+            const active =
+              pathname === item.href ||
+              (item.href === "/quant-strike-suite" &&
+                (pathname === "/backtesting" ||
+                  pathname === "/forex-lab" ||
+                  pathname === "/hf-strike-zone"));
             return (
               <SidebarMenuItem key={item.href}>
                 <SidebarMenuButton

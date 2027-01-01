@@ -869,9 +869,19 @@ export function MarketChart({
       drawBrushChart()
     }
     window.addEventListener('resize', handleResize)
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        handleResize()
+      })
+      resizeObserver.observe(containerRef.current)
+    }
     drawMainChart()
     drawBrushChart()
-    return () => window.removeEventListener('resize', handleResize)
+    return () => {
+      window.removeEventListener('resize', handleResize)
+      resizeObserver?.disconnect()
+    }
   }, [drawMainChart, drawBrushChart])
 
   const throttleTimeoutRef = React.useRef<NodeJS.Timeout>();
@@ -979,6 +989,20 @@ export function MarketChart({
         setMousePosition({ x, y });
     } else {
         setMousePosition(null);
+    }
+  };
+
+  const handleChartTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    const canvas = mainCanvasRef.current;
+    const touch = e.touches[0];
+    if (!canvas || !touch) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = touch.clientX - rect.left;
+    const y = touch.clientY - rect.top;
+    if (x >= PADDING.left && x <= rect.width - PADDING.right && y >= PADDING.top && y <= rect.height - PADDING.bottom) {
+      setMousePosition({ x, y });
+    } else {
+      setMousePosition(null);
     }
   };
 
@@ -1122,7 +1146,7 @@ export function MarketChart({
       </div>
 
       <div
-        className="w-full flex-1 relative"
+        className="w-full flex-1 min-h-[220px] relative"
         onMouseLeave={handleChartMouseLeave}
       >
         <TradeLegend 
@@ -1146,8 +1170,10 @@ export function MarketChart({
         )}
         <canvas
           ref={mainCanvasRef}
-          className="w-full h-full"
+          className="w-full h-full touch-pan-y"
           onMouseMove={handleChartMouseMove}
+          onTouchMove={handleChartTouchMove}
+          onTouchEnd={handleChartMouseLeave}
         />
       </div>
       <div className="w-full h-10 mt-2">

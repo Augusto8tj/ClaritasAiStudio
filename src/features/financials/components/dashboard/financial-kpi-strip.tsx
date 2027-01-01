@@ -2,6 +2,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { ArrowDownRight, ArrowUpRight, Minus } from "lucide-react";
 import { useAuth } from "@/features/auth/hooks/use-auth";
 import { getFinancialSummary } from "@/services/financial-data-service";
@@ -46,16 +47,17 @@ export function FinancialKpiStrip() {
     return () => window.removeEventListener(FINANCIAL_DATA_UPDATED_EVENT, handleUpdated);
   }, [loadSummary]);
 
-  const savingsRate = summary.income > 0 ? ((summary.income - summary.expenses) / summary.income) * 100 : 0;
+  const savingsRate =
+    summary.income > 0 ? ((summary.income - summary.expenses) / summary.income) * 100 : 0;
   const expenseRatio = summary.income > 0 ? (summary.expenses / summary.income) * 100 : 0;
 
   if (loading) {
     return (
-      <div className="surface-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/80">
+      <div className="rounded-2xl border border-border/80 bg-card grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/70">
         {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="p-5 space-y-2.5">
+          <div key={i} className="p-5 sm:p-6 space-y-3">
             <Skeleton className="h-3.5 w-28" />
-            <Skeleton className="h-7 w-36" />
+            <Skeleton className="h-8 w-36" />
             <Skeleton className="h-3.5 w-24" />
           </div>
         ))}
@@ -67,18 +69,28 @@ export function FinancialKpiStrip() {
     <section
       aria-label="Indicadores financeiros do mês"
       data-tip="dashboard-kpis"
-      className="surface-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/80"
+      className="rounded-2xl border border-border/80 bg-card overflow-hidden grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border/70"
     >
-      <div className="p-5 flex flex-col justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">Saldo Líquido do Mês</span>
-        <div className="text-2xl font-semibold tracking-tight font-headline tabular-nums text-foreground">
+      <div className="p-5 sm:p-6 flex flex-col justify-between gap-2.5 transition-colors hover:bg-muted/25">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">Saldo Líquido do Mês</span>
+          <Link
+            href="/analysis"
+            className="text-[11px] font-medium text-primary hover:underline whitespace-nowrap shrink-0"
+          >
+            Extrato
+          </Link>
+        </div>
+        <div className="text-2xl sm:text-[26px] font-bold tracking-tight font-headline tabular-nums text-foreground">
           {formatBRL(summary.balance)}
         </div>
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
           {summary.balance > 0 ? (
             <>
               <ArrowUpRight className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium">Superávit positivo</span>
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                Superávit positivo
+              </span>
             </>
           ) : summary.balance < 0 ? (
             <>
@@ -94,17 +106,25 @@ export function FinancialKpiStrip() {
         </div>
       </div>
 
-      <div className="p-5 flex flex-col justify-between gap-2">
+      <div className="p-5 sm:p-6 flex flex-col justify-between gap-2.5 transition-colors hover:bg-muted/25">
         <span className="text-xs font-medium text-muted-foreground">Receitas do Período</span>
-        <div className="text-2xl font-semibold tracking-tight font-headline tabular-nums text-foreground">
+        <div className="text-2xl sm:text-[26px] font-bold tracking-tight font-headline tabular-nums text-emerald-700 dark:text-emerald-400">
           {formatBRL(summary.income)}
         </div>
-        <span className="text-xs text-muted-foreground">Entradas consolidadas</span>
+        <span className="text-xs text-muted-foreground">Entradas consolidadas no mês</span>
       </div>
 
-      <div className="p-5 flex flex-col justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">Despesas do Período</span>
-        <div className="text-2xl font-semibold tracking-tight font-headline tabular-nums text-foreground">
+      <div className="p-5 sm:p-6 flex flex-col justify-between gap-2.5 transition-colors hover:bg-muted/25">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">Despesas do Período</span>
+          <Link
+            href="/budget"
+            className="text-[11px] font-medium text-primary hover:underline whitespace-nowrap shrink-0"
+          >
+            Limites
+          </Link>
+        </div>
+        <div className="text-2xl sm:text-[26px] font-bold tracking-tight font-headline tabular-nums text-foreground">
           {formatBRL(summary.expenses)}
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
@@ -114,10 +134,18 @@ export function FinancialKpiStrip() {
         </span>
       </div>
 
-      <div className="p-5 flex flex-col justify-between gap-2">
-        <span className="text-xs font-medium text-muted-foreground">Taxa de Poupança</span>
+      <div className="p-5 sm:p-6 flex flex-col justify-between gap-2.5 transition-colors hover:bg-muted/25">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">Taxa de Poupança</span>
+          <Link
+            href="/goals"
+            className="text-[11px] font-medium text-primary hover:underline whitespace-nowrap shrink-0"
+          >
+            Metas
+          </Link>
+        </div>
         <div
-          className={`text-2xl font-semibold tracking-tight font-headline tabular-nums ${
+          className={`text-2xl sm:text-[26px] font-bold tracking-tight font-headline tabular-nums ${
             savingsRate >= 20
               ? "text-emerald-600 dark:text-emerald-400"
               : savingsRate < 0

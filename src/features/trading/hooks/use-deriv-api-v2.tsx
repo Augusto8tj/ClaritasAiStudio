@@ -120,6 +120,13 @@ export interface DerivApiContextTypeV2 {
     profit: number | null;
     entrySpot: number | null;
     exitSpot: number | null;
+    isValidToSell?: boolean;
+    bidPrice?: number | null;
+    buyPrice?: number | null;
+    payout?: number | null;
+    currentSpot?: number | null;
+    dateExpiry?: number | null;
+    contractType?: string | null;
   } | null>;
 }
 
@@ -448,6 +455,28 @@ export function useDerivApiV2State() {
         isSold,
         status,
         profit: rawProfit !== null && Number.isFinite(rawProfit) ? rawProfit : null,
+        isValidToSell: Boolean(poc.is_valid_to_sell),
+        bidPrice:
+          poc.bid_price !== undefined && Number.isFinite(Number(poc.bid_price))
+            ? Number(poc.bid_price)
+            : null,
+        buyPrice:
+          poc.buy_price !== undefined && Number.isFinite(Number(poc.buy_price))
+            ? Number(poc.buy_price)
+            : null,
+        payout:
+          poc.payout !== undefined && Number.isFinite(Number(poc.payout))
+            ? Number(poc.payout)
+            : null,
+        currentSpot:
+          poc.current_spot !== undefined && Number.isFinite(Number(poc.current_spot))
+            ? Number(poc.current_spot)
+            : null,
+        dateExpiry:
+          poc.date_expiry !== undefined && Number.isFinite(Number(poc.date_expiry))
+            ? Number(poc.date_expiry)
+            : null,
+        contractType: typeof poc.contract_type === 'string' ? poc.contract_type : null,
         entrySpot:
           poc.entry_spot !== undefined && Number.isFinite(Number(poc.entry_spot))
             ? Number(poc.entry_spot)
@@ -1035,9 +1064,17 @@ export function useDerivApiV2State() {
     }
 
     try {
-        const sellResponse: any = await makeRequest({ "sell": contractId });
+        // Deriv WS API exige `price: 0` para venda a mercado (scalp / saída antecipada)
+        const sellResponse: any = await makeRequest({ "sell": contractId, "price": 0 });
         if (sellResponse.error) throw new Error(sellResponse.error.message);
-        return { success: true, message: `Venda enviada.` };
+        const soldFor = Number(sellResponse.sell?.sold_for);
+        return {
+          success: true,
+          message: Number.isFinite(soldFor)
+            ? `Contrato vendido no scalp por $${soldFor.toFixed(2)}.`
+            : `Venda antecipada (scalp) executada.`,
+          contractId,
+        };
     } catch (error: any) {
         console.error("[Deriv Hook V2] Erro ao vender contrato:", error);
         return { success: false, message: error.message };
