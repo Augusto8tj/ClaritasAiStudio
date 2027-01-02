@@ -427,6 +427,25 @@ export interface ExecutionModel {
   latencyMs: number;
 }
 
+export interface BacktestOosValidation {
+  trainTrades: number;
+  trainWinRatePct: number;
+  trainPnl: number;
+  oosTrades: number;
+  oosWins: number;
+  oosWinRatePct: number;
+  oosPnl: number;
+  oosWilsonLower: number;
+  oosWilsonUpper: number;
+  breakeven: number;
+  rawPValue: number;
+  holmPValue: number;
+  strategiesTested: number;
+  payoutRatio: number;
+  passed: boolean;
+  reason: string;
+}
+
 export interface InstitutionalBacktestResult {
   totalTrades: number;
   winRate: number;
@@ -459,6 +478,7 @@ export interface InstitutionalBacktestResult {
   equityCurve: any[];
   monthlyPerformance: any[];
   note?: string;
+  oosValidation?: BacktestOosValidation;
 }
 
 export interface WalkForwardResult {

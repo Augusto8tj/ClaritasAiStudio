@@ -18,9 +18,20 @@ import {
   type QuantExecutionPlan,
   type QuantRiskPolicy,
   type ScalpPolicy,
+  type ShadowEvidenceInput,
 } from '@/features/trading/services/quant-strike-orchestrator';
+import {
+  computeConsensusHorizon,
+  HORIZON_BY_ID,
+  SPECIALIST_BY_ID,
+  type AllSpecialistsEvaluation,
+  type HorizonId,
+  type SpecialistDirection,
+  type SpecialistId,
+} from '@/features/trading/services/quant-specialists';
 
 export type ArenaEngineId =
+  | 'specialists_council'
   | 'hf_ensemble'
   | 'microstructure'
   | 'backtest_arena'
@@ -39,17 +50,26 @@ export type ArenaPhase =
   | 'monitoring_scalp'
   | 'waiting_consensus';
 
+export type ArenaCorrelationGroup =
+  | 'specialists_council'
+  | 'hf_signals'
+  | 'micro_regime'
+  | 'external_research'
+  | 'arbiter';
+
 export interface ArenaEngineVote {
   id: ArenaEngineId;
   name: string;
   shortName: string;
+  role: 'voter' | 'arbiter';
+  correlationGroup: ArenaCorrelationGroup;
   vote: ArenaVoteDirection;
   confidence: number; // 0..100
   baseWeight: number;
   adaptiveMultiplier: number; // 0.70..1.25
   effectiveWeight: number;
   score: number; // 0..100 contribution score
-  status: 'voted' | 'abstained' | 'veto';
+  status: 'voted' | 'abstained' | 'veto' | 'approved';
   championTag?: string;
   rationale: string;
 }
@@ -63,6 +83,11 @@ export interface ArenaBacktestChampion {
   profitFactor: number;
   totalTrades: number;
   computedAt: number;
+  oosValidated: boolean;
+  oosTrades?: number;
+  oosWinRatePct?: number;
+  oosWilsonLowerPct?: number;
+  holmPValue?: number;
 }
 
 export interface ArenaAssetCandidate {
@@ -81,7 +106,7 @@ export interface ArenaAssetCandidate {
 
 export interface ArenaConfig {
   minConsensusPct: number; // 55..90 (default 62)
-  minQuorum: number; // 2..5 (default 3)
+  minQuorum: number; // 1..3 grupos independentes (default 2)
   autoSwitchAsset: boolean;
   cycleIntervalSec: number; // 4..30 (default 6)
   refreshBacktestEverySec: number; // default 180
@@ -90,7 +115,7 @@ export interface ArenaConfig {
 
 export const DEFAULT_ARENA_CONFIG: ArenaConfig = {
   minConsensusPct: 62,
-  minQuorum: 3,
+  minQuorum: 2,
   autoSwitchAsset: false,
   cycleIntervalSec: 6,
   refreshBacktestEverySec: 180,
@@ -105,6 +130,7 @@ export interface ArenaEnginePerformance {
 export type ArenaPerformanceMap = Record<ArenaEngineId, ArenaEnginePerformance>;
 
 export const INITIAL_ARENA_PERFORMANCE: ArenaPerformanceMap = {
+  specialists_council: { wins: 0, losses: 0 },
   hf_ensemble: { wins: 0, losses: 0 },
   microstructure: { wins: 0, losses: 0 },
   backtest_arena: { wins: 0, losses: 0 },
@@ -112,13 +138,43 @@ export const INITIAL_ARENA_PERFORMANCE: ArenaPerformanceMap = {
   research_ev: { wins: 0, losses: 0 },
 };
 
+export interface ArenaSpecialistSummaryItem {
+  id: SpecialistId;
+  shortName: string;
+  triggered: boolean;
+  direction: SpecialistDirection | null;
+  score: number;
+  horizons: HorizonId[];
+  dataReady: boolean;
+  blockedByRegime: boolean;
+  reason: string;
+}
+
+export interface ArenaSpecialistSummary {
+  totalActiveSpecialists: number;
+  triggeredCount: number;
+  callCount: number;
+  putCount: number;
+  recommendedHorizonId: HorizonId | null;
+  candidateHorizons: HorizonId[];
+  horizonRationale: string;
+  arbiterReason: string;
+  regimeTag: string;
+  specialists: ArenaSpecialistSummaryItem[];
+}
+
 export interface ArenaRoundResult {
   roundId: string;
   timestamp: string;
   symbol: string;
   direction: ArenaVoteDirection;
   consensusPct: number; // 0..100
-  quorumCount: number; // agreeing engines
+  /** Número de grupos independentes (descorrelacionados) alinhados na direção vencedora. */
+  quorumCount: number;
+  /** Total de grupos votantes independentes disponíveis nesta rodada. */
+  independentGroupTotal: number;
+  /** Contagem bruta de motores votantes individuais (antes do agrupamento por correlação). */
+  rawAgreeingVoters: number;
   activeVoters: number;
   verdict: 'EXECUTE' | 'WAIT' | 'VETO';
   verdictReason: string;
@@ -127,10 +183,12 @@ export interface ArenaRoundResult {
   recommendedAsset: ArenaAssetCandidate | null;
   votes: ArenaEngineVote[];
   executionPlan: QuantExecutionPlan;
+  specialistSummary?: ArenaSpecialistSummary;
   liveQuote?: {
     payoutPct: number;
-    evPct: number;
+    evPct: number | null;
     valid: boolean;
+    calibrated?: boolean;
     reason: string;
     proposalId?: string;
     askPrice?: number;
@@ -151,6 +209,11 @@ export function computeAdaptiveMultiplier(perf?: ArenaEnginePerformance): number
   return Number(clamp(1 + delta, 0.7, 1.25).toFixed(2));
 }
 
+/**
+ * Seleciona a estratégia campeã EXCLUSIVAMENTE entre estratégias escolhidas em treino
+ * e confirmadas fora da amostra (OOS) com correção de múltiplos testes (Holm-Bonferroni)
+ * e limite inferior de Wilson > breakeven. Resultados apenas in-sample são rejeitados.
+ */
 export function extractBacktestChampion(
   symbol: string,
   results: Record<string, InstitutionalBacktestResult> | null
@@ -162,18 +225,20 @@ export function extractBacktestChampion(
 
   for (const [key, res] of Object.entries(results)) {
     if (key === '_optimalDurations' || !res || !res.metrics) continue;
-    const m = res.metrics;
-    const totalTrades = Number(res.totalTrades) || 0;
-    if (totalTrades < 5) continue;
+    const oos = res.oosValidation;
+    // Bloqueia promoção sem confirmação fora da amostra + correção de Holm
+    if (!oos || !oos.passed) continue;
 
-    const rawWinRate = Number(res.winRate) || 0;
-    const winRatePct = rawWinRate <= 1 ? rawWinRate * 100 : rawWinRate;
-    const sharpe = Number.isFinite(Number(m.sharpeRatio)) ? Number(m.sharpeRatio) : 0;
-    const pf = Number.isFinite(Number(m.profitFactor)) ? Math.min(5, Number(m.profitFactor)) : 1;
+    const totalTrades = oos.oosTrades;
+    const winRatePct = oos.oosWinRatePct;
+    const sharpe = Number.isFinite(Number(res.metrics.sharpeRatio)) ? Number(res.metrics.sharpeRatio) : 0;
+    const pf = Number.isFinite(Number(res.metrics.profitFactor))
+      ? Math.min(5, Number(res.metrics.profitFactor))
+      : 1;
 
-    // Score composto favorece consistência (WinRate + ProfitFactor + Sharpe) e penaliza amostra minúscula
-    const sampleBonus = Math.min(1, totalTrades / 25);
-    const rankScore = ((winRatePct - 48) * 1.4 + sharpe * 8 + (pf - 1) * 14) * sampleBonus;
+    // Classifica pelo excesso do limite inferior de Wilson OOS acima do breakeven + p-valor de Holm
+    const wilsonEdge = (oos.oosWilsonLower - oos.breakeven) * 100;
+    const rankScore = wilsonEdge * 4 + (1 - oos.holmPValue) * 10 + Math.min(10, oos.oosPnl);
 
     if (rankScore > bestRankScore) {
       bestRankScore = rankScore;
@@ -187,6 +252,11 @@ export function extractBacktestChampion(
         profitFactor: Number(pf.toFixed(2)),
         totalTrades,
         computedAt: Date.now(),
+        oosValidated: true,
+        oosTrades: oos.oosTrades,
+        oosWinRatePct: Number(oos.oosWinRatePct.toFixed(1)),
+        oosWilsonLowerPct: Number((oos.oosWilsonLower * 100).toFixed(1)),
+        holmPValue: Number(oos.holmPValue.toFixed(4)),
       };
     }
   }
@@ -291,10 +361,14 @@ export interface EvaluateArenaInput {
   scalp: ScalpPolicy;
   arenaConfig: ArenaConfig;
   performance: ArenaPerformanceMap;
+  specialistEvaluation?: AllSpecialistsEvaluation | null;
+  accountType?: 'demo' | 'real';
+  shadowEvidence?: ShadowEvidenceInput | null;
   liveQuote?: {
     payoutPct: number;
-    evPct: number;
+    evPct: number | null;
     valid: boolean;
+    calibrated?: boolean;
     reason: string;
     proposalId?: string;
     askPrice?: number;
@@ -315,10 +389,111 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
     scalp,
     arenaConfig,
     performance,
+    specialistEvaluation,
+    accountType = 'demo',
+    shadowEvidence,
     liveQuote,
   } = input;
 
   const votes: ArenaEngineVote[] = [];
+
+  // ---------------------------------------------------------------------------
+  // ENGINE 0: Conselho dos 12 Especialistas de Micro-Contratos (peso base 0.30)
+  // ---------------------------------------------------------------------------
+  let specialistSummary: ArenaSpecialistSummary | undefined;
+  let councilRecommendedHorizonId: HorizonId | null = null;
+  let councilVoteDir: ArenaVoteDirection = 'neutral';
+
+  if (specialistEvaluation) {
+    const activeNonShadow = specialistEvaluation.signals.filter((s) => !s.shadowOnly);
+    const triggered = activeNonShadow.filter((s) => s.triggered && s.direction && !s.blockedByRegime);
+    const calls = triggered.filter((s) => s.direction === 'CALL');
+    const puts = triggered.filter((s) => s.direction === 'PUT');
+
+    let vote: ArenaVoteDirection = 'neutral';
+    let confidence = 0;
+    let championTag: string | undefined;
+    let rationale = `0/${activeNonShadow.length} especialistas disparados (${specialistEvaluation.regime.regime}).`;
+
+    const callPower = calls.reduce((acc, s) => acc + s.score, 0);
+    const putPower = puts.reduce((acc, s) => acc + s.score, 0);
+    const winner = specialistEvaluation.arbiter.winner;
+
+    if (winner && !specialistEvaluation.arbiter.abstained && winner.direction) {
+      vote = winner.direction === 'CALL' ? 'rise' : 'fall';
+      const agreeing = winner.direction === 'CALL' ? calls : puts;
+      const opposing = winner.direction === 'CALL' ? puts : calls;
+      const avgScore = agreeing.reduce((acc, s) => acc + s.score, 0) / Math.max(1, agreeing.length);
+      const agreementBoost = Math.min(14, Math.max(0, agreeing.length - 1) * 5);
+      const conflictPenalty = opposing.length * 6;
+      confidence = clamp(Math.round(Math.max(winner.score, avgScore) + agreementBoost - conflictPenalty), 54, 94);
+      championTag = `${SPECIALIST_BY_ID[winner.specialistId]?.shortName ?? winner.name}`;
+    } else if (specialistEvaluation.arbiter.abstained) {
+      rationale = specialistEvaluation.arbiter.reason;
+      championTag = 'CONFLITO';
+    } else if (triggered.length > 0 && Math.abs(callPower - putPower) > 10) {
+      vote = callPower > putPower ? 'rise' : 'fall';
+      const agreeing = vote === 'rise' ? calls : puts;
+      const lead = agreeing.reduce((a, b) => (b.score > a.score ? b : a), agreeing[0]);
+      confidence = clamp(Math.round(lead.score + Math.min(10, (agreeing.length - 1) * 4)), 54, 90);
+      championTag = SPECIALIST_BY_ID[lead.specialistId]?.shortName ?? lead.name;
+    }
+
+    const targetSpecDir: SpecialistDirection | null =
+      vote === 'rise' ? 'CALL' : vote === 'fall' ? 'PUT' : null;
+    const horizonConsensus = computeConsensusHorizon(activeNonShadow, targetSpecDir);
+    councilRecommendedHorizonId = horizonConsensus.recommendedHorizonId;
+    councilVoteDir = vote;
+
+    if (vote !== 'neutral') {
+      const hLabel = councilRecommendedHorizonId
+        ? HORIZON_BY_ID[councilRecommendedHorizonId].label
+        : 'auto';
+      rationale = `${triggered.length}/${activeNonShadow.length} especialistas ativos (${calls.length} CALL / ${puts.length} PUT) · Líder: ${championTag} · Duração: ${hLabel}.`;
+    }
+
+    specialistSummary = {
+      totalActiveSpecialists: activeNonShadow.length,
+      triggeredCount: triggered.length,
+      callCount: calls.length,
+      putCount: puts.length,
+      recommendedHorizonId: councilRecommendedHorizonId,
+      candidateHorizons: horizonConsensus.candidateHorizons,
+      horizonRationale: horizonConsensus.rationale,
+      arbiterReason: specialistEvaluation.arbiter.reason,
+      regimeTag: specialistEvaluation.regime.regime,
+      specialists: activeNonShadow.map((s) => ({
+        id: s.specialistId,
+        shortName: SPECIALIST_BY_ID[s.specialistId]?.shortName ?? s.name,
+        triggered: s.triggered && !s.blockedByRegime,
+        direction: s.direction,
+        score: s.score,
+        horizons: s.horizons,
+        dataReady: s.dataReady,
+        blockedByRegime: s.blockedByRegime,
+        reason: s.reason,
+      })),
+    };
+
+    const baseWeight = 0.30;
+    const adaptiveMultiplier = computeAdaptiveMultiplier(performance.specialists_council);
+    votes.push({
+      id: 'specialists_council',
+      name: `Conselho dos ${activeNonShadow.length} Especialistas`,
+      shortName: `${activeNonShadow.length} Especialistas`,
+      role: 'voter',
+      correlationGroup: 'specialists_council',
+      vote,
+      confidence: Math.round(confidence),
+      baseWeight,
+      adaptiveMultiplier,
+      effectiveWeight: Number((baseWeight * adaptiveMultiplier).toFixed(3)),
+      score: vote === 'neutral' ? 0 : Math.round(confidence),
+      status: vote === 'neutral' ? 'abstained' : 'voted',
+      championTag,
+      rationale,
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // ENGINE 1: HF Strike Multi-Strategy Ensemble (peso base 0.28)
@@ -364,6 +539,8 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
       id: 'hf_ensemble',
       name: 'HF Strike Ensemble (8 Estratégias)',
       shortName: 'HF Strike',
+      role: 'voter',
+      correlationGroup: 'hf_signals',
       vote,
       confidence: Math.round(confidence),
       baseWeight,
@@ -426,6 +603,8 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
       id: 'microstructure',
       name: 'Microestrutura & Regime (ER · VR4 · Z)',
       shortName: 'Microestrutura',
+      role: 'voter',
+      correlationGroup: 'micro_regime',
       vote,
       confidence: Math.round(confidence),
       baseWeight,
@@ -439,21 +618,23 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
   }
 
   // ---------------------------------------------------------------------------
-  // ENGINE 3: Competição de Backtesting Recente (peso base 0.20)
+  // ENGINE 3: Competição de Backtesting OOS + Holm (correlacionado à fonte usada)
   // ---------------------------------------------------------------------------
   {
     let vote: ArenaVoteDirection = 'neutral';
     let confidence = 0;
     let championTag: string | undefined;
-    let rationale = 'Backtest rápido ainda não sincronizado para este ativo.';
+    let correlationGroup: ArenaCorrelationGroup = 'hf_signals';
+    let rationale = 'Nenhuma campeã confirmada fora da amostra (OOS + Holm) para este ativo.';
 
-    if (backtestChampion && backtestChampion.symbol === symbol) {
-      championTag = `${backtestChampion.strategyLabel} (${backtestChampion.winRatePct}%)`;
+    if (backtestChampion && backtestChampion.symbol === symbol && backtestChampion.oosValidated) {
+      championTag = `${backtestChampion.strategyLabel} OOS (${backtestChampion.winRatePct}%)`;
       const championLiveSignal = allSignals.find(
         (s) => s && s.strategy === backtestChampion.strategyKey && s.type !== 'NEUTRAL'
       );
 
       if (championLiveSignal && championLiveSignal.type !== 'NEUTRAL') {
+        correlationGroup = 'hf_signals';
         vote = championLiveSignal.type === 'LONG_ENTRY' ? 'rise' : 'fall';
         const btQuality = clamp(
           backtestChampion.winRatePct * 0.65 +
@@ -463,18 +644,18 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
           92
         );
         confidence = Math.round((btQuality + championLiveSignal.confidence) / 2);
-        rationale = `Campeã ${backtestChampion.strategyLabel} (WR ${backtestChampion.winRatePct}% · PF ${backtestChampion.profitFactor}) confirmou sinal ao vivo.`;
+        rationale = `Campeã OOS ${backtestChampion.strategyLabel} (WR ${backtestChampion.winRatePct}% · Holm p=${backtestChampion.holmPValue ?? '—'}) confirmou sinal ao vivo.`;
       } else if (backtestChampion.winRatePct >= 54 && backtestChampion.profitFactor >= 1.05) {
-        // Quando a campeã validou edge positivo no regime, apoia a direção do fluxo dominante se houver clareza
+        correlationGroup = 'micro_regime';
         if (Math.abs(micro.candleSlopeBps) >= 0.45) {
           vote = micro.candleSlopeBps > 0 ? 'rise' : 'fall';
           confidence = clamp(Math.round(backtestChampion.winRatePct + 6), 54, 78);
-          rationale = `Campeã ${backtestChampion.strategyLabel} validou edge (WR ${backtestChampion.winRatePct}% · ${backtestChampion.totalTrades} trades) alinhado ao slope.`;
+          rationale = `Campeã OOS ${backtestChampion.strategyLabel} validou edge (${backtestChampion.totalTrades} trades OOS) alinhado ao slope.`;
         } else {
-          rationale = `Campeã ${backtestChampion.strategyLabel} (WR ${backtestChampion.winRatePct}% · PF ${backtestChampion.profitFactor}) aguardando gatilho direcional.`;
+          rationale = `Campeã OOS ${backtestChampion.strategyLabel} (WR ${backtestChampion.winRatePct}%) aguardando gatilho direcional.`;
         }
       } else {
-        rationale = `Backtest sem vantagem clara (${backtestChampion.strategyLabel}: WR ${backtestChampion.winRatePct}% · PF ${backtestChampion.profitFactor}).`;
+        rationale = `Backtest OOS sem vantagem clara (${backtestChampion.strategyLabel}: WR ${backtestChampion.winRatePct}%).`;
       }
     }
 
@@ -482,8 +663,10 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
     const adaptiveMultiplier = computeAdaptiveMultiplier(performance.backtest_arena);
     votes.push({
       id: 'backtest_arena',
-      name: 'Torneio de Backtesting (Sharpe · PF)',
+      name: 'Torneio de Backtesting OOS (Holm)',
       shortName: 'Backtest Arena',
+      role: 'voter',
+      correlationGroup,
       vote,
       confidence: Math.round(confidence),
       baseWeight,
@@ -497,7 +680,7 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
   }
 
   // ---------------------------------------------------------------------------
-  // ENGINE 4: Radar Multi-Ativos & Forex Lab (peso base 0.14)
+  // ENGINE 4: Radar Multi-Ativos & Forex Lab (grupo micro_regime)
   // ---------------------------------------------------------------------------
   const sortedCandidates = [...radarCandidates].sort((a, b) => b.score - a.score);
   const topCandidate = sortedCandidates[0] ?? null;
@@ -530,6 +713,8 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
       id: 'radar_forex',
       name: 'Radar Multi-Ativos & Forex Lab',
       shortName: 'Radar / Forex',
+      role: 'voter',
+      correlationGroup: 'micro_regime',
       vote,
       confidence: Math.round(confidence),
       baseWeight,
@@ -543,114 +728,71 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
   }
 
   // ---------------------------------------------------------------------------
-  // ENGINE 5: Pesquisa Promovida & Árbitro de Payout/EV Deriv (peso base 0.14)
+  // CONSOLIDAÇÃO DESCORRELACIONADA DOS VOTANTES (Motores 1–4 agrupados por família)
   // ---------------------------------------------------------------------------
-  {
-    let vote: ArenaVoteDirection = 'neutral';
-    let confidence = 0;
-    let status: ArenaEngineVote['status'] = 'abstained';
-    let championTag: string | undefined;
-    let rationale = 'Valida edge promovido e payout real na Deriv.';
-
-    // Verifica direção preliminar dos 4 primeiros motores para o árbitro de EV validar
-    let preRise = 0;
-    let preFall = 0;
-    for (const v of votes) {
-      if (v.vote === 'rise') preRise += v.effectiveWeight * v.confidence;
-      if (v.vote === 'fall') preFall += v.effectiveWeight * v.confidence;
-    }
-    const prelimDir: ArenaVoteDirection =
-      preRise > preFall ? 'rise' : preFall > preRise ? 'fall' : 'neutral';
-
-    if (liveQuote && !liveQuote.valid) {
-      status = 'veto';
-      championTag = 'VETO DERIV';
-      rationale = liveQuote.reason;
-    } else if (liveQuote && liveQuote.evPct < risk.minEvPct) {
-      status = 'veto';
-      championTag = `EV ${liveQuote.evPct.toFixed(1)}%`;
-      rationale = `EV ao vivo (${liveQuote.evPct.toFixed(1)}%) abaixo do piso (${risk.minEvPct}%).`;
-    } else if (promotedEdge && promotedEdge.symbol === symbol && promotedEdge.evPct > 0) {
-      vote =
-        promotedEdge.directionBias && promotedEdge.directionBias !== 'both'
-          ? promotedEdge.directionBias
-          : prelimDir;
-      if (vote !== 'neutral') {
-        confidence = clamp(Math.round(promotedEdge.winRate * 100 + Math.min(12, promotedEdge.evPct)), 58, 92);
-        status = 'voted';
-        championTag = `Edge +${promotedEdge.evPct.toFixed(1)}% EV`;
-        rationale = `Pesquisa ${promotedEdge.source.toUpperCase()} (${promotedEdge.ruleLabel}) valida entrada com payout ${promotedEdge.measuredPayoutPct.toFixed(0)}%.`;
-      }
-    } else if (liveQuote && liveQuote.valid && prelimDir !== 'neutral') {
-      vote = prelimDir;
-      confidence = clamp(Math.round(60 + liveQuote.evPct * 2.2), 58, 90);
-      status = 'voted';
-      championTag = `Payout ${liveQuote.payoutPct.toFixed(0)}% · EV +${liveQuote.evPct.toFixed(1)}%`;
-      rationale = liveQuote.reason;
-    } else if (prelimDir !== 'neutral' && (capabilities.supportsRiseFall || capabilities.supportsMultiplier)) {
-      vote = prelimDir;
-      confidence = 62;
-      status = 'voted';
-      championTag = capabilities.supportsMultiplier ? 'Scalp/Mult OK' : 'Rise/Fall OK';
-      rationale = 'Ativo compatível com contratos 5–10 ticks / 15s–15m; EV será confirmado antes do disparo.';
-    }
-
-    const baseWeight = 0.14;
-    const adaptiveMultiplier = computeAdaptiveMultiplier(performance.research_ev);
-    votes.push({
-      id: 'research_ev',
-      name: 'Pesquisa Promovida & Árbitro EV Deriv',
-      shortName: 'Payout & EV',
-      vote,
-      confidence: Math.round(confidence),
-      baseWeight,
-      adaptiveMultiplier,
-      effectiveWeight: Number((baseWeight * adaptiveMultiplier).toFixed(3)),
-      score: vote === 'neutral' ? 0 : Math.round(confidence),
-      status,
-      championTag,
-      rationale,
-    });
+  const voterVotes = votes.filter((v) => v.role === 'voter');
+  const groups = new Map<ArenaCorrelationGroup, ArenaEngineVote[]>();
+  for (const v of voterVotes) {
+    const bucket = groups.get(v.correlationGroup) || [];
+    bucket.push(v);
+    groups.set(v.correlationGroup, bucket);
   }
 
-  // ---------------------------------------------------------------------------
-  // CONSOLIDAÇÃO DO CONSENSO PONDERADO & DESEMPATE COMPETITIVO
-  // ---------------------------------------------------------------------------
   let risePower = 0;
   let fallPower = 0;
-  let totalWeightAll = 0;
-  let riseCount = 0;
-  let fallCount = 0;
-  const hardVetoVote = votes.find((v) => v.status === 'veto') ?? null;
+  let totalGroupWeight = 0;
+  let independentRiseGroups = 0;
+  let independentFallGroups = 0;
+  let rawRiseCount = 0;
+  let rawFallCount = 0;
 
-  for (const v of votes) {
-    totalWeightAll += v.effectiveWeight;
-    if (v.vote === 'rise') {
-      risePower += v.effectiveWeight * v.confidence;
-      riseCount += 1;
-    } else if (v.vote === 'fall') {
-      fallPower += v.effectiveWeight * v.confidence;
-      fallCount += 1;
+  for (const groupVotes of groups.values()) {
+    const groupMaxWeight = groupVotes.reduce((maxW, v) => Math.max(maxW, v.effectiveWeight), 0);
+    totalGroupWeight += groupMaxWeight;
+
+    const rVotes = groupVotes.filter((v) => v.vote === 'rise');
+    const fVotes = groupVotes.filter((v) => v.vote === 'fall');
+    rawRiseCount += rVotes.length;
+    rawFallCount += fVotes.length;
+
+    const rAvgConf =
+      rVotes.length > 0 ? rVotes.reduce((acc, v) => acc + v.confidence, 0) / rVotes.length : 0;
+    const fAvgConf =
+      fVotes.length > 0 ? fVotes.reduce((acc, v) => acc + v.confidence, 0) / fVotes.length : 0;
+
+    // Cada família correlacionada contribui no máximo 1 voto independente e peso não duplicado
+    if (rAvgConf > fAvgConf && rVotes.length > 0) {
+      const netConf = Math.max(0, rAvgConf - fAvgConf * 0.65);
+      risePower += groupMaxWeight * netConf;
+      independentRiseGroups += 1;
+    } else if (fAvgConf > rAvgConf && fVotes.length > 0) {
+      const netConf = Math.max(0, fAvgConf - rAvgConf * 0.65);
+      fallPower += groupMaxWeight * netConf;
+      independentFallGroups += 1;
     }
   }
 
+  const independentGroupTotal = Math.max(1, groups.size);
   let winningDir: ArenaVoteDirection = 'neutral';
   let quorumCount = 0;
   let consensusPct = 0;
+  let rawAgreeingVoters = 0;
 
-  if (risePower > fallPower && riseCount > 0) {
+  if (risePower > fallPower && independentRiseGroups > 0) {
     winningDir = 'rise';
-    quorumCount = riseCount;
+    quorumCount = independentRiseGroups;
+    rawAgreeingVoters = rawRiseCount;
     const netPower = Math.max(0, risePower - fallPower * 0.65);
-    consensusPct = clamp(Math.round(netPower / Math.max(0.01, totalWeightAll)), 0, 96);
-  } else if (fallPower > risePower && fallCount > 0) {
+    consensusPct = clamp(Math.round(netPower / Math.max(0.01, totalGroupWeight)), 0, 96);
+  } else if (fallPower > risePower && independentFallGroups > 0) {
     winningDir = 'fall';
-    quorumCount = fallCount;
+    quorumCount = independentFallGroups;
+    rawAgreeingVoters = rawFallCount;
     const netPower = Math.max(0, fallPower - risePower * 0.65);
-    consensusPct = clamp(Math.round(netPower / Math.max(0.01, totalWeightAll)), 0, 96);
+    consensusPct = clamp(Math.round(netPower / Math.max(0.01, totalGroupWeight)), 0, 96);
   }
 
-  const agreeingVotes = votes.filter((v) => v.vote === winningDir && winningDir !== 'neutral');
+  const agreeingVotes = voterVotes.filter((v) => v.vote === winningDir && winningDir !== 'neutral');
   const winningEngineVote =
     agreeingVotes.length > 0
       ? agreeingVotes.reduce((a, b) =>
@@ -658,7 +800,15 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
         )
       : null;
 
-  // Constrói o ExecutionPlan final unificado com o veredito da Arena
+  // Duração de micro-contrato recomendada pelos 12 Especialistas quando alinhados à direção vencedora
+  const chosenHorizonSpec =
+    winningDir !== 'neutral' &&
+    councilVoteDir === winningDir &&
+    councilRecommendedHorizonId
+      ? HORIZON_BY_ID[councilRecommendedHorizonId]
+      : null;
+
+  // Constrói o ExecutionPlan final unificado com custo esperado honesto (sem probabilidade heurística)
   const executionPlan = buildExecutionPlan({
     symbol,
     signal:
@@ -666,11 +816,14 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
         ? {
             direction: winningDir,
             confidence: Math.max(consensusPct, winningEngineVote?.confidence ?? consensusPct),
+            score: Math.max(consensusPct, winningEngineVote?.score ?? consensusPct),
             strategyName:
-              backtestChampion?.strategyLabel ||
               winningEngineVote?.championTag ||
+              backtestChampion?.strategyLabel ||
               'Consenso Auto-Arena',
-            recommendedDurationSec: activeStrikeZone?.duration,
+            recommendedDurationSec: chosenHorizonSpec?.durationSec ?? activeStrikeZone?.duration,
+            recommendedDuration: chosenHorizonSpec?.duration,
+            recommendedDurationUnit: chosenHorizonSpec?.unit,
           }
         : null,
     micro,
@@ -678,24 +831,83 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
     risk,
     scalp,
     promotedEdge,
+    shadowEvidence,
   });
 
-  // Veredito final
+  // ---------------------------------------------------------------------------
+  // ENGINE 5: Porteiro de Preço & Payout Deriv (APENAS APROVA OU VETA — NUNCA VOTA)
+  // ---------------------------------------------------------------------------
+  {
+    let status: ArenaEngineVote['status'] = 'approved';
+    let championTag: string | undefined;
+    let rationale = `Porteiro de preço (não vota direção; ${executionPlan.expectedCostLabel}).`;
+
+    if (!(capabilities.supportsRiseFall || capabilities.supportsMultiplier)) {
+      status = 'veto';
+      championTag = 'SEM CONTRATO';
+      rationale = 'Ativo sem contrato compatível na corretora.';
+    } else if (liveQuote && !liveQuote.valid) {
+      status = 'veto';
+      championTag = 'VETO PREÇO';
+      rationale = liveQuote.reason;
+    } else if (
+      accountType === 'real' &&
+      liveQuote &&
+      liveQuote.payoutPct < (risk.minPayoutPct ?? 0)
+    ) {
+      status = 'veto';
+      championTag = `PAYOUT ${liveQuote.payoutPct.toFixed(1)}%`;
+      rationale = `Payout ao vivo (${liveQuote.payoutPct.toFixed(1)}%) abaixo do piso Real (${risk.minPayoutPct}%).`;
+    } else if (liveQuote && liveQuote.valid) {
+      status = 'approved';
+      championTag = `PAYOUT ${liveQuote.payoutPct.toFixed(1)}%`;
+      rationale = liveQuote.reason;
+    } else {
+      status = 'approved';
+      championTag = `CUSTO -$${executionPlan.expectedOrderCostUsd.toFixed(3)}`;
+      rationale = `Porteiro de preço pronto (${executionPlan.expectedCostLabel}); validará cotação proposal antes do disparo.`;
+    }
+
+    const adaptiveMultiplier = computeAdaptiveMultiplier(performance.research_ev);
+    votes.push({
+      id: 'research_ev',
+      name: 'Porteiro de Preço & Payout Deriv (Sem Voto)',
+      shortName: 'Porteiro Preço',
+      role: 'arbiter',
+      correlationGroup: 'arbiter',
+      vote: 'neutral', // NUNCA copia direção nem infla quórum
+      confidence: 0,
+      baseWeight: 0,
+      adaptiveMultiplier,
+      effectiveWeight: 0,
+      score: 0,
+      status,
+      championTag,
+      rationale,
+    });
+  }
+
+  const hardVetoVote = votes.find((v) => v.status === 'veto') ?? null;
+
+  // Veredito final — aplica o mesmo portão de score mínimo (DEMO livre, Real com piso/regras)
   let verdict: ArenaRoundResult['verdict'] = 'WAIT';
-  let verdictReason = 'Aguardando alinhamento entre os motores.';
+  let verdictReason = 'Aguardando alinhamento entre os grupos independentes.';
 
   if (hardVetoVote) {
     verdict = 'VETO';
     verdictReason = `${hardVetoVote.shortName} vetou: ${hardVetoVote.rationale}`;
   } else if (winningDir === 'neutral' || quorumCount < arenaConfig.minQuorum) {
     verdict = 'WAIT';
-    verdictReason = `Quórum insuficiente (${quorumCount}/${arenaConfig.minQuorum} motores alinhados).`;
+    verdictReason = `Quórum independente insuficiente (${quorumCount}/${arenaConfig.minQuorum} grupos alinhados; ${rawAgreeingVoters} motores).`;
   } else if (consensusPct < arenaConfig.minConsensusPct) {
     verdict = 'WAIT';
     verdictReason = `Consenso em ${consensusPct}% (mínimo configurado: ${arenaConfig.minConsensusPct}%).`;
+  } else if (!executionPlan.ready) {
+    verdict = 'WAIT';
+    verdictReason = executionPlan.gateReason;
   } else {
     verdict = 'EXECUTE';
-    verdictReason = `Consenso ${consensusPct}% (${quorumCount}/5 motores) em ${winningDir === 'rise' ? 'ALTA' : 'QUEDA'} · ${executionPlan.contractType} ${executionPlan.horizonLabel}.`;
+    verdictReason = `Consenso ${consensusPct}% (${quorumCount}/${independentGroupTotal} grupos · ${rawAgreeingVoters} motores) em ${winningDir === 'rise' ? 'ALTA' : 'QUEDA'} · ${executionPlan.contractType} ${executionPlan.horizonLabel} · ${executionPlan.expectedCostLabel}.`;
   }
 
   return {
@@ -705,7 +917,9 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
     direction: winningDir,
     consensusPct,
     quorumCount,
-    activeVoters: riseCount + fallCount,
+    independentGroupTotal,
+    rawAgreeingVoters,
+    activeVoters: rawRiseCount + rawFallCount,
     verdict,
     verdictReason,
     winningEngine: winningEngineVote?.id ?? null,
@@ -713,6 +927,7 @@ export function resolveArenaConsensus(input: EvaluateArenaInput): ArenaRoundResu
     recommendedAsset: topCandidate,
     votes,
     executionPlan,
+    specialistSummary,
     liveQuote,
   };
 }

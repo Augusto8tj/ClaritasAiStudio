@@ -11,6 +11,10 @@ import type {
   QuantRiskPolicy,
   ScalpPolicy,
 } from '@/features/trading/services/quant-strike-orchestrator';
+import { wilsonInterval } from '@/features/trading/services/leadlag-backtest';
+
+/** Mínimo estatístico por grupo para recomendar qualquer ajuste automático de parâmetros. */
+export const MIN_RECOMMENDATION_SAMPLE = 100;
 
 export type QuantTradeOrigin =
   | 'auto_arena'
@@ -109,6 +113,9 @@ export interface QuantStudySummary {
   wins: number;
   losses: number;
   winRatePct: number;
+  wilson95LowerPct: number;
+  wilson95UpperPct: number;
+  recommendationEligible: boolean;
   netPnl: number;
   grossProfit: number;
   grossLoss: number;
@@ -390,28 +397,38 @@ export function computeQuantStudySummary(
     (k) => k
   );
 
-  // Insights práticos de calibragem baseados em dados reais da sessão
+  // Intervalo de Wilson 95% global da sessão
+  const [wilsonLow, wilsonHigh] = wilsonInterval(wins.length, settled.length, 1.96);
+  const wilson95LowerPct = Number((wilsonLow * 100).toFixed(1));
+  const wilson95UpperPct = Number((wilsonHigh * 100).toFixed(1));
+  const recommendationEligible = settled.length >= MIN_RECOMMENDATION_SAMPLE;
+
+  // Insights práticos de calibragem — nunca recomendar ajuste com menos de 100 amostras por grupo
   const tuningInsights: string[] = [];
-  if (settled.length < 3) {
+  if (!recommendationEligible) {
     tuningInsights.push(
-      'Execute pelo menos 3 a 5 operações liquidadas para gerar diagnósticos estatísticos de calibragem por regime, motor e MFE/MAE.'
+      `Amostra insuficiente para recomendações de ajuste (${settled.length}/${MIN_RECOMMENDATION_SAMPLE} operações liquidadas; IC Wilson 95%: ${wilson95LowerPct.toFixed(1)}%–${wilson95UpperPct.toFixed(1)}%). Aguarde pelo menos ${MIN_RECOMMENDATION_SAMPLE} amostras por grupo antes de alterar consenso, quórum ou scalp.`
     );
   } else {
-    if (avgMfeOnLossesPct >= 12 && avgMfeOnLossesPct < scalpPolicy.takeProfitPct) {
+    if (
+      losses.length >= MIN_RECOMMENDATION_SAMPLE &&
+      avgMfeOnLossesPct >= 12 &&
+      avgMfeOnLossesPct < scalpPolicy.takeProfitPct
+    ) {
       tuningInsights.push(
-        `Perdas chegaram a ficar +${avgMfeOnLossesPct.toFixed(1)}% positivas (MFE médio) antes de virar. Reduzir "Arma Trailing" para ~${Math.max(8, Math.round(avgMfeOnLossesPct * 0.8))}% pode proteger esses lucros no Auto-Scalp.`
+        `Perdas (${losses.length} ops) chegaram a ficar +${avgMfeOnLossesPct.toFixed(1)}% positivas (MFE médio) antes de virar. Avalie reduzir "Arma Trailing" para ~${Math.max(8, Math.round(avgMfeOnLossesPct * 0.8))}% no Auto-Scalp.`
       );
     }
     const worstRegime = [...byRegime]
-      .filter((r) => r.key !== 'UNKNOWN' && r.trades >= 2 && r.netPnl < 0)
+      .filter((r) => r.key !== 'UNKNOWN' && r.trades >= MIN_RECOMMENDATION_SAMPLE && r.netPnl < 0)
       .sort((a, b) => a.netPnl - b.netPnl)[0];
     if (worstRegime) {
       tuningInsights.push(
-        `Regime "${worstRegime.label}" acumula ${worstRegime.winRatePct.toFixed(0)}% de acerto (${worstRegime.netPnl.toFixed(2)} USD em ${worstRegime.trades} ops). Avalie subir Consenso Mínimo acima de ${arenaConfig.minConsensusPct}% ou Quórum para ${Math.min(5, arenaConfig.minQuorum + 1)}/5.`
+        `Regime "${worstRegime.label}" acumula ${worstRegime.winRatePct.toFixed(0)}% de acerto (${worstRegime.netPnl.toFixed(2)} USD em ${worstRegime.trades} ops). Avalie subir Consenso Mínimo acima de ${arenaConfig.minConsensusPct}% ou restringir entradas neste regime.`
       );
     }
     const bestRegime = [...byRegime]
-      .filter((r) => r.key !== 'UNKNOWN' && r.trades >= 2 && r.netPnl > 0)
+      .filter((r) => r.key !== 'UNKNOWN' && r.trades >= MIN_RECOMMENDATION_SAMPLE && r.netPnl > 0)
       .sort((a, b) => b.netPnl - a.netPnl)[0];
     if (bestRegime) {
       tuningInsights.push(
@@ -420,11 +437,11 @@ export function computeQuantStudySummary(
     }
     if (expectancyUsd > 0 && profitFactor >= 1.2) {
       tuningInsights.push(
-        `Expectativa positiva de +$${expectancyUsd.toFixed(2)} por ordem (Profit Factor ${profitFactor.toFixed(2)}). Mantenha o controle de risco atual e monitore amostra maior antes de escalar stake.`
+        `Expectativa positiva de +$${expectancyUsd.toFixed(2)} por ordem (Profit Factor ${profitFactor.toFixed(2)}, IC Wilson 95%: ${wilson95LowerPct.toFixed(1)}%–${wilson95UpperPct.toFixed(1)}%). Confirme fora da amostra antes de escalar stake.`
       );
     } else if (expectancyUsd < 0) {
       tuningInsights.push(
-        `Expectativa negativa ($${expectancyUsd.toFixed(2)}/ordem). Sugestão: testar filtro de EV Mínimo mais rígido ou ativar rotação automática de ativo na Auto-Arena.`
+        `Expectativa negativa ($${expectancyUsd.toFixed(2)}/ordem em ${settled.length} ops; IC Wilson 95%: ${wilson95LowerPct.toFixed(1)}%–${wilson95UpperPct.toFixed(1)}%). Mantenha em modo sombra/DEMO até existir evidência estatística acima do breakeven.`
       );
     }
   }
@@ -436,6 +453,9 @@ export function computeQuantStudySummary(
     wins: wins.length,
     losses: losses.length,
     winRatePct: Number(winRatePct.toFixed(1)),
+    wilson95LowerPct,
+    wilson95UpperPct,
+    recommendationEligible,
     netPnl: Number(netPnl.toFixed(2)),
     grossProfit: Number(grossProfit.toFixed(2)),
     grossLoss: Number(grossLoss.toFixed(2)),
@@ -498,6 +518,7 @@ export function buildStudyReportMarkdown(params: {
   lines.push('|---|---:|');
   lines.push(`| Operações Liquidadas (Abertas) | ${summary.settledTrades} (${summary.openTrades}) |`);
   lines.push(`| Ganhos / Perdas | ${summary.wins}V / ${summary.losses}D (${summary.winRatePct.toFixed(1)}%) |`);
+  lines.push(`| Intervalo de Wilson (95%) | ${summary.wilson95LowerPct.toFixed(1)}% – ${summary.wilson95UpperPct.toFixed(1)}% |`);
   lines.push(`| P&L Líquido | ${summary.netPnl >= 0 ? '+' : ''}$${summary.netPnl.toFixed(2)} |`);
   lines.push(`| Profit Factor | ${summary.profitFactor.toFixed(2)} |`);
   lines.push(`| Expectancy por Ordem | ${summary.expectancyUsd >= 0 ? '+' : ''}$${summary.expectancyUsd.toFixed(2)} |`);
@@ -520,11 +541,12 @@ export function buildStudyReportMarkdown(params: {
   lines.push('| Motor | Acertos | Erros | Assertividade |');
   lines.push('|---|---:|---:|---:|');
   const engineLabels: Record<ArenaEngineId, string> = {
+    specialists_council: 'Conselho dos 12 Especialistas',
     hf_ensemble: 'HF Strike Ensemble',
     microstructure: 'Microestrutura & Regime',
     backtest_arena: 'Torneio de Backtesting',
     radar_forex: 'Radar Multi-Ativos & Forex',
-    research_ev: 'Pesquisa & Árbitro EV',
+    research_ev: 'Pesquisa & Porteiro de Preço',
   };
   for (const [id, perf] of Object.entries(arenaPerformance) as [ArenaEngineId, { wins: number; losses: number }][]) {
     const total = perf.wins + perf.losses;

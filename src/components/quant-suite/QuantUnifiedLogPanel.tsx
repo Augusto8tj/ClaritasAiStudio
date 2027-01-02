@@ -74,11 +74,12 @@ const EVENT_KIND_LABELS: Record<QuantAuditEventKind, string> = {
 };
 
 const ENGINE_LABELS: Record<ArenaEngineId, string> = {
+  specialists_council: 'Conselho dos 12 Especialistas',
   hf_ensemble: 'HF Strike (8 Estratégias)',
   microstructure: 'Microestrutura & Regime',
   backtest_arena: 'Torneio de Backtesting',
   radar_forex: 'Radar Multi-Ativos & Forex',
-  research_ev: 'Pesquisa & Árbitro EV',
+  research_ev: 'Pesquisa & Porteiro de Preço',
 };
 
 function formatUsd(val: number, signed = false): string {

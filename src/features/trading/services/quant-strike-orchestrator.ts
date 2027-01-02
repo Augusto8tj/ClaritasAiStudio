@@ -8,7 +8,98 @@
  * travas rígidas de gestão de risco (especialmente em conta Real).
  */
 
-import type { CandleData, DurationLimits, DurationUnit, TickData } from '@/lib/types';
+import type { CandleData, DurationLimits, DurationUnit, Operation, TickData } from '@/lib/types';
+import { wilsonInterval } from '@/features/trading/services/leadlag-backtest';
+import { evaluateGoLiveGate, type GoLiveStatus } from '@/features/trading/services/go-live-gate';
+import type { RuleEdgeStats } from '@/features/trading/types/council';
+
+export const DEFAULT_MIN_EV_SAMPLE = 30;
+export const DEFAULT_REAL_GO_LIVE_MIN_SAMPLE = 200;
+export const DEFAULT_BINARY_PAYOUT_RATIO = 0.89;
+export const DEFAULT_SESSION_TIMEZONE = 'America/Sao_Paulo';
+export const EXPECTED_COST_DISCLAIMER = 'sem vantagem comprovada · custo esperado desta ordem';
+
+/**
+ * Custo esperado honesto para Rise/Fall assumindo p = 0,50 (sem vantagem comprovada):
+ * Custo = stake * (1 - 0,5 * (1 + payoutRatio))
+ */
+export function computeExpectedOrderCost(
+  stakeUsd: number,
+  payoutRatio: number = DEFAULT_BINARY_PAYOUT_RATIO
+): number {
+  const safeStake = Math.max(0, Number.isFinite(stakeUsd) ? stakeUsd : 0);
+  const safePayout = Math.max(0, Number.isFinite(payoutRatio) ? payoutRatio : DEFAULT_BINARY_PAYOUT_RATIO);
+  return Math.max(0, safeStake * (1 - 0.5 * (1 + safePayout)));
+}
+
+export function formatExpectedOrderCostNotice(
+  stakeUsd: number,
+  payoutRatio: number = DEFAULT_BINARY_PAYOUT_RATIO
+): string {
+  const cost = computeExpectedOrderCost(stakeUsd, payoutRatio);
+  const payoutPct = (payoutRatio * 100).toFixed(1);
+  return `${EXPECTED_COST_DISCLAIMER}: -$${cost.toFixed(3)} (stake $${stakeUsd.toFixed(2)} · payout ${payoutPct}%)`;
+}
+
+export interface HorizonPayoutQuote {
+  horizonId: string;
+  duration: number;
+  durationUnit: DurationUnit;
+  payoutPct: number;
+  askPrice: number;
+  proposalId?: string;
+  valid: boolean;
+}
+
+/**
+ * Compara cotações reais (`proposal`) entre durações aceitas e seleciona a de maior payout.
+ */
+export function selectBestHorizonByPayout(
+  quotes: HorizonPayoutQuote[],
+  options?: { minPayoutPct?: number; enforceFloor?: boolean }
+): HorizonPayoutQuote | null {
+  const minFloor = options?.minPayoutPct ?? 0;
+  const enforceFloor = Boolean(options?.enforceFloor);
+
+  const eligible = quotes.filter((q) => {
+    if (!q.valid || !Number.isFinite(q.payoutPct) || q.payoutPct <= 0) return false;
+    if (enforceFloor && q.payoutPct < minFloor) return false;
+    return true;
+  });
+
+  if (eligible.length === 0) return null;
+  return eligible.reduce((best, curr) => (curr.payoutPct > best.payoutPct ? curr : best), eligible[0]);
+}
+
+export function isSessionEndTimeReached(
+  sessionEndTimeLocal: string | undefined,
+  now: Date = new Date(),
+  timeZone: string = DEFAULT_SESSION_TIMEZONE
+): boolean {
+  if (!sessionEndTimeLocal || !/^\d{1,2}:\d{2}$/.test(sessionEndTimeLocal.trim())) return false;
+  const [targetH, targetM] = sessionEndTimeLocal.trim().split(':').map((n) => parseInt(n, 10));
+  if (!Number.isFinite(targetH) || !Number.isFinite(targetM)) return false;
+
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const curH = parseInt(parts.find((p) => p.type === 'hour')?.value ?? '0', 10);
+  const curM = parseInt(parts.find((p) => p.type === 'minute')?.value ?? '0', 10);
+  return curH * 60 + curM >= targetH * 60 + targetM;
+}
+
+export interface ShadowEvidenceInput {
+  wins: number;
+  total: number;
+  pnl?: number;
+  payoutRatio?: number;
+  minSample?: number;
+  sourceLabel?: string;
+}
 
 export type ExecutionWindowMode = 'auto' | 'ticks_5_10' | 'timed_15s_15m';
 export type ContractSelectionMode = 'auto' | 'rise_fall' | 'multiplier' | 'reset';
@@ -76,19 +167,26 @@ export interface MicrostructureSnapshot {
 export interface QuantStrikeSignalInput {
   direction: 'rise' | 'fall';
   confidence: number;
+  score?: number;
   strategyName?: string;
   recommendedDurationSec?: number;
+  recommendedDuration?: number;
+  recommendedDurationUnit?: DurationUnit;
 }
 
 export interface QuantRiskPolicy {
   stakeUsd: number;
   maxDailyLossUsd: number;
   dailyProfitTargetUsd: number;
+  maxDailyOrders: number;
   maxConsecutiveLosses: number;
   maxConcurrentTrades: number;
   cooldownSeconds: number;
   minConfidence: number;
+  minScore: number;
   minEvPct: number;
+  minPayoutPct: number;
+  sessionEndTimeLocal: string;
   windowMode: ExecutionWindowMode;
   contractMode: ContractSelectionMode;
   preferScalpable: boolean;
@@ -119,7 +217,18 @@ export interface QuantExecutionPlan {
   durationUnit: DurationUnit;
   multiplier?: number;
   confidence: number;
-  estimatedWinProb: number;
+  /** Score técnico (0..100) — NÃO é probabilidade de ganho. */
+  score: number;
+  /** Sempre null sem evidência externa verificada (nunca sai de heurística). */
+  estimatedWinProb: number | null;
+  evCalibrated: boolean;
+  evStatus: 'calibrated' | 'uncalibrated';
+  evLabel: string;
+  expectedOrderCostUsd: number;
+  expectedCostLabel: string;
+  wilsonLowerProb: number | null;
+  wilsonUpperProb: number | null;
+  evidenceSampleSize: number;
   scalpable: boolean;
   maxHoldSeconds: number;
   regime: QuantRegime;
@@ -166,11 +275,15 @@ export const DEFAULT_QUANT_RISK_POLICY: QuantRiskPolicy = {
   stakeUsd: 1,
   maxDailyLossUsd: 15,
   dailyProfitTargetUsd: 25,
+  maxDailyOrders: 40,
   maxConsecutiveLosses: 3,
   maxConcurrentTrades: 1,
   cooldownSeconds: 20,
-  minConfidence: 68,
-  minEvPct: 1.5,
+  minConfidence: 60,
+  minScore: 60,
+  minEvPct: 0,
+  minPayoutPct: 82,
+  sessionEndTimeLocal: '23:30',
   windowMode: 'auto',
   contractMode: 'auto',
   preferScalpable: true,
@@ -494,17 +607,21 @@ export function buildExecutionPlan(args: {
   risk: QuantRiskPolicy;
   scalp: ScalpPolicy;
   promotedEdge?: PromotedResearchEdge | null;
+  shadowEvidence?: ShadowEvidenceInput | null;
+  payoutRatio?: number;
 }): QuantExecutionPlan {
-  const { symbol, signal, micro, capabilities, risk, scalp, promotedEdge } = args;
+  const { symbol, signal, micro, capabilities, risk, scalp, promotedEdge, shadowEvidence } = args;
+  const effectivePayout =
+    args.payoutRatio ?? shadowEvidence?.payoutRatio ?? DEFAULT_BINARY_PAYOUT_RATIO;
 
   const hasMatchingEdge =
     promotedEdge &&
     promotedEdge.symbol.replace(/^frx/i, '').toUpperCase() ===
       symbol.replace(/^frx/i, '').toUpperCase();
 
-  // 1. Determinar direção e confiança combinando HF + Microestrutura + Edge Promovido
+  // 1. Determinar direção e score técnico (NUNCA apresentado como probabilidade de ganho)
   let direction: 'rise' | 'fall' = signal?.direction ?? (micro.tickDirection === 'fall' ? 'fall' : 'rise');
-  let confidence = signal?.confidence ?? 0;
+  let score = signal?.score ?? signal?.confidence ?? 0;
   let edgeSource: QuantExecutionPlan['edgeSource'] = 'live_hf';
 
   if (signal && hasMatchingEdge && promotedEdge) {
@@ -512,35 +629,50 @@ export function buildExecutionPlan(args: {
       promotedEdge.directionBias === 'both' ||
       promotedEdge.directionBias === signal.direction;
     if (edgeAgrees) {
-      confidence = Math.min(96, signal.confidence + Math.min(10, Math.max(3, promotedEdge.evPct * 1.4)));
+      score = Math.min(96, score + Math.min(10, Math.max(3, promotedEdge.evPct * 1.4)));
       edgeSource = 'hybrid_confluence';
     } else {
-      confidence = Math.max(0, signal.confidence - 14);
+      score = Math.max(0, score - 14);
     }
   } else if (!signal && hasMatchingEdge && promotedEdge && promotedEdge.directionBias !== 'both') {
-    // Se existe edge promovido com viés direcional e microestrutura confirma
     const microConfirms =
       (promotedEdge.directionBias === 'rise' && (micro.tickImpulseZ > 0.6 || micro.rsi14 < 38)) ||
       (promotedEdge.directionBias === 'fall' && (micro.tickImpulseZ < -0.6 || micro.rsi14 > 62));
     if (microConfirms) {
       direction = promotedEdge.directionBias;
-      confidence = Math.min(86, Math.round(promotedEdge.winRate * 100) + 12);
+      score = Math.min(86, Math.round(promotedEdge.winRate * 100) + 12);
       edgeSource = 'promoted_research';
     }
   }
 
-  // Fallback de sinal de microestrutura puro (apenas para leitura no card — gate de confiança continua protegendo)
-  if (!signal && confidence === 0 && micro.tickDirection !== 'neutral' && Math.abs(micro.tickImpulseZ) >= 1.45) {
+  if (!signal && score === 0 && micro.tickDirection !== 'neutral' && Math.abs(micro.tickImpulseZ) >= 1.45) {
     direction = micro.tickDirection;
-    confidence = Math.min(72, Math.round(52 + Math.abs(micro.tickImpulseZ) * 8));
+    score = Math.min(72, Math.round(52 + Math.abs(micro.tickImpulseZ) * 8));
   }
 
-  // Probabilidade estimada conservadora (evita superestimação irreal)
-  const baseProbFromConf = 0.49 + Math.min(0.14, Math.max(0, (confidence - 55) * 0.0032));
-  const estimatedWinProb =
-    hasMatchingEdge && promotedEdge
-      ? Math.min(0.68, Math.max(0.5, (baseProbFromConf + promotedEdge.winRate) / 2))
-      : baseProbFromConf;
+  const confidence = Math.round(score);
+
+  // Estatísticas informativas do ledger de sombra (sem heurística de probabilidade)
+  const minSample = Math.max(1, shadowEvidence?.minSample ?? DEFAULT_MIN_EV_SAMPLE);
+  let evidenceWins = 0;
+  let evidenceTotal = 0;
+  if (shadowEvidence && Number.isFinite(shadowEvidence.total) && shadowEvidence.total > 0) {
+    evidenceTotal = Math.floor(shadowEvidence.total);
+    evidenceWins = Math.max(0, Math.min(evidenceTotal, Math.round(shadowEvidence.wins)));
+  }
+
+  const evCalibrated = evidenceTotal >= minSample;
+  let wilsonLowerProb: number | null = null;
+  let wilsonUpperProb: number | null = null;
+  if (evCalibrated) {
+    const [lower, upper] = wilsonInterval(evidenceWins, evidenceTotal, 1.96);
+    wilsonLowerProb = Number(lower.toFixed(4));
+    wilsonUpperProb = Number(upper.toFixed(4));
+  }
+
+  const expectedOrderCostUsd = computeExpectedOrderCost(risk.stakeUsd, effectivePayout);
+  const expectedCostLabel = formatExpectedOrderCostNotice(risk.stakeUsd, effectivePayout);
+  const evLabel = expectedCostLabel;
 
   // 2. Determinar janela de duração (5–10 ticks OU 15s–15m)
   const canTicks =
@@ -569,11 +701,27 @@ export function buildExecutionPlan(args: {
   let maxHoldSeconds = Math.min(900, Math.max(15, scalp.maxMultiplierHoldSec));
   const reasons: string[] = [];
 
-  // Escolha automática do tipo de contrato
+  // Preferência explícita vinda do consenso dos 12 Especialistas (ex: 5t, 7t, 10t, 15s, 30s, 60s, 2m...)
+  const explicitUnit = signal?.recommendedDurationUnit;
+  const explicitDur = signal?.recommendedDuration;
+  const hasExplicitTickHorizon =
+    explicitUnit === 't' &&
+    typeof explicitDur === 'number' &&
+    canTicks &&
+    capabilities.ticksRange !== null &&
+    explicitDur >= capabilities.ticksRange.min &&
+    explicitDur <= capabilities.ticksRange.max;
+  const hasExplicitTimedHorizon =
+    (explicitUnit === 's' || explicitUnit === 'm') &&
+    typeof explicitDur === 'number' &&
+    canTimed;
+
   const wantsMultiplier =
+    !hasExplicitTickHorizon &&
     capabilities.supportsMultiplier &&
     (risk.contractMode === 'multiplier' ||
       (risk.contractMode === 'auto' &&
+        !hasExplicitTimedHorizon &&
         (!capabilities.supportsRiseFall ||
           (risk.preferScalpable &&
             scalp.enabled &&
@@ -582,10 +730,14 @@ export function buildExecutionPlan(args: {
 
   const wantsReset =
     !wantsMultiplier &&
+    !hasExplicitTickHorizon &&
     capabilities.supportsReset &&
     canTimed &&
     (risk.contractMode === 'reset' ||
-      (risk.contractMode === 'auto' && micro.regime === 'STEADY_TREND' && micro.kaufmanER > 0.42));
+      (risk.contractMode === 'auto' &&
+        !hasExplicitTimedHorizon &&
+        micro.regime === 'STEADY_TREND' &&
+        micro.kaufmanER > 0.42));
 
   if (wantsMultiplier) {
     contractType = direction === 'rise' ? 'MULTUP' : 'MULTDOWN';
@@ -593,11 +745,56 @@ export function buildExecutionPlan(args: {
     duration = 0;
     durationUnit = 'm';
     scalable = true;
-    // Teto rígido de 15 minutos (900s) conforme especificação
     const researchSec = hasMatchingEdge && promotedEdge ? promotedEdge.recommendedMinutes * 60 : scalp.maxMultiplierHoldSec;
     maxHoldSeconds = Math.min(900, Math.max(30, researchSec));
     reasons.push(
-      `Multiplier x${multiplier} selecionado para capturar tendência forte (${micro.regime}) com saída instantânea por scalp (teto ${Math.round(maxHoldSeconds / 60)} min).`
+      `Multiplier x${multiplier} selecionado para tendência (${micro.regime}) com saída por scalp (teto ${Math.round(maxHoldSeconds / 60)} min).`
+    );
+  } else if (hasExplicitTickHorizon && explicitDur && capabilities.ticksRange) {
+    contractType = direction === 'rise' ? 'CALL' : 'PUT';
+    duration = Math.max(
+      Math.max(5, capabilities.ticksRange.min),
+      Math.min(10, capabilities.ticksRange.max, Math.round(explicitDur))
+    );
+    durationUnit = 't';
+    scalable = false;
+    maxHoldSeconds = Math.round(duration * 2);
+    reasons.push(`Micro-contrato de ${duration} ticks definido pelo consenso dos especialistas.`);
+  } else if (hasExplicitTimedHorizon && explicitDur && explicitUnit) {
+    contractType = wantsReset
+      ? direction === 'rise'
+        ? 'RESETCALL'
+        : 'RESETPUT'
+      : direction === 'rise'
+        ? 'CALL'
+        : 'PUT';
+    const desiredSec = explicitUnit === 'm' ? explicitDur * 60 : explicitDur;
+    if (desiredSec < 60 && canSeconds && capabilities.secondsRange) {
+      durationUnit = 's';
+      duration = Math.max(
+        Math.max(15, capabilities.secondsRange.min),
+        Math.min(59, capabilities.secondsRange.max, desiredSec)
+      );
+      maxHoldSeconds = duration;
+    } else if (canMinutes && capabilities.minutesRange) {
+      durationUnit = 'm';
+      const targetMin = Math.max(1, Math.min(15, Math.round(desiredSec / 60)));
+      duration = Math.max(
+        capabilities.minutesRange.min,
+        Math.min(15, capabilities.minutesRange.max, targetMin)
+      );
+      maxHoldSeconds = duration * 60;
+    } else if (canSeconds && capabilities.secondsRange) {
+      durationUnit = 's';
+      duration = Math.max(
+        Math.max(15, capabilities.secondsRange.min),
+        Math.min(900, capabilities.secondsRange.max, desiredSec)
+      );
+      maxHoldSeconds = duration;
+    }
+    scalable = true;
+    reasons.push(
+      `Micro-contrato ${duration}${durationUnit} definido pelo consenso dos especialistas.`
     );
   } else {
     contractType = wantsReset
@@ -608,7 +805,6 @@ export function buildExecutionPlan(args: {
         ? 'CALL'
         : 'PUT';
 
-    // Seleciona duração entre 5-10 ticks ou 15s-15m
     const useTicks =
       canTicks &&
       !wantsReset &&
@@ -616,9 +812,7 @@ export function buildExecutionPlan(args: {
         (risk.windowMode === 'auto' &&
           !risk.preferScalpable &&
           Math.abs(micro.tickImpulseZ) >= 1.55) ||
-        (risk.windowMode === 'auto' &&
-          !canTimed &&
-          canTicks) ||
+        (risk.windowMode === 'auto' && !canTimed && canTicks) ||
         (risk.windowMode === 'auto' &&
           micro.regime === 'IMPULSE_TREND' &&
           Math.abs(micro.tickImpulseZ) >= 1.85 &&
@@ -634,10 +828,9 @@ export function buildExecutionPlan(args: {
       scalable = false;
       maxHoldSeconds = Math.round(duration * 2);
       reasons.push(
-        `Explosão de micro-impulso (Z=${micro.tickImpulseZ.toFixed(2)}): minicontrato rápido de ${duration} ticks.`
+        `Micro-impulso (Z=${micro.tickImpulseZ.toFixed(2)}): micro-contrato de ${duration} ticks.`
       );
     } else if (canTimed) {
-      // Escolhe entre 15s..59s (se suportado e regime ágil) ou 1m..15m (máximo 15 minutos)
       let desiredSec = hasMatchingEdge && promotedEdge
         ? Math.min(900, Math.max(60, Math.round(promotedEdge.recommendedMinutes * 60)))
         : micro.regime === 'IMPULSE_TREND'
@@ -678,7 +871,7 @@ export function buildExecutionPlan(args: {
 
       scalable = true;
       reasons.push(
-        `${wantsReset ? 'Reset' : 'Rise/Fall'} de ${duration}${durationUnit} compatível com a corretora e habilitado para saída antecipada no scalp.`
+        `${wantsReset ? 'Reset' : 'Rise/Fall'} de ${duration}${durationUnit} compatível com a corretora.`
       );
     } else if (canTicks && capabilities.ticksRange) {
       durationUnit = 't';
@@ -691,27 +884,22 @@ export function buildExecutionPlan(args: {
     }
   }
 
-  if (hasMatchingEdge && promotedEdge) {
-    reasons.push(
-      `Reforçado por pesquisa validada (${promotedEdge.ruleLabel} · EV ${promotedEdge.evPct >= 0 ? '+' : ''}${promotedEdge.evPct.toFixed(1)}%).`
-    );
-  }
-
   const hasValidBrokerContract =
     (contractType.startsWith('MULT') && capabilities.supportsMultiplier) ||
     (contractType.startsWith('RESET') && capabilities.supportsReset && canTimed) ||
     ((contractType === 'CALL' || contractType === 'PUT') && (canTicks || canTimed));
 
+  const requiredScore = Math.max(risk.minScore ?? 0, risk.minConfidence ?? 0);
   let ready = true;
-  let gateReason = 'Sinal aprovado para execução.';
+  let gateReason = `Sinal pronto · ${expectedCostLabel}`;
 
   if (!hasValidBrokerContract) {
     ready = false;
     gateReason = 'Este ativo não oferece contrato compatível na janela de 5–10 ticks ou 15s–15m agora.';
-  } else if (confidence < risk.minConfidence) {
+  } else if (score < requiredScore) {
     ready = false;
-    gateReason = `Confiança atual (${confidence.toFixed(0)}%) abaixo do mínimo exigido (${risk.minConfidence}%).`;
-  } else if (micro.regime === 'COMPRESSION' && !hasMatchingEdge) {
+    gateReason = `Score atual (${score.toFixed(0)}) abaixo do score mínimo exigido (${requiredScore}).`;
+  } else if (micro.regime === 'COMPRESSION' && !hasMatchingEdge && !signal) {
     ready = false;
     gateReason = 'Mercado em compressão lateral sem rompimento confirmado.';
   }
@@ -730,7 +918,16 @@ export function buildExecutionPlan(args: {
     durationUnit,
     multiplier,
     confidence,
-    estimatedWinProb,
+    score: Math.round(score),
+    estimatedWinProb: null,
+    evCalibrated,
+    evStatus: evCalibrated ? 'calibrated' : 'uncalibrated',
+    evLabel,
+    expectedOrderCostUsd,
+    expectedCostLabel,
+    wilsonLowerProb,
+    wilsonUpperProb,
+    evidenceSampleSize: evidenceTotal,
     scalpable: scalable,
     maxHoldSeconds,
     regime: micro.regime,
@@ -741,26 +938,42 @@ export function buildExecutionPlan(args: {
 }
 
 /**
- * Avalia cotação real (`proposal`) da Deriv antes de disparar ordem automática.
+ * Avalia cotação real (`proposal`) da Deriv:
+ * - Em DEMO (`enforcePayoutFloor: false`): registra o payout e o custo esperado, liberando o disparo.
+ * - Em Real (`enforcePayoutFloor: true`): recusa cotação abaixo de `minPayoutPct`.
  */
 export function evaluateProposalEv(args: {
   proposalResponse: any;
   stake: number;
-  estimatedWinProb: number;
   contractType: SupportedQuantContract;
+  estimatedWinProb?: number | null;
+  evCalibrated?: boolean;
+  minPayoutPct?: number;
+  enforcePayoutFloor?: boolean;
 }): {
   valid: boolean;
+  calibrated: boolean;
   payoutPct: number;
-  evPct: number;
+  evPct: number | null;
+  expectedCostUsd: number;
   askPrice: number;
   reason: string;
 } {
-  const { proposalResponse, stake, estimatedWinProb, contractType } = args;
+  const {
+    proposalResponse,
+    stake,
+    contractType,
+    minPayoutPct = 0,
+    enforcePayoutFloor = false,
+  } = args;
+
   if (!proposalResponse || proposalResponse.error || !proposalResponse.proposal) {
     return {
       valid: false,
+      calibrated: false,
       payoutPct: 0,
-      evPct: -100,
+      evPct: null,
+      expectedCostUsd: computeExpectedOrderCost(stake, DEFAULT_BINARY_PAYOUT_RATIO),
       askPrice: stake,
       reason: proposalResponse?.error?.message || 'Cotação indisponível na Deriv.',
     };
@@ -772,17 +985,18 @@ export function evaluateProposalEv(args: {
   if (contractType.startsWith('MULT')) {
     const commission = Number(prop.commission) || 0;
     const costPct = askPrice > 0 ? (commission / askPrice) * 100 : 0;
-    // Para Multipliers, avaliamos edge líquido contra comissão de abertura
-    const edgeApproxPct = (estimatedWinProb - 0.5) * 200 - costPct;
+    const payoutPct = Math.max(0, 100 - costPct);
+    const valid = !enforcePayoutFloor || costPct <= 6;
     return {
-      valid: costPct <= 6,
-      payoutPct: Math.max(0, 100 - costPct),
-      evPct: edgeApproxPct,
+      valid,
+      calibrated: false,
+      payoutPct,
+      evPct: null,
+      expectedCostUsd: commission,
       askPrice,
-      reason:
-        costPct <= 6
-          ? `Multiplier cotado (comissão ${costPct.toFixed(2)}%).`
-          : `Comissão elevada (${costPct.toFixed(2)}%) para scalp.`,
+      reason: valid
+        ? `Multiplier cotado (comissão ${costPct.toFixed(2)}% · ${EXPECTED_COST_DISCLAIMER}).`
+        : `Comissão elevada (${costPct.toFixed(2)}%) acima do limite.`,
     };
   }
 
@@ -790,25 +1004,289 @@ export function evaluateProposalEv(args: {
   const netProfit = Math.max(0, payout - askPrice);
   const payoutRatio = askPrice > 0 ? netProfit / askPrice : 0;
   const payoutPct = payoutRatio * 100;
-  const evRatio = estimatedWinProb * payoutRatio - (1 - estimatedWinProb);
-  const evPct = evRatio * 100;
+  const expectedCostUsd = computeExpectedOrderCost(askPrice, payoutRatio);
+  const meetsFloor = !enforcePayoutFloor || payoutPct >= minPayoutPct;
 
   return {
-    valid: payoutPct >= 55,
+    valid: payout > 0 && meetsFloor,
+    calibrated: false,
     payoutPct,
-    evPct,
+    evPct: null,
+    expectedCostUsd,
     askPrice,
-    reason: `Payout ao vivo ${payoutPct.toFixed(1)}% · EV estimado ${evPct >= 0 ? '+' : ''}${evPct.toFixed(2)}%.`,
+    reason: meetsFloor
+      ? `Payout ao vivo ${payoutPct.toFixed(1)}% · ${formatExpectedOrderCostNotice(askPrice, payoutRatio)}`
+      : `Payout ao vivo (${payoutPct.toFixed(1)}%) abaixo do piso da sessão Real (${minPayoutPct}%).`,
   };
 }
 
 /**
- * Decide em tempo real se um contrato aberto vendável deve sair antecipadamente no scalp.
+ * Formata uma data no fuso explícito da sessão (padrão: America/Sao_Paulo),
+ * evitando o reset indevido às 21h de Brasília causado por UTC (`toISOString().slice(0, 10)`).
+ */
+export function getSessionDateKey(
+  dateInput: Date | string | number,
+  timeZone: string = DEFAULT_SESSION_TIMEZONE
+): string {
+  const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(date.getTime())) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  }
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+export interface QuantSessionStats {
+  todayPnl: number;
+  consecutiveLosses: number;
+  todayTrades: number;
+  openTrades: number;
+  sessionDateKey: string;
+  timeZone: string;
+}
+
+/**
+ * Calcula estatísticas da sessão diária (stop diário e perdas consecutivas)
+ * respeitando o fuso horário explícito da sessão.
+ */
+export function computeQuantSessionStats(
+  operations: Operation[],
+  options?: { now?: Date | number; timeZone?: string }
+): QuantSessionStats {
+  const timeZone = options?.timeZone || DEFAULT_SESSION_TIMEZONE;
+  const nowDate = options?.now !== undefined ? new Date(options.now) : new Date();
+  const sessionDateKey = getSessionDateKey(nowDate, timeZone);
+
+  const todayOps = operations
+    .filter((op) => op && op.timestamp && getSessionDateKey(op.timestamp, timeZone) === sessionDateKey)
+    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+
+  let todayPnl = 0;
+  let consecutiveLosses = 0;
+  let countingStreak = true;
+  let openTrades = 0;
+
+  for (const op of todayOps) {
+    if (op.status === 'pending') {
+      openTrades += 1;
+      continue;
+    }
+    todayPnl += Number(op.result) || 0;
+    if (countingStreak) {
+      if (op.status === 'lost') consecutiveLosses += 1;
+      else if (op.status === 'won') countingStreak = false;
+    }
+  }
+
+  return {
+    todayPnl,
+    consecutiveLosses,
+    todayTrades: todayOps.length,
+    openTrades,
+    sessionDateKey,
+    timeZone,
+  };
+}
+
+/**
+ * Avalia o Go-Live Gate para Conta Real usando `evaluateGoLiveGate` + limite inferior de Wilson 95%.
+ */
+export function buildRealAccountGoLiveStatus(
+  evidence: ShadowEvidenceInput | null | undefined,
+  payoutRatio: number = DEFAULT_BINARY_PAYOUT_RATIO,
+  minN: number = DEFAULT_REAL_GO_LIVE_MIN_SAMPLE
+): GoLiveStatus {
+  const safePayout = Number.isFinite(payoutRatio) && payoutRatio > 0 ? payoutRatio : DEFAULT_BINARY_PAYOUT_RATIO;
+  const breakeven = 1 / (1 + safePayout);
+  const total = Math.max(0, Math.floor(evidence?.total ?? 0));
+  const wins = Math.max(0, Math.min(total, Math.round(evidence?.wins ?? 0)));
+  const losses = Math.max(0, total - wins);
+  const [wilsonLower] = total > 0 ? wilsonInterval(wins, total, 1.96) : [0, 1];
+  const posteriorMean = total > 0 ? wins / total : 0;
+  const pnl =
+    evidence?.pnl !== undefined && Number.isFinite(evidence.pnl)
+      ? evidence.pnl
+      : wins * safePayout - losses;
+
+  const grossProfit = wins * safePayout;
+  const grossLoss = losses;
+  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99 : 0;
+
+  const stats: RuleEdgeStats = {
+    rule: evidence?.sourceLabel || 'quant_strike_suite',
+    gravityState: 'SUITE',
+    symbol: 'ACTIVE',
+    n: total,
+    wins,
+    pnl,
+    posteriorMean,
+    lowerBound: wilsonLower,
+    avgProfit: wins > 0 ? safePayout : 0,
+    avgLoss: losses > 0 ? 1 : 0,
+    profitFactor,
+    maxDrawdown: 0,
+  };
+
+  return evaluateGoLiveGate(stats, breakeven, minN);
+}
+
+export interface QuantDispatchGateInput {
+  mode: 'manual' | 'auto' | 'arena';
+  accountType: 'demo' | 'real';
+  plan: QuantExecutionPlan;
+  risk: QuantRiskPolicy;
+  sessionGate: { allowed: boolean; reason: string };
+  cooldownRemainingSec: number;
+  realSessionArmed?: boolean;
+  requestedStakeUsd?: number;
+  now?: Date;
+  timeZone?: string;
+  realGoLiveStatus?: GoLiveStatus | null;
+  pilotGuardrail?: { allowed: boolean; reason?: string } | null;
+  liveQuote?: {
+    valid: boolean;
+    calibrated?: boolean;
+    payoutPct?: number;
+    evPct?: number | null;
+    reason?: string;
+  } | null;
+}
+
+/**
+ * Portão único de execução compartilhado pelos modos `auto`, `arena` e `manual`:
+ * - DEMO: dispara livremente por score mínimo (sem exigir vantagem comprovada).
+ * - REAL: exige sessão armada manualmente, stake fixo (sem martingale), orçamento/perda máxima,
+ *   horário limite da sessão e piso mínimo de payout definido pelo usuário.
+ */
+export function evaluateQuantDispatchGate(
+  input: QuantDispatchGateInput
+): { allowed: boolean; reason: string } {
+  const {
+    mode,
+    accountType,
+    plan,
+    risk,
+    sessionGate,
+    cooldownRemainingSec,
+    realSessionArmed = false,
+    requestedStakeUsd,
+    now = new Date(),
+    timeZone = DEFAULT_SESSION_TIMEZONE,
+    pilotGuardrail,
+    liveQuote,
+  } = input;
+
+  if (!sessionGate.allowed) {
+    return { allowed: false, reason: sessionGate.reason };
+  }
+
+  if (accountType === 'real') {
+    if (!realSessionArmed) {
+      return {
+        allowed: false,
+        reason: 'Conta Real não armada: arme manualmente esta sessão antes de operar.',
+      };
+    }
+    if (
+      typeof requestedStakeUsd === 'number' &&
+      Number.isFinite(requestedStakeUsd) &&
+      Math.abs(requestedStakeUsd - risk.stakeUsd) > 0.0001
+    ) {
+      return {
+        allowed: false,
+        reason: `Stake fixo obrigatório em Conta Real ($${risk.stakeUsd.toFixed(2)}); aumento/martingale ($${requestedStakeUsd.toFixed(2)}) bloqueado.`,
+      };
+    }
+    if (!risk.maxDailyLossUsd || risk.maxDailyLossUsd <= 0 || !risk.maxDailyOrders || risk.maxDailyOrders <= 0) {
+      return {
+        allowed: false,
+        reason: 'Perda máxima e limite de ordens são obrigatórios em Conta Real.',
+      };
+    }
+    if (!risk.sessionEndTimeLocal) {
+      return {
+        allowed: false,
+        reason: 'Horário de término da sessão é obrigatório em Conta Real.',
+      };
+    }
+    if (isSessionEndTimeReached(risk.sessionEndTimeLocal, now, timeZone)) {
+      return {
+        allowed: false,
+        reason: `Horário limite da sessão Real atingido (${risk.sessionEndTimeLocal} · ${timeZone}).`,
+      };
+    }
+    if (pilotGuardrail && !pilotGuardrail.allowed) {
+      return {
+        allowed: false,
+        reason: `Conta Real bloqueada pelos Guardrails: ${pilotGuardrail.reason || 'Critério de segurança não atendido.'}`,
+      };
+    }
+    if (liveQuote) {
+      if (!liveQuote.valid) {
+        return {
+          allowed: false,
+          reason: liveQuote.reason || 'Cotação recusada em Conta Real.',
+        };
+      }
+      if (
+        typeof liveQuote.payoutPct === 'number' &&
+        liveQuote.payoutPct < (risk.minPayoutPct ?? 0)
+      ) {
+        return {
+          allowed: false,
+          reason: `Payout ao vivo (${liveQuote.payoutPct.toFixed(1)}%) abaixo do piso Real (${risk.minPayoutPct}%).`,
+        };
+      }
+    }
+  }
+
+  if (mode === 'auto' || mode === 'arena') {
+    if (cooldownRemainingSec > 0) {
+      return {
+        allowed: false,
+        reason: `Cooldown ativo (${cooldownRemainingSec}s restantes).`,
+      };
+    }
+    const requiredScore = Math.max(risk.minScore ?? 0, risk.minConfidence ?? 0);
+    const planScore = plan.score ?? plan.confidence;
+    if (planScore < requiredScore) {
+      return {
+        allowed: false,
+        reason: `Score (${planScore.toFixed(0)}) abaixo do score mínimo configurado (${requiredScore}).`,
+      };
+    }
+    if (!plan.ready) {
+      return { allowed: false, reason: plan.gateReason };
+    }
+    if (liveQuote && !liveQuote.valid) {
+      return {
+        allowed: false,
+        reason: liveQuote.reason || 'Cotação indisponível na Deriv.',
+      };
+    }
+  }
+
+  return { allowed: true, reason: `Aprovado · ${plan.expectedCostLabel}` };
+}
+
+/**
+ * Decide em tempo real se um contrato aberto vendável deve sair antecipadamente no scalp,
+ * comparando o preço real de venda (`bidPrice`) com o valor esperado de deixar vencer.
  */
 export function evaluateScalpDecision(
   item: LiveContractMonitorItem,
   policy: ScalpPolicy,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  payoutRatio: number = DEFAULT_BINARY_PAYOUT_RATIO
 ): ScalpDecision {
   const profitPct = item.profitPct;
   const peakProfitPct = Math.max(item.peakProfitPct, profitPct);
@@ -848,22 +1326,28 @@ export function evaluateScalpDecision(
     ? Math.max(0, (item.expirationTimeMs - nowMs) / 1000)
     : Math.max(0, item.maxHoldSeconds - elapsedSec);
 
-  // 1. Alvo direto de scalp atingido
-  if (profitPct >= policy.takeProfitPct) {
+  // Valor esperado de deixar vencer sob aleatoriedade (0,5 * stake * (1 + payout))
+  const expectedHoldValue = item.stake * 0.5 * (1 + payoutRatio);
+  const hasRealBid = typeof item.bidPrice === 'number' && Number.isFinite(item.bidPrice) && item.bidPrice > 0;
+  const bidBeatsHold = !hasRealBid || item.bidPrice! > expectedHoldValue;
+
+  // 1. Alvo direto de scalp atingido — só vende se preço de venda real supera deixar vencer
+  if (profitPct >= policy.takeProfitPct && bidBeatsHold) {
     return {
       action: 'SELL',
       reasonCode: 'SCALP_TAKE_PROFIT',
-      message: `Alvo de scalp atingido (+${profitPct.toFixed(1)}% >= +${policy.takeProfitPct}%). Lucro garantido.`,
+      message: `Alvo de scalp atingido (+${profitPct.toFixed(1)}% · bid $${(item.bidPrice ?? item.stake).toFixed(2)} > EV vencimento $${expectedHoldValue.toFixed(2)}).`,
       profitPct,
       peakProfitPct,
     };
   }
 
-  // 2. Trailing scalp: armou lucro e começou a devolver
+  // 2. Trailing scalp: armou lucro e começou a devolver (também exige bid > EV vencimento)
   if (
     peakProfitPct >= policy.trailingArmPct &&
     profitPct > 5 &&
-    peakProfitPct - profitPct >= policy.trailingStepPct
+    peakProfitPct - profitPct >= policy.trailingStepPct &&
+    bidBeatsHold
   ) {
     return {
       action: 'SELL',
@@ -905,9 +1389,11 @@ export function evaluateScalpDecision(
     action: 'HOLD',
     reasonCode: 'HOLD',
     message:
-      peakProfitPct >= policy.trailingArmPct
-        ? `Trailing armado (pico +${peakProfitPct.toFixed(1)}%, piso +${(peakProfitPct - policy.trailingStepPct).toFixed(1)}%).`
-        : `Monitorando scalp (atual ${profitPct >= 0 ? '+' : ''}${profitPct.toFixed(1)}% · alvo +${policy.takeProfitPct}%).`,
+      profitPct >= policy.takeProfitPct && !bidBeatsHold
+        ? `Segurando até vencer: bid real ($${(item.bidPrice ?? 0).toFixed(2)}) <= valor esperado no vencimento ($${expectedHoldValue.toFixed(2)}).`
+        : peakProfitPct >= policy.trailingArmPct
+          ? `Trailing armado (pico +${peakProfitPct.toFixed(1)}%, piso +${(peakProfitPct - policy.trailingStepPct).toFixed(1)}%).`
+          : `Monitorando scalp (atual ${profitPct >= 0 ? '+' : ''}${profitPct.toFixed(1)}% · alvo +${policy.takeProfitPct}%).`,
     profitPct,
     peakProfitPct,
   };

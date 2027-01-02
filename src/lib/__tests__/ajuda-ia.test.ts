@@ -141,7 +141,7 @@ describe('claritasHelpCatalog, scripted tours & explanatory balloons', () => {
     expect(digest).toContain('/backtesting');
     expect(digest).toContain('backtest-run-btn');
     expect(digest).toContain('sidebar-nav');
-    expect(digest).toContain('DETALHAMENTO DOS BOTÕES E FUNÇÕES DA TELA ATUAL');
+    expect(digest).toContain('DETALHAMENTO COMPLETO DA TELA ATUAL');
     expect(digest).toContain('apex-hft-master-report');
   });
 

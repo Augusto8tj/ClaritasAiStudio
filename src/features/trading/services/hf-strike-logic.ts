@@ -163,25 +163,26 @@ function createGBMDetector(
         return null;
     }
 
-    // Trava estatística: sem drift estatisticamente diferente de zero (|t| < 1.96), é ruído puro
-    if (Math.abs(driftZScore) < 1.96) {
-      recordVeto(strategyType, `Drift sem significância estatística (t=${driftZScore.toFixed(2)}, exige |t| >= 1.96)`);
+    // Limiar baseado em driftZScore calibrado por percentil (evita exigir t >= 3.26 impossível em 20s)
+    const minDriftZ = duration === 20 ? 1.35 : 1.25;
+    if (Math.abs(driftZScore) < minDriftZ) {
+      recordVeto(strategyType, `Drift z-score insuficiente (|t|=${Math.abs(driftZScore).toFixed(2)} < ${minDriftZ})`);
       return null;
     }
-    
+
     const { probUp } = computeAnalyticalGBMPrediction(
       currentPrice, duration, drift, volatility
     );
-    
+
     const rawConfidence = Math.abs(probUp - 0.5) * 200;
-    
-    if (rawConfidence < (params.gbmConfidenceThreshold || 15)) {
-      recordVeto(strategyType, `Convicção insuficiente (${rawConfidence.toFixed(1)}% < ${params.gbmConfidenceThreshold}%)`);
+    const minRaw = Math.min(params.gbmConfidenceThreshold || 8, 8);
+    if (rawConfidence < minRaw && Math.abs(driftZScore) < minDriftZ + 0.35) {
+      recordVeto(strategyType, `Score GBM insuficiente (${rawConfidence.toFixed(1)} < ${minRaw})`);
       return null;
     }
-    
+
     const type: StrikeZone['type'] = probUp > 0.5 ? 'LONG_ENTRY' : 'SHORT_ENTRY';
-    const confidence = Math.min(90, rawConfidence);
+    const confidence = Math.min(88, Math.max(55, Math.round(52 + Math.abs(driftZScore) * 14)));
     
     const atr = indicators.atr || currentPrice * volatility * Math.sqrt(duration);
     
@@ -354,28 +355,39 @@ export function detectStandardTrendZone(indicators: Indicators, currentPrice: nu
   return zone;
 }
 
-export function detectBollingerSqueezeZone(indicators: Indicators, currentPrice: number, params: SqueezeParams): StrikeZone | null {
+export function detectBollingerSqueezeZone(
+  indicators: Indicators,
+  currentPrice: number,
+  params: SqueezeParams,
+  options?: { prevBbwHistory?: number[] }
+): StrikeZone | null {
   const startTime = performance.now();
   if (!indicators.bbw) {
-      recordVeto('BOLLINGER_SQUEEZE', 'Indicador BBW ausente');
-      return null;
-  }
-  
-  if (indicators.bbw > params.bbwThreshold) {
-    recordVeto('BOLLINGER_SQUEEZE', `Sem squeeze (BBW ${indicators.bbw.toFixed(2)} > ${params.bbwThreshold})`);
+    recordVeto('BOLLINGER_SQUEEZE', 'Indicador BBW ausente');
     return null;
   }
-  
+
+  // Exige compressão prévia (antes do rompimento) quando histórico de BBW é fornecido
+  const prevHistory = options?.prevBbwHistory;
+  const hadPriorCompression =
+    Array.isArray(prevHistory) && prevHistory.length > 0
+      ? prevHistory.slice(-5).some((v) => v <= params.bbwThreshold)
+      : indicators.bbw <= params.bbwThreshold;
+
+  if (!hadPriorCompression) {
+    recordVeto('BOLLINGER_SQUEEZE', `Sem compressão prévia (BBW <= ${params.bbwThreshold} não ocorreu)`);
+    return null;
+  }
+
   const { bb } = indicators;
   if (!bb?.upper || !bb.lower) {
     recordVeto('BOLLINGER_SQUEEZE', 'Bandas de Bollinger ausentes');
     return null;
   }
-  
+
   let type: StrikeZone['type'] = 'NEUTRAL';
-  
   const breakoutMargin = (bb.upper - bb.lower) * params.breakoutMargin;
-  
+
   if (currentPrice > bb.upper + breakoutMargin) {
     type = 'LONG_ENTRY';
   } else if (currentPrice < bb.lower - breakoutMargin) {
@@ -384,7 +396,7 @@ export function detectBollingerSqueezeZone(indicators: Indicators, currentPrice:
     recordVeto('BOLLINGER_SQUEEZE', 'Preço não rompeu as bandas com margem');
     return null;
   }
-  
+
   const zone: StrikeZone = {
     type,
     confidence: 80,
@@ -403,21 +415,40 @@ export function detectBollingerSqueezeZone(indicators: Indicators, currentPrice:
   recordSignal(zone.strategy, zone.confidence);
   const executionTime = performance.now() - startTime;
   if (executionTime > 5) console.warn('[PERFORMANCE] Bollinger Squeeze took', executionTime.toFixed(2), 'ms');
-  
+
   return zone;
 }
 
-export function detectVolumeAbsorptionZone(candles: CandleData[], indicators: Indicators, params: AbsorptionParams): StrikeZone | null {
+export function detectVolumeAbsorptionZone(
+  candles: CandleData[],
+  indicators: Indicators,
+  params: AbsorptionParams,
+  options?: { symbol?: string }
+): StrikeZone | null {
   const startTime = performance.now();
-  
+
+  // Indisponível em índices sintéticos Deriv (sem volume real de livro)
+  const sym = options?.symbol || '';
+  if (/^(1HZ|R_|BOOM|CRASH|JD|STPIDX|WLDAUD|WLDEUR|WLDGBP|WLDUSD|WLDXAU)/i.test(sym)) {
+    recordVeto('VOLUME_ABSORPTION', 'Indisponível em índices sintéticos (sem volume real)');
+    return null;
+  }
+
   if (candles.length < 20) {
     return null;
   }
-  
+
+  // Verifica se existe volume real variável nos candles
+  const nonZeroVols = candles.slice(-20).filter((c) => typeof c.volume === 'number' && c.volume > 1);
+  if (nonZeroVols.length < 5) {
+    recordVeto('VOLUME_ABSORPTION', 'Volume real indisponível nos candles');
+    return null;
+  }
+
   if (!indicators.atr) {
     return null;
   }
-  
+
   if (!indicators.volSma || indicators.volSma.length === 0) {
     return null;
   }
@@ -531,36 +562,57 @@ export function detectMicrostructureScalpZone(ticks: TickData[], candles: Candle
   const startTime = performance.now();
   const micro = extractMicrostructureFeaturesFromService(ticks, candles);
   if (!micro) {
-      recordVeto('MICROSTRUCTURE_SCALP', 'Microestrutura indisponível');
-      return null;
-  }
-  
-  let type: StrikeZone['type'] = 'NEUTRAL';
-  if (micro.pressure === 'buy' && micro.tickVelocity > params.velocityThreshold) type = 'LONG_ENTRY';
-  else if (micro.pressure === 'sell' && micro.tickVelocity > params.velocityThreshold) type = 'SHORT_ENTRY';
-  
-  if (type === 'NEUTRAL') {
-    recordVeto('MICROSTRUCTURE_SCALP', `Pressão (${micro.pressure}) ou velocidade (${micro.tickVelocity.toFixed(1)}) insuficiente`);
+    recordVeto('MICROSTRUCTURE_SCALP', 'Microestrutura indisponível');
     return null;
   }
-  
+
+  // Normaliza velocidade pelo ritmo típico do próprio ativo (resolve R_ ~0.54 ticks/s e 1s ~1.07 ticks/s)
+  let baselineVelocity = 1.0;
+  if (ticks.length >= 25) {
+    const baseSlice = ticks.slice(-50, -10);
+    if (baseSlice.length >= 5) {
+      const spanSec = Math.max(1, baseSlice[baseSlice.length - 1].epoch - baseSlice[0].epoch);
+      baselineVelocity = Math.max(0.2, baseSlice.length / spanSec);
+    }
+  }
+  const normalizedVelocity = micro.tickVelocity / baselineVelocity;
+
+  // Fallback por desequilíbrio direcional dos últimos 10 ticks
+  let ups = 0;
+  let downs = 0;
+  const last10 = ticks.slice(-11);
+  for (let i = 1; i < last10.length; i++) {
+    if (last10[i].price > last10[i - 1].price) ups++;
+    else if (last10[i].price < last10[i - 1].price) downs++;
+  }
+  const imbalance = (ups + downs) > 0 ? Math.max(ups, downs) / (ups + downs) : 0.5;
+  const velocityOk = normalizedVelocity >= Math.min(params.velocityThreshold, 1.05) || imbalance >= 0.75;
+
+  let type: StrikeZone['type'] = 'NEUTRAL';
+  if ((micro.pressure === 'buy' || ups >= 7) && velocityOk) type = 'LONG_ENTRY';
+  else if ((micro.pressure === 'sell' || downs >= 7) && velocityOk) type = 'SHORT_ENTRY';
+
+  if (type === 'NEUTRAL') {
+    recordVeto('MICROSTRUCTURE_SCALP', `Pressão (${micro.pressure}) ou velocidade normalizada (${normalizedVelocity.toFixed(2)}x) insuficiente`);
+    return null;
+  }
+
   const atr = indicators.atr || 0.0001;
-  
   const zone: StrikeZone = {
     type,
     confidence: 70,
-    triggers: [`⚡ Fluxo de Ordens (${micro.pressure})`],
+    triggers: [`⚡ Fluxo Normalizado (${normalizedVelocity.toFixed(2)}x · ${(imbalance * 100).toFixed(0)}% dir)`],
     entry: { price: currentPrice, timestamp: Date.now() },
     strategy: 'MICROSTRUCTURE_SCALP',
     targets: {
       takeProfit: type === 'LONG_ENTRY' ? currentPrice + atr * 0.5 : currentPrice - atr * 0.5,
       stopLoss: type === 'LONG_ENTRY' ? currentPrice - atr * 0.25 : currentPrice + atr * 0.25,
-      riskReward: 2.0,
+      riskReward: 1.0,
     },
     indicators: { rsi: indicators.rsi || 50, bbPosition: 0, bbWidth: 0, volumeSpike: true, divergence: null },
     duration: 10,
   };
-  
+
   recordSignal(zone.strategy, zone.confidence);
   const executionTime = performance.now() - startTime;
   if (executionTime > 5) console.warn('[PERFORMANCE] Microstructure Scalp took', executionTime.toFixed(2), 'ms');

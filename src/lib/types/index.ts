@@ -28,6 +28,7 @@ import type {
     TradeResult as TradeResultT,
     DurationUnit as DurationUnitT,
     ExecutionModel as ExecutionModelT,
+    BacktestOosValidation as BacktestOosValidationT,
     InstitutionalBacktestResult as InstitutionalBacktestResultT,
     WalkForwardResult as WalkForwardResultT,
     MonteCarloResult as MonteCarloResultT,
@@ -160,6 +161,7 @@ export type VirtualTradeLog = VirtualTradeLogT;
 export type TradeHistoryEvent = TradeHistoryEventT;
 export type TradeResult = TradeResultT;
 export type ExecutionModel = ExecutionModelT;
+export type BacktestOosValidation = BacktestOosValidationT;
 export type InstitutionalBacktestResult = InstitutionalBacktestResultT;
 export type WalkForwardResult = WalkForwardResultT;
 export type MonteCarloResult = MonteCarloResultT;

@@ -1,6 +1,6 @@
 // src/features/trading/backtest/hf-backtest-engine.ts
 // ✅ VERSION FULLY REWRITTEN TO INSTITUTIONAL STANDARD
-import type { CandleData, TickData, ExecutionModel, InstitutionalBacktestResult, TradeResult as BaseTradeResult, WalkForwardResult, MonteCarloResult, DurationUnit } from '@/lib/types';
+import type { BacktestOosValidation, CandleData, TickData, ExecutionModel, InstitutionalBacktestResult, TradeResult as BaseTradeResult, WalkForwardResult, MonteCarloResult, DurationUnit } from '@/lib/types';
 import type { HFConfig } from '@/features/trading/components/hf-trader/hf-config-panel';
 import { 
     detectHFMeanReversionZone, 
@@ -11,6 +11,7 @@ import {
     detectRandomWalkZone,
     detectGBM20sZone,
     detectGBM40sZone,
+    getRandomAssetParams,
     type StrikeZone,
     StrategyType,
     strategyMetadata,
@@ -18,6 +19,9 @@ import {
 import { calculateAllIndicators, type Indicators } from '@/features/trading/services/indicator-service';
 import { getCouncilStrategies } from '@/features/trading/services/council-strategies';
 import { analyzeOptimalDuration } from '../services/gbm-calibrator';
+import { holmAdjust, wilsonInterval } from '../services/leadlag-backtest';
+
+export const DEFAULT_BINARY_PAYOUT_RATIO = 0.89;
 
 
 // ============================================================================
@@ -46,94 +50,75 @@ const executionModels: Record<string, ExecutionModel> = {
   'default': { spread: 0.0003, slippage: 1.0, rejectionRate: 0.05, latencyMs: 120 },
 };
 
-function simulateRealisticExecution(
-  targetPrice: number,
-  candle: CandleData,
-  direction: 'long' | 'short',
-  model: ExecutionModel
-): { executed: boolean; fillPrice: number; slippagePips: number } {
-  const spreadCost = targetPrice * model.spread;
-  const candleRange = candle.high - candle.low;
-  const volatilityMultiplier = Math.min(2.0, candleRange / (candle.close * 0.001 || 0.0001));
-  const actualSlippage = model.slippage * volatilityMultiplier;
-  
-  const isGap = candleRange > candle.close * 0.005;
-  if (isGap && Math.random() < model.rejectionRate) {
-    return { executed: false, fillPrice: 0, slippagePips: 0 };
-  }
-  
-  let fillPrice: number;
-  if (direction === 'long') {
-    fillPrice = targetPrice + spreadCost + (actualSlippage * targetPrice / 10000);
-  } else {
-    fillPrice = targetPrice - spreadCost - (actualSlippage * targetPrice / 10000);
-  }
-  
-  const wouldStillProfit = direction === 'long' 
-    ? candle.high >= fillPrice 
-    : candle.low <= fillPrice;
-  
-  return { 
-    executed: wouldStillProfit, 
-    fillPrice: wouldStillProfit ? fillPrice : targetPrice, 
-    slippagePips: actualSlippage 
-  };
-}
-
-function simulateTradeOutcome(
+/**
+ * Liquidação fiel ao contrato binário real (Rise/Fall Deriv):
+ * - Entrada no preço de fechamento da vela do sinal (`allCandles[entryCandleIndex].close`).
+ * - Saída EXCLUSIVAMENTE no preço de fechamento da vela de expiração (`entryCandleIndex + duration`).
+ * - Sem TP/SL intrabar e sem multiplicador `riskReward`.
+ * - Empate (`exitPrice === entryPrice`) conta como PERDA (`-stake`).
+ * - Vitória paga `stake * payoutRatio` (padrão ~0.89×); derrota perde `-stake`.
+ */
+export function settleBinaryTradeOutcome(
   entryCandleIndex: number,
   strikeZone: StrikeZone,
   allCandles: CandleData[],
   strategy: StrategyType,
   stake: number,
-  execModel: ExecutionModel
-): { exitPrice: number; exitIndex: number; result: 'win' | 'loss'; pnl: number, durationInCandles: number } {
-  const entryPrice = strikeZone.entry.price;
-  const { takeProfit, stopLoss } = strikeZone.targets;
-  
+  payoutRatio: number = DEFAULT_BINARY_PAYOUT_RATIO
+): {
+  exitPrice: number;
+  exitIndex: number;
+  result: 'win' | 'loss';
+  pnl: number;
+  durationInCandles: number;
+} | null {
+  const entryCandle = allCandles[entryCandleIndex];
+  if (!entryCandle) return null;
+
+  const entryPrice = Number.isFinite(entryCandle.close) ? entryCandle.close : strikeZone.entry.price;
+  const candleDurationSeconds =
+    allCandles.length > 1 && allCandles[1].epoch > allCandles[0].epoch
+      ? allCandles[1].epoch - allCandles[0].epoch
+      : 60;
+
   let tradeDurationInCandles: number;
-
-  const candleDurationSeconds = allCandles && allCandles.length > 1 && allCandles[1].epoch > allCandles[0].epoch ? allCandles[1].epoch - allCandles[0].epoch : 60;
-  
   switch (strategy) {
-    case 'MICROSTRUCTURE_SCALP': tradeDurationInCandles = 1; break;
+    case 'MICROSTRUCTURE_SCALP':
+      tradeDurationInCandles = 1;
+      break;
     case 'STD_TREND_FOLLOW':
-    case 'VOLUME_ABSORPTION': tradeDurationInCandles = 3; break;
+    case 'VOLUME_ABSORPTION':
+      tradeDurationInCandles = 3;
+      break;
     default:
-        tradeDurationInCandles = Math.max(1, Math.ceil(strikeZone.duration / candleDurationSeconds));
-        break;
-  }
-  
-  const exitWindow = allCandles.slice(entryCandleIndex + 1, entryCandleIndex + 1 + tradeDurationInCandles);
-
-  for (let i = 0; i < exitWindow.length; i++) {
-    const candle = exitWindow[i];
-    if (!candle) continue;
-
-    if (strikeZone.type === 'LONG_ENTRY') {
-      const tpExec = simulateRealisticExecution(takeProfit, candle, 'long', execModel);
-      if (tpExec.executed) return { result: 'win', pnl: stake * strikeZone.targets.riskReward, exitPrice: tpExec.fillPrice, exitIndex: entryCandleIndex + 1 + i, durationInCandles: i+1 };
-      
-      const slExec = simulateRealisticExecution(stopLoss, candle, 'long', execModel);
-      if (candle.low <= slExec.fillPrice) return { result: 'loss', pnl: -stake, exitPrice: slExec.fillPrice, exitIndex: entryCandleIndex + 1 + i, durationInCandles: i+1 };
-
-    } else { // SHORT_ENTRY
-      const tpExec = simulateRealisticExecution(takeProfit, candle, 'short', execModel);
-      if (tpExec.executed) return { result: 'win', pnl: stake * strikeZone.targets.riskReward, exitPrice: tpExec.fillPrice, exitIndex: entryCandleIndex + 1 + i, durationInCandles: i+1 };
-
-      const slExec = simulateRealisticExecution(stopLoss, candle, 'short', execModel);
-      if (candle.high >= slExec.fillPrice) return { result: 'loss', pnl: -stake, exitPrice: slExec.fillPrice, exitIndex: entryCandleIndex + 1 + i, durationInCandles: i+1 };
-    }
+      tradeDurationInCandles = Math.max(1, Math.ceil((strikeZone.duration || candleDurationSeconds) / candleDurationSeconds));
+      break;
   }
 
-  const lastCandle = exitWindow[exitWindow.length - 1];
-  if (!lastCandle) return { result: 'loss', pnl: -stake, exitPrice: entryPrice, exitIndex: entryCandleIndex, durationInCandles: 0 };
-  
-  const finalPnl = strikeZone.type === 'LONG_ENTRY'
-    ? (lastCandle.close > entryPrice ? stake * strikeZone.targets.riskReward : -stake)
-    : (lastCandle.close < entryPrice ? stake * strikeZone.targets.riskReward : -stake);
+  const exitIndex = entryCandleIndex + tradeDurationInCandles;
+  const expiryCandle = allCandles[exitIndex];
+  if (!expiryCandle) return null;
 
-  return { result: finalPnl > 0 ? 'win' : 'loss', pnl: finalPnl, exitPrice: lastCandle.close, exitIndex: entryCandleIndex + tradeDurationInCandles, durationInCandles: tradeDurationInCandles };
+  const exitPrice = expiryCandle.close;
+  const safePayout = Number.isFinite(payoutRatio) && payoutRatio > 0 ? payoutRatio : DEFAULT_BINARY_PAYOUT_RATIO;
+
+  // Empate (exitPrice === entryPrice) perde estritamente, conforme contrato binário Deriv
+  const isWin =
+    strikeZone.type === 'LONG_ENTRY'
+      ? exitPrice > entryPrice
+      : strikeZone.type === 'SHORT_ENTRY'
+        ? exitPrice < entryPrice
+        : false;
+
+  const pnl = isWin ? Number((stake * safePayout).toFixed(6)) : -stake;
+
+  return {
+    result: isWin ? 'win' : 'loss',
+    pnl,
+    exitPrice,
+    exitIndex,
+    durationInCandles: tradeDurationInCandles,
+  };
 }
 
 // ============================================================================
@@ -218,7 +203,7 @@ function calculateInstitutionalMetrics(trades: TradeResult[], historicalData: Ca
     const wins = trades.filter(t => t.result === 'win'); const losses = trades.filter(t => t.result === 'loss');
     const grossProfit = wins.reduce((sum, t) => sum + t.pnl, 0);
     const grossLoss = Math.abs(losses.reduce((sum, t) => sum + t.pnl, 0));
-    const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : Infinity;
+    const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99 : 0;
     
     const winRate = wins.length / trades.length; const avgWin = wins.length > 0 ? grossProfit / wins.length : 0;
     const avgLoss = losses.length > 0 ? grossLoss / losses.length : 0;
@@ -284,17 +269,18 @@ export function runSingleStrategyBacktest(
   strategy: StrategyType,
   assetSymbol: string,
   params: any,
-  options: { gbmConfidenceThreshold?: number } = {}
+  options: { gbmConfidenceThreshold?: number; payoutRatio?: number } = {}
 ): InstitutionalBacktestResult {
     const BACKTEST_STAKE = 1.0;
+    const payoutRatio = options.payoutRatio ?? DEFAULT_BINARY_PAYOUT_RATIO;
     const trades: TradeResult[] = [];
     let i = 100;
     let prevRsi = 50;
     const timePeriodForIndicators = '1m';
     const initialStrategies = getCouncilStrategies('standard');
-    const execModel = executionModels[assetSymbol] || executionModels.default;
+    void executionModels[assetSymbol];
 
-    while (i < historicalData.length - 30) {
+    while (i < historicalData.length - 5) {
         const windowCandles = historicalData.slice(0, i + 1);
         const indicators = calculateAllIndicators(windowCandles, initialStrategies, timePeriodForIndicators, { duration: 15, unit: 's' });
         
@@ -331,9 +317,13 @@ export function runSingleStrategyBacktest(
         if (indicators.rsi) prevRsi = indicators.rsi;
       
         if (strikeZone && strikeZone.confidence >= config.minConfidence && !strikeZone.triggers.some(t => t.startsWith('VETO'))) {
-            const outcome = simulateTradeOutcome(i, strikeZone, historicalData, strategy, BACKTEST_STAKE, execModel);
-            trades.push({ ...outcome, success: true, message: 'Simulated', strikeZone, strategy });
-            i = outcome.exitIndex;
+            const outcome = settleBinaryTradeOutcome(i, strikeZone, historicalData, strategy, BACKTEST_STAKE, payoutRatio);
+            if (outcome) {
+                trades.push({ ...outcome, success: true, message: 'Binary Simulated', strikeZone, strategy });
+                i = Math.max(i + 1, outcome.exitIndex);
+            } else {
+                break;
+            }
         } else {
             i++;
         }
@@ -346,48 +336,197 @@ export function runSingleStrategyBacktest(
     return {
         totalTrades: trades.length,
         winRate,
-        totalPnl: trades.reduce((sum, t) => sum + t.pnl, 0),
+        totalPnl: Number(trades.reduce((sum, t) => sum + t.pnl, 0).toFixed(4)),
         trades,
         metrics,
         equityCurve,
         monthlyPerformance,
-        note: strategy === 'MICROSTRUCTURE_SCALP' ? 'Resultados baseados em ticks sintéticos.' : undefined
+        note: strategy === 'MICROSTRUCTURE_SCALP'
+          ? `Liquidação binária (${(payoutRatio * 100).toFixed(0)}%) com ticks sintéticos.`
+          : `Liquidação binária no vencimento (${(payoutRatio * 100).toFixed(0)}%, empate perde).`
     };
 }
 
+/** Log-fatorial estável para teste binomial unilateral exato. */
+function logFactorial(n: number): number {
+  let sum = 0;
+  for (let k = 2; k <= n; k++) sum += Math.log(k);
+  return sum;
+}
+
+/**
+ * p-valor unilateral exato P(X >= wins | n, p0) para testar se o acerto OOS supera o breakeven.
+ */
+export function oneSidedBinomialPValue(wins: number, n: number, p0: number): number {
+  if (n <= 0 || wins <= 0) return 1;
+  if (wins > n) return 0;
+  if (p0 <= 0) return 0;
+  if (p0 >= 1) return 1;
+
+  if (n > 400) {
+    // Aproximação normal com correção de continuidade para amostras muito grandes
+    const mean = n * p0;
+    const sd = Math.sqrt(n * p0 * (1 - p0));
+    if (sd <= 0) return 1;
+    const z = (wins - 0.5 - mean) / sd;
+    // erfc via aproximação de Abramowitz-Stegun
+    const t = 1 / (1 + 0.2316419 * Math.abs(z));
+    const poly =
+      t * (0.31938153 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+    const tail = (1 / Math.sqrt(2 * Math.PI)) * Math.exp(-0.5 * z * z) * poly;
+    return z >= 0 ? Math.max(0, Math.min(1, tail)) : Math.max(0, Math.min(1, 1 - tail));
+  }
+
+  const logFactN = logFactorial(n);
+  const logP0 = Math.log(p0);
+  const logQ0 = Math.log(1 - p0);
+  let pVal = 0;
+  for (let k = wins; k <= n; k++) {
+    const logProb =
+      logFactN - logFactorial(k) - logFactorial(n - k) + k * logP0 + (n - k) * logQ0;
+    pVal += Math.exp(logProb);
+  }
+  return Math.max(0, Math.min(1, pVal));
+}
+
+/**
+ * Torneio institucional com split temporal (70% treino / 30% OOS), liquidação binária,
+ * limite inferior de Wilson 95% fora da amostra e correção de múltiplos testes de Holm-Bonferroni.
+ */
+export function runTrainOosBacktestTournament(
+  historicalData: CandleData[],
+  config: HFConfig,
+  assetSymbol: string,
+  params: any,
+  options: {
+    payoutRatio?: number;
+    trainRatio?: number;
+    alpha?: number;
+    minTrainTrades?: number;
+    minOosTrades?: number;
+  } = {}
+): Record<string, InstitutionalBacktestResult> & { _optimalDurations?: any } {
+  const payoutRatio = options.payoutRatio ?? DEFAULT_BINARY_PAYOUT_RATIO;
+  const trainRatio = options.trainRatio ?? 0.7;
+  const alpha = options.alpha ?? 0.05;
+  const minTrainTrades = options.minTrainTrades ?? 10;
+  const minOosTrades = options.minOosTrades ?? 20;
+  const breakeven = 1 / (1 + payoutRatio);
+
+  const allStrategies: StrategyType[] = [
+    'HF_MEAN_REVERSION',
+    'STD_TREND_FOLLOW',
+    'BOLLINGER_SQUEEZE',
+    'VOLUME_ABSORPTION',
+    'MICROSTRUCTURE_SCALP',
+    'GBM_20S',
+    'GBM_40S',
+  ];
+
+  const splitIdx = Math.floor(historicalData.length * trainRatio);
+  const trainData = historicalData.slice(0, splitIdx);
+  const oosData = historicalData.slice(splitIdx);
+
+  const trainMap = new Map<StrategyType, InstitutionalBacktestResult>();
+  const oosMap = new Map<StrategyType, InstitutionalBacktestResult>();
+  const rawPValues: number[] = [];
+
+  const defaultParams = getRandomAssetParams() as Record<string, any>;
+
+  for (const strategy of allStrategies) {
+    const stratParams = params?.[strategy] ?? defaultParams[strategy] ?? {};
+    const trainRes = runSingleStrategyBacktest(trainData, config, strategy, assetSymbol, stratParams, {
+      payoutRatio,
+    });
+    const oosRes = runSingleStrategyBacktest(oosData, config, strategy, assetSymbol, stratParams, {
+      payoutRatio,
+    });
+    trainMap.set(strategy, trainRes);
+    oosMap.set(strategy, oosRes);
+
+    const oosWins = oosRes.trades.filter((t: any) => t.result === 'win').length;
+    const rawP =
+      oosRes.totalTrades > 0 ? oneSidedBinomialPValue(oosWins, oosRes.totalTrades, breakeven) : 1;
+    rawPValues.push(rawP);
+  }
+
+  const holmPValues = holmAdjust(rawPValues);
+  const allResults: Partial<Record<StrategyType, InstitutionalBacktestResult>> = {};
+
+  allStrategies.forEach((strategy, idx) => {
+    const trainRes = trainMap.get(strategy)!;
+    const oosRes = oosMap.get(strategy)!;
+    const oosWins = oosRes.trades.filter((t: any) => t.result === 'win').length;
+    const [oosWilsonLower, oosWilsonUpper] = wilsonInterval(oosWins, oosRes.totalTrades, 1.96);
+    const rawPValue = rawPValues[idx];
+    const holmPValue = holmPValues[idx];
+
+    const trainQualified = trainRes.totalTrades >= minTrainTrades && trainRes.totalPnl > 0;
+    const oosQualified =
+      oosRes.totalTrades >= minOosTrades &&
+      oosWilsonLower > breakeven &&
+      holmPValue < alpha &&
+      oosRes.totalPnl > 0;
+
+    const passed = trainQualified && oosQualified;
+    let reason = 'Aprovada em treino e confirmada fora da amostra (OOS + Holm).';
+    if (!trainQualified) {
+      reason = `Rejeitada no treino (${trainRes.totalTrades} trades, PnL $${trainRes.totalPnl.toFixed(2)}).`;
+    } else if (oosRes.totalTrades < minOosTrades) {
+      reason = `Amostra OOS insuficiente (${oosRes.totalTrades}/${minOosTrades} trades).`;
+    } else if (oosWilsonLower <= breakeven) {
+      reason = `Wilson inferior OOS (${(oosWilsonLower * 100).toFixed(1)}%) <= breakeven (${(breakeven * 100).toFixed(1)}%).`;
+    } else if (holmPValue >= alpha) {
+      reason = `Não sobreviveu à correção de Holm (p_holm=${holmPValue.toFixed(4)} >= ${alpha}).`;
+    } else if (oosRes.totalPnl <= 0) {
+      reason = `PnL OOS não positivo ($${oosRes.totalPnl.toFixed(2)}).`;
+    }
+
+    const oosValidation: BacktestOosValidation = {
+      trainTrades: trainRes.totalTrades,
+      trainWinRatePct: Number(trainRes.winRate.toFixed(1)),
+      trainPnl: Number(trainRes.totalPnl.toFixed(2)),
+      oosTrades: oosRes.totalTrades,
+      oosWins,
+      oosWinRatePct: Number(oosRes.winRate.toFixed(1)),
+      oosPnl: Number(oosRes.totalPnl.toFixed(2)),
+      oosWilsonLower: Number(oosWilsonLower.toFixed(4)),
+      oosWilsonUpper: Number(oosWilsonUpper.toFixed(4)),
+      breakeven: Number(breakeven.toFixed(4)),
+      rawPValue: Number(rawPValue.toFixed(6)),
+      holmPValue: Number(holmPValue.toFixed(6)),
+      strategiesTested: allStrategies.length,
+      payoutRatio,
+      passed,
+      reason,
+    };
+
+    allResults[strategy] = {
+      ...oosRes,
+      oosValidation,
+      note: `${oosRes.note || ''} | OOS ${oosRes.totalTrades} ops · Holm p=${holmPValue.toFixed(3)} · ${passed ? 'CONFIRMADA' : 'REJEITADA'}`.trim(),
+    };
+  });
+
+  const allOosTrades = Object.values(allResults).flatMap((r) => r?.trades || []);
+  const candleDurationSeconds =
+    historicalData.length > 1 ? historicalData[1].epoch - historicalData[0].epoch : 60;
+  const optimalDurations = analyzeOptimalDuration(allOosTrades, candleDurationSeconds);
+
+  return {
+    ...allResults,
+    _optimalDurations: Object.fromEntries(optimalDurations),
+  } as Record<string, InstitutionalBacktestResult> & { _optimalDurations: any };
+}
 
 export function runAllStrategiesBacktest(
   historicalData: CandleData[],
   config: HFConfig,
   assetSymbol: string,
-  params: any
+  params: any,
+  options: { payoutRatio?: number } = {}
 ): Record<string, InstitutionalBacktestResult> & { _optimalDurations?: any } {
-  
-  const allStrategies: StrategyType[] = [
-    'HF_MEAN_REVERSION', 'STD_TREND_FOLLOW', 'BOLLINGER_SQUEEZE', 'VOLUME_ABSORPTION', 'MICROSTRUCTURE_SCALP', 'GBM_20S', 'GBM_40S'
-  ];
-  const allResults: Partial<Record<StrategyType, InstitutionalBacktestResult>> = {};
-
-  for (const strategy of allStrategies) {
-    allResults[strategy] = runSingleStrategyBacktest(historicalData, config, strategy, assetSymbol, params[strategy]);
-  }
-
-  // Consolidar todos os trades de todas as estratégias
-  const allTrades = Object.values(allResults).flatMap(r => r?.trades || []);
-  
-  // Calcular duração dos candles em segundos
-  const candleDurationSeconds = historicalData.length > 1 
-    ? historicalData[1].epoch - historicalData[0].epoch 
-    : 60;
-  
-  // Analisar tempo ótimo por estratégia
-  const optimalDurations = analyzeOptimalDuration(allTrades, candleDurationSeconds);
-  
-  // Retornar junto com os resultados
-  return {
-    ...allResults,
-    _optimalDurations: Object.fromEntries(optimalDurations),
-  } as Record<string, InstitutionalBacktestResult> & { _optimalDurations: any };
+  return runTrainOosBacktestTournament(historicalData, config, assetSymbol, params, options);
 }
 
 // ============================================================================
