@@ -2997,9 +2997,24 @@ export function SuporteIAWidget() {
                                       const paramSummary: string[] = [];
                                       if (act.params?.symbol) paramSummary.push(act.params.symbol);
                                       if (act.params?.accountType) paramSummary.push(act.params.accountType.toUpperCase());
+                                      if (act.params?.commandMode) paramSummary.push(`Modo ${act.params.commandMode}`);
                                       if (act.params?.direction) paramSummary.push(act.params.direction.toUpperCase());
                                       if (typeof act.params?.stakeUsd === 'number') paramSummary.push(`$${act.params.stakeUsd}`);
                                       if (typeof act.params?.maxDailyLossUsd === 'number') paramSummary.push(`Stop $${act.params.maxDailyLossUsd}`);
+                                      if (typeof act.params?.maxConsecutiveLosses === 'number') {
+                                        paramSummary.push(
+                                          act.params.maxConsecutiveLosses === 0
+                                            ? 'Perdas seg. OFF'
+                                            : `Máx ${act.params.maxConsecutiveLosses} perdas seg.`
+                                        );
+                                      }
+                                      if (act.params?.martingaleEnabled) {
+                                        paramSummary.push(
+                                          `Martingale ${act.params.martingaleMode || 'soros_gale'}${act.params.martingaleMaxSteps ? ` (${act.params.martingaleMaxSteps}g)` : ''}`
+                                        );
+                                      } else if (act.params?.martingaleEnabled === false) {
+                                        paramSummary.push('Martingale OFF');
+                                      }
                                       subtitle = paramSummary.join(' · ') || 'Comando direto na Quant Strike Suite';
                                       ctaLabel = act.op === 'execute_order' ? 'Executar' : 'Aplicar';
                                       doneLabel = 'Executado';

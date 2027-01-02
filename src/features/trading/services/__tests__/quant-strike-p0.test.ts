@@ -32,7 +32,11 @@ import {
   detectMicrostructureScalpZone,
   detectVolumeAbsorptionZone,
 } from '../hf-strike-logic';
-import { computeQuantStudySummary } from '../quant-study-report';
+import {
+  buildStudyReportMarkdown,
+  computeArenaPerformanceFromRecords,
+  computeQuantStudySummary,
+} from '../quant-study-report';
 import type { CandleData, Operation, TickData } from '@/lib/types';
 
 const MOCK_CAPS: BrokerContractCapabilities = {
@@ -553,5 +557,125 @@ describe('Etapa 1 — Custo Esperado Honesto, Regras DEMO/Real e Correções de 
     expect(round.executionPlan.duration).toBe(5);
     expect(round.executionPlan.durationUnit).toBe('t');
     expect(round.verdict).toBe('EXECUTE');
+  });
+
+  it('Modo automático nunca seleciona RESETCALL/RESETPUT (~57% payout) em Tendência Contínua — só quando contractMode === reset', () => {
+    const capsWithReset: BrokerContractCapabilities = {
+      ...MOCK_CAPS,
+      supportsReset: true,
+    };
+    const steadyMicro: MicrostructureSnapshot = {
+      ...MOCK_MICRO,
+      regime: 'STEADY_TREND',
+      kaufmanER: 0.65,
+    };
+    const autoPlan = buildExecutionPlan({
+      symbol: '1HZ100V',
+      signal: { direction: 'rise', confidence: 76, score: 76 },
+      micro: steadyMicro,
+      capabilities: capsWithReset,
+      risk: { ...DEFAULT_QUANT_RISK_POLICY, contractMode: 'auto' },
+      scalp: DEFAULT_SCALP_POLICY,
+    });
+    expect(autoPlan.contractType).toBe('CALL');
+
+    const explicitResetPlan = buildExecutionPlan({
+      symbol: '1HZ100V',
+      signal: { direction: 'rise', confidence: 76, score: 76 },
+      micro: steadyMicro,
+      capabilities: capsWithReset,
+      risk: { ...DEFAULT_QUANT_RISK_POLICY, contractMode: 'reset' },
+      scalp: DEFAULT_SCALP_POLICY,
+    });
+    expect(explicitResetPlan.contractType).toBe('RESETCALL');
+  });
+
+  it('Relatório de estudos reconstrói placar dos motores da Auto-Arena a partir de todas as ordens da sessão e não vaza dados antigos em sessão Piloto Automático', () => {
+    const arenaRecords = [
+      {
+        contractId: 101,
+        accountType: 'demo' as const,
+        symbol: '1HZ100V',
+        direction: 'rise' as const,
+        contractType: 'CALL',
+        duration: 5,
+        durationUnit: 't',
+        horizonLabel: '5 ticks',
+        origin: 'auto_arena' as const,
+        strategyTag: 'Auto-Arena',
+        entryTimestamp: '2027-01-02T12:00:00Z',
+        entryPrice: 2500,
+        stake: 1,
+        peakProfitPct: 0,
+        minProfitPct: 0,
+        status: 'won' as const,
+        pnl: 0.9,
+        roiPct: 90,
+        consensusPct: 72,
+        quorumCount: 3,
+        engineVotes: [
+          { id: 'specialists_council' as const, shortName: '12 Esp', vote: 'rise' as const, score: 74 },
+          { id: 'hf_ensemble' as const, shortName: 'HF', vote: 'rise' as const, score: 75 },
+          { id: 'microstructure' as const, shortName: 'Micro', vote: 'fall' as const, score: 60 },
+          { id: 'backtest_arena' as const, shortName: 'BT', vote: 'neutral' as const, score: 50 },
+          { id: 'radar_forex' as const, shortName: 'Radar', vote: 'rise' as const, score: 70 },
+          { id: 'research_ev' as const, shortName: 'Porteiro', vote: 'neutral' as const, score: 0 },
+        ],
+      },
+      {
+        contractId: 102,
+        accountType: 'demo' as const,
+        symbol: '1HZ100V',
+        direction: 'fall' as const,
+        contractType: 'PUT',
+        duration: 15,
+        durationUnit: 's',
+        horizonLabel: '15s',
+        origin: 'auto_arena' as const,
+        strategyTag: 'Auto-Arena',
+        entryTimestamp: '2027-01-02T12:05:00Z',
+        entryPrice: 2505,
+        stake: 1,
+        peakProfitPct: 0,
+        minProfitPct: -100,
+        status: 'lost' as const,
+        pnl: -1,
+        roiPct: -100,
+        consensusPct: 68,
+        quorumCount: 2,
+        engineVotes: [
+          { id: 'specialists_council' as const, shortName: '12 Esp', vote: 'fall' as const, score: 70 },
+          { id: 'hf_ensemble' as const, shortName: 'HF', vote: 'fall' as const, score: 68 },
+          { id: 'microstructure' as const, shortName: 'Micro', vote: 'rise' as const, score: 62 },
+          { id: 'research_ev' as const, shortName: 'Porteiro', vote: 'neutral' as const, score: 0 },
+        ],
+      },
+    ];
+
+    const reconstructed = computeArenaPerformanceFromRecords(arenaRecords);
+    expect(reconstructed.countedTrades).toBe(2);
+    expect(reconstructed.performance.specialists_council).toEqual({ wins: 1, losses: 1 });
+    expect(reconstructed.performance.hf_ensemble).toEqual({ wins: 1, losses: 1 });
+    expect(reconstructed.performance.microstructure).toEqual({ wins: 1, losses: 1 });
+    expect(reconstructed.performance.radar_forex).toEqual({ wins: 1, losses: 0 });
+    expect(reconstructed.performance.research_ev).toEqual({ wins: 0, losses: 0 });
+
+    const autopilotOnly = arenaRecords.map((r) => ({ ...r, origin: 'autopilot' as const, engineVotes: undefined }));
+    const md = buildStudyReportMarkdown({
+      summary: computeQuantStudySummary(autopilotOnly),
+      records: autopilotOnly,
+      events: [],
+      accountType: 'demo',
+      activeSymbol: '1HZ100V',
+      riskPolicy: DEFAULT_QUANT_RISK_POLICY,
+      scalpPolicy: DEFAULT_SCALP_POLICY,
+      arenaConfig: DEFAULT_ARENA_CONFIG,
+      arenaPerformance: {
+        ...INITIAL_ARENA_PERFORMANCE,
+        specialists_council: { wins: 9, losses: 1 },
+      },
+    });
+    expect(md).toContain('Sessão operada fora da Auto-Arena');
+    expect(md).not.toContain('| Conselho dos 12 Especialistas | 9 | 1 |');
   });
 });

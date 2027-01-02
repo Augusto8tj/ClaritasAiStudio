@@ -3,7 +3,6 @@
 
 import React from 'react';
 import {
-  Activity,
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
@@ -81,30 +80,30 @@ export function QuantSpecialistsPanel({
   const costPer100 = (expectedCost * 100).toFixed(2);
   const isReal = accountType === 'real';
 
-  const regimeBadgeClass =
+  const regimeTextClass =
     evaluation.regime.regime === 'DIRECIONAL'
-      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+      ? 'text-emerald-700 dark:text-emerald-400'
       : evaluation.regime.regime === 'REVERSAO'
-      ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
-      : 'bg-slate-500/15 text-slate-300 border-slate-500/30';
+      ? 'text-amber-700 dark:text-amber-400'
+      : 'text-muted-foreground';
 
   return (
-    <Card className="border-border/60 bg-card/80">
-      <CardHeader className="pb-3">
+    <Card className="rounded-xl border-border/75 bg-card">
+      <CardHeader className="pb-3.5 border-b border-border/60">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base font-semibold">
-              <Compass className="h-4 w-4 text-primary" />
-              12 Especialistas · Sombra &amp; Controle de Sessão
+          <div className="space-y-1">
+            <CardTitle className="flex flex-wrap items-center gap-x-2 gap-y-1 text-base sm:text-lg font-bold font-headline tracking-[-0.01em]">
+              <Compass className="h-4 w-4 text-primary shrink-0" />
+              <span>12 Especialistas · Sombra &amp; Controle de Sessão</span>
               {evaluation.consensusHorizon?.recommendedHorizonId && (
-                <span className="rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary">
-                  Micro-contrato: {evaluation.consensusHorizon.recommendedHorizonId}
+                <span className="font-mono text-xs font-semibold text-primary">
+                  · Micro {evaluation.consensusHorizon.recommendedHorizonId}
                 </span>
               )}
             </CardTitle>
-            <CardDescription className="mt-1 text-xs">
+            <CardDescription className="text-xs text-foreground/75 leading-relaxed">
               {EXPECTED_COST_DISCLAIMER}:{' '}
-              <span className="font-mono font-semibold text-amber-400">
+              <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
                 -${expectedCost.toFixed(3)}
               </span>{' '}
               por ordem (stake ${riskPolicy.stakeUsd.toFixed(2)} · payout {payoutPct}% · ~-${costPer100} em 100 ordens).
@@ -119,7 +118,7 @@ export function QuantSpecialistsPanel({
                   size="sm"
                   variant="outline"
                   onClick={onDisarmReal}
-                  className="h-8 gap-1.5 border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                  className="h-9 rounded-xl gap-1.5 text-xs font-headline font-semibold border-emerald-500/40 text-emerald-700 dark:text-emerald-400 whitespace-nowrap"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Sessão Real Armada · Desarmar
@@ -129,24 +128,23 @@ export function QuantSpecialistsPanel({
                   size="sm"
                   variant="destructive"
                   onClick={onRequestArmReal}
-                  className="h-8 gap-1.5"
+                  className="h-9 rounded-xl gap-1.5 text-xs font-headline font-semibold whitespace-nowrap"
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
                   Armar Sessão Real
                 </Button>
               )
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-400">
-                <Activity className="h-3.5 w-3.5" />
+              <span className="text-xs font-medium text-foreground/75">
                 DEMO livre · 1 ordem por vez
               </span>
             )}
 
             <Button
               size="sm"
-              variant="ghost"
+              variant="outline"
               onClick={onResetShadowLedger}
-              className="h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+              className="h-9 px-3 rounded-xl gap-1.5 text-xs font-headline font-semibold text-foreground/80 hover:text-foreground"
               title="Limpar livro-razão de sombra local"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -156,14 +154,14 @@ export function QuantSpecialistsPanel({
         </div>
       </CardHeader>
 
-      <CardContent className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div className="rounded-lg border border-border/50 bg-background/50 p-3">
+      <CardContent className="pt-4 space-y-4">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3 py-3.5 border-b border-border/65">
+          <div className="space-y-1">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>Orçamento da Sessão ({DEFAULT_SESSION_TIMEZONE})</span>
               <Clock className="h-3.5 w-3.5" />
             </div>
-            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono text-xs">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono text-xs tabular-nums">
               <span>
                 Ordens:{' '}
                 <strong className="text-foreground">
@@ -174,7 +172,9 @@ export function QuantSpecialistsPanel({
                 PnL:{' '}
                 <strong
                   className={cn(
-                    sessionNetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    sessionNetPnl >= 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-700 dark:text-rose-400'
                   )}
                 >
                   {sessionNetPnl >= 0 ? '+' : '-'}${Math.abs(sessionNetPnl).toFixed(2)}
@@ -190,11 +190,11 @@ export function QuantSpecialistsPanel({
             </div>
           </div>
 
-          <div className="rounded-lg border border-border/50 bg-background/50 p-3">
+          <div className="space-y-1 md:border-l md:border-border/60 md:pl-4">
             <div className="flex items-center justify-between">
               <span className="text-xs text-muted-foreground">Roteador de Regime</span>
               <div className="flex items-center gap-2">
-                <Label htmlFor="regime-router-toggle" className="text-[11px] text-muted-foreground">
+                <Label htmlFor="regime-router-toggle" className="text-[11px] text-muted-foreground cursor-pointer">
                   {regimeRouterEnabled ? 'Ativo' : 'Livre'}
                 </Label>
                 <Switch
@@ -204,48 +204,43 @@ export function QuantSpecialistsPanel({
                 />
               </div>
             </div>
-            <div className="mt-1.5 flex items-center gap-2">
-              <span
-                className={cn(
-                  'rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold',
-                  regimeBadgeClass
-                )}
-              >
+            <div className="flex flex-wrap items-center gap-x-2 text-[11px] font-mono tabular-nums">
+              <span className={cn('font-semibold', regimeTextClass)}>
                 {evaluation.regime.regime}
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                ER60 {evaluation.regime.er60.toFixed(2)} · VR4 {evaluation.regime.vr4.toFixed(2)} · 1m({evaluation.closed1mCount}) 5m({evaluation.closed5mCount})
+              <span className="text-muted-foreground">
+                · ER60 {evaluation.regime.er60.toFixed(2)} · VR4 {evaluation.regime.vr4.toFixed(2)} · 1m({evaluation.closed1mCount}) 5m({evaluation.closed5mCount})
               </span>
             </div>
           </div>
 
-          <div className="rounded-lg border border-border/50 bg-background/50 p-3">
+          <div className="space-y-1 md:border-l md:border-border/60 md:pl-4">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>Árbitro de Sinais</span>
               <Sliders className="h-3.5 w-3.5" />
             </div>
-            <div className="mt-1.5 text-xs">
+            <div className="text-xs">
               {evaluation.arbiter.winner ? (
                 <div className="flex items-center gap-2">
                   <span
                     className={cn(
-                      'inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold',
+                      'inline-flex items-center gap-0.5 font-mono text-xs font-semibold',
                       evaluation.arbiter.winner.direction === 'CALL'
-                        ? 'bg-emerald-500/15 text-emerald-400'
-                        : 'bg-rose-500/15 text-rose-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-rose-700 dark:text-rose-400'
                     )}
                   >
                     {evaluation.arbiter.winner.direction === 'CALL' ? (
-                      <ArrowUpRight className="h-3 w-3" />
+                      <ArrowUpRight className="h-3.5 w-3.5" />
                     ) : (
-                      <ArrowDownRight className="h-3 w-3" />
+                      <ArrowDownRight className="h-3.5 w-3.5" />
                     )}
                     {evaluation.arbiter.winner.direction}
                   </span>
                   <span className="font-medium text-foreground truncate">
                     {evaluation.arbiter.winner.name}
                   </span>
-                  <span className="font-mono text-[11px] text-muted-foreground">
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                     score {evaluation.arbiter.winner.score}
                   </span>
                 </div>
@@ -253,7 +248,9 @@ export function QuantSpecialistsPanel({
                 <span
                   className={cn(
                     'text-[11px]',
-                    evaluation.arbiter.abstained ? 'text-amber-400' : 'text-muted-foreground'
+                    evaluation.arbiter.abstained
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-muted-foreground'
                   )}
                 >
                   {evaluation.arbiter.reason}
@@ -275,28 +272,28 @@ export function QuantSpecialistsPanel({
               <div
                 key={def.id}
                 className={cn(
-                  'rounded-lg border p-3 transition-colors',
+                  'rounded-xl border p-3.5 transition-colors',
                   isWinner
                     ? 'border-primary/70 bg-primary/5'
                     : def.shadowOnly
-                    ? 'border-dashed border-border/60 bg-muted/20'
-                    : 'border-border/50 bg-background/40',
+                    ? 'border-dashed border-border/75 bg-muted/25'
+                    : 'border-border/70 bg-background/50',
                   !isEnabled && 'opacity-55'
                 )}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-xs font-semibold text-foreground">
+                      <span className="truncate text-[13px] font-headline font-bold text-foreground">
                         {def.shortName}
                       </span>
                       {def.shadowOnly && (
-                        <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-mono text-muted-foreground">
-                          SOMBRA
+                        <span className="text-[11px] font-mono font-semibold text-muted-foreground shrink-0">
+                          · Sombra
                         </span>
                       )}
                     </div>
-                    <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                    <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
                       {def.horizons.slice(0, 3).join(' · ')}
                       {def.horizons.length > 3 ? ` +${def.horizons.length - 3}` : ''}
                     </p>
@@ -311,27 +308,29 @@ export function QuantSpecialistsPanel({
                   )}
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[11px]">
+                <div className="mt-2.5 flex items-center justify-between text-xs">
                   {sig?.triggered && sig.direction ? (
                     <span
                       className={cn(
-                        'inline-flex items-center gap-1 font-mono font-semibold',
-                        sig.direction === 'CALL' ? 'text-emerald-400' : 'text-rose-400'
+                        'inline-flex items-center gap-1 font-mono font-bold tabular-nums',
+                        sig.direction === 'CALL'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-700 dark:text-rose-400'
                       )}
                     >
                       {sig.direction} · score {sig.score}
                     </span>
                   ) : (
-                    <span className="truncate text-muted-foreground" title={sig?.reason}>
+                    <span className="truncate text-foreground/70" title={sig?.reason}>
                       {sig?.dataReady ? 'Em espera' : 'Aquecendo dados'}
                     </span>
                   )}
-                  <span className="font-mono text-[10px] text-muted-foreground">
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                     freq {(tracker ? tracker.lastFireRate * 100 : 0).toFixed(1)}%
                   </span>
                 </div>
 
-                <div className="mt-2 border-t border-border/40 pt-2 font-mono text-[10px] text-muted-foreground space-y-0.5">
+                <div className="mt-2.5 border-t border-border/60 pt-2 font-mono text-[11px] text-foreground/75 tabular-nums space-y-1">
                   <div className="flex items-center justify-between">
                     <span>
                       Sombra: {summary?.wins ?? 0}V/{summary?.losses ?? 0}D
@@ -339,7 +338,9 @@ export function QuantSpecialistsPanel({
                     </span>
                     <span
                       className={cn(
-                        (summary?.netR ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        (summary?.netR ?? 0) >= 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-700 dark:text-rose-400'
                       )}
                     >
                       {(summary?.netR ?? 0) >= 0 ? '+' : ''}
@@ -354,8 +355,8 @@ export function QuantSpecialistsPanel({
                       <span
                         className={cn(
                           summary.deltaVsRandomControlPct >= 0
-                            ? 'text-emerald-400'
-                            : 'text-rose-400'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-700 dark:text-rose-400'
                         )}
                       >
                         Δ nula {summary.deltaVsRandomControlPct >= 0 ? '+' : ''}

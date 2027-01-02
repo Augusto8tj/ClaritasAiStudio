@@ -429,6 +429,17 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
         if (src.tab === 'desk' || src.tab === 'backtest' || src.tab === 'forex' || src.tab === 'radar') {
           params.tab = src.tab;
         }
+        if (src.commandMode === 'manual' || src.commandMode === 'pilot' || src.commandMode === 'arena') {
+          params.commandMode = src.commandMode;
+        }
+        if (
+          src.workspacePanel === 'arena' ||
+          src.workspacePanel === 'journal' ||
+          src.workspacePanel === 'specialists' ||
+          src.workspacePanel === 'signals'
+        ) {
+          params.workspacePanel = src.workspacePanel;
+        }
         if (typeof src.symbol === 'string' && src.symbol.trim()) {
           params.symbol = src.symbol.trim().slice(0, 24);
         }
@@ -446,6 +457,18 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
         if (maxDailyLossUsd !== undefined && maxDailyLossUsd >= 1 && maxDailyLossUsd <= 100000) params.maxDailyLossUsd = maxDailyLossUsd;
         const dailyProfitTargetUsd = num(src.dailyProfitTargetUsd);
         if (dailyProfitTargetUsd !== undefined && dailyProfitTargetUsd >= 1 && dailyProfitTargetUsd <= 100000) params.dailyProfitTargetUsd = dailyProfitTargetUsd;
+        const maxConsecutiveLosses = num(src.maxConsecutiveLosses);
+        if (maxConsecutiveLosses !== undefined && maxConsecutiveLosses >= 0 && maxConsecutiveLosses <= 20) {
+          params.maxConsecutiveLosses = Math.round(maxConsecutiveLosses);
+        }
+        const maxDailyOrders = num(src.maxDailyOrders);
+        if (maxDailyOrders !== undefined && maxDailyOrders >= 1 && maxDailyOrders <= 500) {
+          params.maxDailyOrders = Math.round(maxDailyOrders);
+        }
+        const minPayoutPct = num(src.minPayoutPct);
+        if (minPayoutPct !== undefined && minPayoutPct >= 50 && minPayoutPct <= 98) {
+          params.minPayoutPct = minPayoutPct;
+        }
         const minEvPct = num(src.minEvPct);
         if (minEvPct !== undefined && minEvPct >= -20 && minEvPct <= 100) params.minEvPct = minEvPct;
         const cooldownSeconds = num(src.cooldownSeconds);
@@ -473,11 +496,56 @@ export function sanitizeAjudaIaActions(rawActions: unknown): AjudaIaAction[] {
         const minConsensusPct = num(src.minConsensusPct);
         if (minConsensusPct !== undefined && minConsensusPct >= 50 && minConsensusPct <= 90) params.minConsensusPct = minConsensusPct;
         const minQuorum = num(src.minQuorum);
-        if (minQuorum !== undefined && minQuorum >= 2 && minQuorum <= 5) params.minQuorum = minQuorum;
+        if (minQuorum !== undefined && minQuorum >= 1 && minQuorum <= 4) params.minQuorum = Math.round(minQuorum);
         const cycleIntervalSec = num(src.cycleIntervalSec);
         if (cycleIntervalSec !== undefined && cycleIntervalSec >= 4 && cycleIntervalSec <= 30) params.cycleIntervalSec = cycleIntervalSec;
         const autoSwitchAsset = bool(src.autoSwitchAsset);
         if (autoSwitchAsset !== undefined) params.autoSwitchAsset = autoSwitchAsset;
+
+        const martingaleEnabled = bool(src.martingaleEnabled);
+        if (martingaleEnabled !== undefined) params.martingaleEnabled = martingaleEnabled;
+        if (
+          src.martingaleMode === 'soros_gale' ||
+          src.martingaleMode === 'payout_exact' ||
+          src.martingaleMode === 'dalembert_quant' ||
+          src.martingaleMode === 'anti_martingale'
+        ) {
+          params.martingaleMode = src.martingaleMode;
+        }
+        const martingaleMaxSteps = num(src.martingaleMaxSteps);
+        if (martingaleMaxSteps !== undefined && martingaleMaxSteps >= 1 && martingaleMaxSteps <= 6) {
+          params.martingaleMaxSteps = Math.round(martingaleMaxSteps);
+        }
+        const martingaleMaxStakeUsd = num(src.martingaleMaxStakeUsd);
+        if (martingaleMaxStakeUsd !== undefined && martingaleMaxStakeUsd >= 1 && martingaleMaxStakeUsd <= 10000) {
+          params.martingaleMaxStakeUsd = martingaleMaxStakeUsd;
+        }
+        if (src.martingaleTargetMode === 'recover_only' || src.martingaleTargetMode === 'recover_plus_base') {
+          params.martingaleTargetMode = src.martingaleTargetMode;
+        }
+        const martingaleScoreBoost = num(src.martingaleScoreBoost);
+        if (martingaleScoreBoost !== undefined && martingaleScoreBoost >= 0 && martingaleScoreBoost <= 10) {
+          params.martingaleScoreBoost = Math.round(martingaleScoreBoost);
+        }
+        const martingaleCooldownMultiplier = num(src.martingaleCooldownMultiplier);
+        if (
+          martingaleCooldownMultiplier !== undefined &&
+          martingaleCooldownMultiplier >= 1 &&
+          martingaleCooldownMultiplier <= 3
+        ) {
+          params.martingaleCooldownMultiplier = martingaleCooldownMultiplier;
+        }
+        if (src.martingaleOnMaxSteps === 'reset_to_base' || src.martingaleOnMaxSteps === 'pause_session') {
+          params.martingaleOnMaxSteps = src.martingaleOnMaxSteps;
+        }
+        const martingaleRespectDailyStop = bool(src.martingaleRespectDailyStop);
+        if (martingaleRespectDailyStop !== undefined) {
+          params.martingaleRespectDailyStop = martingaleRespectDailyStop;
+        }
+        const resetStreak = bool(src.resetStreak);
+        if (resetStreak !== undefined) params.resetStreak = resetStreak;
+        const resetMartingaleCycle = bool(src.resetMartingaleCycle);
+        if (resetMartingaleCycle !== undefined) params.resetMartingaleCycle = resetMartingaleCycle;
 
         clean.push({
           type: 'quant_command',

@@ -178,10 +178,16 @@ const MAX_DATA_POINTS = 5000;
 const isCandle = (d: ChartData): d is CandleData => d != null && 'close' in d;
 
 const addDataPoint = (prevData: ChartData[], newPoint: ChartData): ChartData[] => {
-    let data = [...prevData];
-    if (isCandle(newPoint) && data.length > 0 && data[data.length - 1].epoch === newPoint.epoch) {
-        data[data.length - 1] = newPoint;
-        return data;
+    const data = [...prevData];
+    if (data.length > 0) {
+        const last = data[data.length - 1];
+        if (newPoint.epoch < last.epoch) {
+            return prevData;
+        }
+        if (isCandle(newPoint) && last.epoch === newPoint.epoch) {
+            data[data.length - 1] = newPoint;
+            return data;
+        }
     }
     data.push(newPoint);
     if (data.length > MAX_DATA_POINTS) {
@@ -227,10 +233,14 @@ export function useDerivApiV2State() {
   const [priceTicks, setPriceTicks] = useState<TickData[]>([]); 
   const [isChartLoading, setIsChartLoading] = useState(true);
   const [chartError, setChartError] = useState<string | null>(null);
-  const [chartType, setChartType] = useState<ChartType>('Area');
-  const chartTypeRef = useRef(chartType);
-  const [timePeriod, setTimePeriod] = useState<TimePeriod>('1m');
-  const timePeriodRef = useRef(timePeriod);
+  const [chartType, setChartTypeState] = useState<ChartType>('Area');
+  const chartTypeRef = useRef<ChartType>(chartType);
+  const [timePeriod, setTimePeriodState] = useState<TimePeriod>('1m');
+  const timePeriodRef = useRef<TimePeriod>(timePeriod);
+  const botCandleDataRef = useRef<CandleData[]>([]);
+  const activeChartGranularityRef = useRef<number>(60);
+  const uiChartRequestSeqRef = useRef<number>(0);
+  const lastSubscribedSymbolRef = useRef<string | null>(null);
   const [dataVersion, setDataVersion] = useState(0); 
   const [durationLimits, setDurationLimits] = useState<DurationLimits | null>(null);
 
@@ -268,6 +278,7 @@ export function useDerivApiV2State() {
   const recentlyCreatedContractsRef = useRef<Set<number>>(new Set());
   const activeSubscriptionIdRef = useRef<string | null>(null);
   const botSubscriptionIdRef = useRef<string | null>(null);
+  const tickSubscriptionIdRef = useRef<string | null>(null);
   const historyQueueRef = useRef<Promise<void>>(Promise.resolve());
   const nextHistoryAllowedAtRef = useRef<number>(0);
 
@@ -303,6 +314,28 @@ export function useDerivApiV2State() {
     useEffect(() => {
         multiAssetTicksRef.current = multiAssetTicks;
     }, [multiAssetTicks]);
+
+    useEffect(() => {
+        botCandleDataRef.current = botCandleData;
+    }, [botCandleData]);
+
+    useEffect(() => {
+        chartTypeRef.current = chartType;
+    }, [chartType]);
+
+    useEffect(() => {
+        timePeriodRef.current = timePeriod;
+    }, [timePeriod]);
+
+    const setChartType = useCallback((type: ChartType) => {
+        chartTypeRef.current = type;
+        setChartTypeState(type);
+    }, []);
+
+    const setTimePeriod = useCallback((period: TimePeriod) => {
+        timePeriodRef.current = period;
+        setTimePeriodState(period);
+    }, []);
 
     const setWatchedTickSymbols = useCallback((symbols: string[]) => {
         const clean = Array.from(new Set(symbols.map((s) => s.trim()).filter(Boolean))).slice(0, 8);
@@ -735,41 +768,183 @@ export function useDerivApiV2State() {
         }
     }, [makeRequest, getHistoricalData]);
     
+  const loadUiChartStream = useCallback(async (symbol: string, period: TimePeriod) => {
+    const reqSeq = ++uiChartRequestSeqRef.current;
+    const granularity = getGranularityForTimePeriod(period);
+    activeChartGranularityRef.current = granularity;
+
+    try {
+        if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+
+        // Cancela apenas a subscrição exclusiva anterior do gráfico UI (sem afetar o stream 1m do Bot)
+        if (
+            activeSubscriptionIdRef.current &&
+            activeSubscriptionIdRef.current !== '__shared_bot__' &&
+            activeSubscriptionIdRef.current !== botSubscriptionIdRef.current
+        ) {
+            const subToForget = activeSubscriptionIdRef.current;
+            activeSubscriptionIdRef.current = null;
+            try {
+                await makeRequest({ forget: subToForget }, true);
+            } catch (e) {
+                console.error('[Deriv WS V2] Falha ao cancelar subscrição UI:', e);
+            }
+        } else {
+            activeSubscriptionIdRef.current = null;
+        }
+
+        if (reqSeq !== uiChartRequestSeqRef.current || activeSymbolRef.current !== symbol) return;
+
+        setIsChartLoading(true);
+        setChartError(null);
+
+        // Para 1m, se já temos o histórico do bot do mesmo símbolo, exibe instantaneamente
+        if (period === '1m' && botCandleDataRef.current.length > 0 && lastSubscribedSymbolRef.current === symbol) {
+            setChartData(botCandleDataRef.current);
+            setDataVersion(v => v + 1);
+            if (botSubscriptionIdRef.current) {
+                activeSubscriptionIdRef.current = '__shared_bot__';
+                setIsChartLoading(false);
+                return;
+            }
+        }
+
+        const uiHistory = await getHistoricalData(symbol, 'candles', 500, period);
+        if (reqSeq !== uiChartRequestSeqRef.current || activeSymbolRef.current !== symbol) return;
+
+        const candleMap = new Map<number, CandleData>();
+        for (const h of uiHistory) {
+            if (
+                typeof h.epoch === 'number' &&
+                typeof h.open === 'number' &&
+                typeof h.high === 'number' &&
+                typeof h.low === 'number' &&
+                typeof h.close === 'number' &&
+                Number.isFinite(h.close)
+            ) {
+                candleMap.set(h.epoch, {
+                    epoch: h.epoch,
+                    open: h.open,
+                    high: h.high,
+                    low: h.low,
+                    close: h.close,
+                    volume: h.volume ?? 1,
+                });
+            }
+        }
+
+        let chartHistory = Array.from(candleMap.values()).sort((a, b) => a.epoch - b.epoch);
+        if (chartHistory.length === 0 && period === '1m' && botCandleDataRef.current.length > 0) {
+            chartHistory = botCandleDataRef.current;
+        }
+
+        setChartData(chartHistory);
+        setDataVersion(v => v + 1);
+
+        if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+
+        // Se o timeframe escolhido é 1m (60s) e o stream do bot já está ativo, compartilha sem gerar AlreadySubscribed
+        if (granularity === 60 && botSubscriptionIdRef.current) {
+            activeSubscriptionIdRef.current = '__shared_bot__';
+            return;
+        }
+
+        const uiSubRequest = {
+            ticks_history: symbol,
+            style: 'candles',
+            granularity,
+            subscribe: 1,
+            end: 'latest',
+            count: 1,
+            adjust_start_time: 1,
+        };
+
+        const uiSubResponse: any = await makeRequest(uiSubRequest);
+        if (reqSeq !== uiChartRequestSeqRef.current || activeSymbolRef.current !== symbol) {
+            if (uiSubResponse?.subscription?.id) {
+                try {
+                    await makeRequest({ forget: uiSubResponse.subscription.id }, true);
+                } catch {
+                    /* ignore */
+                }
+            }
+            return;
+        }
+
+        if (uiSubResponse.error) {
+            if (uiSubResponse.error.code === 'AlreadySubscribed') {
+                if (granularity === 60) {
+                    activeSubscriptionIdRef.current = '__shared_bot__';
+                }
+            } else if (uiSubResponse.error.code === 'Timeout') {
+                console.warn(`[Market Data] Timeout na subscrição UI (${period}) para ${symbol}.`);
+            } else if (uiSubResponse.error.message === 'WS Closed' || uiSubResponse.error.code === 'NotConnected') {
+                return;
+            } else {
+                console.warn(`[Market Data] Aviso UI Sub (${period}): ${uiSubResponse.error.message}`);
+            }
+        } else if (uiSubResponse.subscription?.id) {
+            activeSubscriptionIdRef.current = uiSubResponse.subscription.id;
+        }
+    } catch (error: any) {
+        if (reqSeq === uiChartRequestSeqRef.current) {
+            console.error(`[Market Data] Error loading ${symbol} (${period}):`, error);
+            setChartError(error.message || 'Falha ao carregar dados do mercado.');
+        }
+    } finally {
+        if (reqSeq === uiChartRequestSeqRef.current) {
+            setIsChartLoading(false);
+        }
+    }
+  }, [getHistoricalData, makeRequest]);
+
   const subscribeToStreams = useCallback(async (symbol: string) => {
     try {
         if (wsRef.current?.readyState !== WebSocket.OPEN) return;
 
         const prevActiveSymbol = activeSymbolRef.current;
-        if (activeSubscriptionIdRef.current) {
+
+        // 1) Cancela subscrição anterior exclusiva do gráfico UI
+        if (
+            activeSubscriptionIdRef.current &&
+            activeSubscriptionIdRef.current !== '__shared_bot__' &&
+            activeSubscriptionIdRef.current !== botSubscriptionIdRef.current
+        ) {
+            try { await makeRequest({ forget: activeSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição UI:', e); }
+        }
+        // 2) Cancela subscrição anterior de ticks (ou transfere para radar multi-ativo)
+        if (tickSubscriptionIdRef.current) {
             const isSharedMultiTick =
                 prevActiveSymbol &&
                 prevActiveSymbol !== symbol &&
-                chartTypeRef.current !== 'Candle' &&
                 watchedTickSymbolsRef.current.includes(prevActiveSymbol) &&
                 multiTickSubIdsRef.current[prevActiveSymbol] === '__shared__';
 
-            if (isSharedMultiTick && prevActiveSymbol) {
-                // Transfere a subscrição de ticks diretamente para o mapa multi-ativo sem interromper o radar
-                multiTickSubIdsRef.current[prevActiveSymbol] = activeSubscriptionIdRef.current;
-            } else {
-                try { await makeRequest({ forget: activeSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição UI:', e); }
+            if (isSharedMultiTick && prevActiveSymbol && tickSubscriptionIdRef.current !== '__shared__') {
+                multiTickSubIdsRef.current[prevActiveSymbol] = tickSubscriptionIdRef.current;
+            } else if (tickSubscriptionIdRef.current !== '__shared__') {
+                try { await makeRequest({ forget: tickSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição Ticks:', e); }
                 if (prevActiveSymbol && multiTickSubIdsRef.current[prevActiveSymbol] === '__shared__') {
                     delete multiTickSubIdsRef.current[prevActiveSymbol];
                 }
             }
         }
+        // 3) Cancela subscrição anterior do bot 1m
         if (botSubscriptionIdRef.current) {
             try { await makeRequest({ forget: botSubscriptionIdRef.current }, true); } catch (e) { console.error('[Deriv WS V2] Falha ao cancelar subscrição Bot:', e); }
         }
         
         activeSubscriptionIdRef.current = null;
         botSubscriptionIdRef.current = null;
+        tickSubscriptionIdRef.current = null;
         activeSymbolRef.current = symbol;
+        lastSubscribedSymbolRef.current = null;
 
         setIsChartLoading(true);
         setChartError(null);
         setChartData([]);
         setBotCandleData([]);
+        botCandleDataRef.current = [];
         setPriceTicks([]); 
 
         const contractsRes: any = await makeRequest({ contracts_for: symbol });
@@ -824,9 +999,14 @@ export function useDerivApiV2State() {
 
         if (wsRef.current?.readyState !== WebSocket.OPEN) return;
 
+        // Carrega velas 1m para o motor Quant/Bots
         const botHistory = await getHistoricalData(symbol, 'candles', 1000, '1m');
         if (activeSymbolRef.current !== symbol) return;
-        setBotCandleData(botHistory as CandleData[]);
+        const formattedBotCandles = botHistory.filter(
+            (h) => typeof h.open === 'number' && typeof h.close === 'number'
+        ) as CandleData[];
+        botCandleDataRef.current = formattedBotCandles;
+        setBotCandleData(formattedBotCandles);
         
         const botSubRequest = { 
             ticks_history: symbol, 
@@ -853,66 +1033,36 @@ export function useDerivApiV2State() {
         
         if (wsRef.current?.readyState !== WebSocket.OPEN) return;
 
-        const currentChartType = chartTypeRef.current;
-        const currentTimePeriod = timePeriodRef.current;
-        const historyStyle = currentChartType === 'Candle' ? 'candles' : 'ticks';
-        const uiHistory = await getHistoricalData(symbol, historyStyle, 1000, currentTimePeriod);
+        // Mantém stream de ticks dedicado para microestrutura/especialistas (independente do gráfico Area/Candle ou Timeframe)
+        const tickHistory = await getHistoricalData(symbol, 'ticks', 240);
         if (activeSymbolRef.current !== symbol) return;
-        
-        const chartHistory = uiHistory.map(h => {
-            if(historyStyle === 'candles' && h.open) {
-                return { epoch: h.epoch, open: h.open, high: h.high, low: h.low, close: h.close, volume: h.volume } as CandleData;
-            }
-            return { epoch: h.epoch, price: h.price } as TickData;
-        });
+        const formattedTicks: TickData[] = tickHistory
+            .filter((h) => typeof h.epoch === 'number' && typeof h.price === 'number')
+            .map((h) => ({ epoch: h.epoch, price: h.price! }))
+            .sort((a, b) => a.epoch - b.epoch);
+        setPriceTicks(formattedTicks);
 
-        setChartData(chartHistory as ChartData[]);
-        if (historyStyle === 'ticks') {
-            setPriceTicks(uiHistory as TickData[]);
-        }
-        setDataVersion(v => v + 1);
-
-        if (wsRef.current?.readyState !== WebSocket.OPEN) return;
-
-        let uiSubRequest: any;
-        if (currentChartType === 'Candle') {
-            uiSubRequest = { 
-                ticks_history: symbol, 
-                style: 'candles', 
-                granularity: getGranularityForTimePeriod(currentTimePeriod), 
-                subscribe: 1,
-                end: "latest",
-                count: 1,
-                adjust_start_time: 1
-            };
-        } else {
-            uiSubRequest = { 
-                ticks: symbol, 
-                subscribe: 1 
-            };
-        }
-        
-        const uiSubResponse: any = await makeRequest(uiSubRequest);
-        if (uiSubResponse.error && uiSubResponse.error.code !== 'AlreadySubscribed') {
-            if (uiSubResponse.error.code === 'Timeout') {
-                console.warn(`[Market Data] Timeout na subscrição UI para ${symbol}. Mantendo dados estáticos.`);
-            } else if (uiSubResponse.error.message === 'WS Closed' || uiSubResponse.error.code === 'NotConnected') {
-                return;
-            } else {
-                throw new Error(`UI Sub: ${uiSubResponse.error.message}`);
+        const tickSubRes: any = await makeRequest({ ticks: symbol, subscribe: 1 });
+        if (activeSymbolRef.current === symbol) {
+            if (tickSubRes?.subscription?.id) {
+                tickSubscriptionIdRef.current = tickSubRes.subscription.id;
+            } else if (tickSubRes?.error?.code === 'AlreadySubscribed') {
+                tickSubscriptionIdRef.current = '__shared__';
             }
         }
-        if (activeSymbolRef.current === symbol && uiSubResponse.subscription?.id) {
-            activeSubscriptionIdRef.current = uiSubResponse.subscription.id;
-        }
+
+        if (activeSymbolRef.current !== symbol || wsRef.current?.readyState !== WebSocket.OPEN) return;
+        lastSubscribedSymbolRef.current = symbol;
+
+        // Carrega dados e subscrição do gráfico UI conforme timePeriod ativo
+        await loadUiChartStream(symbol, timePeriodRef.current);
 
     } catch (error: any) {
         console.error(`[Market Data] Error for ${symbol}:`, error);
         setChartError(error.message || 'Falha ao carregar dados do mercado.');
-    } finally {
         setIsChartLoading(false);
     }
-  }, [getHistoricalData, makeRequest]);
+  }, [getHistoricalData, makeRequest, loadUiChartStream]);
 
     const executeTrade = useCallback(async (
         contractType: string,
@@ -1327,12 +1477,12 @@ export function useDerivApiV2State() {
                                 const updatedLog = [...prevLog];
                                 const op = updatedLog[existingOpIndex];
                                 const rawEntrySpot =
-                                    contract.entry_spot !== undefined && Number.isFinite(Number(contract.entry_spot))
-                                        ? Number(contract.entry_spot)
-                                        : contract.entry_tick_display_value !== undefined && Number.isFinite(Number(contract.entry_tick_display_value))
-                                            ? parseFloat(contract.entry_tick_display_value)
-                                            : contract.entry_tick !== undefined && Number.isFinite(Number(contract.entry_tick))
-                                                ? Number(contract.entry_tick)
+                                    contract.entry_tick_display_value !== undefined && Number.isFinite(Number(contract.entry_tick_display_value))
+                                        ? parseFloat(contract.entry_tick_display_value)
+                                        : contract.entry_tick !== undefined && Number.isFinite(Number(contract.entry_tick))
+                                            ? Number(contract.entry_tick)
+                                            : contract.entry_spot !== undefined && Number.isFinite(Number(contract.entry_spot))
+                                                ? Number(contract.entry_spot)
                                                 : null;
                                 const resolvedEntryPrice =
                                     rawEntrySpot !== null && rawEntrySpot > 0 ? rawEntrySpot : op.entryPrice;
@@ -1451,9 +1601,8 @@ export function useDerivApiV2State() {
                     case 'tick':
                         if (response.tick?.symbol) {
                             const tick = response.tick;
-                            const newTick = { epoch: tick.epoch, price: tick.quote };
+                            const newTick = { epoch: tick.epoch, price: Number(tick.quote) };
                             if (tick.symbol === activeSymbolRef.current) {
-                                if (chartTypeRef.current === 'Area') setChartData(prev => addDataPoint(prev, newTick));
                                 setPriceTicks(prev => {
                                     const last = prev[prev.length - 1];
                                     if (last && newTick.epoch < last.epoch) return prev;
@@ -1464,6 +1613,36 @@ export function useDerivApiV2State() {
                                     }
                                     const newTicks = [...prev, newTick];
                                     return newTicks.length > MAX_DATA_POINTS ? newTicks.slice(1) : newTicks;
+                                });
+                                // Mantém a vela em formação viva em tempo real mesmo se o push ohlc atrasar
+                                const gran = activeChartGranularityRef.current || 60;
+                                setChartData(prev => {
+                                    if (prev.length === 0) return prev;
+                                    const last = prev[prev.length - 1];
+                                    if (!isCandle(last)) return prev;
+                                    const bucketEpoch = Math.floor(newTick.epoch / gran) * gran;
+                                    if (bucketEpoch < last.epoch) return prev;
+                                    if (bucketEpoch === last.epoch) {
+                                        const updated: CandleData = {
+                                            ...last,
+                                            high: Math.max(last.high, newTick.price),
+                                            low: Math.min(last.low, newTick.price),
+                                            close: newTick.price,
+                                            volume: (last.volume || 0) + 1,
+                                        };
+                                        const next = prev.slice(0, -1);
+                                        next.push(updated);
+                                        return next;
+                                    }
+                                    const opened: CandleData = {
+                                        epoch: bucketEpoch,
+                                        open: newTick.price,
+                                        high: newTick.price,
+                                        low: newTick.price,
+                                        close: newTick.price,
+                                        volume: 1,
+                                    };
+                                    return addDataPoint(prev, opened);
                                 });
                                 setDataVersion(v => v + 1);
                             }
@@ -1498,20 +1677,36 @@ export function useDerivApiV2State() {
                         const candleData = response.ohlc || (response.candles && response.candles[0]);
                         if (candleData) {
                             const newCandle: CandleData = {
-                                epoch: candleData.open_time || candleData.epoch,
-                                open: parseFloat(candleData.open), high: parseFloat(candleData.high),
-                                low: parseFloat(candleData.low), close: parseFloat(candleData.close),
+                                epoch: Number(candleData.open_time || candleData.epoch),
+                                open: parseFloat(candleData.open),
+                                high: parseFloat(candleData.high),
+                                low: parseFloat(candleData.low),
+                                close: parseFloat(candleData.close),
                                 volume: candleData.tick_count || 1,
                             };
+                            const subId = response.subscription?.id;
+                            const incomingGranularity = Number(candleData.granularity || 0);
                             
                             if (candleData.symbol === activeSymbolRef.current) {
-                                if (response.subscription?.id === botSubscriptionIdRef.current) setBotCandleData(prev => addDataPoint(prev, newCandle) as CandleData[]);
-                                if (response.subscription?.id === activeSubscriptionIdRef.current && chartTypeRef.current === 'Candle') setChartData(prev => addDataPoint(prev, newCandle));
+                                if (subId && subId === botSubscriptionIdRef.current) {
+                                    setBotCandleData(prev => {
+                                        const next = addDataPoint(prev, newCandle) as CandleData[];
+                                        botCandleDataRef.current = next;
+                                        return next;
+                                    });
+                                }
+                                const matchesUiSub =
+                                    (subId && subId === activeSubscriptionIdRef.current) ||
+                                    (activeSubscriptionIdRef.current === '__shared_bot__' && subId === botSubscriptionIdRef.current) ||
+                                    (incomingGranularity > 0 && incomingGranularity === activeChartGranularityRef.current);
+                                if (matchesUiSub) {
+                                    setChartData(prev => addDataPoint(prev, newCandle));
+                                }
                                 setDataVersion(v => v + 1);
                             }
 
                             const matchedSymbol = Object.entries(multiSubscriptionIdsRef.current)
-                                .find(([, subId]) => subId === response.subscription?.id)?.[0];
+                                .find(([, id]) => id === subId)?.[0];
                             if (matchedSymbol) {
                                 setMultiAssetCandles(prev => ({
                                     ...prev,
@@ -1642,6 +1837,17 @@ export function useDerivApiV2State() {
   }, [isConnected, isConnecting, activeSymbol, subscribeToStreams]);
 
   useEffect(() => {
+    if (
+      isConnected &&
+      !isConnecting &&
+      activeSymbol &&
+      lastSubscribedSymbolRef.current === activeSymbol
+    ) {
+      loadUiChartStream(activeSymbol, timePeriod);
+    }
+  }, [isConnected, isConnecting, activeSymbol, timePeriod, loadUiChartStream]);
+
+  useEffect(() => {
     if (isConnected) subscribeToWatchedSymbols(watchedSymbols);
   }, [isConnected, watchedSymbols, subscribeToWatchedSymbols]);
 
@@ -1707,7 +1913,7 @@ export function useDerivApiV2State() {
     watchedSymbols, setWatchedSymbols, multiAssetCandles,
     watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks,
     makeRequest, getContractsFor, getProposal, liveContractSnapshots, getContractSnapshot
-  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, timePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal, liveContractSnapshots, getContractSnapshot]);
+  }), [isConnected, isConnecting, connectionError, demoToken, realToken, activeToken, accountType, accountBalance, operationsLog, assetGroups, isAssetsLoading, activeSymbol, chartData, botCandleData, priceTicks, isChartLoading, chartError, chartType, setChartType, timePeriod, setTimePeriod, dataVersion, executeTrade, sellContract, getHistoricalData, setAndPersistOperationsLog, tradeAnnotations, durationLimits, connectionEvents, rawErrorCode, tokenSource, maskedToken, watchedSymbols, multiAssetCandles, watchedTickSymbols, setWatchedTickSymbols, multiAssetTicks, makeRequest, getContractsFor, getProposal, liveContractSnapshots, getContractSnapshot]);
 
   return contextValue;
 }

@@ -181,6 +181,18 @@ export interface QuantRiskPolicy {
   maxDailyOrders: number;
   maxConsecutiveLosses: number;
   maxConcurrentTrades: number;
+  /** Máximo de contratos simultâneos permitidos no MESMO ativo (1..5) */
+  maxContractsPerSymbol?: number;
+  /** Teto total de capital simultaneamente aberto em contratos ativos (0 = sem limite extra) */
+  maxOpenExposureUsd?: number;
+  /** Espaçamento mínimo em segundos entre contratos no mesmo ativo */
+  sameAssetCooldownSec?: number;
+  /** Estratégia de espaçamento para múltiplos contratos no mesmo ativo */
+  multiContractSpacingMode?: 'free' | 'ladder_horizons' | 'price_step' | 'hedge_allowed';
+  /** Permite abrir CALL e PUT simultâneos no mesmo ativo (hedge estatístico) */
+  allowOppositeDirectionSameSymbol?: boolean;
+  /** Deslocamento mínimo em bps para modo price_step */
+  minPriceStepBps?: number;
   cooldownSeconds: number;
   minConfidence: number;
   minScore: number;
@@ -277,7 +289,13 @@ export const DEFAULT_QUANT_RISK_POLICY: QuantRiskPolicy = {
   dailyProfitTargetUsd: 25,
   maxDailyOrders: 40,
   maxConsecutiveLosses: 3,
-  maxConcurrentTrades: 1,
+  maxConcurrentTrades: 3,
+  maxContractsPerSymbol: 2,
+  maxOpenExposureUsd: 15,
+  sameAssetCooldownSec: 8,
+  multiContractSpacingMode: 'ladder_horizons',
+  allowOppositeDirectionSameSymbol: false,
+  minPriceStepBps: 4,
   cooldownSeconds: 20,
   minConfidence: 60,
   minScore: 60,
@@ -728,16 +746,14 @@ export function buildExecutionPlan(args: {
             micro.regime === 'IMPULSE_TREND' &&
             risk.windowMode !== 'ticks_5_10'))));
 
+  // RESETCALL/RESETPUT paga ~57% (custo esperado -$0,215/ordem vs -$0,055 em CALL/PUT).
+  // No modo automático nunca trocar para RESET; só usar quando o operador escolher explicitamente 'reset'.
   const wantsReset =
     !wantsMultiplier &&
     !hasExplicitTickHorizon &&
     capabilities.supportsReset &&
     canTimed &&
-    (risk.contractMode === 'reset' ||
-      (risk.contractMode === 'auto' &&
-        !hasExplicitTimedHorizon &&
-        micro.regime === 'STEADY_TREND' &&
-        micro.kaufmanER > 0.42));
+    risk.contractMode === 'reset';
 
   if (wantsMultiplier) {
     contractType = direction === 'rise' ? 'MULTUP' : 'MULTDOWN';

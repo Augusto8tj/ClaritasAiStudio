@@ -598,14 +598,23 @@ export function QuantUnifiedLogPanel({
           onValueChange={(v) => setInnerTab(v as 'trades' | 'timeline' | 'report')}
           className="space-y-3"
         >
-          <TabsList className="h-9 p-1 rounded-xl bg-muted/60 border border-border/70">
-            <TabsTrigger value="trades" className="rounded-lg px-3 text-xs">
+          <TabsList className="grid grid-cols-1 sm:grid-cols-3 h-auto w-full gap-1.5 p-1.5 rounded-xl bg-muted/55 border border-border/75">
+            <TabsTrigger
+              value="trades"
+              className="min-h-[40px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+            >
               Entradas &amp; Saídas ({records.length})
             </TabsTrigger>
-            <TabsTrigger value="timeline" className="rounded-lg px-3 text-xs">
+            <TabsTrigger
+              value="timeline"
+              className="min-h-[40px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+            >
               Linha do Tempo ({events.length})
             </TabsTrigger>
-            <TabsTrigger value="report" className="rounded-lg px-3 text-xs">
+            <TabsTrigger
+              value="report"
+              className="min-h-[40px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+            >
               Relatório &amp; Diagnóstico
             </TabsTrigger>
           </TabsList>

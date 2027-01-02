@@ -21,6 +21,8 @@ export type QuantCommandOperation =
 
 export interface QuantCommandParams {
   tab?: 'desk' | 'backtest' | 'forex' | 'radar';
+  commandMode?: 'manual' | 'pilot' | 'arena';
+  workspacePanel?: 'arena' | 'journal' | 'specialists' | 'signals';
   symbol?: string;
   accountType?: 'demo' | 'real';
   direction?: 'rise' | 'fall' | 'auto';
@@ -28,6 +30,9 @@ export interface QuantCommandParams {
   minConfidence?: number;
   maxDailyLossUsd?: number;
   dailyProfitTargetUsd?: number;
+  maxConsecutiveLosses?: number;
+  maxDailyOrders?: number;
+  minPayoutPct?: number;
   minEvPct?: number;
   cooldownSeconds?: number;
   windowMode?: 'auto' | 'ticks_5_10' | 'timed_15s_15m';
@@ -42,6 +47,17 @@ export interface QuantCommandParams {
   minQuorum?: number;
   cycleIntervalSec?: number;
   autoSwitchAsset?: boolean;
+  martingaleEnabled?: boolean;
+  martingaleMode?: 'soros_gale' | 'payout_exact' | 'dalembert_quant' | 'anti_martingale';
+  martingaleMaxSteps?: number;
+  martingaleMaxStakeUsd?: number;
+  martingaleTargetMode?: 'recover_only' | 'recover_plus_base';
+  martingaleScoreBoost?: number;
+  martingaleCooldownMultiplier?: number;
+  martingaleOnMaxSteps?: 'reset_to_base' | 'pause_session';
+  martingaleRespectDailyStop?: boolean;
+  resetStreak?: boolean;
+  resetMartingaleCycle?: boolean;
 }
 
 export interface QuantCommandRequest {

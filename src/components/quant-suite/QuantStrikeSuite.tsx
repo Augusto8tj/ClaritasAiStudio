@@ -7,8 +7,10 @@ import {
   Activity,
   ArrowDownRight,
   ArrowUpRight,
+  BookOpen,
   Bot,
   CheckCircle2,
+  Compass,
   FlaskConical,
   Globe,
   Layers,
@@ -16,13 +18,15 @@ import {
   Play,
   Radar,
   RefreshCw,
+  RotateCcw,
   Scissors,
   ShieldAlert,
-  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Swords,
   TestTube,
+  TrendingUp,
   Trophy,
   X,
   Zap,
@@ -137,6 +141,7 @@ import { QuantSpecialistsPanel } from '@/components/quant-suite/QuantSpecialists
 import { BacktestingInterface } from '@/components/backtesting/backtesting-interface';
 import { ForexLabWorkspace } from '@/components/quant-suite/ForexLabWorkspace';
 import {
+  computeArenaPerformanceFromRecords,
   mergeOperationsWithAuditRecords,
   QUANT_STUDY_EVENTS_STORAGE_KEY,
   QUANT_STUDY_TRADES_STORAGE_KEY,
@@ -145,40 +150,46 @@ import {
   type QuantTradeAuditRecord,
   type QuantTradeEngineVoteSnapshot,
 } from '@/features/trading/services/quant-study-report';
+import {
+  DEFAULT_MARTINGALE_POLICY,
+  evaluateMartingaleState,
+  MARTINGALE_MODE_META,
+  type MartingaleMaxStepAction,
+  type MartingaleMode,
+  type MartingalePolicy,
+  type MartingaleTargetMode,
+} from '@/features/trading/services/quant-martingale-engine';
+import {
+  analyzeNoiseOpportunity,
+  computeLadderedHorizon,
+  DEFAULT_MULTI_ASSET_MONITOR_CONFIG,
+  evaluateMultiContractPermission,
+  MULTI_CONTRACT_SPACING_LABELS,
+  NOISE_FILTER_LABELS,
+  QUANT_QUICK_PRESETS,
+  QUANT_RADAR_UNIVERSE,
+  selectTopRankedSymbols,
+  type MultiAssetMonitorConfig,
+  type MultiContractSpacingMode,
+  type NoiseFilterMode,
+  type NoiseRadarAssetSnapshot,
+  type QuantQuickPreset,
+} from '@/features/trading/services/quant-noise-radar';
+import {
+  QuantMultiAssetRadarPanel,
+  type RankedRadarTableRow,
+} from '@/components/quant-suite/QuantMultiAssetRadarPanel';
 import { openAjudaIa } from '@/lib/ajudaIaEvents';
 import { registerQuantCommandHandler } from '@/lib/quantCommandBridge';
 
+const QUANT_MARTINGALE_STORAGE_KEY = 'quant_strike_martingale_v1';
+const QUANT_MONITOR_CONFIG_STORAGE_KEY = 'quant_strike_multi_monitor_v1';
+
 export type QuantStrikeTab = 'desk' | 'backtest' | 'forex' | 'radar';
 
-interface RadarScanRow {
-  symbol: string;
-  label: string;
-  category: string;
-  regime: string;
-  supportsTicks: boolean;
-  supportsTimed: boolean;
-  supportsMultiplier: boolean;
-  bestContract: string;
-  bestHorizon: string;
-  livePayoutPct: number | null;
-  rsi14: number;
-  kaufmanER: number;
-  score: number;
-}
+type RadarScanRow = RankedRadarTableRow;
 
-const RADAR_WATCHLIST = [
-  { symbol: '1HZ100V', label: 'Volatility 100 (1s)', category: 'Sintéticos' },
-  { symbol: '1HZ75V', label: 'Volatility 75 (1s)', category: 'Sintéticos' },
-  { symbol: '1HZ50V', label: 'Volatility 50 (1s)', category: 'Sintéticos' },
-  { symbol: 'R_100', label: 'Volatility 100', category: 'Sintéticos' },
-  { symbol: 'R_75', label: 'Volatility 75', category: 'Sintéticos' },
-  { symbol: 'frxEURUSD', label: 'EUR/USD', category: 'Forex' },
-  { symbol: 'frxGBPUSD', label: 'GBP/USD', category: 'Forex' },
-  { symbol: 'frxUSDJPY', label: 'USD/JPY', category: 'Forex' },
-  { symbol: 'frxXAUUSD', label: 'Ouro (XAU/USD)', category: 'Metais' },
-  { symbol: 'cryBTCUSD', label: 'BTC/USD', category: 'Cripto' },
-  { symbol: 'cryETHUSD', label: 'ETH/USD', category: 'Cripto' },
-];
+const RADAR_WATCHLIST = QUANT_RADAR_UNIVERSE;
 
 const REGIME_LABELS: Record<string, string> = {
   IMPULSE_TREND: 'Tendência Impulsiva',
@@ -254,17 +265,79 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     getProposal,
     liveContractSnapshots,
     getContractSnapshot,
+    watchedSymbols,
+    setWatchedSymbols,
+    multiAssetCandles,
+    watchedTickSymbols,
+    setWatchedTickSymbols,
+    multiAssetTicks,
   } = useDerivApiV2();
 
   const [activeTab, setActiveTab] = useState<QuantStrikeTab>(initialTab);
 
-  // Políticas de Risco & Auto-Scalp
+  // Políticas de Risco, Martingale Adaptativo & Auto-Scalp
   const [riskPolicy, setRiskPolicy] = useState<QuantRiskPolicy>(DEFAULT_QUANT_RISK_POLICY);
   const [scalpPolicy, setScalpPolicy] = useState<ScalpPolicy>(DEFAULT_SCALP_POLICY);
+  const [martingalePolicy, setMartingalePolicy] = useState<MartingalePolicy>(
+    DEFAULT_MARTINGALE_POLICY
+  );
+  const [martingaleCycleAnchorMs, setMartingaleCycleAnchorMs] = useState<number>(0);
+  const [streakResetAtMs, setStreakResetAtMs] = useState<number>(0);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(QUANT_MARTINGALE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          setMartingalePolicy((prev) => ({ ...prev, ...parsed }));
+        }
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(QUANT_MARTINGALE_STORAGE_KEY, JSON.stringify(martingalePolicy));
+    } catch { /* ignore */ }
+  }, [martingalePolicy]);
 
   // Piloto Automático, Auto-Arena Unificada & Segurança Real
   const [autoPilotEnabled, setAutoPilotEnabled] = useState(false);
   const [autoArenaEnabled, setAutoArenaEnabled] = useState(false);
+  const [commandMode, setCommandMode] = useState<'manual' | 'pilot' | 'arena'>('arena');
+  const [railSettingsTab, setRailSettingsTab] = useState<
+    'risk' | 'multi' | 'martingale' | 'arena' | 'scalp'
+  >('risk');
+  const [monitorConfig, setMonitorConfig] = useState<MultiAssetMonitorConfig>(
+    DEFAULT_MULTI_ASSET_MONITOR_CONFIG
+  );
+  const lastOrderAtBySymbolRef = useRef<Record<string, number>>({});
+  const cachedCapabilitiesBySymbolRef = useRef<Record<string, BrokerContractCapabilities>>({});
+  const cachedPayoutBySymbolRef = useRef<Record<string, number>>({});
+  const lastSyncedWatchKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(QUANT_MONITOR_CONFIG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          setMonitorConfig((prev) => ({ ...prev, ...parsed }));
+        }
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(QUANT_MONITOR_CONFIG_STORAGE_KEY, JSON.stringify(monitorConfig));
+    } catch { /* ignore */ }
+  }, [monitorConfig]);
+
+  const [workspacePanel, setWorkspacePanel] = useState<
+    'journal' | 'arena' | 'specialists' | 'signals'
+  >('arena');
   const [arenaPhase, setArenaPhase] = useState<ArenaPhase>('idle');
   const [arenaConfig, setArenaConfig] = useState<ArenaConfig>(DEFAULT_ARENA_CONFIG);
   const [arenaRound, setArenaRound] = useState<ArenaRoundResult | null>(null);
@@ -344,10 +417,16 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         const parsed = JSON.parse(rawTrades);
         if (parsed && typeof parsed === 'object') {
           setStudyAuditRecords(parsed);
-          for (const rec of Object.values(parsed) as QuantTradeAuditRecord[]) {
+          const loadedRecords = Object.values(parsed) as QuantTradeAuditRecord[];
+          for (const rec of loadedRecords) {
             if (rec && (rec.status === 'won' || rec.status === 'lost')) {
               processedExitEventIdsRef.current.add(rec.contractId);
+              processedSettledArenaIdsRef.current.add(rec.contractId);
             }
+          }
+          const reconstructed = computeArenaPerformanceFromRecords(loadedRecords);
+          if (reconstructed.countedTrades > 0) {
+            setArenaPerformance(reconstructed.performance);
           }
         }
       }
@@ -509,17 +588,36 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     const pending = suiteOperations.filter((op) => op.status === 'pending');
     const wins = todaySettled.filter((op) => op.status === 'won').length;
 
+    // Respeita reinício manual da contagem de perdas seguidas (sem apagar o histórico da sessão)
+    const streakOps =
+      streakResetAtMs > 0
+        ? todaySettled.filter(
+            (op) => (Date.parse(op.exitTimestamp || op.timestamp || '') || 0) >= streakResetAtMs
+          )
+        : todaySettled;
+    const sortedStreakOps = [...streakOps].sort(
+      (a, b) =>
+        (Date.parse(b.exitTimestamp || b.timestamp || '') || 0) -
+        (Date.parse(a.exitTimestamp || a.timestamp || '') || 0)
+    );
+    let consecutiveLosses = 0;
+    for (const op of sortedStreakOps) {
+      if (op.status === 'lost') consecutiveLosses += 1;
+      else if (op.status === 'won') break;
+    }
+
     return {
       totalToday: todaySettled.length,
+      todaySettledOps: todaySettled,
       wins,
       winRate: todaySettled.length > 0 ? (wins / todaySettled.length) * 100 : 0,
       netPnl: computed.todayPnl,
       pendingOps: pending,
-      consecutiveLosses: computed.consecutiveLosses,
+      consecutiveLosses,
       sessionDateKey: computed.sessionDateKey,
       timeZone: computed.timeZone,
     };
-  }, [suiteOperations]);
+  }, [suiteOperations, streakResetAtMs]);
 
   // Callbacks e configs memoizados para evitar re-render storm no useHFStrikeZone
   const handleHFConfigChange = useCallback((updates: Partial<HFConfig>) => {
@@ -781,6 +879,46 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     liveQuoteInfo?.payoutPct,
   ]);
 
+  // Estado ao vivo do Motor Martingale Adaptativo (bloqueado automaticamente em Conta Real)
+  const martingaleState = useMemo(() => {
+    const remainingDailyStopUsd = Math.max(
+      0,
+      Math.abs(riskPolicy.maxDailyLossUsd) + sessionStats.netPnl
+    );
+    return evaluateMartingaleState({
+      settledSessionOps: sessionStats.todaySettledOps,
+      baseStakeUsd: riskPolicy.stakeUsd,
+      payoutRatio: liveQuoteInfo?.payoutPct
+        ? liveQuoteInfo.payoutPct / 100
+        : DEFAULT_BINARY_PAYOUT_RATIO,
+      policy: martingalePolicy,
+      accountType,
+      remainingDailyStopUsd,
+      cycleAnchorMs: martingaleCycleAnchorMs,
+    });
+  }, [
+    sessionStats.todaySettledOps,
+    sessionStats.netPnl,
+    riskPolicy.stakeUsd,
+    riskPolicy.maxDailyLossUsd,
+    liveQuoteInfo?.payoutPct,
+    martingalePolicy,
+    accountType,
+    martingaleCycleAnchorMs,
+  ]);
+
+  const effectiveNextStake = martingaleState.active
+    ? martingaleState.nextStakeUsd
+    : riskPolicy.stakeUsd;
+  const effectiveCooldownSec = Math.max(
+    1,
+    Math.round(riskPolicy.cooldownSeconds * martingaleState.cooldownMultiplier)
+  );
+  const effectiveMinScore = Math.min(
+    95,
+    Math.max(riskPolicy.minScore ?? 0, riskPolicy.minConfidence ?? 0) + martingaleState.scoreBoost
+  );
+
   // Verifica travas de sessão antes de qualquer ordem
   const sessionGate = useMemo(() => {
     if (!isConnected) return { allowed: false, reason: 'Conecte-se à corretora Deriv.' };
@@ -803,10 +941,19 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         reason: `Limite de ${riskPolicy.maxDailyOrders} ordens na sessão atingido.`,
       };
     }
-    if (sessionStats.consecutiveLosses >= riskPolicy.maxConsecutiveLosses) {
+    if (
+      riskPolicy.maxConsecutiveLosses > 0 &&
+      sessionStats.consecutiveLosses >= riskPolicy.maxConsecutiveLosses
+    ) {
       return {
         allowed: false,
-        reason: `Limite de ${riskPolicy.maxConsecutiveLosses} perdas seguidas atingido.`,
+        reason: `Stop por perdas seguidas atingido (${sessionStats.consecutiveLosses}/${riskPolicy.maxConsecutiveLosses}).`,
+      };
+    }
+    if (martingaleState.active && martingaleState.cycleExhausted) {
+      return {
+        allowed: false,
+        reason: `Teto do Martingale atingido (${martingalePolicy.maxSteps} degraus). Resete o ciclo em Ajustes Rápidos.`,
       };
     }
     if (sessionStats.pendingOps.length >= riskPolicy.maxConcurrentTrades) {
@@ -816,7 +963,103 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       };
     }
     return { allowed: true, reason: 'Liberado para execução.' };
-  }, [isConnected, activeSymbol, sessionStats, riskPolicy]);
+  }, [isConnected, activeSymbol, sessionStats, riskPolicy, martingaleState, martingalePolicy.maxSteps]);
+
+  // Contagem de contratos abertos por ativo (para múltiplos contratos no mesmo ativo e multi-ativo)
+  const openCountBySymbol = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    for (const op of sessionStats.pendingOps) {
+      map[op.asset] = (map[op.asset] || 0) + 1;
+    }
+    return map;
+  }, [sessionStats.pendingOps]);
+
+  const openExposureUsd = useMemo(
+    () => sessionStats.pendingOps.reduce((sum, op) => sum + (Number(op.stake) || 0), 0),
+    [sessionStats.pendingOps]
+  );
+
+  // Lista de símbolos monitorados simultaneamente (fixados + Top-N pelo ranking)
+  const monitoredSymbols = useMemo(() => {
+    const rankedOrder =
+      radarRows.length > 0
+        ? radarRows.map((r) => r.symbol)
+        : arenaCandidates.length > 0
+          ? arenaCandidates.map((c) => c.symbol)
+          : QUANT_RADAR_UNIVERSE.map((u) => u.symbol);
+
+    return selectTopRankedSymbols({
+      rankedSymbols: rankedOrder,
+      pinnedSymbols: monitorConfig.pinnedSymbols,
+      activeSymbol,
+      topN: monitorConfig.topN,
+      autoSelectTopRanked: monitorConfig.autoSelectTopRanked,
+      maxLimit: 8,
+    });
+  }, [
+    radarRows,
+    arenaCandidates,
+    monitorConfig.pinnedSymbols,
+    monitorConfig.topN,
+    monitorConfig.autoSelectTopRanked,
+    activeSymbol,
+  ]);
+
+  // Mantém assinaturas simultâneas de ticks + velas 1m sincronizadas com a Deriv (sem loop)
+  useEffect(() => {
+    if (!isConnected || monitoredSymbols.length === 0) return;
+    const key = monitoredSymbols.join(',');
+    if (lastSyncedWatchKeyRef.current === key) return;
+    lastSyncedWatchKeyRef.current = key;
+    setWatchedTickSymbols(monitoredSymbols);
+    setWatchedSymbols(monitoredSymbols);
+  }, [isConnected, monitoredSymbols, setWatchedTickSymbols, setWatchedSymbols]);
+
+  // Matriz estatística ao vivo de oportunidades no ruído para cada ativo monitorado simultaneamente
+  const monitoredSnapshots = useMemo<NoiseRadarAssetSnapshot[]>(() => {
+    const metaBySymbol = new Map<string, { label: string; category: string }>();
+    for (const u of QUANT_RADAR_UNIVERSE) {
+      metaBySymbol.set(u.symbol, { label: u.label, category: u.category });
+    }
+    for (const r of radarRows) {
+      metaBySymbol.set(r.symbol, { label: r.label, category: r.category });
+    }
+
+    const list = monitoredSymbols.map((sym) => {
+      const meta = metaBySymbol.get(sym) || { label: sym, category: 'Monitorado' };
+      const ticks =
+        sym === activeSymbol && priceTicks.length >= (multiAssetTicks[sym]?.length || 0)
+          ? priceTicks
+          : multiAssetTicks[sym] || [];
+      const candles =
+        sym === activeSymbol && botCandleData.length >= (multiAssetCandles[sym]?.length || 0)
+          ? botCandleData
+          : multiAssetCandles[sym] || [];
+      const radarMatch = radarRows.find((r) => r.symbol === sym);
+      const payout = radarMatch?.livePayoutPct ?? cachedPayoutBySymbolRef.current[sym] ?? null;
+
+      return analyzeNoiseOpportunity({
+        symbol: sym,
+        label: meta.label,
+        category: meta.category,
+        ticks,
+        candles,
+        livePayoutPct: payout,
+        filterMode: monitorConfig.noiseFilterMode,
+      });
+    });
+
+    return list.sort((a, b) => b.noiseEdgeScore - a.noiseEdgeScore);
+  }, [
+    monitoredSymbols,
+    radarRows,
+    activeSymbol,
+    priceTicks,
+    botCandleData,
+    multiAssetTicks,
+    multiAssetCandles,
+    monitorConfig.noiseFilterMode,
+  ]);
 
   // Promover edge de pesquisa (Backtesting / Forex Lab) para o Desk
   const handlePromoteEdge = useCallback(
@@ -869,6 +1112,10 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           return {
             ...prev,
             status: op.status,
+            entryPrice:
+              op.entryPrice !== undefined && Number(op.entryPrice) > 0
+                ? Number(op.entryPrice)
+                : prev.entryPrice,
             exitTimestamp: op.exitTimestamp || new Date().toISOString(),
             exitPrice: op.exitPrice !== undefined ? Number(op.exitPrice) : prev.exitPrice,
             holdSeconds: holdSec,
@@ -914,6 +1161,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     async (
       mode: 'manual' | 'auto' | 'arena',
       override?: {
+        symbolOverride?: string;
         plan?: typeof executionPlan;
         proposalId?: string;
         askPrice?: number;
@@ -927,10 +1175,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         championLabel?: string | null;
         directionOverride?: 'rise' | 'fall';
         stakeOverride?: number;
+        skipSameAssetCooldown?: boolean;
       }
     ): Promise<boolean> => {
       if (isPlacingOrder) return false;
-      if (!activeSymbol || !isConnected) {
+      const targetSymbol = override?.symbolOverride || activeSymbol;
+      if (!targetSymbol || !isConnected) {
         if (mode === 'manual') {
           toast({
             title: 'Sem conexão Deriv',
@@ -942,9 +1192,10 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       }
 
       const basePlan = override?.plan ?? executionPlan;
-      const plan = override?.directionOverride
+      let plan = override?.directionOverride
         ? {
             ...basePlan,
+            symbol: targetSymbol,
             direction: override.directionOverride,
             contractType: (basePlan.contractType.startsWith('MULT')
               ? override.directionOverride === 'rise'
@@ -958,32 +1209,111 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                   ? 'CALL'
                   : 'PUT') as typeof basePlan.contractType,
           }
-        : basePlan;
+        : { ...basePlan, symbol: targetSymbol };
 
       const now = Date.now();
-      const cooldownRemainingSec = Math.max(
-        0,
-        Math.ceil((riskPolicy.cooldownSeconds * 1000 - (now - lastOrderAtMs)) / 1000)
-      );
+      const targetLastAt = lastOrderAtBySymbolRef.current[targetSymbol] || 0;
+      const effectiveGlobalCooldown =
+        override?.symbolOverride && override.symbolOverride !== activeSymbol
+          ? Math.max(3, Math.floor(effectiveCooldownSec * 0.5))
+          : effectiveCooldownSec;
+      const cooldownRemainingSec = override?.skipSameAssetCooldown
+        ? 0
+        : Math.max(0, Math.ceil((effectiveGlobalCooldown * 1000 - (now - lastOrderAtMs)) / 1000));
 
       const safeStake = Math.max(
         0.35,
-        Number(override?.stakeOverride ?? riskPolicy.stakeUsd) || 1
+        Number(override?.stakeOverride ?? effectiveNextStake) || 1
       );
+
+      // Portão Multi-Contrato (global, por ativo, exposição aberta, hedge e escalonamento)
+      const currentSpotForTarget =
+        targetSymbol === activeSymbol
+          ? (priceTicks.length > 0 ? priceTicks[priceTicks.length - 1].price : null)
+          : (multiAssetTicks[targetSymbol]?.[multiAssetTicks[targetSymbol].length - 1]?.price ?? null);
+
+      const multiGate = evaluateMultiContractPermission({
+        targetSymbol,
+        direction: plan.direction,
+        stakeUsd: safeStake,
+        currentSpot: currentSpotForTarget,
+        pendingOps: sessionStats.pendingOps,
+        maxConcurrentTrades: riskPolicy.maxConcurrentTrades,
+        maxContractsPerSymbol: riskPolicy.maxContractsPerSymbol ?? 1,
+        maxOpenExposureUsd: riskPolicy.maxOpenExposureUsd ?? 0,
+        sameAssetCooldownSec: override?.skipSameAssetCooldown
+          ? 0
+          : (riskPolicy.sameAssetCooldownSec ?? 8),
+        lastOrderAtSymbolMs: targetLastAt,
+        spacingMode: riskPolicy.multiContractSpacingMode ?? 'free',
+        allowOppositeDirectionSameSymbol: Boolean(riskPolicy.allowOppositeDirectionSameSymbol),
+        minPriceStepBps: riskPolicy.minPriceStepBps ?? 4,
+        nowMs: now,
+      });
+
+      if (!multiGate.allowed) {
+        pushDecision('gate', `Multi-Contrato vetado (${targetSymbol})`, multiGate.reason, {
+          symbol: targetSymbol,
+        });
+        if (mode === 'manual') {
+          toast({
+            title: 'Limite Multi-Contrato',
+            description: multiGate.reason,
+            variant: 'destructive',
+          });
+        }
+        return false;
+      }
+
+      // Escada automática de durações ao abrir contratos adicionais no MESMO ativo
+      let proposalId = override?.proposalId;
+      let askPrice = override?.askPrice;
+      if (
+        (riskPolicy.multiContractSpacingMode ?? 'free') === 'ladder_horizons' &&
+        multiGate.openSymbolCount > 0 &&
+        !plan.contractType.startsWith('MULT')
+      ) {
+        const capsForTarget =
+          targetSymbol === activeSymbol
+            ? effectiveCapabilities
+            : cachedCapabilitiesBySymbolRef.current[targetSymbol] || null;
+        const laddered = computeLadderedHorizon({
+          baseDuration: plan.duration,
+          baseUnit: plan.durationUnit,
+          openCountOnSymbol: multiGate.openSymbolCount,
+          capabilities: capsForTarget,
+        });
+        if (laddered.laddered) {
+          plan = {
+            ...plan,
+            duration: laddered.duration,
+            durationUnit: laddered.durationUnit,
+            horizonLabel: `${laddered.horizonLabel} (Escada #${multiGate.openSymbolCount + 1})`,
+          };
+          // Re-cota na Deriv pois a duração foi escalonada
+          proposalId = undefined;
+          askPrice = undefined;
+        }
+      }
+
+      const effectiveRiskForDispatch =
+        martingaleState.active && martingaleState.scoreBoost > 0
+          ? { ...riskPolicy, minScore: effectiveMinScore, minConfidence: effectiveMinScore }
+          : riskPolicy;
 
       // Portão único compartilhado para `auto`, `arena` e Conta Real
       const dispatchGate = evaluateQuantDispatchGate({
         mode,
         accountType,
         plan,
-        risk: riskPolicy,
+        risk: effectiveRiskForDispatch,
         sessionGate,
         cooldownRemainingSec,
         realSessionArmed,
         requestedStakeUsd: safeStake,
         realGoLiveStatus,
         pilotGuardrail: pilotGuardrailStatus,
-        liveQuote: override?.proposalId
+        liveQuote: proposalId
           ? {
               valid: true,
               calibrated: false,
@@ -996,7 +1326,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
 
       if (!dispatchGate.allowed) {
         pushDecision('gate', `Disparo bloqueado (${mode.toUpperCase()})`, dispatchGate.reason, {
-          symbol: activeSymbol,
+          symbol: targetSymbol,
         });
         if (mode === 'manual') {
           toast({
@@ -1011,8 +1341,6 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       setIsPlacingOrder(true);
 
       try {
-        let proposalId = override?.proposalId;
-        let askPrice = override?.askPrice;
         let evReason = override?.evSummary || '';
         let quotedPayoutPct = override?.quotedPayoutPct;
         let quotedEvPct: number | undefined =
@@ -1027,7 +1355,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             basis: 'stake',
             contract_type: plan.contractType,
             currency: accountBalance.currency || 'USD',
-            underlying_symbol: activeSymbol,
+            underlying_symbol: targetSymbol,
           };
           if (plan.contractType.startsWith('MULT')) {
             proposalParams.multiplier = plan.multiplier || 40;
@@ -1047,30 +1375,33 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
 
           if (evCheck.valid && evCheck.payoutPct > 0 && (plan.contractType === 'CALL' || plan.contractType === 'PUT')) {
             proposalQuoteCacheRef.current.set(
-              activeSymbol,
+              targetSymbol,
               plan.contractType,
               plan.duration,
               plan.durationUnit,
               evCheck.payoutPct / 100
             );
+            cachedPayoutBySymbolRef.current[targetSymbol] = evCheck.payoutPct;
           }
 
-          setLiveQuoteInfo({
-            payoutPct: evCheck.payoutPct,
-            evPct: evCheck.evPct,
-            valid: evCheck.valid,
-            calibrated: evCheck.calibrated,
-            reason: evCheck.reason,
-            checkedAt: new Date().toLocaleTimeString('pt-BR'),
-          });
+          if (targetSymbol === activeSymbol) {
+            setLiveQuoteInfo({
+              payoutPct: evCheck.payoutPct,
+              evPct: evCheck.evPct,
+              valid: evCheck.valid,
+              calibrated: evCheck.calibrated,
+              reason: evCheck.reason,
+              checkedAt: new Date().toLocaleTimeString('pt-BR'),
+            });
+          }
 
           if (mode !== 'manual' && !evCheck.valid) {
-            pushDecision('gate', `Ordem vetada (${activeSymbol})`, evCheck.reason, { symbol: activeSymbol });
+            pushDecision('gate', `Ordem vetada (${targetSymbol})`, evCheck.reason, { symbol: targetSymbol });
             return false;
           }
 
           if (mode === 'manual' && (!propRes || propRes.error || !propRes.proposal)) {
-            pushDecision('gate', `Cotação recusada (${activeSymbol})`, evCheck.reason, { symbol: activeSymbol });
+            pushDecision('gate', `Cotação recusada (${targetSymbol})`, evCheck.reason, { symbol: targetSymbol });
             toast({
               title: 'Cotação recusada pela Deriv',
               description: evCheck.reason,
@@ -1106,7 +1437,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         const result = await executeTrade(
           plan.contractType,
           safeStake,
-          activeSymbol,
+          targetSymbol,
           plan.direction,
           plan.duration,
           plan.durationUnit,
@@ -1117,10 +1448,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
 
         if (result.success && result.contractId) {
           const cid = result.contractId;
-          setLastOrderAtMs(Date.now());
+          const executedAt = Date.now();
+          setLastOrderAtMs(executedAt);
+          lastOrderAtBySymbolRef.current[targetSymbol] = executedAt;
           contractMetaRef.current[cid] = {
             maxHoldSeconds: plan.maxHoldSeconds,
-            openedAtMs: Date.now(),
+            openedAtMs: executedAt,
           };
           if (override?.arenaVotes && override.arenaVotes.length > 0) {
             contractArenaVotesRef.current[cid] = {
@@ -1130,11 +1463,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           }
 
           // Registra ficha forense completa de entrada no Diário de Estudos
-          const microNow = microstructure;
+          const snapForTarget = monitoredSnapshots.find((s) => s.symbol === targetSymbol);
+          const microNow = targetSymbol === activeSymbol ? microstructure : (snapForTarget?.micro ?? microstructure);
           persistStudyTradeRecord(cid, () => ({
             contractId: cid,
             accountType,
-            symbol: activeSymbol,
+            symbol: targetSymbol,
             direction: plan.direction,
             contractType: plan.contractType,
             duration: plan.duration,
@@ -1165,19 +1499,19 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           const badge = mode === 'arena' ? 'AUTO-ARENA' : mode === 'auto' ? 'AUTO' : 'MANUAL';
           pushDecision(
             'entry',
-            `${badge} ${plan.contractType} · ${activeSymbol} (${plan.horizonLabel}) #${cid}`,
+            `${badge} ${plan.contractType} · ${targetSymbol} (${plan.horizonLabel}) #${cid}`,
             `Conta ${accountType.toUpperCase()} · Stake ${formatUsd(safeStake)} · ${evReason || plan.rationale}`,
-            { symbol: activeSymbol, contractId: cid }
+            { symbol: targetSymbol, contractId: cid }
           );
           toast({
             title: `Ordem ${badge} enviada (${accountType === 'real' ? 'REAL' : 'DEMO'})`,
-            description: `${plan.contractType} em ${activeSymbol} (${plan.horizonLabel}) · Stake ${formatUsd(safeStake)}`,
+            description: `${plan.contractType} em ${targetSymbol} (${plan.horizonLabel}) · Stake ${formatUsd(safeStake)}`,
           });
           return true;
         } else {
           pushDecision(
             'gate',
-            `Falha na execução (${activeSymbol})`,
+            `Falha na execução (${targetSymbol})`,
             result.message || 'Corretora recusou a ordem.'
           );
           toast({
@@ -1201,9 +1535,19 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       activeSymbol,
       isConnected,
       sessionGate,
+      sessionStats.pendingOps,
       executionPlan,
+      effectiveCapabilities,
+      priceTicks,
+      multiAssetTicks,
+      monitoredSnapshots,
       lastOrderAtMs,
       riskPolicy,
+      effectiveNextStake,
+      effectiveCooldownSec,
+      effectiveMinScore,
+      martingaleState.active,
+      martingaleState.scoreBoost,
       accountBalance.currency,
       accountType,
       realSessionArmed,
@@ -1235,10 +1579,14 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     shadowEvidence,
     effectiveCapabilities,
     riskPolicy,
+    effectiveNextStake,
+    effectiveCooldownSec,
     scalpPolicy,
     arenaConfig,
     arenaPerformance,
     arenaCandidates,
+    monitoredSnapshots,
+    monitorConfig,
     sessionGate,
     sessionStats,
     accountBalance,
@@ -1266,10 +1614,14 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     shadowEvidence,
     effectiveCapabilities,
     riskPolicy,
+    effectiveNextStake,
+    effectiveCooldownSec,
     scalpPolicy,
     arenaConfig,
     arenaPerformance,
     arenaCandidates,
+    monitoredSnapshots,
+    monitorConfig,
     sessionGate,
     sessionStats,
     accountBalance,
@@ -1432,7 +1784,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         (prelimRound.verdict === 'EXECUTE' || !allowAutoExecute)
       ) {
         setArenaPhase('verifying_broker_ev');
-        const safeStake = Math.max(0.35, Number(fresh.riskPolicy.stakeUsd) || 1);
+        const safeStake = Math.max(0.35, Number(fresh.effectiveNextStake) || 1);
         const plan = prelimRound.executionPlan;
         const enforceFloor = fresh.accountType === 'real';
 
@@ -1615,7 +1967,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       // ETAPA 5: Execução Automática Unificada (aplica o mesmo portão de score mínimo; DEMO livre, Real armado)
       const latest = arenaDepsRef.current;
       const cooldownOk =
-        Date.now() - latest.lastOrderAtMs >= latest.riskPolicy.cooldownSeconds * 1000;
+        Date.now() - latest.lastOrderAtMs >= latest.effectiveCooldownSec * 1000;
 
       if (
         allowAutoExecute &&
@@ -1646,6 +1998,75 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           championLabel: finalRound.championStrategyLabel,
         });
         setArenaPhase(executed ? 'monitoring_scalp' : 'waiting_consensus');
+      } else if (
+        allowAutoExecute &&
+        autoArenaEnabledRef.current &&
+        latest.monitorConfig.autoTradeMonitoredAssets &&
+        latest.sessionGate.allowed &&
+        cooldownOk &&
+        !latest.isPlacingOrder
+      ) {
+        // Caçador Multi-Ativo de Ruído: se o ativo principal não disparou, verifica os ativos monitorados simultaneamente
+        const candidateSnap = latest.monitoredSnapshots.find((s) => {
+          if (s.symbol === symbol) return false;
+          if (s.recommendedDirection === 'neutral') return false;
+          if (s.noiseEdgeScore < latest.monitorConfig.minNoiseEdgeScore) return false;
+          const mg = evaluateMultiContractPermission({
+            targetSymbol: s.symbol,
+            direction: s.recommendedDirection,
+            stakeUsd: latest.effectiveNextStake,
+            currentSpot: s.lastPrice,
+            pendingOps: latest.sessionStats.pendingOps,
+            maxConcurrentTrades: latest.riskPolicy.maxConcurrentTrades,
+            maxContractsPerSymbol: latest.riskPolicy.maxContractsPerSymbol ?? 1,
+            maxOpenExposureUsd: latest.riskPolicy.maxOpenExposureUsd ?? 0,
+            sameAssetCooldownSec: latest.riskPolicy.sameAssetCooldownSec ?? 8,
+            lastOrderAtSymbolMs: lastOrderAtBySymbolRef.current[s.symbol] || 0,
+            spacingMode: latest.riskPolicy.multiContractSpacingMode ?? 'free',
+            allowOppositeDirectionSameSymbol: Boolean(latest.riskPolicy.allowOppositeDirectionSameSymbol),
+            minPriceStepBps: latest.riskPolicy.minPriceStepBps ?? 4,
+          });
+          return mg.allowed;
+        });
+
+        if (candidateSnap && candidateSnap.recommendedDirection !== 'neutral') {
+          setArenaPhase('executing');
+          let caps = cachedCapabilitiesBySymbolRef.current[candidateSnap.symbol];
+          if (!caps) {
+            try {
+              const cfRes = await latest.getContractsFor(candidateSnap.symbol);
+              caps = parseBrokerCapabilities(candidateSnap.symbol, cfRes, null);
+              cachedCapabilitiesBySymbolRef.current[candidateSnap.symbol] = caps;
+            } catch {
+              caps = parseBrokerCapabilities(candidateSnap.symbol, null, null);
+            }
+          }
+          const remotePlan = buildExecutionPlan({
+            symbol: candidateSnap.symbol,
+            signal: {
+              direction: candidateSnap.recommendedDirection,
+              confidence: candidateSnap.noiseEdgeScore,
+              score: candidateSnap.noiseEdgeScore,
+              strategyName: `Radar Ruído · ${candidateSnap.opportunityLabel}`,
+              recommendedDuration: candidateSnap.recommendedDuration,
+              recommendedDurationUnit: candidateSnap.recommendedDurationUnit,
+            },
+            micro: candidateSnap.micro,
+            capabilities: caps,
+            risk: latest.riskPolicy,
+            scalp: latest.scalpPolicy,
+          });
+          const fired = await latest.dispatchOrder('arena', {
+            symbolOverride: candidateSnap.symbol,
+            plan: remotePlan,
+            championLabel: `Radar Ruído (${candidateSnap.opportunityLabel})`,
+          });
+          setArenaPhase(fired ? 'monitoring_scalp' : 'waiting_consensus');
+        } else {
+          setArenaPhase(
+            latest.sessionStats.pendingOps.length > 0 ? 'monitoring_scalp' : 'waiting_consensus'
+          );
+        }
       } else {
         setArenaPhase(
           latest.sessionStats.pendingOps.length > 0 ? 'monitoring_scalp' : 'waiting_consensus'
@@ -1678,9 +2099,15 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     if (!autoPilotEnabled || autoArenaEnabled || !isConnected || isPlacingOrder) return;
     if (!sessionGate.allowed || !executionPlan.ready) return;
 
+    const cooldownRemainingMs = Math.max(
+      0,
+      effectiveCooldownSec * 1000 - (Date.now() - lastOrderAtMs)
+    );
+    const delayMs = Math.max(900, cooldownRemainingMs + 150);
+
     const timer = setTimeout(() => {
       void dispatchOrder('auto');
-    }, 900);
+    }, delayMs);
     return () => clearTimeout(timer);
   }, [
     autoPilotEnabled,
@@ -1691,6 +2118,8 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     executionPlan.ready,
     executionPlan.direction,
     executionPlan.confidence,
+    effectiveCooldownSec,
+    lastOrderAtMs,
     dispatchOrder,
   ]);
 
@@ -1792,11 +2221,20 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         }
       }
 
-      // Atualiza MFE (pico favorável) e MAE (pior drawdown) na ficha forense apenas quando há novo extremo (>= 0.5%)
+      // Atualiza MFE (pico favorável) e MAE (pior drawdown) na ficha forense APENAS com lucro realizável (`bidPrice` vendável).
+      // Contratos de ticks / não-vendáveis retornam `profit = payout - stake` indicativo na Deriv, que NÃO é lucro realizável.
       const auditRec = studyAuditRecordsRef.current[op.id];
-      if (auditRec && snap.status === 'open') {
-        const nextPeak = Math.max(auditRec.peakProfitPct, peakProfitPct);
-        const nextMin = Math.min(auditRec.minProfitPct, profitPct);
+      const hasRealizableBid =
+        snap.status === 'open' &&
+        Boolean(snap.isValidToSell) &&
+        snap.bidPrice !== null &&
+        snap.bidPrice !== undefined &&
+        Number.isFinite(snap.bidPrice) &&
+        stake > 0;
+      if (auditRec && hasRealizableBid) {
+        const realizablePct = ((snap.bidPrice! - stake) / stake) * 100;
+        const nextPeak = Math.max(auditRec.peakProfitPct, realizablePct);
+        const nextMin = Math.min(auditRec.minProfitPct, realizablePct);
         if (
           nextPeak - auditRec.peakProfitPct >= 0.5 ||
           auditRec.minProfitPct - nextMin >= 0.5
@@ -1907,6 +2345,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     }
     setAutoPilotEnabled(false);
     setAutoArenaEnabled(true);
+    setCommandMode('arena');
     pushDecision(
       'research',
       `Auto-Arena Unificada iniciada (${accountType === 'real' ? 'REAL' : 'DEMO'})`,
@@ -1939,6 +2378,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     }
     setAutoArenaEnabled(false);
     setAutoPilotEnabled(true);
+    setCommandMode('pilot');
     pushDecision(
       'research',
       `Piloto Automático armado (${accountType === 'real' ? 'REAL' : 'DEMO'})`,
@@ -2038,16 +2478,38 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         try {
           const [cfRes, candlesRaw] = await Promise.all([
             getContractsFor(item.symbol),
-            getHistoricalData(item.symbol, 'candles', 60, '1m'),
+            getHistoricalData(item.symbol, 'candles', 72, '1m'),
           ]);
           const caps = parseBrokerCapabilities(item.symbol, cfRes, null);
+          cachedCapabilitiesBySymbolRef.current[item.symbol] = caps;
           const candles = (candlesRaw as CandleData[]) || [];
-          const micro = computeMicrostructure([], candles);
+          const ticksForItem =
+            item.symbol === activeSymbol ? priceTicks : multiAssetTicks[item.symbol] || [];
+
+          const noiseSnap = analyzeNoiseOpportunity({
+            symbol: item.symbol,
+            label: item.label,
+            category: item.category,
+            ticks: ticksForItem,
+            candles,
+            filterMode: monitorConfig.noiseFilterMode,
+          });
+          const micro = noiseSnap.micro;
+          const planDir: 'rise' | 'fall' =
+            noiseSnap.recommendedDirection !== 'neutral'
+              ? noiseSnap.recommendedDirection
+              : micro.candleSlopeBps >= 0
+                ? 'rise'
+                : 'fall';
+
           const plan = buildExecutionPlan({
             symbol: item.symbol,
             signal: {
-              direction: micro.candleSlopeBps >= 0 ? 'rise' : 'fall',
-              confidence: Math.min(82, Math.round(58 + micro.kaufmanER * 35)),
+              direction: planDir,
+              confidence: noiseSnap.noiseEdgeScore,
+              score: noiseSnap.noiseEdgeScore,
+              recommendedDuration: noiseSnap.recommendedDuration,
+              recommendedDurationUnit: noiseSnap.recommendedDurationUnit,
             },
             micro,
             capabilities: caps,
@@ -2079,15 +2541,17 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 contractType: plan.contractType,
               });
               livePayoutPct = ev.payoutPct;
+              if (ev.payoutPct > 0) {
+                cachedPayoutBySymbolRef.current[item.symbol] = ev.payoutPct;
+              }
             }
           }
 
-          const score =
-            Math.round(
-              micro.kaufmanER * 45 +
-                (livePayoutPct ? Math.min(35, livePayoutPct * 0.35) : 10) +
-                (plan.scalpable ? 15 : 5)
-            );
+          const payoutBonus = livePayoutPct !== null ? Math.min(12, Math.max(-6, (livePayoutPct - 80) * 0.6)) : 0;
+          const score = Math.min(
+            99,
+            Math.max(10, Math.round(noiseSnap.noiseEdgeScore * 0.85 + payoutBonus + (plan.scalpable ? 5 : 0)))
+          );
 
           rows.push({
             symbol: item.symbol,
@@ -2103,6 +2567,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             rsi14: micro.rsi14,
             kaufmanER: micro.kaufmanER,
             score,
+            hurstExponent: noiseSnap.hurstExponent,
+            varianceRatio4: noiseSnap.varianceRatio4,
+            madZ: noiseSnap.madZ,
+            autocorrLag1: noiseSnap.autocorrLag1,
+            opportunityLabel: noiseSnap.opportunityLabel,
+            recommendedDirection: noiseSnap.recommendedDirection,
           });
         } catch {
           // Ignora ativo fechado/indisponível no momento
@@ -2111,14 +2581,20 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       rows.sort((a, b) => b.score - a.score);
       setRadarRows(rows);
       toast({
-        title: 'Varredura concluída',
-        description: `${rows.length} ativos auditados com contratos e payouts ao vivo.`,
+        title: 'Varredura estatística concluída',
+        description: `${rows.length} ativos ranqueados por ruído (Hurst/VR/MAD-Z) e payout ao vivo.${monitorConfig.autoSelectTopRanked ? ` Top-${monitorConfig.topN} promovido ao monitoramento simultâneo.` : ''}`,
       });
     } finally {
       setIsScanningRadar(false);
     }
   }, [
     isConnected,
+    activeSymbol,
+    priceTicks,
+    multiAssetTicks,
+    monitorConfig.noiseFilterMode,
+    monitorConfig.autoSelectTopRanked,
+    monitorConfig.topN,
     getContractsFor,
     getHistoricalData,
     getProposal,
@@ -2127,6 +2603,128 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     accountBalance.currency,
     toast,
   ]);
+
+  const handleTogglePinSymbol = useCallback((sym: string) => {
+    setMonitorConfig((prev) => {
+      const exists = prev.pinnedSymbols.includes(sym);
+      const nextPinned = exists
+        ? prev.pinnedSymbols.filter((s) => s !== sym)
+        : [...prev.pinnedSymbols, sym].slice(0, 8);
+      return { ...prev, pinnedSymbols: nextPinned };
+    });
+  }, []);
+
+  const handleApplyTopNNow = useCallback(() => {
+    if (radarRows.length === 0) return;
+    const topList = radarRows.slice(0, monitorConfig.topN).map((r) => r.symbol);
+    setMonitorConfig((prev) => ({
+      ...prev,
+      autoSelectTopRanked: true,
+      pinnedSymbols: [],
+    }));
+    lastSyncedWatchKeyRef.current = '';
+    setWatchedTickSymbols(topList);
+    setWatchedSymbols(topList);
+    toast({
+      title: `Top-${topList.length} aplicado ao monitoramento`,
+      description: `Streaming simultâneo ativado para: ${topList.join(', ')}.`,
+    });
+  }, [radarRows, monitorConfig.topN, setWatchedTickSymbols, setWatchedSymbols, toast]);
+
+  const handleQuickDispatchRadarAsset = useCallback(
+    async (snap: NoiseRadarAssetSnapshot) => {
+      if (snap.recommendedDirection === 'neutral') return;
+      let caps = cachedCapabilitiesBySymbolRef.current[snap.symbol];
+      if (!caps) {
+        try {
+          const cfRes = await getContractsFor(snap.symbol);
+          caps = parseBrokerCapabilities(snap.symbol, cfRes, null);
+          cachedCapabilitiesBySymbolRef.current[snap.symbol] = caps;
+        } catch {
+          caps = parseBrokerCapabilities(snap.symbol, null, null);
+        }
+      }
+      const plan = buildExecutionPlan({
+        symbol: snap.symbol,
+        signal: {
+          direction: snap.recommendedDirection,
+          confidence: snap.noiseEdgeScore,
+          score: snap.noiseEdgeScore,
+          strategyName: `Radar Ruído · ${snap.opportunityLabel}`,
+          recommendedDuration: snap.recommendedDuration,
+          recommendedDurationUnit: snap.recommendedDurationUnit,
+        },
+        micro: snap.micro,
+        capabilities: caps,
+        risk: riskPolicy,
+        scalp: scalpPolicy,
+      });
+      await dispatchOrder('manual', {
+        symbolOverride: snap.symbol,
+        plan,
+        championLabel: `Radar Ruído (${snap.opportunityLabel})`,
+      });
+    },
+    [getContractsFor, riskPolicy, scalpPolicy, dispatchOrder]
+  );
+
+  const handleManualLadderBatch = useCallback(
+    async (count: number) => {
+      if (!activeSymbol || !isConnected || isPlacingOrder) return;
+      const maxHere = Math.max(1, riskPolicy.maxContractsPerSymbol ?? 1);
+      const openHere = openCountBySymbol[activeSymbol] || 0;
+      const remainingSlots = Math.min(
+        count,
+        Math.max(0, maxHere - openHere),
+        Math.max(0, riskPolicy.maxConcurrentTrades - sessionStats.pendingOps.length)
+      );
+      if (remainingSlots <= 0) {
+        toast({
+          title: 'Sem vagas multi-contrato',
+          description: `Já há ${openHere}/${maxHere} contrato(s) aberto(s) em ${activeSymbol}.`,
+          variant: 'destructive',
+        });
+        return;
+      }
+      for (let i = 0; i < remainingSlots; i++) {
+        const ok = await dispatchOrder('manual', {
+          skipSameAssetCooldown: i > 0,
+        });
+        if (!ok) break;
+        if (i < remainingSlots - 1) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+    },
+    [
+      activeSymbol,
+      isConnected,
+      isPlacingOrder,
+      riskPolicy.maxContractsPerSymbol,
+      riskPolicy.maxConcurrentTrades,
+      openCountBySymbol,
+      sessionStats.pendingOps.length,
+      dispatchOrder,
+      toast,
+    ]
+  );
+
+  const handleApplyQuickPreset = useCallback(
+    (preset: QuantQuickPreset) => {
+      setRiskPolicy((prev) => ({ ...prev, ...preset.riskPatch }));
+      setMonitorConfig((prev) => ({ ...prev, ...preset.monitorPatch }));
+      pushDecision(
+        'gate',
+        `Perfil rápido aplicado: ${preset.label}`,
+        preset.tagline
+      );
+      toast({
+        title: `Perfil "${preset.label}" ativado`,
+        description: preset.tagline,
+      });
+    },
+    [pushDecision, toast]
+  );
 
   const liveOpenList = useMemo(() => Object.values(liveContracts), [liveContracts]);
   const totalOpenUnrealized = useMemo(
@@ -2156,7 +2754,10 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     clearActiveContracts();
     setStudyAuditRecords({});
     setStudyEvents([]);
+    setArenaPerformance(INITIAL_ARENA_PERFORMANCE);
+    contractArenaVotesRef.current = {};
     processedExitEventIdsRef.current.clear();
+    processedSettledArenaIdsRef.current.clear();
     try {
       localStorage.removeItem(QUANT_STUDY_TRADES_STORAGE_KEY);
       localStorage.removeItem(QUANT_STUDY_EVENTS_STORAGE_KEY);
@@ -2165,7 +2766,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     }
     toast({
       title: 'Diário de estudos limpo',
-      description: 'Ordens gravadas e linha do tempo foram reiniciadas para nova sessão.',
+      description: 'Ordens gravadas, placar dos motores e linha do tempo foram reiniciados para nova sessão.',
     });
   }, [clearActiveContracts, toast]);
 
@@ -2184,9 +2785,15 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     setActiveSymbol,
     setAccountType,
     setActiveTab,
+    setCommandMode,
+    setWorkspacePanel,
+    setRailSettingsTab,
     setRiskPolicy,
     setScalpPolicy,
     setArenaConfig,
+    setMartingalePolicy,
+    setMartingaleCycleAnchorMs,
+    setStreakResetAtMs,
     setPendingRealArmMode,
     setRealConfirmOpen,
     pushDecision,
@@ -2206,9 +2813,15 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     setActiveSymbol,
     setAccountType,
     setActiveTab,
+    setCommandMode,
+    setWorkspacePanel,
+    setRailSettingsTab,
     setRiskPolicy,
     setScalpPolicy,
     setArenaConfig,
+    setMartingalePolicy,
+    setMartingaleCycleAnchorMs,
+    setStreakResetAtMs,
     setPendingRealArmMode,
     setRealConfirmOpen,
     pushDecision,
@@ -2226,6 +2839,14 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         ctx.setActiveTab(p.tab);
         changes.push(`aba ${p.tab}`);
       }
+      if (p.commandMode) {
+        ctx.setCommandMode(p.commandMode);
+        changes.push(`modo ${p.commandMode}`);
+      }
+      if (p.workspacePanel) {
+        ctx.setWorkspacePanel(p.workspacePanel);
+        changes.push(`painel ${p.workspacePanel}`);
+      }
       if (p.symbol) {
         ctx.setActiveSymbol(p.symbol);
         changes.push(`ativo ${p.symbol}`);
@@ -2241,8 +2862,10 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         changes.push(`stake $${riskUpdates.stakeUsd}`);
       }
       if (typeof p.minConfidence === 'number') {
-        riskUpdates.minConfidence = Math.max(50, Math.min(95, p.minConfidence));
-        changes.push(`confiança ≥ ${riskUpdates.minConfidence}%`);
+        const score = Math.max(50, Math.min(95, Math.round(p.minConfidence)));
+        riskUpdates.minConfidence = score;
+        riskUpdates.minScore = score;
+        changes.push(`score mín ≥ ${score}%`);
       }
       if (typeof p.maxDailyLossUsd === 'number') {
         riskUpdates.maxDailyLossUsd = Math.max(1, p.maxDailyLossUsd);
@@ -2251,6 +2874,22 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       if (typeof p.dailyProfitTargetUsd === 'number') {
         riskUpdates.dailyProfitTargetUsd = Math.max(1, p.dailyProfitTargetUsd);
         changes.push(`alvo diário $${riskUpdates.dailyProfitTargetUsd}`);
+      }
+      if (typeof p.maxConsecutiveLosses === 'number') {
+        riskUpdates.maxConsecutiveLosses = Math.max(0, Math.min(20, Math.round(p.maxConsecutiveLosses)));
+        changes.push(
+          riskUpdates.maxConsecutiveLosses === 0
+            ? 'stop perdas seguidas OFF'
+            : `stop ${riskUpdates.maxConsecutiveLosses} perdas seguidas`
+        );
+      }
+      if (typeof p.maxDailyOrders === 'number') {
+        riskUpdates.maxDailyOrders = Math.max(1, Math.min(500, Math.round(p.maxDailyOrders)));
+        changes.push(`máx ${riskUpdates.maxDailyOrders} ordens/dia`);
+      }
+      if (typeof p.minPayoutPct === 'number') {
+        riskUpdates.minPayoutPct = Math.max(50, Math.min(98, Math.round(p.minPayoutPct)));
+        changes.push(`piso payout ${riskUpdates.minPayoutPct}%`);
       }
       if (typeof p.minEvPct === 'number') {
         riskUpdates.minEvPct = p.minEvPct;
@@ -2307,8 +2946,8 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         changes.push(`consenso ≥ ${arenaUpdates.minConsensusPct}%`);
       }
       if (typeof p.minQuorum === 'number') {
-        arenaUpdates.minQuorum = Math.max(2, Math.min(5, p.minQuorum));
-        changes.push(`quórum ${arenaUpdates.minQuorum}/5`);
+        arenaUpdates.minQuorum = Math.max(1, Math.min(4, Math.round(p.minQuorum)));
+        changes.push(`quórum ${arenaUpdates.minQuorum}/4`);
       }
       if (typeof p.cycleIntervalSec === 'number') {
         arenaUpdates.cycleIntervalSec = Math.max(4, Math.min(30, p.cycleIntervalSec));
@@ -2320,6 +2959,61 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
       }
       if (Object.keys(arenaUpdates).length > 0) {
         ctx.setArenaConfig((prev) => ({ ...prev, ...arenaUpdates }));
+      }
+
+      const martingaleUpdates: Partial<MartingalePolicy> = {};
+      if (typeof p.martingaleEnabled === 'boolean') {
+        martingaleUpdates.enabled = p.martingaleEnabled;
+        changes.push(`martingale ${p.martingaleEnabled ? 'ON' : 'OFF'}`);
+      }
+      if (p.martingaleMode) {
+        martingaleUpdates.mode = p.martingaleMode;
+        changes.push(`modo martingale ${MARTINGALE_MODE_META[p.martingaleMode].shortLabel}`);
+      }
+      if (typeof p.martingaleMaxSteps === 'number') {
+        martingaleUpdates.maxSteps = Math.max(1, Math.min(6, Math.round(p.martingaleMaxSteps)));
+        changes.push(`máx ${martingaleUpdates.maxSteps} degraus`);
+      }
+      if (typeof p.martingaleMaxStakeUsd === 'number') {
+        martingaleUpdates.maxStakeUsd = Math.max(1, Math.min(500, p.martingaleMaxStakeUsd));
+        changes.push(`teto stake $${martingaleUpdates.maxStakeUsd}`);
+      }
+      if (p.martingaleTargetMode) {
+        martingaleUpdates.targetMode = p.martingaleTargetMode;
+        changes.push(
+          p.martingaleTargetMode === 'recover_only' ? 'meta empatar ciclo' : 'meta recuperar+lucro'
+        );
+      }
+      if (typeof p.martingaleScoreBoost === 'number') {
+        martingaleUpdates.recoveryScoreBoostPerStep = Math.max(0, Math.min(15, Math.round(p.martingaleScoreBoost)));
+        changes.push(`escudo +${martingaleUpdates.recoveryScoreBoostPerStep}pts/degrau`);
+      }
+      if (typeof p.martingaleCooldownMultiplier === 'number') {
+        martingaleUpdates.recoveryCooldownMultiplier = Math.max(1, Math.min(3, Number(p.martingaleCooldownMultiplier.toFixed(2))));
+        changes.push(`respiro ${martingaleUpdates.recoveryCooldownMultiplier}x`);
+      }
+      if (p.martingaleOnMaxSteps) {
+        martingaleUpdates.onMaxSteps = p.martingaleOnMaxSteps;
+        changes.push(
+          p.martingaleOnMaxSteps === 'pause_session' ? 'ao teto pausar' : 'ao teto voltar base'
+        );
+      }
+      if (typeof p.martingaleRespectDailyStop === 'boolean') {
+        martingaleUpdates.respectDailyStopBudget = p.martingaleRespectDailyStop;
+        changes.push(`teto stop diário ${p.martingaleRespectDailyStop ? 'ON' : 'OFF'}`);
+      }
+      if (Object.keys(martingaleUpdates).length > 0) {
+        ctx.setMartingalePolicy((prev) => ({ ...prev, ...martingaleUpdates }));
+        ctx.setRailSettingsTab('martingale');
+      }
+
+      if (p.resetStreak === true) {
+        ctx.setStreakResetAtMs(Date.now());
+        changes.push('sequência de perdas zerada');
+      }
+      if (p.resetMartingaleCycle === true) {
+        ctx.setMartingaleCycleAnchorMs(Date.now());
+        changes.push('ciclo martingale resetado para base');
       }
 
       const effectiveAccount = p.accountType || ctx.accountType;
@@ -2450,248 +3144,269 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
     });
   }, []);
 
+  const activePlanPreview =
+    commandMode === 'arena' && arenaRound ? arenaRound.executionPlan : executionPlan;
+  const activeSpecialistsTriggeredCount = specialistEvaluation.signals.filter(
+    (s) => !s.shadowOnly && s.triggered && !s.blockedByRegime
+  ).length;
+  const expectedCostPerOrder = computeExpectedOrderCost(
+    effectiveNextStake,
+    liveQuoteInfo?.payoutPct ? liveQuoteInfo.payoutPct / 100 : DEFAULT_BINARY_PAYOUT_RATIO
+  );
+  const settledRecordsCount = unifiedStudyRecords.filter(
+    (r) => r.status === 'won' || r.status === 'lost'
+  ).length;
+
   return (
-    <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-5">
-      {/* Cabeçalho Executivo */}
-      <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-border/70">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight font-headline text-foreground">
+    <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-5 space-y-5">
+      {/* Cabeçalho Responsivo em 2 Faixas — Evita qualquer sobreposição em telas médias ou com menu lateral aberto */}
+      <header
+        data-tip="quant-suite-header"
+        className="space-y-3.5 pb-4 border-b border-border/75"
+      >
+        {/* Faixa 1: Identidade + Saldo + Conta + Ajuda IA */}
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+          <div className="min-w-0">
+            <h1 className="text-2xl sm:text-[26px] font-bold tracking-[-0.02em] font-headline text-foreground leading-tight">
               Quant Strike Suite
             </h1>
-            <span className="text-xs font-medium text-muted-foreground">
-              Pesquisa Estatística · Forex Lab · Auto-Execução &amp; Scalp
-            </span>
+            <p className="text-[13px] text-foreground/75 mt-1">
+              Desk Quantitativo
+              <span aria-hidden="true" className="mx-1.5 text-border">·</span>
+              12 Especialistas
+              <span aria-hidden="true" className="mx-1.5 text-border">·</span>
+              Micro-contratos 5–10t e 15s–15m
+            </p>
           </div>
-          <p className="text-xs sm:text-sm text-muted-foreground max-w-2xl">
-            Unifica backtesting rigoroso, pesquisa Forex e execução adaptativa na Deriv (5–10 ticks ou 15s–15m) com saída antecipada inteligente em contas Demo e Real.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3.5">
+            <div className="text-right min-w-[96px] shrink-0">
+              {accountBalance.loading || isConnecting ? (
+                <div className="space-y-1.5">
+                  <Skeleton className="h-3.5 w-16 ml-auto" />
+                  <Skeleton className="h-5 w-24 ml-auto" />
+                </div>
+              ) : accountBalance.balance !== null ? (
+                <div>
+                  <p className="text-xs font-medium text-foreground/70 leading-none">
+                    Saldo
+                    <span aria-hidden="true" className="mx-1.5 text-border">·</span>
+                    <span
+                      className={
+                        accountType === 'real'
+                          ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                          : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                      }
+                    >
+                      {accountType === 'real' ? 'REAL' : 'DEMO'}
+                    </span>
+                  </p>
+                  <p className="text-lg font-bold font-mono tabular-nums tracking-[-0.01em] text-foreground mt-1">
+                    {new Intl.NumberFormat('en-US', {
+                      style: 'currency',
+                      currency: accountBalance.currency || 'USD',
+                    }).format(accountBalance.balance)}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+
+            <ToggleGroup
+              type="single"
+              value={accountType}
+              onValueChange={(v) => {
+                if (v === 'demo' || v === 'real') setAccountType(v);
+              }}
+              className="shrink-0 border border-border/75 rounded-xl p-1 bg-muted/55 gap-1"
+            >
+              <ToggleGroupItem
+                value="demo"
+                className="h-8 px-3.5 text-xs font-headline font-semibold rounded-lg whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground data-[state=on]:shadow-xs"
+              >
+                Demo
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="real"
+                className="h-8 px-3.5 text-xs font-headline font-semibold rounded-lg whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=on]:bg-rose-600 data-[state=on]:text-white data-[state=on]:shadow-xs"
+              >
+                Real
+              </ToggleGroupItem>
+            </ToggleGroup>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-10 px-3.5 rounded-xl font-headline font-semibold text-xs border-border/80 whitespace-nowrap shrink-0"
+              onClick={() =>
+                openAjudaIa({
+                  prefill:
+                    'Quais são os melhores ajustes para a Quant Strike Suite hoje (Manual, Piloto ou Auto-Arena, 12 Especialistas, Stop por Perdas Seguidas, Auto-Scalp e Martingale Adaptativo em DEMO)?',
+                })
+              }
+            >
+              <Sparkles className="h-3.5 w-3.5 mr-1.5 text-primary" />
+              Ajuda IA
+            </Button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+        {/* Faixa 2: Seletor de Ativo + Status de Conexões */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border/50">
           <AssetSelectorV2
             selectedAsset={activeSymbol || ''}
             onAssetChange={(asset) => setActiveSymbol(asset)}
             assetGroups={assetGroups}
             isAssetsLoading={isAssetsLoading}
+            className="w-full sm:w-[290px] h-10 shrink-0"
           />
           <ApiStatusIndicatorV2 />
-
-          <ToggleGroup
-            type="single"
-            value={accountType}
-            onValueChange={(v) => {
-              if (v === 'demo' || v === 'real') setAccountType(v);
-            }}
-            className="border border-border/80 rounded-xl p-0.5 bg-muted/40"
-          >
-            <ToggleGroupItem
-              value="demo"
-              className="h-8 px-3 text-xs font-medium rounded-lg data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"
-            >
-              Demo
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="real"
-              className="h-8 px-3 text-xs font-medium rounded-lg data-[state=on]:bg-rose-600 data-[state=on]:text-white"
-            >
-              Real
-            </ToggleGroupItem>
-          </ToggleGroup>
-
-          <div className="text-right min-w-[92px]">
-            {accountBalance.loading || isConnecting ? (
-              <div className="space-y-1">
-                <Skeleton className="h-3 w-14 ml-auto" />
-                <Skeleton className="h-5 w-20 ml-auto" />
-              </div>
-            ) : accountBalance.balance !== null ? (
-              <div>
-                <p className="text-[11px] text-muted-foreground">
-                  Saldo ·{' '}
-                  <span
-                    className={
-                      accountType === 'real'
-                        ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                        : 'text-emerald-600 dark:text-emerald-400 font-medium'
-                    }
-                  >
-                    {accountType === 'real' ? 'REAL' : 'DEMO'}
-                  </span>
-                </p>
-                <p className="text-base font-bold font-headline tabular-nums">
-                  {new Intl.NumberFormat('en-US', {
-                    style: 'currency',
-                    currency: accountBalance.currency || 'USD',
-                  }).format(accountBalance.balance)}
-                </p>
-              </div>
-            ) : null}
-          </div>
-
-          <Button
-            type="button"
-            size="sm"
-            variant={autoArenaEnabled ? 'destructive' : 'default'}
-            className={cn(
-              'h-9 rounded-xl font-semibold gap-1.5 shadow-sm',
-              !autoArenaEnabled &&
-                'bg-emerald-600 hover:bg-emerald-700 text-white dark:bg-emerald-600 dark:hover:bg-emerald-500'
-            )}
-            disabled={!isConnected}
-            onClick={() => handleToggleAutoArena(!autoArenaEnabled)}
-          >
-            {autoArenaEnabled ? (
-              <>
-                <Square className="h-3.5 w-3.5" />
-                Pausar Auto-Arena
-              </>
-            ) : (
-              <>
-                <Swords className="h-3.5 w-3.5" />
-                Iniciar Auto-Arena
-              </>
-            )}
-          </Button>
-
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-9 rounded-xl"
-            onClick={() =>
-              openAjudaIa({
-                prefill:
-                  'Explique como funciona a Auto-Arena Unificada da Quant Strike Suite, como os 5 motores competem por consenso e como ajustar quórum, EV mínimo e Auto-Scalp com segurança.',
-              })
-            }
-          >
-            <Sparkles className="h-3.5 w-3.5 mr-1.5 text-primary" />
-            Ajuda IA
-          </Button>
         </div>
       </header>
 
-      {/* Faixa de KPIs Executivos (4 células) */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 border border-border/80 rounded-2xl bg-card shadow-sm divide-y lg:divide-y-0 lg:divide-x divide-border/70 overflow-hidden">
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Regime &amp; Consenso Ao Vivo</p>
-          <p className="text-base sm:text-lg font-semibold font-headline flex items-center gap-1.5">
-            {(arenaRound?.direction || executionPlan.direction) === 'rise' ? (
-              <ArrowUpRight className="h-4 w-4 text-emerald-500 shrink-0" />
-            ) : (
-              <ArrowDownRight className="h-4 w-4 text-rose-500 shrink-0" />
-            )}
-            <span className="truncate">{REGIME_LABELS[microstructure.regime]}</span>
-          </p>
-          <p className="text-[11px] text-muted-foreground tabular-nums">
-            {arenaRound
-              ? `Consenso ${arenaRound.consensusPct}% (${arenaRound.quorumCount}/${arenaRound.independentGroupTotal} grupos) · ER ${microstructure.kaufmanER.toFixed(2)}`
-              : `Confiança ${executionPlan.confidence.toFixed(0)}% · EV ${executionPlan.evLabel} · ER ${microstructure.kaufmanER.toFixed(2)}`}
-          </p>
-        </div>
-
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Contrato &amp; Duração (Auto)</p>
-          <p className="text-base sm:text-lg font-semibold font-headline tabular-nums truncate">
-            {(arenaRound?.executionPlan ?? executionPlan).contractType} ·{' '}
-            {(arenaRound?.executionPlan ?? executionPlan).horizonLabel}
-          </p>
-          <p className="text-[11px] text-muted-foreground tabular-nums">
-            {(arenaRound?.executionPlan ?? executionPlan).scalpable
-              ? 'Scalp antecipado ativo'
-              : 'Minicontrato rápido (ticks)'}
-            {liveQuoteInfo
-              ? ` · Payout ${liveQuoteInfo.payoutPct.toFixed(0)}% · ${liveQuoteInfo.evPct !== null ? `EV ${liveQuoteInfo.evPct >= 0 ? '+' : ''}${liveQuoteInfo.evPct.toFixed(1)}%` : 'EV não calibrado'}`
-              : ` · ${(arenaRound?.executionPlan ?? executionPlan).evLabel}`}
-          </p>
-        </div>
-
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Resultado da Sessão (Hoje)</p>
+      {/* Faixa Executiva Compacta (4 métricas-chave com separadores sutis, zero pílulas) */}
+      <section
+        data-tip="quant-suite-kpis"
+        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 border border-border/75 rounded-xl bg-card divide-y sm:divide-y-0 lg:divide-x divide-border/65 overflow-hidden"
+      >
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 space-y-1 sm:border-r lg:border-r-0 sm:border-b lg:border-b-0 border-border/65">
+          <p className="text-xs font-medium text-foreground/70">Resultado da Sessão (Hoje)</p>
           <p
             className={cn(
-              'text-base sm:text-lg font-semibold font-headline tabular-nums',
+              'text-xl font-bold font-mono tracking-[-0.015em] tabular-nums',
               sessionStats.netPnl > 0
-                ? 'text-emerald-600 dark:text-emerald-400'
+                ? 'text-emerald-700 dark:text-emerald-400'
                 : sessionStats.netPnl < 0
-                  ? 'text-rose-600 dark:text-rose-400'
+                  ? 'text-rose-700 dark:text-rose-400'
                   : 'text-foreground'
             )}
           >
             {formatUsd(sessionStats.netPnl, true)}
           </p>
-          <p className="text-[11px] text-muted-foreground tabular-nums">
-            {sessionStats.totalToday} ordens · Acerto {sessionStats.winRate.toFixed(0)}% · Limite -$
+          <p className="text-xs text-muted-foreground tabular-nums truncate">
+            {sessionStats.totalToday} ordens · Acerto {sessionStats.winRate.toFixed(0)}% · Stop -$
             {riskPolicy.maxDailyLossUsd}
           </p>
         </div>
 
-        <div className="p-4 space-y-1">
-          <p className="text-xs text-muted-foreground">Automação &amp; Auto-Scalp</p>
-          <p className="text-base sm:text-lg font-semibold font-headline tabular-nums">
-            {sessionStats.pendingOps.length > 0
-              ? `${sessionStats.pendingOps.length} aberto · ${formatUsd(totalOpenUnrealized, true)}`
-              : autoArenaEnabled
-                ? 'Auto-Arena Ativa'
-                : autoPilotEnabled
-                  ? 'Piloto Armado'
-                  : 'Em Espera'}
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 space-y-1 sm:border-b lg:border-b-0 border-border/65">
+          <p className="text-xs font-medium text-foreground/70">Próximo Contrato</p>
+          <p className="text-lg sm:text-xl font-bold font-headline tracking-[-0.015em] tabular-nums truncate flex items-center gap-1.5">
+            {activePlanPreview.direction === 'rise' ? (
+              <ArrowUpRight className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <ArrowDownRight className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            )}
+            <span className="truncate">
+              {activePlanPreview.contractType} · {activePlanPreview.horizonLabel}
+            </span>
           </p>
-          <p className="text-[11px] text-muted-foreground tabular-nums">
-            Alvo +{scalpPolicy.takeProfitPct}% · Trail +{scalpPolicy.trailingArmPct}% / -{scalpPolicy.trailingStepPct}%
+          <p className="text-xs text-muted-foreground tabular-nums truncate">
+            {liveQuoteInfo ? `Payout ${liveQuoteInfo.payoutPct.toFixed(0)}% · ` : ''}
+            Custo{' '}
+            <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+              -${expectedCostPerOrder.toFixed(3)}/ordem
+            </span>
+          </p>
+        </div>
+
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 space-y-1 sm:border-r lg:border-r-0 border-border/65">
+          <p className="text-xs font-medium text-foreground/70">Modo &amp; Posições</p>
+          <p
+            className={cn(
+              'text-lg sm:text-xl font-bold font-headline tracking-[-0.015em] tabular-nums truncate',
+              autoArenaEnabled || autoPilotEnabled
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-foreground'
+            )}
+          >
+            {autoArenaEnabled
+              ? 'Auto-Arena Ativa'
+              : autoPilotEnabled
+                ? 'Piloto Ativo'
+                : 'Modo Manual'}
+          </p>
+          <p className="text-xs text-muted-foreground tabular-nums truncate">
+            {sessionStats.pendingOps.length > 0
+              ? `${sessionStats.pendingOps.length} aberta · ${formatUsd(totalOpenUnrealized, true)}`
+              : `0 abertas · Scalp ${scalpPolicy.enabled ? `ON (+${scalpPolicy.takeProfitPct}%)` : 'OFF'}`}
+          </p>
+        </div>
+
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 space-y-1">
+          <p className="text-xs font-medium text-foreground/70">Regime &amp; Especialistas</p>
+          <p className="text-lg sm:text-xl font-bold font-headline tracking-[-0.015em] truncate">
+            {REGIME_LABELS[microstructure.regime]}
+          </p>
+          <p className="text-xs text-muted-foreground tabular-nums truncate">
+            <span className="font-mono font-semibold text-foreground/85">
+              {activeSpecialistsTriggeredCount}/12
+            </span>{' '}
+            ativos · ER {microstructure.kaufmanER.toFixed(2)}
+            {specialistEvaluation.consensusHorizon.recommendedHorizonId
+              ? ` · Micro ${specialistEvaluation.consensusHorizon.recommendedHorizonId}`
+              : ''}
           </p>
         </div>
       </section>
 
-      {/* Navegação por Abas Unificadas */}
+      {/* Navegação Principal da Suíte (mesmo estilo nítido em grade responsiva) */}
       <Tabs
         value={activeTab}
         onValueChange={(v) => setActiveTab(v as QuantStrikeTab)}
         className="space-y-5"
       >
-        <div className="overflow-x-auto pb-1">
-          <TabsList className="inline-flex w-max sm:w-auto h-11 p-1 rounded-xl bg-muted/60 border border-border/70">
-            <TabsTrigger value="desk" className="rounded-lg px-3.5 text-xs sm:text-sm gap-1.5">
-              <Zap className="h-3.5 w-3.5" />
-              Desk &amp; Auto-Execução
-            </TabsTrigger>
-            <TabsTrigger value="backtest" className="rounded-lg px-3.5 text-xs sm:text-sm gap-1.5">
-              <FlaskConical className="h-3.5 w-3.5" />
-              Pesquisa &amp; Backtesting
-            </TabsTrigger>
-            <TabsTrigger value="forex" className="rounded-lg px-3.5 text-xs sm:text-sm gap-1.5">
-              <Globe className="h-3.5 w-3.5" />
-              Forex Lab
-            </TabsTrigger>
-            <TabsTrigger value="radar" className="rounded-lg px-3.5 text-xs sm:text-sm gap-1.5">
-              <Radar className="h-3.5 w-3.5" />
-              Radar &amp; Fusão de Suítes
-            </TabsTrigger>
-          </TabsList>
-        </div>
+        <TabsList className="grid grid-cols-2 lg:grid-cols-4 h-auto w-full gap-1.5 p-1.5 rounded-xl bg-muted/55 border border-border/75">
+          <TabsTrigger
+            value="desk"
+            className="min-h-[42px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] gap-2 whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+          >
+            <Zap className="h-4 w-4 shrink-0" />
+            <span className="truncate">Desk Operacional</span>
+          </TabsTrigger>
+          <TabsTrigger
+            value="backtest"
+            className="min-h-[42px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] gap-2 whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+          >
+            <FlaskConical className="h-4 w-4 shrink-0" />
+            <span className="truncate">Backtesting</span>
+          </TabsTrigger>
+          <TabsTrigger
+            value="forex"
+            className="min-h-[42px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] gap-2 whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+          >
+            <Globe className="h-4 w-4 shrink-0" />
+            <span className="truncate">Forex Lab</span>
+          </TabsTrigger>
+          <TabsTrigger
+            value="radar"
+            className="min-h-[42px] rounded-lg px-3.5 py-2 text-[13px] font-headline font-semibold tracking-[-0.01em] gap-2 whitespace-nowrap text-foreground/80 hover:text-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-xs"
+          >
+            <Radar className="h-4 w-4 shrink-0" />
+            <span className="truncate">Radar Multi-Ativos</span>
+          </TabsTrigger>
+        </TabsList>
 
         {/* ================================================================= */}
-        {/* ABA 1: DESK & AUTO-EXECUÇÃO (HF STRIKE + AUTO-SCALP + DEMO/REAL) */}
+        {/* ABA 1: DESK OPERACIONAL (COCKPIT ACIMA DA DOBRA + WORKSPACE ABAS) */}
         {/* ================================================================= */}
         <TabsContent value="desk" className="space-y-5 mt-0">
+          {/* Avisos Contextuais (aparecem somente quando relevantes) */}
           {promotedEdge && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-primary/5 px-4 py-3">
-              <div className="space-y-0.5 text-xs">
-                <p className="font-semibold text-foreground flex items-center gap-1.5">
-                  <CheckCircle2 className="h-4 w-4 text-primary shrink-0" />
-                  Pesquisa promovida ativa: {promotedEdge.displayLabel} · {promotedEdge.ruleLabel}
-                </p>
-                <p className="text-muted-foreground tabular-nums">
-                  Origem: {promotedEdge.source.toUpperCase()} · WinRate {(promotedEdge.winRate * 100).toFixed(1)}% ·
-                  Payout {promotedEdge.measuredPayoutPct.toFixed(0)}% · EV {promotedEdge.evPct >= 0 ? '+' : ''}
-                  {promotedEdge.evPct.toFixed(1)}% · Horizonte {promotedEdge.recommendedMinutes}m
-                </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                <CheckCircle2 className="h-4 w-4 text-primary shrink-0" />
+                <span className="font-semibold text-foreground">
+                  Pesquisa promovida: {promotedEdge.displayLabel}
+                </span>
+                <span className="text-muted-foreground tabular-nums">
+                  · {promotedEdge.ruleLabel} · WinRate {(promotedEdge.winRate * 100).toFixed(1)}% · Horizonte {promotedEdge.recommendedMinutes}m
+                </span>
               </div>
               <Button
                 size="sm"
                 variant="ghost"
-                className="self-start sm:self-center h-8 px-2.5 text-xs"
+                className="self-start sm:self-center h-7 px-2 text-xs shrink-0"
                 onClick={() => setPromotedEdge(null)}
               >
                 <X className="h-3.5 w-3.5 mr-1" />
@@ -2701,457 +3416,173 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
           )}
 
           {accountType === 'real' && (
-            <div className="flex items-start gap-3 rounded-2xl border border-rose-500/35 bg-rose-500/5 px-4 py-3 text-xs">
-              <ShieldAlert className="h-4 w-4 text-rose-500 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <p className="font-semibold text-rose-700 dark:text-rose-400">
-                  Conta REAL selecionada — ordens usam saldo real na Deriv
-                </p>
-                <p className="text-muted-foreground">
-                  Travas ativas: Stop-Loss diário de {formatUsd(riskPolicy.maxDailyLossUsd)}, limite de{' '}
-                  {riskPolicy.maxConsecutiveLosses} perdas seguidas e checagem obrigatória de EV &ge;{' '}
-                  {riskPolicy.minEvPct}% antes de qualquer disparo automático.
-                </p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/5 px-4 py-3 text-xs">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-rose-700 dark:text-rose-400">
+                    Conta REAL ativa — {realSessionArmed ? 'Sessão armada manualmente' : 'Aguardando armamento manual'}
+                  </p>
+                  <p className="text-muted-foreground tabular-nums">
+                    Stake fixo {formatUsd(riskPolicy.stakeUsd)} · Stop -{formatUsd(riskPolicy.maxDailyLossUsd)} · Máx {riskPolicy.maxDailyOrders} ordens · Término {riskPolicy.sessionEndTimeLocal} · Piso payout {riskPolicy.minPayoutPct}%
+                  </p>
+                </div>
               </div>
+              {realSessionArmed ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 px-3 text-xs border-rose-500/40 text-rose-700 dark:text-rose-400 whitespace-nowrap shrink-0"
+                  onClick={() => {
+                    setRealSessionArmed(false);
+                    setAutoArenaEnabled(false);
+                    setAutoPilotEnabled(false);
+                    pushDecision('gate', 'Sessão Real desarmada', 'Execução em Conta Real desabilitada manualmente.');
+                  }}
+                >
+                  Desarmar Real
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  className="h-8 px-3 text-xs whitespace-nowrap shrink-0"
+                  onClick={() => {
+                    setPendingRealArmMode('session');
+                    setRealConfirmOpen(true);
+                  }}
+                >
+                  Armar Sessão Real
+                </Button>
+              )}
             </div>
           )}
 
-          {/* PAINEL UNIFICADO: AUTO-ARENA DE CONSENSO & COMPETIÇÃO ENTRE OS 5 MOTORES */}
-          <Card
-            className={cn(
-              'rounded-2xl bg-card shadow-sm transition-colors',
-              autoArenaEnabled
-                ? 'border-emerald-500/50 ring-1 ring-emerald-500/20'
-                : 'border-border/80'
-            )}
-          >
-            <CardHeader className="pb-3">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <CardTitle className="text-base sm:text-lg font-headline flex flex-wrap items-center gap-2">
-                    <Swords className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    Auto-Arena Unificada · Motores &amp; Conselho dos 12 Especialistas
-                    {specialistEvaluation.consensusHorizon.recommendedHorizonId && (
-                      <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                        Micro-contrato: {specialistEvaluation.consensusHorizon.recommendedHorizonId}
-                      </span>
-                    )}
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    Unifica os 12 Especialistas de micro-contratos (5t–10t e 15s–600s) com HF Strike, Microestrutura, Backtest OOS, Radar Forex e Porteiro de Preço Deriv — selecionando direção, duração ótima por payout e Auto-Scalp. {EXPECTED_COST_DISCLAIMER}: -$
-                    {computeExpectedOrderCost(
-                      riskPolicy.stakeUsd,
-                      liveQuoteInfo?.payoutPct ? liveQuoteInfo.payoutPct / 100 : DEFAULT_BINARY_PAYOUT_RATIO
-                    ).toFixed(3)}
-                    /ordem.
-                  </CardDescription>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-9 rounded-xl text-xs"
-                    disabled={!isConnected || arenaCycleInFlightRef.current}
-                    onClick={() => void runArenaCycle(false)}
-                  >
-                    <RefreshCw
-                      className={cn(
-                        'h-3.5 w-3.5 mr-1.5',
-                        arenaPhase !== 'idle' &&
-                          arenaPhase !== 'waiting_consensus' &&
-                          arenaPhase !== 'monitoring_scalp' &&
-                          'animate-spin'
-                      )}
-                    />
-                    Competir Agora
-                  </Button>
-
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={autoArenaEnabled ? 'destructive' : 'default'}
-                    className={cn(
-                      'h-9 rounded-xl text-xs font-semibold gap-1.5',
-                      !autoArenaEnabled &&
-                        'bg-emerald-600 hover:bg-emerald-700 text-white dark:bg-emerald-600 dark:hover:bg-emerald-500'
-                    )}
-                    disabled={!isConnected}
-                    onClick={() => handleToggleAutoArena(!autoArenaEnabled)}
-                  >
-                    {autoArenaEnabled ? (
-                      <>
-                        <Square className="h-3.5 w-3.5" />
-                        Pausar Auto-Arena
-                      </>
-                    ) : (
-                      <>
-                        <Swords className="h-3.5 w-3.5" />
-                        Automação Total ({accountType === 'real' ? 'REAL' : 'DEMO'})
-                      </>
-                    )}
-                  </Button>
-                </div>
-              </div>
-            </CardHeader>
-
-            <CardContent className="space-y-4">
-              {/* Barra de Estado & Consenso da Rodada */}
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 rounded-xl border border-border/75 bg-muted/20 p-3.5">
-                <div className="md:col-span-5 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-muted-foreground font-medium">
-                      Fase: <strong className="text-foreground">{ARENA_PHASE_LABELS[arenaPhase]}</strong>
-                    </span>
-                    <span className="text-[11px] text-muted-foreground tabular-nums">
-                      Rodada #{arenaRoundCount}
-                      {arenaRound ? ` · ${arenaRound.timestamp}` : ''}
-                    </span>
-                  </div>
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-xs tabular-nums">
-                      <span className="text-muted-foreground">
-                        Consenso Ponderado (Quórum {arenaRound?.quorumCount ?? 0}/{arenaConfig.minQuorum})
-                      </span>
-                      <span
-                        className={cn(
-                          'font-bold',
-                          (arenaRound?.consensusPct ?? 0) >= arenaConfig.minConsensusPct
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-foreground'
-                        )}
-                      >
-                        {arenaRound?.consensusPct ?? 0}% / mín {arenaConfig.minConsensusPct}%
-                      </span>
-                    </div>
-                    <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
-                      <div
-                        className={cn(
-                          'h-full transition-all duration-300',
-                          arenaRound?.verdict === 'EXECUTE'
-                            ? 'bg-emerald-500'
-                            : arenaRound?.verdict === 'VETO'
-                              ? 'bg-rose-500'
-                              : 'bg-primary/70'
-                        )}
-                        style={{ width: `${Math.min(100, arenaRound?.consensusPct ?? 0)}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="md:col-span-4 flex flex-col justify-center space-y-1 text-xs border-t md:border-t-0 md:border-l border-border/60 pt-2.5 md:pt-0 md:pl-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-muted-foreground">Veredito</span>
-                    <span
-                      className={cn(
-                        'font-bold tabular-nums',
-                        arenaRound?.verdict === 'EXECUTE'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : arenaRound?.verdict === 'VETO'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-amber-600 dark:text-amber-400'
-                      )}
-                    >
-                      {arenaRound?.verdict === 'EXECUTE'
-                        ? `EXECUTAR ${arenaRound.direction === 'rise' ? 'ALTA' : 'QUEDA'}`
-                        : arenaRound?.verdict === 'VETO'
-                          ? 'VETADO'
-                          : 'AGUARDANDO CONSENSO'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground leading-snug">
-                    {arenaRound?.verdictReason ||
-                      'Clique em Competir Agora ou Iniciar Auto-Arena para unificar e disputar todos os motores ao vivo.'}
-                  </p>
-                </div>
-
-                <div className="md:col-span-3 flex flex-col justify-center space-y-1 text-xs border-t md:border-t-0 md:border-l border-border/60 pt-2.5 md:pt-0 md:pl-3.5">
-                  <div className="flex items-center gap-1.5 text-muted-foreground">
-                    <Trophy className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                    <span className="truncate font-medium text-foreground">
-                      {arenaRound?.championStrategyLabel || 'Sem campeã ainda'}
-                    </span>
-                  </div>
-                  {arenaRound?.recommendedAsset ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-muted-foreground truncate">
-                        Radar #1: <strong>{arenaRound.recommendedAsset.label}</strong> ({arenaRound.recommendedAsset.score})
-                      </span>
-                      {arenaRound.recommendedAsset.symbol !== activeSymbol && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          className="h-6 px-2 text-[11px] text-primary"
-                          onClick={() => setActiveSymbol(arenaRound.recommendedAsset!.symbol)}
-                        >
-                          Trocar
-                        </Button>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="text-[11px] text-muted-foreground">
-                      Radar multi-ativos pronto para varredura.
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Placar Competitivo dos 5 Motores */}
-              {arenaRound && (
-                <div className="overflow-x-auto rounded-xl border border-border/70">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b border-border/70 bg-muted/30 text-left text-[11px] text-muted-foreground">
-                        <th className="py-2 px-3 font-medium">Motor Competidor</th>
-                        <th className="py-2 px-2.5 font-medium">Voto</th>
-                        <th className="py-2 px-2.5 font-medium text-right">Score</th>
-                        <th className="py-2 px-2.5 font-medium text-right">Peso</th>
-                        <th className="py-2 px-3 font-medium">Diagnóstico em Tempo Real</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/60">
-                      {arenaRound.votes.map((v) => {
-                        const perf = arenaPerformance[v.id];
-                        const totalCalls = (perf?.wins ?? 0) + (perf?.losses ?? 0);
-                        return (
-                          <tr
-                            key={v.id}
-                            className={cn(
-                              'hover:bg-muted/20',
-                              arenaRound.winningEngine === v.id && 'bg-emerald-500/[0.04]'
-                            )}
-                          >
-                            <td className="py-2 px-3 font-medium text-foreground whitespace-nowrap">
-                              {v.shortName}
-                              {arenaRound.winningEngine === v.id && (
-                                <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                                  LÍDER
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-2 px-2.5 font-semibold whitespace-nowrap">
-                              {v.status === 'veto' ? (
-                                <span className="text-rose-600 dark:text-rose-400">VETO</span>
-                              ) : v.status === 'approved' ? (
-                                <span className="text-emerald-600 dark:text-emerald-400">APROVADO</span>
-                              ) : v.vote === 'rise' ? (
-                                <span className="text-emerald-600 dark:text-emerald-400">ALTA</span>
-                              ) : v.vote === 'fall' ? (
-                                <span className="text-rose-600 dark:text-rose-400">QUEDA</span>
-                              ) : (
-                                <span className="text-muted-foreground font-normal">NEUTRO</span>
-                              )}
-                            </td>
-                            <td className="py-2 px-2.5 text-right tabular-nums font-semibold">
-                              {v.role === 'arbiter' ? 'Árbitro' : v.score > 0 ? `${v.score}%` : '—'}
-                            </td>
-                            <td className="py-2 px-2.5 text-right tabular-nums text-muted-foreground whitespace-nowrap">
-                              {v.role === 'arbiter'
-                                ? 'Veto/OK'
-                                : `${(v.effectiveWeight * 100).toFixed(0)}%${totalCalls > 0 ? ` (${perf.wins}V/${perf.losses}D)` : ''}`}
-                            </td>
-                            <td className="py-2 px-3 text-[11px] text-muted-foreground min-w-[220px]">
-                              {v.rationale}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {/* Conselho dos 12 Especialistas na Arena (Voto + Duração de Micro-Contrato ao Vivo) */}
-              <div className="rounded-xl border border-border/70 bg-muted/15 p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-foreground">
-                      Conselho dos 12 Especialistas na Arena
-                    </span>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      ({specialistEvaluation.signals.filter((s) => !s.shadowOnly && s.triggered && !s.blockedByRegime).length}/12 ativos · Regime {specialistEvaluation.regime.regime})
-                    </span>
-                  </div>
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {specialistEvaluation.consensusHorizon.recommendedHorizonId
-                      ? `Duração consensual: ${specialistEvaluation.consensusHorizon.recommendedHorizonId} (${specialistEvaluation.consensusHorizon.candidateHorizons.join(' · ')})`
-                      : 'Aguardando consenso de micro-contrato'}
+          {/* Faixa Compacta de Monitoramento Multi-Ativo Simultâneo no Desk */}
+          {monitoredSnapshots.length > 0 && (
+            <section className="rounded-xl border border-border/75 bg-card px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                  <Radar className="h-3.5 w-3.5 text-primary shrink-0" />
+                  <span className="font-headline font-bold text-foreground">
+                    Monitor Simultâneo ({monitoredSnapshots.length} ativos · Top-{monitorConfig.topN})
+                  </span>
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    · Contratos {sessionStats.pendingOps.length}/{riskPolicy.maxConcurrentTrades} (até {riskPolicy.maxContractsPerSymbol ?? 1}/ativo)
+                    {monitorConfig.autoTradeMonitoredAssets ? ' · Auto Multi-Ativo ON' : ''}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                  {SPECIALIST_DEFINITIONS.filter((d) => !d.shadowOnly).map((def) => {
-                    const sig = specialistEvaluation.signals.find((s) => s.specialistId === def.id);
-                    const isDisabled = enabledSpecialists[def.id] === false;
-                    const activeDir = sig?.triggered && !sig.blockedByRegime && !isDisabled ? sig.direction : null;
-                    return (
-                      <div
-                        key={def.id}
-                        title={sig?.reason || def.description}
-                        className={cn(
-                          'rounded-lg border px-2.5 py-1.5 text-[11px] transition-colors',
-                          activeDir === 'CALL'
-                            ? 'border-emerald-500/50 bg-emerald-500/10'
-                            : activeDir === 'PUT'
-                              ? 'border-rose-500/50 bg-rose-500/10'
-                              : 'border-border/60 bg-background/50',
-                          isDisabled && 'opacity-45'
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-medium truncate text-foreground">{def.shortName}</span>
-                          {activeDir ? (
-                            <span
-                              className={cn(
-                                'font-mono text-[10px] font-bold shrink-0',
-                                activeDir === 'CALL'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-rose-600 dark:text-rose-400'
-                              )}
-                            >
-                              {activeDir} {sig?.score}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-[10px] text-muted-foreground shrink-0">
-                              {isDisabled ? 'OFF' : sig?.dataReady ? '—' : '...'}
-                            </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2.5 text-xs font-headline font-semibold text-primary"
+                  onClick={() => setActiveTab('radar')}
+                >
+                  Abrir Radar Completo →
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2">
+                {monitoredSnapshots.slice(0, 6).map((snap, idx) => {
+                  const isCurrent = snap.symbol === activeSymbol;
+                  const openHere = openCountBySymbol[snap.symbol] || 0;
+                  const strong =
+                    snap.recommendedDirection !== 'neutral' &&
+                    snap.noiseEdgeScore >= monitorConfig.minNoiseEdgeScore;
+                  return (
+                    <button
+                      key={snap.symbol}
+                      type="button"
+                      onClick={() => setActiveSymbol(snap.symbol)}
+                      className={cn(
+                        'text-left rounded-lg border px-2.5 py-1.5 transition-colors hover:bg-muted/40 min-w-0',
+                        isCurrent
+                          ? 'border-primary bg-primary/8'
+                          : strong
+                            ? 'border-emerald-500/45 bg-emerald-500/5'
+                            : 'border-border/70 bg-muted/20'
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[11px]">
+                        <span className="font-headline font-bold text-foreground truncate">
+                          #{idx + 1} {snap.symbol}
+                        </span>
+                        <span
+                          className={cn(
+                            'font-mono font-bold tabular-nums shrink-0',
+                            strong ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'
                           )}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[10px] text-muted-foreground truncate">
-                          {def.horizons.slice(0, 3).join('·')}
-                        </div>
+                        >
+                          {snap.noiseEdgeScore}
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
+                      <div className="flex items-center justify-between gap-1 mt-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                        <span>H={snap.hurstExponent.toFixed(2)} Z={snap.madZ >= 0 ? '+' : ''}{snap.madZ.toFixed(1)}</span>
+                        <span
+                          className={cn(
+                            'font-semibold',
+                            snap.recommendedDirection === 'rise'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : snap.recommendedDirection === 'fall'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-muted-foreground'
+                          )}
+                        >
+                          {snap.recommendedDirection === 'rise'
+                            ? 'CALL'
+                            : snap.recommendedDirection === 'fall'
+                              ? 'PUT'
+                              : '—'}
+                          {openHere > 0 ? ` · ${openHere}` : ''}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
+            </section>
+          )}
 
-              {/* Ajustes Rápidos da Competição */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 items-end">
-                <div className="space-y-1">
-                  <Label htmlFor="quant-arena-consensus" className="text-[11px] text-muted-foreground">Consenso Mín (%)</Label>
-                  <Input
-                    id="quant-arena-consensus"
-                    type="number"
-                    min={50}
-                    max={90}
-                    value={arenaConfig.minConsensusPct}
-                    onChange={(e) =>
-                      setArenaConfig((p) => ({
-                        ...p,
-                        minConsensusPct: Math.max(50, Math.min(90, Number(e.target.value) || 62)),
-                      }))
-                    }
-                    className="h-9 text-xs tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="quant-arena-quorum" className="text-[11px] text-muted-foreground">Quórum Mín (grupos)</Label>
-                  <Input
-                    id="quant-arena-quorum"
-                    type="number"
-                    min={1}
-                    max={4}
-                    value={arenaConfig.minQuorum}
-                    onChange={(e) =>
-                      setArenaConfig((p) => ({
-                        ...p,
-                        minQuorum: Math.max(1, Math.min(4, Number(e.target.value) || 2)),
-                      }))
-                    }
-                    className="h-9 text-xs tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="quant-arena-interval" className="text-[11px] text-muted-foreground">Intervalo Rodada (s)</Label>
-                  <Input
-                    id="quant-arena-interval"
-                    type="number"
-                    min={4}
-                    max={30}
-                    value={arenaConfig.cycleIntervalSec}
-                    onChange={(e) =>
-                      setArenaConfig((p) => ({
-                        ...p,
-                        cycleIntervalSec: Math.max(4, Math.min(30, Number(e.target.value) || 6)),
-                      }))
-                    }
-                    className="h-9 text-xs tabular-nums"
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-2 h-9 px-3 rounded-lg border border-border/70 bg-muted/20">
-                  <Label
-                    htmlFor="arena-auto-switch"
-                    className="text-[11px] text-muted-foreground cursor-pointer"
-                  >
-                    Auto-trocar ativo
-                  </Label>
-                  <Switch
-                    id="arena-auto-switch"
-                    checked={arenaConfig.autoSwitchAsset}
-                    onCheckedChange={(v) => setArenaConfig((p) => ({ ...p, autoSwitchAsset: v }))}
-                  />
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* PAINEL DEDICADO DOS 12 ESPECIALISTAS, SOMBRA & CONTROLE DE SESSÃO */}
-          <QuantSpecialistsPanel
-            accountType={accountType}
-            realSessionArmed={realSessionArmed}
-            onRequestArmReal={() => {
-              setPendingRealArmMode('session');
-              setRealConfirmOpen(true);
-            }}
-            onDisarmReal={() => {
-              setRealSessionArmed(false);
-              setAutoArenaEnabled(false);
-              setAutoPilotEnabled(false);
-              pushDecision('gate', 'Sessão Real desarmada', 'Execução em Conta Real desabilitada manualmente.');
-            }}
-            riskPolicy={riskPolicy}
-            livePayoutRatio={
-              liveQuoteInfo?.payoutPct
-                ? liveQuoteInfo.payoutPct / 100
-                : DEFAULT_BINARY_PAYOUT_RATIO
-            }
-            sessionOrdersCount={sessionStats.totalToday}
-            sessionNetPnl={sessionStats.netPnl}
-            evaluation={specialistEvaluation}
-            shadowSummaries={shadowSummaries}
-            calibratorState={calibratorState}
-            deviationReport={deviationReport}
-            enabledSpecialists={enabledSpecialists}
-            onToggleSpecialist={handleToggleSpecialist}
-            regimeRouterEnabled={regimeRouterEnabled}
-            onToggleRegimeRouter={setRegimeRouterEnabled}
-            onResetShadowLedger={handleResetShadowLedger}
-          />
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Coluna Principal (Gráfico + Monitor de Scalp + Log) */}
-            <div className="lg:col-span-8 space-y-5">
-              {/* Gráfico ao Vivo */}
-              <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-                <CardHeader className="pb-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <CardTitle className="text-base font-headline flex items-center gap-2">
-                        <Activity className="h-4 w-4 text-primary" />
-                        Gráfico em Tempo Real · {activeSymbol || 'Selecione um ativo'}
-                      </CardTitle>
-                      <CardDescription className="text-xs tabular-nums">
-                        Ticks: {microstructure.tickCount} · Velas 1m: {microstructure.candleCount} · VR(4){' '}
-                        {microstructure.varianceRatio4.toFixed(2)} · ATR {microstructure.atrBps.toFixed(1)} bps ·
-                        Impulso Z {microstructure.tickImpulseZ.toFixed(2)}
-                      </CardDescription>
-                    </div>
+          {/* =============================================================== */}
+          {/* COCKPIT PRINCIPAL (GRÁFICO + POSIÇÕES À ESQUERDA · COMANDO À DIR)*/}
+          {/* =============================================================== */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            {/* COLUNA PRINCIPAL (8 cols): Gráfico em Tempo Real + Posições Abertas */}
+            <div data-tip="quant-suite-chart" className="xl:col-span-8 space-y-4 min-w-0">
+              <Card className="rounded-xl border-border/75 bg-card">
+                <CardHeader className="pb-3 pt-4 px-4 sm:px-5 border-b border-border/60 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <CardTitle className="text-base sm:text-lg font-bold font-headline tracking-[-0.01em] flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-primary shrink-0" />
+                      <span>{activeSymbol || 'Selecione um ativo'}</span>
+                      <span className="text-xs font-medium text-foreground/65 font-sans">
+                        · Gráfico ao vivo
+                      </span>
+                    </CardTitle>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-muted-foreground tabular-nums">
+                    <span>
+                      Ticks <strong className="text-foreground/90">{microstructure.tickCount}</strong>
+                    </span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span>
+                      1m <strong className="text-foreground/90">{microstructure.candleCount}</strong>
+                    </span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span>
+                      VR(4) <strong className="text-foreground/90">{microstructure.varianceRatio4.toFixed(2)}</strong>
+                    </span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span>
+                      ATR <strong className="text-foreground/90">{microstructure.atrBps.toFixed(1)} bps</strong>
+                    </span>
+                    <span aria-hidden="true" className="text-border">·</span>
+                    <span>
+                      Z <strong className="text-foreground/90">{microstructure.tickImpulseZ.toFixed(2)}</strong>
+                    </span>
                   </div>
                 </CardHeader>
-                <CardContent>
+                <CardContent className="px-3 sm:px-4 pt-3 pb-4">
                   <MarketChart
                     activeSymbol={activeSymbol || ''}
                     chartData={chartData}
@@ -3165,48 +3596,49 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                     indicators={fullIndicators}
                     tradeAnnotations={tradeAnnotations}
                     supplyDemandZones={(fullIndicators as any)?.supplyDemandZones}
+                    liveContracts={liveContracts}
+                    onManualScalpSell={handleManualScalpSell}
                   />
                 </CardContent>
               </Card>
 
-              {/* Painel de Posições Abertas & Auto-Scalp em Tempo Real */}
-              <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-                <CardHeader className="pb-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <CardTitle className="text-base font-headline flex items-center gap-2">
-                        <Scissors className="h-4 w-4 text-primary" />
-                        Monitor de Posições &amp; Saída Antecipada (Scalp)
-                      </CardTitle>
-                      <CardDescription className="text-xs">
-                        Recebe marcação `proposal_open_contract` via push em tempo real (com fallback leve) e encerra automaticamente no lucro-alvo, trailing ou proteção.
-                      </CardDescription>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Label htmlFor="auto-scalp-switch" className="text-xs text-muted-foreground">
-                        Auto-Scalp
-                      </Label>
-                      <Switch
-                        id="auto-scalp-switch"
-                        checked={scalpPolicy.enabled}
-                        onCheckedChange={(v) => setScalpPolicy((p) => ({ ...p, enabled: v }))}
-                      />
-                    </div>
+              {/* Faixa Compacta de Posições Abertas & Saída Antecipada (Auto-Scalp) */}
+              <section className="rounded-xl border border-border/75 bg-card">
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-border/65">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    <Scissors className="h-4 w-4 text-primary shrink-0" />
+                    <span className="text-sm font-headline font-semibold text-foreground">
+                      Posições Abertas ({liveOpenList.length})
+                    </span>
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      · Alvo +{scalpPolicy.takeProfitPct}% · Trail +{scalpPolicy.trailingArmPct}% / -{scalpPolicy.trailingStepPct}%
+                    </span>
                   </div>
-                </CardHeader>
-                <CardContent className="space-y-3">
+                  <div className="flex items-center gap-2.5">
+                    <Label htmlFor="auto-scalp-switch" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                      Auto-Scalp
+                    </Label>
+                    <Switch
+                      id="auto-scalp-switch"
+                      checked={scalpPolicy.enabled}
+                      onCheckedChange={(v) => setScalpPolicy((p) => ({ ...p, enabled: v }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="p-4">
                   {liveOpenList.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-border/80 py-6 px-4 text-center text-xs text-muted-foreground">
-                      Nenhuma posição aberta no momento. Contratos temporizados (15s–15m) e Multipliers aparecem aqui com saída antecipada em tempo real.
-                    </div>
+                    <p className="text-xs text-foreground/70 text-center py-2 leading-relaxed">
+                      Nenhuma ordem em andamento. Contratos temporizados (15s–15m) e Multipliers aparecem aqui com marcação ao vivo e botão de saída antecipada.
+                    </p>
                   ) : (
-                    <div className="space-y-2.5">
+                    <div className="divide-y divide-border/60">
                       {liveOpenList.map((item) => (
                         <div
                           key={item.contractId}
-                          className="rounded-xl border border-border/80 bg-muted/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                         >
-                          <div className="space-y-1 min-w-0">
+                          <div className="space-y-0.5 min-w-0">
                             <div className="flex flex-wrap items-center gap-x-2 text-xs font-semibold">
                               <span>{item.symbol}</span>
                               <span className="text-muted-foreground">·</span>
@@ -3214,12 +3646,12 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                               <span className="text-muted-foreground">·</span>
                               <span className="tabular-nums">Stake {formatUsd(item.stake)}</span>
                               <span className="text-muted-foreground">·</span>
-                              <span className="font-mono text-[11px] text-muted-foreground">
+                              <span className="font-mono text-[11px] font-normal text-muted-foreground">
                                 #{item.contractId}
                               </span>
                             </div>
-                            <p className="text-[11px] text-muted-foreground">
-                              {item.scalpReason || 'Acompanhando marcação a mercado...'}
+                            <p className="text-[11px] text-muted-foreground truncate">
+                              {item.scalpReason || 'Acompanhando cotação em tempo real...'}
                             </p>
                           </div>
 
@@ -3229,16 +3661,17 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                                 className={cn(
                                   'text-sm font-bold',
                                   (item.profit ?? 0) >= 0
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-rose-600 dark:text-rose-400'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-rose-700 dark:text-rose-400'
                                 )}
                               >
                                 {formatUsd(item.profit ?? 0, true)} ({item.profitPct >= 0 ? '+' : ''}
                                 {item.profitPct.toFixed(1)}%)
                               </p>
                               <p className="text-[11px] text-muted-foreground">
-                                Pico +{item.peakProfitPct.toFixed(1)}%
-                                {item.bidPrice !== null ? ` · Bid $${item.bidPrice.toFixed(2)}` : ''}
+                                {item.isValidToSell && item.bidPrice !== null
+                                  ? `Bid $${item.bidPrice.toFixed(2)} · Pico +${item.peakProfitPct.toFixed(1)}%`
+                                  : 'Aguardando liquidação'}
                               </p>
                             </div>
                             <Button
@@ -3246,7 +3679,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                               variant={item.profitPct > 0 ? 'default' : 'outline'}
                               disabled={!item.isValidToSell || item.selling}
                               onClick={() => handleManualScalpSell(item.contractId)}
-                              className="h-9"
+                              className="h-9 px-3 whitespace-nowrap"
                             >
                               {item.selling ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -3262,80 +3695,1847 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                       ))}
                     </div>
                   )}
+                </div>
+              </section>
+            </div>
 
-                  {/* Parâmetros compactos do Auto-Scalp */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-border/60">
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-scalp-tp" className="text-[11px] text-muted-foreground">Alvo Scalp (%)</Label>
-                      <Input
-                        id="quant-scalp-tp"
-                        type="number"
-                        min={10}
-                        max={200}
-                        value={scalpPolicy.takeProfitPct}
-                        onChange={(e) =>
-                          setScalpPolicy((p) => ({
-                            ...p,
-                            takeProfitPct: Math.max(10, Number(e.target.value) || 38),
-                          }))
-                        }
-                        className="h-9 text-xs tabular-nums"
-                      />
+            {/* COLUNA LATERAL DE COMANDO (4 cols, sticky no desktop): UM ÚNICO CONTROLE UNIFICADO */}
+            <aside
+              data-tip="quant-suite-command-center"
+              className="xl:col-span-4 xl:sticky xl:top-4 space-y-4"
+            >
+              <Card className="rounded-xl border-border/75 bg-card overflow-hidden">
+                <CardHeader className="pb-3.5 pt-4 px-4 sm:px-5 space-y-3 border-b border-border/60">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="text-base sm:text-lg font-bold font-headline tracking-[-0.01em] flex items-center gap-2">
+                      <Bot className="h-4 w-4 text-primary shrink-0" />
+                      Central de Comando
+                    </CardTitle>
+                    <span className="text-xs font-mono font-semibold text-foreground/85 tabular-nums whitespace-nowrap">
+                      {accountType === 'real' ? 'REAL' : 'DEMO'} · ${effectiveNextStake.toFixed(2)}
+                      {martingaleState.active && martingaleState.step > 0
+                        ? ` (${martingaleState.badgeText})`
+                        : ''}
+                    </span>
+                  </div>
+
+                  {/* Seletor Único de Modo (mesmo estilo em bandeja nítida) */}
+                  <div
+                    role="tablist"
+                    aria-label="Modo de operação"
+                    className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-muted/55 border border-border/75"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={commandMode === 'manual'}
+                      onClick={() => setCommandMode('manual')}
+                      className={cn(
+                        'min-h-[38px] py-1.5 px-2 rounded-lg text-xs font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                        commandMode === 'manual'
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                      )}
+                    >
+                      Manual
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={commandMode === 'pilot'}
+                      onClick={() => setCommandMode('pilot')}
+                      className={cn(
+                        'min-h-[38px] py-1.5 px-2 rounded-lg text-xs font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                        commandMode === 'pilot'
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                      )}
+                    >
+                      Piloto{autoPilotEnabled ? ' · ON' : ''}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={commandMode === 'arena'}
+                      onClick={() => setCommandMode('arena')}
+                      className={cn(
+                        'min-h-[38px] py-1.5 px-2 rounded-lg text-xs font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                        commandMode === 'arena'
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                      )}
+                    >
+                      Auto-Arena{autoArenaEnabled ? ' · ON' : ''}
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-foreground/75 leading-relaxed">
+                    {commandMode === 'manual'
+                      ? 'Você decide o momento do clique usando o contrato e a direção sugeridos abaixo.'
+                      : commandMode === 'pilot'
+                        ? 'Opera automaticamente no ativo atual sempre que o sinal principal atinge o score mínimo.'
+                        : 'Coloca os motores + 12 Especialistas em consenso e compara até 3 durações pelo maior payout.'}
+                  </p>
+                </CardHeader>
+
+                <CardContent className="px-4 sm:px-5 pt-4 pb-5 space-y-4">
+                  {/* Resumo Limpo da Próxima Ordem (linhas com hairline, sem card aninhado) */}
+                  <div className="divide-y divide-border/65 border-y border-border/65 text-[13px]">
+                    <div className="py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-foreground/70 font-medium">Contrato &amp; Duração</span>
+                      <span className="font-mono font-semibold text-foreground tabular-nums">
+                        {activePlanPreview.contractType} · {activePlanPreview.horizonLabel}
+                      </span>
                     </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-scalp-arm" className="text-[11px] text-muted-foreground">Arma Trailing (%)</Label>
-                      <Input
-                        id="quant-scalp-arm"
-                        type="number"
-                        min={5}
-                        max={100}
-                        value={scalpPolicy.trailingArmPct}
-                        onChange={(e) =>
-                          setScalpPolicy((p) => ({
-                            ...p,
-                            trailingArmPct: Math.max(5, Number(e.target.value) || 22),
-                          }))
-                        }
-                        className="h-9 text-xs tabular-nums"
-                      />
+                    <div className="py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-foreground/70 font-medium">
+                        {commandMode === 'arena' ? 'Direção & Consenso' : 'Direção & Score'}
+                      </span>
+                      <span
+                        className={cn(
+                          'font-headline font-bold tabular-nums',
+                          activePlanPreview.direction === 'rise'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-700 dark:text-rose-400'
+                        )}
+                      >
+                        {activePlanPreview.direction === 'rise' ? 'ALTA (CALL)' : 'QUEDA (PUT)'} ·{' '}
+                        {commandMode === 'arena' && arenaRound
+                          ? `${arenaRound.consensusPct}% (${arenaRound.quorumCount}/${arenaConfig.minQuorum})`
+                          : `${activePlanPreview.confidence.toFixed(0)}%`}
+                      </span>
                     </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-scalp-step" className="text-[11px] text-muted-foreground">Recuo Trailing (%)</Label>
-                      <Input
-                        id="quant-scalp-step"
-                        type="number"
-                        min={3}
-                        max={50}
-                        value={scalpPolicy.trailingStepPct}
-                        onChange={(e) =>
-                          setScalpPolicy((p) => ({
-                            ...p,
-                            trailingStepPct: Math.max(3, Number(e.target.value) || 10),
-                          }))
-                        }
-                        className="h-9 text-xs tabular-nums"
-                      />
+                    <div className="py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-foreground/70 font-medium">Custo Esperado</span>
+                      <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400 font-semibold">
+                        -${expectedCostPerOrder.toFixed(3)}/ordem
+                      </span>
                     </div>
+                    {martingalePolicy.enabled && (
+                      <div className="py-2.5 flex items-center justify-between gap-2">
+                        <span className="text-foreground/70 font-medium">Gestão Martingale</span>
+                        <span
+                          className={cn(
+                            'font-mono text-xs font-semibold tabular-nums text-right',
+                            martingaleState.blockedByRealAccount
+                              ? 'text-rose-700 dark:text-rose-400'
+                              : martingaleState.step > 0
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                          )}
+                        >
+                          {martingaleState.blockedByRealAccount
+                            ? 'Bloqueado (REAL · Fixo)'
+                            : `${MARTINGALE_MODE_META[martingalePolicy.mode].shortLabel} · ${martingaleState.badgeText} · $${effectiveNextStake.toFixed(2)}`}
+                        </span>
+                      </div>
+                    )}
+                    <div className="py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-foreground/70 font-medium">Portão</span>
+                      <span
+                        className={cn(
+                          'text-xs font-semibold text-right truncate max-w-[65%]',
+                          activePlanPreview.ready && sessionGate.allowed
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        )}
+                        title={!sessionGate.allowed ? sessionGate.reason : activePlanPreview.gateReason}
+                      >
+                        {!sessionGate.allowed ? sessionGate.reason : activePlanPreview.gateReason}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* UM ÚNICO BOTÃO PRINCIPAL CLARO PARA O MODO SELECIONADO */}
+                  <div className="space-y-2">
+                    {commandMode === 'manual' && (
+                      <>
+                        <Button
+                          type="button"
+                          size="lg"
+                          className="w-full h-11 rounded-lg font-semibold"
+                          disabled={!isConnected || isPlacingOrder || !activeSymbol}
+                          onClick={() => void dispatchOrder('manual')}
+                        >
+                          {isPlacingOrder ? (
+                            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                          ) : (
+                            <Zap className="h-4 w-4 mr-2" />
+                          )}
+                          Executar Ordem Agora ({accountType === 'real' ? 'REAL' : 'DEMO'})
+                        </Button>
+                        {(riskPolicy.maxContractsPerSymbol ?? 1) > 1 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="w-full h-9 rounded-lg text-xs font-headline font-semibold"
+                            disabled={!isConnected || isPlacingOrder || !activeSymbol}
+                            onClick={() =>
+                              void handleManualLadderBatch(
+                                Math.min(3, riskPolicy.maxContractsPerSymbol ?? 2)
+                              )
+                            }
+                          >
+                            <Layers className="h-3.5 w-3.5 mr-1.5 text-primary" />
+                            Disparar Escada Multi-Contrato (×{Math.min(3, riskPolicy.maxContractsPerSymbol ?? 2)}) em {activeSymbol}
+                          </Button>
+                        )}
+                      </>
+                    )}
+
+                    {commandMode === 'pilot' && (
+                      <>
+                        {autoPilotEnabled ? (
+                          <Button
+                            type="button"
+                            size="lg"
+                            variant="destructive"
+                            className="w-full h-11 rounded-lg font-semibold"
+                            onClick={() => handleToggleAutoPilot(false)}
+                          >
+                            <Square className="h-4 w-4 mr-2" />
+                            Pausar Piloto Automático
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="lg"
+                            className="w-full h-11 rounded-lg font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+                            disabled={!isConnected}
+                            onClick={() => handleToggleAutoPilot(true)}
+                          >
+                            <Play className="h-4 w-4 mr-2" />
+                            Iniciar Piloto Automático ({accountType === 'real' ? 'REAL' : 'DEMO'})
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="w-full h-9 rounded-lg text-xs"
+                          disabled={!isConnected || isPlacingOrder || !activeSymbol}
+                          onClick={() => void dispatchOrder('manual')}
+                        >
+                          <Zap className="h-3.5 w-3.5 mr-1.5" />
+                          Disparar 1 Ordem Manual Agora
+                        </Button>
+                      </>
+                    )}
+
+                    {commandMode === 'arena' && (
+                      <>
+                        {autoArenaEnabled ? (
+                          <Button
+                            type="button"
+                            size="lg"
+                            variant="destructive"
+                            className="w-full h-11 rounded-lg font-semibold"
+                            onClick={() => handleToggleAutoArena(false)}
+                          >
+                            <Square className="h-4 w-4 mr-2" />
+                            Pausar Auto-Arena
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="lg"
+                            className="w-full h-11 rounded-lg font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+                            disabled={!isConnected}
+                            onClick={() => handleToggleAutoArena(true)}
+                          >
+                            <Swords className="h-4 w-4 mr-2" />
+                            Iniciar Auto-Arena ({accountType === 'real' ? 'REAL' : 'DEMO'})
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="w-full h-9 rounded-lg text-xs"
+                          disabled={!isConnected || arenaCycleInFlightRef.current}
+                          onClick={() => {
+                            setWorkspacePanel('arena');
+                            void runArenaCycle(false);
+                          }}
+                        >
+                          <RefreshCw
+                            className={cn(
+                              'h-3.5 w-3.5 mr-1.5',
+                              arenaPhase !== 'idle' &&
+                                arenaPhase !== 'waiting_consensus' &&
+                                arenaPhase !== 'monitoring_scalp' &&
+                                'animate-spin'
+                            )}
+                          />
+                          Testar Consenso Agora (sem disparar)
+                        </Button>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Ajustes Rápidos Integrados em 5 Abas (Risco · Multi · Gale · Arena · Scalp) */}
+                  <div
+                    data-tip="quant-suite-quick-settings"
+                    className="pt-4 border-t border-border/75 space-y-3.5"
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-headline font-bold text-foreground flex items-center gap-1.5">
+                          <SlidersHorizontal className="h-4 w-4 text-primary" />
+                          Ajustes Rápidos
+                        </span>
+                        <span className="text-xs font-mono font-medium text-foreground/75 tabular-nums">
+                          Seq. perdas: <strong className="text-foreground">{sessionStats.consecutiveLosses}/
+                          {riskPolicy.maxConsecutiveLosses > 0 ? riskPolicy.maxConsecutiveLosses : '∞'}</strong>
+                        </span>
+                      </div>
+                      <div
+                        role="tablist"
+                        aria-label="Categorias de ajustes rápidos"
+                        className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-muted/55 border border-border/75"
+                      >
+                        {(['risk', 'multi', 'martingale', 'arena', 'scalp'] as const).map((tab) => (
+                          <button
+                            key={tab}
+                            type="button"
+                            role="tab"
+                            aria-selected={railSettingsTab === tab}
+                            onClick={() => setRailSettingsTab(tab)}
+                            className={cn(
+                              'min-h-[34px] px-1 py-1.5 rounded-lg text-[11px] font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                              railSettingsTab === tab
+                                ? 'bg-primary text-primary-foreground shadow-xs'
+                                : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                            )}
+                          >
+                            {tab === 'risk'
+                              ? 'Risco'
+                              : tab === 'multi'
+                                ? 'Multi'
+                                : tab === 'martingale'
+                                  ? martingalePolicy.enabled
+                                    ? 'Gale·ON'
+                                    : 'Gale'
+                                  : tab === 'arena'
+                                    ? 'Arena'
+                                    : 'Scalp'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {railSettingsTab === 'risk' && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-window-mode" className="text-xs font-medium text-foreground/80">
+                              Janela de Duração
+                            </Label>
+                            <select
+                              id="quant-window-mode"
+                              value={riskPolicy.windowMode}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  windowMode: e.target.value as ExecutionWindowMode,
+                                }))
+                              }
+                              className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                            >
+                              <option value="auto">Automático (5–10 ticks ou 15s–15m)</option>
+                              <option value="ticks_5_10">Somente Ticks (5–10t)</option>
+                              <option value="timed_15s_15m">Somente Temporizados (15s–15m)</option>
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-contract-mode" className="text-xs font-medium text-foreground/80">
+                              Tipo de Contrato
+                            </Label>
+                            <select
+                              id="quant-contract-mode"
+                              value={riskPolicy.contractMode}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  contractMode: e.target.value as ContractSelectionMode,
+                                }))
+                              }
+                              className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                            >
+                              <option value="auto">Automático (CALL/PUT de maior payout)</option>
+                              <option value="rise_fall">Rise / Fall (CALL / PUT)</option>
+                              <option value="multiplier">Multipliers (MULTUP / MULTDOWN)</option>
+                              <option value="reset">Reset Call / Reset Put (~57% payout)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-stake-usd" className="text-xs font-medium text-foreground/80">
+                              Stake Base ($)
+                            </Label>
+                            <Input
+                              id="quant-stake-usd"
+                              type="number"
+                              step="0.5"
+                              min={0.35}
+                              value={riskPolicy.stakeUsd}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  stakeUsd: Math.max(0.35, Number(e.target.value) || 1),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-min-confidence" className="text-xs font-medium text-foreground/80">
+                              Score Mín (%)
+                            </Label>
+                            <Input
+                              id="quant-min-confidence"
+                              type="number"
+                              min={50}
+                              max={95}
+                              value={riskPolicy.minConfidence}
+                              onChange={(e) => {
+                                const v = Math.max(50, Math.min(95, Number(e.target.value) || 68));
+                                setRiskPolicy((p) => ({ ...p, minConfidence: v, minScore: v }));
+                              }}
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-max-daily-loss" className="text-xs font-medium text-foreground/80">
+                              Stop Diário ($)
+                            </Label>
+                            <Input
+                              id="quant-max-daily-loss"
+                              type="number"
+                              min={1}
+                              value={riskPolicy.maxDailyLossUsd}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxDailyLossUsd: Math.max(1, Number(e.target.value) || 15),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-daily-profit-target" className="text-xs font-medium text-foreground/80">
+                              Alvo Diário ($)
+                            </Label>
+                            <Input
+                              id="quant-daily-profit-target"
+                              type="number"
+                              min={1}
+                              value={riskPolicy.dailyProfitTargetUsd}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  dailyProfitTargetUsd: Math.max(1, Number(e.target.value) || 25),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-max-consecutive-losses" className="text-xs font-medium text-foreground/80">
+                              Stop Perdas Seguidas (0=off)
+                            </Label>
+                            <Input
+                              id="quant-max-consecutive-losses"
+                              type="number"
+                              min={0}
+                              max={20}
+                              value={riskPolicy.maxConsecutiveLosses}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value);
+                                const safe = Number.isFinite(raw) ? Math.max(0, Math.min(20, Math.round(raw))) : 3;
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxConsecutiveLosses: safe,
+                                }));
+                              }}
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-max-daily-orders" className="text-xs font-medium text-foreground/80">
+                              Máx Ordens/Dia
+                            </Label>
+                            <Input
+                              id="quant-max-daily-orders"
+                              type="number"
+                              min={1}
+                              max={500}
+                              value={riskPolicy.maxDailyOrders}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxDailyOrders: Math.max(1, Math.min(500, Math.round(Number(e.target.value) || 40))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-cooldown-sec" className="text-xs font-medium text-foreground/80">
+                              Cooldown (s)
+                            </Label>
+                            <Input
+                              id="quant-cooldown-sec"
+                              type="number"
+                              min={5}
+                              max={300}
+                              value={riskPolicy.cooldownSeconds}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  cooldownSeconds: Math.max(5, Number(e.target.value) || 20),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-min-ev" className="text-xs font-medium text-foreground/80">
+                              Piso Payout Real (%)
+                            </Label>
+                            <Input
+                              id="quant-min-ev"
+                              type="number"
+                              min={50}
+                              max={98}
+                              value={riskPolicy.minPayoutPct}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  minPayoutPct: Math.max(50, Math.min(98, Number(e.target.value) || 85)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-max-concurrent" className="text-xs font-medium text-foreground/80">
+                              Máx Simultâneos (Global)
+                            </Label>
+                            <Input
+                              id="quant-max-concurrent"
+                              type="number"
+                              min={1}
+                              max={10}
+                              value={riskPolicy.maxConcurrentTrades}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxConcurrentTrades: Math.max(1, Math.min(10, Math.round(Number(e.target.value) || 1))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-max-exposure" className="text-xs font-medium text-foreground/80">
+                              Exposição Máx Aberta ($)
+                            </Label>
+                            <Input
+                              id="quant-max-exposure"
+                              type="number"
+                              min={0}
+                              step="1"
+                              value={riskPolicy.maxOpenExposureUsd ?? 15}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxOpenExposureUsd: Math.max(0, Number(e.target.value) || 0),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1 col-span-2">
+                            <Label htmlFor="quant-session-end" className="text-xs font-medium text-foreground/80">
+                              Horário Limite Sessão (HH:MM)
+                            </Label>
+                            <Input
+                              id="quant-session-end"
+                              type="time"
+                              value={riskPolicy.sessionEndTimeLocal}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  sessionEndTimeLocal: e.target.value || '23:30',
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        {sessionStats.consecutiveLosses > 0 && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/35 px-2.5 py-2 text-[11px]">
+                            <span
+                              className={cn(
+                                'tabular-nums font-medium',
+                                riskPolicy.maxConsecutiveLosses > 0 &&
+                                  sessionStats.consecutiveLosses >= riskPolicy.maxConsecutiveLosses
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-muted-foreground'
+                              )}
+                            >
+                              Sequência atual: {sessionStats.consecutiveLosses} perda(s) seguida(s)
+                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() => {
+                                setStreakResetAtMs(Date.now());
+                                pushDecision(
+                                  'gate',
+                                  'Sequência de perdas zerada manualmente',
+                                  'Contador de perdas consecutivas reiniciado para retomar a sessão.'
+                                );
+                              }}
+                            >
+                              <RotateCcw className="h-3 w-3 mr-1" />
+                              Zerar
+                            </Button>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between pt-1">
+                          <Label htmlFor="prefer-scalpable" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                            Priorizar contratos vendáveis no scalp
+                          </Label>
+                          <Switch
+                            id="prefer-scalpable"
+                            checked={riskPolicy.preferScalpable}
+                            onCheckedChange={(v) => setRiskPolicy((p) => ({ ...p, preferScalpable: v }))}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {railSettingsTab === 'multi' && (
+                      <div className="space-y-3">
+                        {/* Perfis Rápidos 1-Clique */}
+                        <div className="space-y-1.5">
+                          <Label className="text-xs font-medium text-foreground/80">
+                            Perfis Rápidos Multi-Ativo &amp; Ruído
+                          </Label>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {QUANT_QUICK_PRESETS.map((preset) => (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => handleApplyQuickPreset(preset)}
+                                title={preset.tagline}
+                                className="rounded-lg border border-border/75 bg-muted/30 hover:bg-primary/10 hover:border-primary/45 px-2.5 py-2 text-left transition-colors"
+                              >
+                                <p className="text-xs font-headline font-semibold text-foreground truncate">
+                                  {preset.label}
+                                </p>
+                                <p className="text-[10px] text-muted-foreground line-clamp-1">
+                                  {preset.tagline}
+                                </p>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="qs-multi-topn" className="text-xs font-medium text-foreground/80">
+                              Ativos Top-N (1–8)
+                            </Label>
+                            <Input
+                              id="qs-multi-topn"
+                              type="number"
+                              min={1}
+                              max={8}
+                              value={monitorConfig.topN}
+                              onChange={(e) =>
+                                setMonitorConfig((p) => ({
+                                  ...p,
+                                  topN: Math.max(1, Math.min(8, Math.round(Number(e.target.value) || 4))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="qs-multi-per-symbol" className="text-xs font-medium text-foreground/80">
+                              Máx/Ativo (1–5)
+                            </Label>
+                            <Input
+                              id="qs-multi-per-symbol"
+                              type="number"
+                              min={1}
+                              max={5}
+                              value={riskPolicy.maxContractsPerSymbol ?? 2}
+                              onChange={(e) => {
+                                const val = Math.max(1, Math.min(5, Math.round(Number(e.target.value) || 1)));
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  maxContractsPerSymbol: val,
+                                  maxConcurrentTrades: Math.max(p.maxConcurrentTrades, val),
+                                }));
+                              }}
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="qs-same-cd" className="text-xs font-medium text-foreground/80">
+                              Espaço Ativo (s)
+                            </Label>
+                            <Input
+                              id="qs-same-cd"
+                              type="number"
+                              min={2}
+                              max={120}
+                              value={riskPolicy.sameAssetCooldownSec ?? 8}
+                              onChange={(e) =>
+                                setRiskPolicy((p) => ({
+                                  ...p,
+                                  sameAssetCooldownSec: Math.max(2, Math.min(120, Math.round(Number(e.target.value) || 8))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="qs-noise-score" className="text-xs font-medium text-foreground/80">
+                              Score Mín Ruído
+                            </Label>
+                            <Input
+                              id="qs-noise-score"
+                              type="number"
+                              min={45}
+                              max={90}
+                              value={monitorConfig.minNoiseEdgeScore}
+                              onChange={(e) =>
+                                setMonitorConfig((p) => ({
+                                  ...p,
+                                  minNoiseEdgeScore: Math.max(45, Math.min(90, Math.round(Number(e.target.value) || 62))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor="qs-spacing-mode" className="text-xs font-medium text-foreground/80">
+                            Modo Multi-Contrato no Mesmo Ativo
+                          </Label>
+                          <select
+                            id="qs-spacing-mode"
+                            value={riskPolicy.multiContractSpacingMode ?? 'ladder_horizons'}
+                            onChange={(e) =>
+                              setRiskPolicy((p) => ({
+                                ...p,
+                                multiContractSpacingMode: e.target.value as MultiContractSpacingMode,
+                              }))
+                            }
+                            className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                          >
+                            {(Object.keys(MULTI_CONTRACT_SPACING_LABELS) as MultiContractSpacingMode[]).map((m) => (
+                              <option key={m} value={m}>
+                                {MULTI_CONTRACT_SPACING_LABELS[m]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor="qs-noise-filter" className="text-xs font-medium text-foreground/80">
+                            Filtro Estatístico de Ruído
+                          </Label>
+                          <select
+                            id="qs-noise-filter"
+                            value={monitorConfig.noiseFilterMode}
+                            onChange={(e) =>
+                              setMonitorConfig((p) => ({
+                                ...p,
+                                noiseFilterMode: e.target.value as NoiseFilterMode,
+                              }))
+                            }
+                            className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                          >
+                            {(Object.keys(NOISE_FILTER_LABELS) as NoiseFilterMode[]).map((mode) => (
+                              <option key={mode} value={mode}>
+                                {NOISE_FILTER_LABELS[mode]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="space-y-2 pt-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <Label htmlFor="qs-auto-top" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                              Auto-selecionar Top-N pelo Ranking
+                            </Label>
+                            <Switch
+                              id="qs-auto-top"
+                              checked={monitorConfig.autoSelectTopRanked}
+                              onCheckedChange={(v) =>
+                                setMonitorConfig((p) => ({ ...p, autoSelectTopRanked: v }))
+                              }
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <Label htmlFor="qs-auto-multi-trade" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                              Auto-Arena disparar em múltiplos ativos
+                            </Label>
+                            <Switch
+                              id="qs-auto-multi-trade"
+                              checked={monitorConfig.autoTradeMonitoredAssets}
+                              onCheckedChange={(v) =>
+                                setMonitorConfig((p) => ({ ...p, autoTradeMonitoredAssets: v }))
+                              }
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <Label htmlFor="qs-allow-hedge" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                              Permitir CALL + PUT simultâneos (Hedge)
+                            </Label>
+                            <Switch
+                              id="qs-allow-hedge"
+                              checked={Boolean(riskPolicy.allowOppositeDirectionSameSymbol)}
+                              onCheckedChange={(v) =>
+                                setRiskPolicy((p) => ({ ...p, allowOppositeDirectionSameSymbol: v }))
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-border/70 bg-muted/35 px-2.5 py-2 text-[11px] font-mono tabular-nums flex items-center justify-between">
+                          <span className="text-foreground/80">
+                            Abertos: <strong>{sessionStats.pendingOps.length}/{riskPolicy.maxConcurrentTrades}</strong> · Exp.{' '}
+                            <strong>${openExposureUsd.toFixed(2)}</strong>
+                          </span>
+                          <span className="text-primary font-semibold">
+                            {monitoredSnapshots.length} ativos live
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {railSettingsTab === 'martingale' && (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <Label
+                              htmlFor="quant-martingale-enabled"
+                              className="text-xs font-semibold text-foreground flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <TrendingUp className="h-3.5 w-3.5 text-primary shrink-0" />
+                              Martingale Adaptativo
+                            </Label>
+                            <p className="text-xs font-medium text-foreground/80">
+                              {accountType === 'real'
+                                ? 'Bloqueado em REAL (stake fixo obrigatório)'
+                                : 'Ativo apenas em DEMO · Escudo anti-ruído'}
+                            </p>
+                          </div>
+                          <Switch
+                            id="quant-martingale-enabled"
+                            checked={martingalePolicy.enabled}
+                            onCheckedChange={(v) =>
+                              setMartingalePolicy((p) => ({ ...p, enabled: v }))
+                            }
+                          />
+                        </div>
+
+                        {martingaleState.blockedByRealAccount && (
+                          <div className="rounded-lg border border-rose-500/35 bg-rose-500/5 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-400 leading-relaxed">
+                            Em <strong>Conta REAL</strong>, o sistema mantém stake fixo de{' '}
+                            <strong>${riskPolicy.stakeUsd.toFixed(2)}</strong> por segurança. Alterne para{' '}
+                            <strong>DEMO</strong> para testar progressões.
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <Label htmlFor="quant-martingale-mode" className="text-xs font-medium text-foreground/80">
+                            Arquitetura de Progressão
+                          </Label>
+                          <select
+                            id="quant-martingale-mode"
+                            value={martingalePolicy.mode}
+                            onChange={(e) =>
+                              setMartingalePolicy((p) => ({
+                                ...p,
+                                mode: e.target.value as MartingaleMode,
+                              }))
+                            }
+                            className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                          >
+                            <option value="soros_gale">Soros-Gale 2 Tiros (Moderado · Recomendado)</option>
+                            <option value="payout_exact">Calibrado pelo Payout (Recupera em 1 acerto)</option>
+                            <option value="dalembert_quant">D&apos;Alembert Quantitativo (Linear Suave)</option>
+                            <option value="anti_martingale">Anti-Martingale / Soros (Apenas em vitórias)</option>
+                          </select>
+                          <p className="text-[11px] text-muted-foreground leading-snug">
+                            {MARTINGALE_MODE_META[martingalePolicy.mode].tagline}
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-martingale-steps" className="text-xs font-medium text-foreground/80">
+                              Degraus Máx (1–6)
+                            </Label>
+                            <Input
+                              id="quant-martingale-steps"
+                              type="number"
+                              min={1}
+                              max={6}
+                              value={martingalePolicy.maxSteps}
+                              onChange={(e) =>
+                                setMartingalePolicy((p) => ({
+                                  ...p,
+                                  maxSteps: Math.max(1, Math.min(6, Math.round(Number(e.target.value) || 3))),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-martingale-cap" className="text-xs font-medium text-foreground/80">
+                              Teto Stake ($)
+                            </Label>
+                            <Input
+                              id="quant-martingale-cap"
+                              type="number"
+                              min={1}
+                              step="1"
+                              value={martingalePolicy.maxStakeUsd}
+                              onChange={(e) =>
+                                setMartingalePolicy((p) => ({
+                                  ...p,
+                                  maxStakeUsd: Math.max(1, Number(e.target.value) || 15),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+
+                          {(martingalePolicy.mode === 'soros_gale' ||
+                            martingalePolicy.mode === 'payout_exact') && (
+                            <div className="space-y-1 col-span-2">
+                              <Label htmlFor="quant-martingale-target" className="text-xs font-medium text-foreground/80">
+                                Alvo da Recuperação
+                              </Label>
+                              <select
+                                id="quant-martingale-target"
+                                value={martingalePolicy.targetMode}
+                                onChange={(e) =>
+                                  setMartingalePolicy((p) => ({
+                                    ...p,
+                                    targetMode: e.target.value as MartingaleTargetMode,
+                                  }))
+                                }
+                                className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                              >
+                                <option value="recover_only">Só Empatar o Ciclo (Menor Risco)</option>
+                                <option value="recover_plus_base">Recuperar + Lucro Base</option>
+                              </select>
+                            </div>
+                          )}
+
+                          {martingalePolicy.mode === 'dalembert_quant' && (
+                            <div className="space-y-1 col-span-2">
+                              <Label htmlFor="quant-martingale-dalembert" className="text-xs font-medium text-foreground/80">
+                                Passo Linear (% do Stake Base)
+                              </Label>
+                              <Input
+                                id="quant-martingale-dalembert"
+                                type="number"
+                                min={20}
+                                max={200}
+                                step={10}
+                                value={Math.round(martingalePolicy.dalembertStepRatio * 100)}
+                                onChange={(e) =>
+                                  setMartingalePolicy((p) => ({
+                                    ...p,
+                                    dalembertStepRatio:
+                                      Math.max(20, Math.min(200, Number(e.target.value) || 50)) / 100,
+                                  }))
+                                }
+                                className="h-9 text-[13px] font-mono tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {martingalePolicy.mode === 'anti_martingale' && (
+                            <div className="space-y-1 col-span-2">
+                              <Label htmlFor="quant-martingale-reinvest" className="text-xs font-medium text-foreground/80">
+                                Reinvestir Lucro no Soros (%)
+                              </Label>
+                              <Input
+                                id="quant-martingale-reinvest"
+                                type="number"
+                                min={20}
+                                max={100}
+                                step={5}
+                                value={Math.round(martingalePolicy.antiMartingaleReinvestRatio * 100)}
+                                onChange={(e) =>
+                                  setMartingalePolicy((p) => ({
+                                    ...p,
+                                    antiMartingaleReinvestRatio:
+                                      Math.max(20, Math.min(100, Number(e.target.value) || 80)) / 100,
+                                  }))
+                                }
+                                className="h-9 text-[13px] font-mono tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {martingalePolicy.mode !== 'anti_martingale' && (
+                            <>
+                              <div className="space-y-1">
+                                <Label htmlFor="quant-martingale-boost" className="text-xs font-medium text-foreground/80">
+                                  Escudo Score (+pts/gale)
+                                </Label>
+                                <Input
+                                  id="quant-martingale-boost"
+                                  type="number"
+                                  min={0}
+                                  max={10}
+                                  value={martingalePolicy.recoveryScoreBoostPerStep}
+                                  onChange={(e) =>
+                                    setMartingalePolicy((p) => ({
+                                      ...p,
+                                      recoveryScoreBoostPerStep: Math.max(
+                                        0,
+                                        Math.min(10, Math.round(Number(e.target.value) || 0))
+                                      ),
+                                    }))
+                                  }
+                                  className="h-9 text-[13px] font-mono tabular-nums"
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor="quant-martingale-cd" className="text-xs font-medium text-foreground/80">
+                                  Respiro Cooldown (×)
+                                </Label>
+                                <Input
+                                  id="quant-martingale-cd"
+                                  type="number"
+                                  min={1}
+                                  max={3}
+                                  step={0.25}
+                                  value={martingalePolicy.recoveryCooldownMultiplier}
+                                  onChange={(e) =>
+                                    setMartingalePolicy((p) => ({
+                                      ...p,
+                                      recoveryCooldownMultiplier: Math.max(
+                                        1,
+                                        Math.min(3, Number(e.target.value) || 1.5)
+                                      ),
+                                    }))
+                                  }
+                                  className="h-9 text-[13px] font-mono tabular-nums"
+                                />
+                              </div>
+                              <div className="space-y-1 col-span-2">
+                                <Label htmlFor="quant-martingale-onmax" className="text-xs font-medium text-foreground/80">
+                                  Ao perder no último degrau
+                                </Label>
+                                <select
+                                  id="quant-martingale-onmax"
+                                  value={martingalePolicy.onMaxSteps}
+                                  onChange={(e) =>
+                                    setMartingalePolicy((p) => ({
+                                      ...p,
+                                      onMaxSteps: e.target.value as MartingaleMaxStepAction,
+                                    }))
+                                  }
+                                  className="w-full h-9 rounded-lg border border-input bg-background px-2.5 text-xs"
+                                >
+                                  <option value="reset_to_base">Assumir perda e voltar ao Stake Base</option>
+                                  <option value="pause_session">Pausar sessão automaticamente</option>
+                                </select>
+                              </div>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between pt-0.5">
+                          <Label
+                            htmlFor="quant-martingale-budget"
+                            className="text-xs font-medium text-foreground/80 cursor-pointer"
+                          >
+                            Limitar stake ao saldo do Stop Diário
+                          </Label>
+                          <Switch
+                            id="quant-martingale-budget"
+                            checked={martingalePolicy.respectDailyStopBudget}
+                            onCheckedChange={(v) =>
+                              setMartingalePolicy((p) => ({ ...p, respectDailyStopBudget: v }))
+                            }
+                          />
+                        </div>
+
+                        {/* Alerta de sincronia entre Stop por Perdas Seguidas e Degraus do Martingale */}
+                        {martingalePolicy.enabled &&
+                          martingalePolicy.mode !== 'anti_martingale' &&
+                          riskPolicy.maxConsecutiveLosses > 0 &&
+                          riskPolicy.maxConsecutiveLosses <= martingalePolicy.maxSteps && (
+                            <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/5 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                              <span>
+                                Stop de {riskPolicy.maxConsecutiveLosses} perdas seguidas pausa antes do G
+                                {martingalePolicy.maxSteps}.
+                              </span>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 px-2 text-[11px] shrink-0 text-amber-800 dark:text-amber-300"
+                                onClick={() =>
+                                  setRiskPolicy((p) => ({
+                                    ...p,
+                                    maxConsecutiveLosses: martingalePolicy.maxSteps + 1,
+                                  }))
+                                }
+                              >
+                                Ajustar p/ {martingalePolicy.maxSteps + 1}
+                              </Button>
+                            </div>
+                          )}
+
+                        {/* Status ao Vivo do Ciclo + Reset */}
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/35 px-2.5 py-2 text-[11px]">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-foreground truncate">
+                              {martingaleState.badgeText} · Próx. ${effectiveNextStake.toFixed(2)}
+                            </p>
+                            <p className="text-muted-foreground truncate" title={martingaleState.statusSummary}>
+                              {martingaleState.statusSummary}
+                            </p>
+                          </div>
+                          {martingaleState.active &&
+                            (martingaleState.step > 0 || martingaleState.cycleExhausted) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-[11px] shrink-0"
+                                onClick={() => {
+                                  setMartingaleCycleAnchorMs(Date.now());
+                                  pushDecision(
+                                    'gate',
+                                    'Ciclo Martingale resetado',
+                                    `Stake restaurado para a base ($${riskPolicy.stakeUsd.toFixed(2)}).`
+                                  );
+                                }}
+                              >
+                                <RotateCcw className="h-3 w-3 mr-1" />
+                                Resetar
+                              </Button>
+                            )}
+                        </div>
+
+                        {/* Escada Transparente do Ciclo (calculada com payout real da Deriv) */}
+                        <div className="rounded-xl border border-border/75 overflow-hidden">
+                          <div className="px-3 py-2 bg-muted/50 border-b border-border/65 flex items-center justify-between text-xs font-headline font-semibold text-foreground/85">
+                            <span>
+                              Escada (Payout{' '}
+                              {(
+                                (liveQuoteInfo?.payoutPct
+                                  ? liveQuoteInfo.payoutPct
+                                  : DEFAULT_BINARY_PAYOUT_RATIO * 100)
+                              ).toFixed(0)}
+                              %)
+                            </span>
+                            <span className="font-mono tabular-nums text-foreground">
+                              Risco máx ${martingaleState.totalLadderExposureUsd.toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="divide-y divide-border/55 text-xs font-mono tabular-nums">
+                            <div className="grid grid-cols-4 px-3 py-1.5 text-[11px] font-headline font-semibold text-foreground/70 bg-muted/20">
+                              <span>Nível</span>
+                              <span className="text-right">Stake</span>
+                              <span className="text-right">Risco</span>
+                              <span className="text-right">Se ganhar</span>
+                            </div>
+                            {martingaleState.ladder.map((row) => {
+                              const isCurrent = martingaleState.active && martingaleState.step === row.step;
+                              return (
+                                <div
+                                  key={row.step}
+                                  className={cn(
+                                    'grid grid-cols-4 px-3 py-2 items-center',
+                                    isCurrent && 'bg-primary/12 font-bold text-foreground'
+                                  )}
+                                >
+                                  <span className="truncate font-semibold">
+                                    {row.label}
+                                    {row.capped ? '*' : ''}
+                                  </span>
+                                  <span className="text-right">${row.stakeUsd.toFixed(2)}</span>
+                                  <span className="text-right text-muted-foreground">
+                                    ${row.cumulativeRiskUsd.toFixed(2)}
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      'text-right font-semibold',
+                                      row.winNetCycleUsd >= 0
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                    )}
+                                  >
+                                    {row.winNetCycleUsd >= 0 ? '+' : ''}${row.winNetCycleUsd.toFixed(2)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <div className="px-3 py-2 bg-muted/30 border-t border-border/65 text-[11px] text-foreground/75 leading-relaxed">
+                            Em 50/50 sem edge: chance de bater o teto ({martingalePolicy.maxSteps + 1} perdas) ={' '}
+                            <strong className="font-mono text-foreground tabular-nums">
+                              {martingaleState.hitMaxStepsProbPct.toFixed(1)}%
+                            </strong>
+                            . Progressão gerencia variância, não altera o custo esperado.
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {railSettingsTab === 'arena' && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-arena-consensus" className="text-xs font-medium text-foreground/80">
+                              Consenso (%)
+                            </Label>
+                            <Input
+                              id="quant-arena-consensus"
+                              type="number"
+                              min={50}
+                              max={90}
+                              value={arenaConfig.minConsensusPct}
+                              onChange={(e) =>
+                                setArenaConfig((p) => ({
+                                  ...p,
+                                  minConsensusPct: Math.max(50, Math.min(90, Number(e.target.value) || 62)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-arena-quorum" className="text-xs font-medium text-foreground/80">
+                              Quórum (1–4)
+                            </Label>
+                            <Input
+                              id="quant-arena-quorum"
+                              type="number"
+                              min={1}
+                              max={4}
+                              value={arenaConfig.minQuorum}
+                              onChange={(e) =>
+                                setArenaConfig((p) => ({
+                                  ...p,
+                                  minQuorum: Math.max(1, Math.min(4, Number(e.target.value) || 2)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-arena-interval" className="text-xs font-medium text-foreground/80">
+                              Ciclo (s)
+                            </Label>
+                            <Input
+                              id="quant-arena-interval"
+                              type="number"
+                              min={4}
+                              max={30}
+                              value={arenaConfig.cycleIntervalSec}
+                              onChange={(e) =>
+                                setArenaConfig((p) => ({
+                                  ...p,
+                                  cycleIntervalSec: Math.max(4, Math.min(30, Number(e.target.value) || 6)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-arena-radar-sec" className="text-xs font-medium text-foreground/80">
+                              Varredura Radar (s)
+                            </Label>
+                            <Input
+                              id="quant-arena-radar-sec"
+                              type="number"
+                              min={15}
+                              max={180}
+                              value={arenaConfig.scanRadarEverySec}
+                              onChange={(e) =>
+                                setArenaConfig((p) => ({
+                                  ...p,
+                                  scanRadarEverySec: Math.max(15, Math.min(180, Number(e.target.value) || 45)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-arena-bt-sec" className="text-xs font-medium text-foreground/80">
+                              Cache Backtest (s)
+                            </Label>
+                            <Input
+                              id="quant-arena-bt-sec"
+                              type="number"
+                              min={60}
+                              max={600}
+                              value={arenaConfig.refreshBacktestEverySec}
+                              onChange={(e) =>
+                                setArenaConfig((p) => ({
+                                  ...p,
+                                  refreshBacktestEverySec: Math.max(60, Math.min(600, Number(e.target.value) || 180)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-2 pt-1">
+                          <div className="flex items-center justify-between">
+                            <Label htmlFor="arena-auto-switch" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                              Auto-trocar ativo pelo Radar
+                            </Label>
+                            <Switch
+                              id="arena-auto-switch"
+                              checked={arenaConfig.autoSwitchAsset}
+                              onCheckedChange={(v) => setArenaConfig((p) => ({ ...p, autoSwitchAsset: v }))}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <Label htmlFor="arena-regime-router" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                              Roteador adaptativo de regime
+                            </Label>
+                            <Switch
+                              id="arena-regime-router"
+                              checked={regimeRouterEnabled}
+                              onCheckedChange={setRegimeRouterEnabled}
+                            />
+                          </div>
+                        </div>
+
+                        {arenaRound?.recommendedAsset && (
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/60 text-[11px]">
+                            <span className="text-muted-foreground truncate">
+                              Radar #1: <strong className="text-foreground">{arenaRound.recommendedAsset.label}</strong> ({arenaRound.recommendedAsset.score})
+                            </span>
+                            {arenaRound.recommendedAsset.symbol !== activeSymbol && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-xs text-primary shrink-0"
+                                onClick={() => setActiveSymbol(arenaRound.recommendedAsset!.symbol)}
+                              >
+                                Trocar
+                              </Button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {railSettingsTab === 'scalp' && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-scalp-tp" className="text-xs font-medium text-foreground/80">
+                              Alvo Scalp (%)
+                            </Label>
+                            <Input
+                              id="quant-scalp-tp"
+                              type="number"
+                              min={10}
+                              max={200}
+                              value={scalpPolicy.takeProfitPct}
+                              onChange={(e) =>
+                                setScalpPolicy((p) => ({
+                                  ...p,
+                                  takeProfitPct: Math.max(10, Number(e.target.value) || 38),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-scalp-arm" className="text-xs font-medium text-foreground/80">
+                              Arma Trailing (%)
+                            </Label>
+                            <Input
+                              id="quant-scalp-arm"
+                              type="number"
+                              min={5}
+                              max={100}
+                              value={scalpPolicy.trailingArmPct}
+                              onChange={(e) =>
+                                setScalpPolicy((p) => ({
+                                  ...p,
+                                  trailingArmPct: Math.max(5, Number(e.target.value) || 22),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-scalp-step" className="text-xs font-medium text-foreground/80">
+                              Recuo Trailing (%)
+                            </Label>
+                            <Input
+                              id="quant-scalp-step"
+                              type="number"
+                              min={3}
+                              max={50}
+                              value={scalpPolicy.trailingStepPct}
+                              onChange={(e) =>
+                                setScalpPolicy((p) => ({
+                                  ...p,
+                                  trailingStepPct: Math.max(3, Number(e.target.value) || 10),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="quant-scalp-maxhold" className="text-xs font-medium text-foreground/80">
+                              Teto Mult (min)
+                            </Label>
+                            <Input
+                              id="quant-scalp-maxhold"
+                              type="number"
+                              min={1}
+                              max={15}
+                              value={Math.round(scalpPolicy.maxMultiplierHoldSec / 60)}
+                              onChange={(e) => {
+                                const mins = Math.max(1, Math.min(15, Number(e.target.value) || 5));
+                                setScalpPolicy((p) => ({ ...p, maxMultiplierHoldSec: mins * 60 }));
+                              }}
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="space-y-1 col-span-2">
+                            <Label htmlFor="quant-scalp-stop-pct" className="text-xs font-medium text-foreground/80">
+                              Corte Protetor Antecipado (%)
+                            </Label>
+                            <Input
+                              id="quant-scalp-stop-pct"
+                              type="number"
+                              min={15}
+                              max={90}
+                              value={scalpPolicy.protectiveStopPct}
+                              onChange={(e) =>
+                                setScalpPolicy((p) => ({
+                                  ...p,
+                                  protectiveStopPct: Math.max(15, Math.min(90, Number(e.target.value) || 48)),
+                                }))
+                              }
+                              className="h-9 text-[13px] font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-0.5">
+                          <Label htmlFor="quant-scalp-prot-toggle" className="text-xs font-medium text-foreground/80 cursor-pointer">
+                            Ativar corte protetor antecipado
+                          </Label>
+                          <Switch
+                            id="quant-scalp-prot-toggle"
+                            checked={scalpPolicy.protectiveStopEnabled}
+                            onCheckedChange={(v) =>
+                              setScalpPolicy((p) => ({ ...p, protectiveStopEnabled: v }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+            </aside>
+          </div>
+
+          {/* =============================================================== */}
+          {/* WORKSPACE INFERIOR EM 4 ABAS (ZERO PAREDE VERTICAL DE CARDS)    */}
+          {/* =============================================================== */}
+          <section data-tip="quant-suite-workspace-tabs" className="space-y-4 pt-1">
+            <div className="space-y-3 border-b border-border/75 pb-3.5">
+              <div
+                role="tablist"
+                aria-label="Painéis de análise da Quant Strike Suite"
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 p-1.5 rounded-xl bg-muted/55 border border-border/75"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspacePanel === 'arena'}
+                  onClick={() => setWorkspacePanel('arena')}
+                  className={cn(
+                    'min-h-[42px] inline-flex items-center justify-between gap-2 px-3.5 py-2 rounded-lg text-[13px] font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                    workspacePanel === 'arena'
+                      ? 'bg-primary text-primary-foreground shadow-xs'
+                      : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                  )}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                    <Swords className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Auto-Arena &amp; Motores</span>
+                  </span>
+                  <span
+                    className={cn(
+                      'font-mono text-xs font-semibold tabular-nums shrink-0',
+                      workspacePanel === 'arena'
+                        ? 'text-primary-foreground/90'
+                        : 'text-muted-foreground'
+                    )}
+                  >
+                    {activeSpecialistsTriggeredCount}/12
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspacePanel === 'journal'}
+                  onClick={() => setWorkspacePanel('journal')}
+                  className={cn(
+                    'min-h-[42px] inline-flex items-center justify-between gap-2 px-3.5 py-2 rounded-lg text-[13px] font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                    workspacePanel === 'journal'
+                      ? 'bg-primary text-primary-foreground shadow-xs'
+                      : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                  )}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                    <BookOpen className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Diário &amp; Relatórios</span>
+                  </span>
+                  <span
+                    className={cn(
+                      'font-mono text-xs font-semibold tabular-nums shrink-0',
+                      workspacePanel === 'journal'
+                        ? 'text-primary-foreground/90'
+                        : 'text-muted-foreground'
+                    )}
+                  >
+                    {settledRecordsCount}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspacePanel === 'specialists'}
+                  onClick={() => setWorkspacePanel('specialists')}
+                  className={cn(
+                    'min-h-[42px] inline-flex items-center justify-start gap-2 px-3.5 py-2 rounded-lg text-[13px] font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                    workspacePanel === 'specialists'
+                      ? 'bg-primary text-primary-foreground shadow-xs'
+                      : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                  )}
+                >
+                  <Compass className="h-4 w-4 shrink-0" />
+                  <span className="truncate">12 Especialistas &amp; Sombra</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workspacePanel === 'signals'}
+                  onClick={() => setWorkspacePanel('signals')}
+                  className={cn(
+                    'min-h-[42px] inline-flex items-center justify-start gap-2 px-3.5 py-2 rounded-lg text-[13px] font-headline font-semibold tracking-[-0.01em] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                    workspacePanel === 'signals'
+                      ? 'bg-primary text-primary-foreground shadow-xs'
+                      : 'text-foreground/80 hover:text-foreground hover:bg-card/85'
+                  )}
+                >
+                  <TestTube className="h-4 w-4 shrink-0" />
+                  <span className="truncate">Sinais HF &amp; Lab Rápido</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-0.5 text-xs">
+                <p className="text-foreground/75 font-medium">
+                  Painéis de Análise, Auditoria &amp; Estudos Estatísticos
+                </p>
+                <p className="text-muted-foreground tabular-nums">
+                  <span>{EXPECTED_COST_DISCLAIMER}</span>
+                  <span aria-hidden="true" className="mx-1.5 text-border">·</span>
+                  <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                    -${expectedCostPerOrder.toFixed(3)}/ordem
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            {/* SUB-ABA 1: AUTO-ARENA & MOTORES (Limpo, sem caixas aninhadas) */}
+            {workspacePanel === 'arena' && (
+              <Card className="rounded-xl border-border/75 bg-card">
+                <CardHeader className="pb-3.5 border-b border-border/60">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="space-y-1">
-                      <Label htmlFor="quant-scalp-maxhold" className="text-[11px] text-muted-foreground">Teto Mult (min ≤ 15)</Label>
-                      <Input
-                        id="quant-scalp-maxhold"
-                        type="number"
-                        min={1}
-                        max={15}
-                        value={Math.round(scalpPolicy.maxMultiplierHoldSec / 60)}
-                        onChange={(e) => {
-                          const mins = Math.max(1, Math.min(15, Number(e.target.value) || 5));
-                          setScalpPolicy((p) => ({ ...p, maxMultiplierHoldSec: mins * 60 }));
-                        }}
-                        className="h-9 text-xs tabular-nums"
+                      <CardTitle className="text-base sm:text-lg font-bold font-headline tracking-[-0.01em]">
+                        Placar dos Motores &amp; Conselho dos 12 Especialistas
+                      </CardTitle>
+                      <CardDescription className="text-xs text-foreground/75 tabular-nums">
+                        Fase: <strong className="text-foreground">{ARENA_PHASE_LABELS[arenaPhase]}</strong> · Rodada{' '}
+                        <span className="font-mono font-semibold text-foreground">#{arenaRoundCount}</span>
+                        {arenaRound ? ` · ${arenaRound.timestamp}` : ''}
+                        {specialistEvaluation.consensusHorizon.recommendedHorizonId
+                          ? ` · Micro-contrato consensual: ${specialistEvaluation.consensusHorizon.recommendedHorizonId}`
+                          : ''}
+                      </CardDescription>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-9 px-3.5 rounded-xl text-xs font-headline font-semibold self-start sm:self-center whitespace-nowrap"
+                      disabled={!isConnected || arenaCycleInFlightRef.current}
+                      onClick={() => void runArenaCycle(false)}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          'h-3.5 w-3.5 mr-1.5',
+                          arenaPhase !== 'idle' &&
+                            arenaPhase !== 'waiting_consensus' &&
+                            arenaPhase !== 'monitoring_scalp' &&
+                            'animate-spin'
+                        )}
                       />
+                      Atualizar Rodada
+                    </Button>
+                  </div>
+                </CardHeader>
+
+                <CardContent className="pt-4 space-y-5">
+                  {/* Resumo Horizontal do Consenso (3 colunas separadas por hairline) */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4 py-3.5 border-b border-border/65">
+                    <div className="md:col-span-5 space-y-2">
+                      <div className="flex items-center justify-between text-[13px] tabular-nums">
+                        <span className="font-medium text-foreground/75">
+                          Consenso (Quórum {arenaRound?.quorumCount ?? 0}/{arenaConfig.minQuorum})
+                        </span>
+                        <span
+                          className={cn(
+                            'font-mono font-bold',
+                            (arenaRound?.consensusPct ?? 0) >= arenaConfig.minConsensusPct
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-foreground'
+                          )}
+                        >
+                          {arenaRound?.consensusPct ?? 0}% / mín {arenaConfig.minConsensusPct}%
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full rounded-full bg-muted overflow-hidden">
+                        <div
+                          className={cn(
+                            'h-full transition-all duration-300',
+                            arenaRound?.verdict === 'EXECUTE'
+                              ? 'bg-emerald-500'
+                              : arenaRound?.verdict === 'VETO'
+                                ? 'bg-rose-500'
+                                : 'bg-primary/75'
+                          )}
+                          style={{ width: `${Math.min(100, arenaRound?.consensusPct ?? 0)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="md:col-span-4 space-y-1 text-xs md:border-l md:border-border/65 md:pl-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground/75">Veredito</span>
+                        <span
+                          className={cn(
+                            'font-headline font-bold tabular-nums',
+                            arenaRound?.verdict === 'EXECUTE'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : arenaRound?.verdict === 'VETO'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                          )}
+                        >
+                          {arenaRound?.verdict === 'EXECUTE'
+                            ? `EXECUTAR ${arenaRound.direction === 'rise' ? 'ALTA' : 'QUEDA'}`
+                            : arenaRound?.verdict === 'VETO'
+                              ? 'VETADO'
+                              : 'AGUARDANDO CONSENSO'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        {arenaRound?.verdictReason ||
+                          'Clique em Atualizar Rodada ou inicie a Auto-Arena na Central de Comando.'}
+                      </p>
+                    </div>
+
+                    <div className="md:col-span-3 space-y-1 text-xs md:border-l md:border-border/65 md:pl-4">
+                      <div className="flex items-center gap-1.5">
+                        <Trophy className="h-4 w-4 text-amber-500 shrink-0" />
+                        <span className="truncate font-headline font-semibold text-foreground">
+                          {arenaRound?.championStrategyLabel || 'Sem campeã OOS ainda'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-muted-foreground truncate">
+                        {arenaRound?.recommendedAsset
+                          ? `Radar #1: ${arenaRound.recommendedAsset.label} (${arenaRound.recommendedAsset.score})`
+                          : 'Radar pronto para varredura.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Tabela Limpa dos Motores */}
+                  {arenaRound && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[13px]">
+                        <thead>
+                          <tr className="border-b border-border/75 text-left text-xs font-headline text-foreground/75">
+                            <th className="py-2.5 pr-3 font-semibold">Motor</th>
+                            <th className="py-2.5 px-3 font-semibold">Voto</th>
+                            <th className="py-2.5 px-3 font-semibold text-right">Score</th>
+                            <th className="py-2.5 px-3 font-semibold text-right">Peso / Placar</th>
+                            <th className="py-2.5 pl-3 font-semibold">Diagnóstico</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border/65">
+                          {arenaRound.votes.map((v) => {
+                            const perf = arenaPerformance[v.id];
+                            const totalCalls = (perf?.wins ?? 0) + (perf?.losses ?? 0);
+                            return (
+                              <tr
+                                key={v.id}
+                                className={cn(
+                                  'hover:bg-muted/30 transition-colors',
+                                  arenaRound.winningEngine === v.id && 'bg-emerald-500/[0.05]'
+                                )}
+                              >
+                                <td className="py-3 pr-3 font-headline font-semibold text-foreground whitespace-nowrap">
+                                  {v.shortName}
+                                  {arenaRound.winningEngine === v.id && (
+                                    <span className="ml-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                      · Líder
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 font-headline font-bold whitespace-nowrap">
+                                  {v.status === 'veto' ? (
+                                    <span className="text-rose-700 dark:text-rose-400">VETO</span>
+                                  ) : v.status === 'approved' ? (
+                                    <span className="text-emerald-700 dark:text-emerald-400">APROVADO</span>
+                                  ) : v.vote === 'rise' ? (
+                                    <span className="text-emerald-700 dark:text-emerald-400">ALTA</span>
+                                  ) : v.vote === 'fall' ? (
+                                    <span className="text-rose-700 dark:text-rose-400">QUEDA</span>
+                                  ) : (
+                                    <span className="text-muted-foreground font-medium">Neutro</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold">
+                                  {v.role === 'arbiter' ? 'Porteiro' : v.score > 0 ? `${v.score}%` : '—'}
+                                </td>
+                                <td className="py-3 px-3 text-right font-mono tabular-nums text-foreground/75 whitespace-nowrap">
+                                  {v.role === 'arbiter'
+                                    ? 'Sem voto'
+                                    : `${(v.effectiveWeight * 100).toFixed(0)}%${totalCalls > 0 ? ` · ${perf.wins}V/${perf.losses}D` : ''}`}
+                                </td>
+                                <td className="py-3 pl-3 text-xs text-foreground/75 min-w-[220px] leading-relaxed">
+                                  {v.rationale}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {/* Grade Compacta dos 12 Especialistas no Consenso */}
+                  <div className="space-y-3 pt-3 border-t border-border/65">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-sm font-headline font-bold text-foreground">
+                        Voto dos 12 Especialistas ({activeSpecialistsTriggeredCount}/12 ativos · {specialistEvaluation.regime.regime})
+                      </span>
+                      <span className="font-mono text-xs text-foreground/75 tabular-nums">
+                        {specialistEvaluation.consensusHorizon.recommendedHorizonId
+                          ? `Duração consensual: ${specialistEvaluation.consensusHorizon.recommendedHorizonId} (${specialistEvaluation.consensusHorizon.candidateHorizons.join(' · ')})`
+                          : 'Sem consenso de duração no momento'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2.5">
+                      {SPECIALIST_DEFINITIONS.filter((d) => !d.shadowOnly).map((def) => {
+                        const sig = specialistEvaluation.signals.find((s) => s.specialistId === def.id);
+                        const isDisabled = enabledSpecialists[def.id] === false;
+                        const activeDir = sig?.triggered && !sig.blockedByRegime && !isDisabled ? sig.direction : null;
+                        return (
+                          <div
+                            key={def.id}
+                            title={sig?.reason || def.description}
+                            className={cn(
+                              'rounded-xl border px-3 py-2.5 text-xs transition-colors',
+                              activeDir === 'CALL'
+                                ? 'border-emerald-500/45 bg-emerald-500/[0.08]'
+                                : activeDir === 'PUT'
+                                  ? 'border-rose-500/45 bg-rose-500/[0.08]'
+                                  : 'border-border/70 bg-muted/25',
+                              isDisabled && 'opacity-45'
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="font-headline font-semibold truncate text-foreground">
+                                {def.shortName}
+                              </span>
+                              {activeDir ? (
+                                <span
+                                  className={cn(
+                                    'font-mono text-[11px] font-bold shrink-0 tabular-nums',
+                                    activeDir === 'CALL'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-rose-700 dark:text-rose-400'
+                                  )}
+                                >
+                                  {activeDir} {sig?.score}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                                  {isDisabled ? 'OFF' : sig?.dataReady ? '—' : '...'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 font-mono text-[11px] text-muted-foreground truncate">
+                              {def.horizons.slice(0, 3).join(' · ')}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </CardContent>
               </Card>
+            )}
 
-              {/* Diário Unificado, Monitor Visual de Ordens em Tempo Real & Relatório de Estudos */}
+            {/* SUB-ABA 2: DIÁRIO & RELATÓRIOS DE ESTUDO */}
+            {workspacePanel === 'journal' && (
               <QuantUnifiedLogPanel
                 records={unifiedStudyRecords}
                 events={studyEvents}
@@ -3351,329 +5551,81 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 onManualScalpSell={handleManualScalpSell}
                 onClearAll={handleClearAllStudyData}
               />
+            )}
 
-              {/* Backtesting HF Rápido + Auto-Calibrador (retrátil para manter a tela limpa) */}
-              <Collapsible>
-                <CollapsibleTrigger asChild>
-                  <Button variant="outline" className="w-full h-10 rounded-xl" type="button">
-                    <TestTube className="mr-2 h-4 w-4" />
-                    Laboratório Rápido HF (Backtest 1200 velas · Walk-Forward · Monte Carlo · Auto-Calibrador)
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="pt-4 space-y-4">
-                  <BacktestPanel
-                    results={hfBacktestResults}
-                    walkForwardResults={hfWalkForward}
-                    monteCarloResult={hfMonteCarlo}
-                    onRunBacktest={handleRunHfBacktest}
-                    isBacktesting={isHfBacktesting}
-                    onRunWalkForward={handleRunHfWalkForward}
-                    onRunMonteCarlo={handleRunHfMonteCarlo}
-                  />
-                  <HFAutoCalibrator
-                    isCalibrating={isCalibrating}
-                    calibrationProgress={calibrationProgress}
-                    onCalibrate={triggerAutoCalibration}
-                    calibrationResults={calibrationResults}
-                    setCalibrationResults={setCalibrationResults}
-                    lastCalibrationTime={lastCalibrationTime}
-                  />
-                </CollapsibleContent>
-              </Collapsible>
-            </div>
-
-            {/* Coluna Lateral de Comando & Gestão de Risco */}
-            <div className="lg:col-span-4 space-y-5">
-              {/* Card de Comando: Piloto Automático + Strike Manual */}
-              <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-                <CardHeader className="pb-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="text-base font-headline flex items-center gap-2">
-                      <Bot className="h-4 w-4 text-primary" />
-                      Central de Execução
-                    </CardTitle>
-                    <div className="flex items-center gap-2">
-                      <Label htmlFor="autopilot-switch" className="text-xs font-medium">
-                        {autoPilotEnabled ? 'Piloto ON' : 'Piloto OFF'}
-                      </Label>
-                      <Switch
-                        id="autopilot-switch"
-                        checked={autoPilotEnabled}
-                        onCheckedChange={handleToggleAutoPilot}
-                      />
-                    </div>
-                  </div>
-                  <CardDescription className="text-xs">
-                    Escolhe automaticamente contrato, direção e duração (5–10 ticks ou 15s–15m) conforme regime e capacidades do ativo.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  {/* Resumo do Plano Atual */}
-                  <div className="rounded-xl border border-border/80 bg-muted/25 p-3.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-muted-foreground">Contrato sugerido</span>
-                      <span className="font-semibold font-mono text-foreground">
-                        {executionPlan.contractType} · {executionPlan.horizonLabel}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-muted-foreground">Direção / Confiança</span>
-                      <span
-                        className={cn(
-                          'font-semibold tabular-nums',
-                          executionPlan.direction === 'rise'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                        )}
-                      >
-                        {executionPlan.direction === 'rise' ? 'ALTA (CALL/UP)' : 'QUEDA (PUT/DOWN)'} ·{' '}
-                        {executionPlan.confidence.toFixed(0)}%
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-muted-foreground">Capacidades do ativo</span>
-                      <span className="text-[11px] text-muted-foreground">
-                        {[
-                          effectiveCapabilities.ticksRange ? '5–10t' : null,
-                          effectiveCapabilities.secondsRange || effectiveCapabilities.minutesRange
-                            ? '15s–15m'
-                            : null,
-                          effectiveCapabilities.supportsMultiplier ? 'Mult' : null,
-                          effectiveCapabilities.supportsReset ? 'Reset' : null,
-                        ]
-                          .filter(Boolean)
-                          .join(' · ') || 'Carregando...'}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground pt-1 border-t border-border/60 leading-relaxed">
-                      {executionPlan.rationale}
-                    </p>
-                    <p
-                      className={cn(
-                        'text-[11px] font-medium',
-                        executionPlan.ready && sessionGate.allowed
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                      )}
-                    >
-                      {!sessionGate.allowed ? sessionGate.reason : executionPlan.gateReason}
-                    </p>
-                  </div>
-
-                  {/* Ações de Execução */}
-                  <div className="grid grid-cols-1 gap-2.5">
-                    <Button
-                      type="button"
-                      size="lg"
-                      className="w-full h-11 rounded-xl font-semibold"
-                      disabled={!isConnected || isPlacingOrder || !activeSymbol}
-                      onClick={() => void dispatchOrder('manual')}
-                    >
-                      {isPlacingOrder ? (
-                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      ) : (
-                        <Zap className="h-4 w-4 mr-2" />
-                      )}
-                      Executar Ordem Agora ({accountType === 'real' ? 'REAL' : 'DEMO'})
-                    </Button>
-
-                    {autoPilotEnabled ? (
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        className="w-full h-10 rounded-xl"
-                        onClick={() => setAutoPilotEnabled(false)}
-                      >
-                        <Square className="h-3.5 w-3.5 mr-2" />
-                        Pausar Piloto Automático
-                      </Button>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        className="w-full h-10 rounded-xl"
-                        disabled={!isConnected}
-                        onClick={() => handleToggleAutoPilot(true)}
-                      >
-                        <Play className="h-3.5 w-3.5 mr-2" />
-                        Armar Piloto Automático ({accountType === 'real' ? 'REAL' : 'DEMO'})
-                      </Button>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-
-              {/* Controles de Janela, Contrato e Risco */}
-              <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-                <CardHeader className="pb-3">
-                  <CardTitle className="text-base font-headline flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-primary" />
-                    Regras de Contrato &amp; Risco
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3.5">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="quant-window-mode" className="text-xs">Janela de Duração Permitida</Label>
-                    <select
-                      id="quant-window-mode"
-                      value={riskPolicy.windowMode}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({
-                          ...p,
-                          windowMode: e.target.value as ExecutionWindowMode,
-                        }))
-                      }
-                      className="w-full h-10 sm:h-9 rounded-lg border border-input bg-background px-3 text-xs"
-                    >
-                      <option value="auto">Automático (5–10 ticks ou 15s–15m)</option>
-                      <option value="ticks_5_10">Somente Minicontratos Rápidos (5–10 ticks)</option>
-                      <option value="timed_15s_15m">Somente Temporizados / Scalp (15s–15m)</option>
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="quant-contract-mode" className="text-xs">Seleção de Tipo de Contrato</Label>
-                    <select
-                      id="quant-contract-mode"
-                      value={riskPolicy.contractMode}
-                      onChange={(e) =>
-                        setRiskPolicy((p) => ({
-                          ...p,
-                          contractMode: e.target.value as ContractSelectionMode,
-                        }))
-                      }
-                      className="w-full h-10 sm:h-9 rounded-lg border border-input bg-background px-3 text-xs"
-                    >
-                      <option value="auto">Automático (Rise/Fall · Multiplier · Reset)</option>
-                      <option value="rise_fall">Rise / Fall (CALL / PUT)</option>
-                      <option value="multiplier">Multipliers (MULTUP / MULTDOWN · Scalp)</option>
-                      <option value="reset">Reset Call / Reset Put</option>
-                    </select>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-stake-usd" className="text-xs">Stake (USD)</Label>
-                      <Input
-                        id="quant-stake-usd"
-                        type="number"
-                        step="0.5"
-                        min={0.35}
-                        value={riskPolicy.stakeUsd}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            stakeUsd: Math.max(0.35, Number(e.target.value) || 1),
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-min-confidence" className="text-xs">Confiança Mín (%)</Label>
-                      <Input
-                        id="quant-min-confidence"
-                        type="number"
-                        min={50}
-                        max={95}
-                        value={riskPolicy.minConfidence}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            minConfidence: Math.max(50, Math.min(95, Number(e.target.value) || 68)),
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-max-daily-loss" className="text-xs">Stop Diário ($)</Label>
-                      <Input
-                        id="quant-max-daily-loss"
-                        type="number"
-                        min={1}
-                        value={riskPolicy.maxDailyLossUsd}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            maxDailyLossUsd: Math.max(1, Number(e.target.value) || 15),
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-daily-profit-target" className="text-xs">Alvo Diário ($)</Label>
-                      <Input
-                        id="quant-daily-profit-target"
-                        type="number"
-                        min={1}
-                        value={riskPolicy.dailyProfitTargetUsd}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            dailyProfitTargetUsd: Math.max(1, Number(e.target.value) || 25),
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-min-ev" className="text-xs">EV Mín Auto (%)</Label>
-                      <Input
-                        id="quant-min-ev"
-                        type="number"
-                        step="0.5"
-                        value={riskPolicy.minEvPct}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            minEvPct: Number(e.target.value) || 0,
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="quant-cooldown-sec" className="text-xs">Cooldown (seg)</Label>
-                      <Input
-                        id="quant-cooldown-sec"
-                        type="number"
-                        min={5}
-                        max={300}
-                        value={riskPolicy.cooldownSeconds}
-                        onChange={(e) =>
-                          setRiskPolicy((p) => ({
-                            ...p,
-                            cooldownSeconds: Math.max(5, Number(e.target.value) || 20),
-                          }))
-                        }
-                        className="h-10 sm:h-9 text-xs tabular-nums"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-1">
-                    <Label htmlFor="prefer-scalpable" className="text-xs text-muted-foreground">
-                      Priorizar contratos vendáveis no scalp
-                    </Label>
-                    <Switch
-                      id="prefer-scalpable"
-                      checked={riskPolicy.preferScalpable}
-                      onCheckedChange={(v) => setRiskPolicy((p) => ({ ...p, preferScalpable: v }))}
-                    />
-                  </div>
-                </CardContent>
-              </Card>
-
-              {/* Monitor de Sinais das Estratégias HF */}
-              <StrategySignalMonitor
-                signals={allSignals}
-                counts={strategyCounts}
-                lastCalibrationTime={lastCalibrationTime}
+            {/* SUB-ABA 3: 12 ESPECIALISTAS, SOMBRA & CALIBRAÇÃO AUTÔNOMA */}
+            {workspacePanel === 'specialists' && (
+              <QuantSpecialistsPanel
+                accountType={accountType}
+                realSessionArmed={realSessionArmed}
+                onRequestArmReal={() => {
+                  setPendingRealArmMode('session');
+                  setRealConfirmOpen(true);
+                }}
+                onDisarmReal={() => {
+                  setRealSessionArmed(false);
+                  setAutoArenaEnabled(false);
+                  setAutoPilotEnabled(false);
+                  pushDecision('gate', 'Sessão Real desarmada', 'Execução em Conta Real desabilitada manualmente.');
+                }}
+                riskPolicy={riskPolicy}
+                livePayoutRatio={
+                  liveQuoteInfo?.payoutPct
+                    ? liveQuoteInfo.payoutPct / 100
+                    : DEFAULT_BINARY_PAYOUT_RATIO
+                }
+                sessionOrdersCount={sessionStats.totalToday}
+                sessionNetPnl={sessionStats.netPnl}
+                evaluation={specialistEvaluation}
+                shadowSummaries={shadowSummaries}
+                calibratorState={calibratorState}
+                deviationReport={deviationReport}
+                enabledSpecialists={enabledSpecialists}
+                onToggleSpecialist={handleToggleSpecialist}
+                regimeRouterEnabled={regimeRouterEnabled}
+                onToggleRegimeRouter={setRegimeRouterEnabled}
+                onResetShadowLedger={handleResetShadowLedger}
               />
-            </div>
-          </div>
+            )}
+
+            {/* SUB-ABA 4: SINAIS HF & LABORATÓRIO RÁPIDO */}
+            {workspacePanel === 'signals' && (
+              <div className="space-y-4">
+                <StrategySignalMonitor
+                  signals={allSignals}
+                  counts={strategyCounts}
+                  lastCalibrationTime={lastCalibrationTime}
+                />
+                <Collapsible defaultOpen>
+                  <CollapsibleTrigger asChild>
+                    <Button variant="outline" className="w-full h-10 rounded-xl" type="button">
+                      <TestTube className="mr-2 h-4 w-4" />
+                      Laboratório Rápido HF (Backtest 1200 velas · Walk-Forward · Monte Carlo · Auto-Calibrador)
+                    </Button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="pt-4 space-y-4">
+                    <BacktestPanel
+                      results={hfBacktestResults}
+                      walkForwardResults={hfWalkForward}
+                      monteCarloResult={hfMonteCarlo}
+                      onRunBacktest={handleRunHfBacktest}
+                      isBacktesting={isHfBacktesting}
+                      onRunWalkForward={handleRunHfWalkForward}
+                      onRunMonteCarlo={handleRunHfMonteCarlo}
+                    />
+                    <HFAutoCalibrator
+                      isCalibrating={isCalibrating}
+                      calibrationProgress={calibrationProgress}
+                      onCalibrate={triggerAutoCalibration}
+                      calibrationResults={calibrationResults}
+                      setCalibrationResults={setCalibrationResults}
+                      lastCalibrationTime={lastCalibrationTime}
+                    />
+                  </CollapsibleContent>
+                </Collapsible>
+              </div>
+            )}
+          </section>
         </TabsContent>
 
         {/* ================================================================= */}
@@ -3691,154 +5643,87 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
         </TabsContent>
 
         {/* ================================================================= */}
-        {/* ABA 4: RADAR MULTI-ATIVOS & AUDITORIA DE FUSÃO DE SUÍTES          */}
+        {/* ABA 4: RADAR MULTI-ATIVOS & MONITORAMENTO SIMULTÂNEO NO RUÍDO     */}
         {/* ================================================================= */}
         <TabsContent value="radar" className="space-y-5 mt-0">
-          <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-            <CardHeader className="pb-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <CardTitle className="text-base font-headline flex items-center gap-2">
-                    <Radar className="h-4 w-4 text-primary" />
-                    Radar de Oportunidades Deriv (Sintéticos · Forex · Ouro · Cripto)
-                  </CardTitle>
-                  <CardDescription className="text-xs mt-0.5">
-                    Varre contratos reais (`contracts_for`), velas 1m e payout ao vivo (`proposal`) para descobrir onde há melhor relação tendência × payout × scalp.
-                  </CardDescription>
-                </div>
-                <Button
-                  size="sm"
-                  onClick={() => void handleRunOpportunityScan()}
-                  disabled={isScanningRadar || !isConnected}
-                  className="h-10 sm:h-9 w-full sm:w-auto"
-                >
-                  {isScanningRadar ? (
-                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-4 w-4 mr-2" />
-                  )}
-                  {isScanningRadar ? 'Varrendo Deriv...' : 'Varrer Oportunidades Ao Vivo'}
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {radarRows.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border/80 py-10 px-4 text-center text-xs text-muted-foreground">
-                  Clique em <strong>Varrer Oportunidades Ao Vivo</strong> para inspecionar 11 ativos reais da Deriv e ranquear automaticamente os melhores contratos (5–10 ticks ou 15s–15m).
-                </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b border-border/70 text-left text-muted-foreground">
-                        <th className="py-2.5 pr-3 font-medium">Ativo</th>
-                        <th className="py-2.5 px-3 font-medium">Regime</th>
-                        <th className="py-2.5 px-3 font-medium">Contrato Auto</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Payout</th>
-                        <th className="py-2.5 px-3 font-medium text-right">ER / RSI</th>
-                        <th className="py-2.5 px-3 font-medium text-right">Score</th>
-                        <th className="py-2.5 pl-3 font-medium text-right">Ação</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/60">
-                      {radarRows.map((r) => (
-                        <tr key={r.symbol} className="hover:bg-muted/20">
-                          <td className="py-2.5 pr-3">
-                            <p className="font-semibold text-foreground">{r.label}</p>
-                            <p className="text-[11px] text-muted-foreground">
-                              {r.category} · {r.symbol}
-                            </p>
-                          </td>
-                          <td className="py-2.5 px-3 text-muted-foreground">{r.regime}</td>
-                          <td className="py-2.5 px-3 font-mono">
-                            {r.bestContract} · {r.bestHorizon}
-                          </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums">
-                            {r.livePayoutPct !== null ? `${r.livePayoutPct.toFixed(1)}%` : '—'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums text-muted-foreground">
-                            {r.kaufmanER.toFixed(2)} / {r.rsi14.toFixed(0)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-semibold tabular-nums">
-                            {r.score}
-                          </td>
-                          <td className="py-2.5 pl-3 text-right">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 text-xs"
-                              onClick={() => {
-                                setActiveSymbol(r.symbol);
-                                setActiveTab('desk');
-                                toast({
-                                  title: `${r.label} carregado no Desk`,
-                                  description: `Contrato sugerido: ${r.bestContract} (${r.bestHorizon}).`,
-                                });
-                              }}
-                            >
-                              Abrir no Desk
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <QuantMultiAssetRadarPanel
+            isConnected={isConnected}
+            isScanningRadar={isScanningRadar}
+            activeSymbol={activeSymbol}
+            monitoredSnapshots={monitoredSnapshots}
+            radarRows={radarRows}
+            monitorConfig={monitorConfig}
+            setMonitorConfig={setMonitorConfig}
+            openCountBySymbol={openCountBySymbol}
+            totalOpenContracts={sessionStats.pendingOps.length}
+            maxConcurrentTrades={riskPolicy.maxConcurrentTrades}
+            maxContractsPerSymbol={riskPolicy.maxContractsPerSymbol ?? 1}
+            isPlacingOrder={isPlacingOrder}
+            onRunScan={() => void handleRunOpportunityScan()}
+            onSelectSymbolToDesk={(sym, label, hint) => {
+              setActiveSymbol(sym);
+              setActiveTab('desk');
+              toast({
+                title: `${label} carregado no Desk`,
+                description: hint || 'Ativo aberto no gráfico principal.',
+              });
+            }}
+            onTogglePinSymbol={handleTogglePinSymbol}
+            onApplyTopNNow={handleApplyTopNNow}
+            onQuickDispatchAsset={(snap) => void handleQuickDispatchRadarAsset(snap)}
+          />
 
-          {/* Mapa Transparente da Fusão e Recomendações de Próximas Unificações */}
-          <Card className="rounded-2xl border-border/80 bg-card shadow-sm">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base font-headline flex items-center gap-2">
-                <Layers className="h-4 w-4 text-primary" />
-                Auditoria de Arquitetura · Suítes Unificadas &amp; Ecossistema
+          {/* Ecossistema & Links Rápidos */}
+          <Card className="rounded-xl border-border/75 bg-card">
+            <CardHeader className="pb-3.5 border-b border-border/60">
+              <CardTitle className="text-base sm:text-lg font-bold font-headline tracking-[-0.01em] flex items-center gap-2">
+                <Layers className="h-4 w-4 text-primary shrink-0" />
+                Ecossistema de Laboratórios
               </CardTitle>
-              <CardDescription className="text-xs">
-                Resumo da fusão concluída e das demais suítes do aplicativo que complementam ou podem ser unificadas futuramente.
+              <CardDescription className="text-xs text-foreground/75">
+                Módulos integrados nesta suíte e laboratórios especializados complementares.
               </CardDescription>
             </CardHeader>
-            <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              <div className="rounded-xl border border-border/80 p-4 space-y-2">
-                <p className="font-semibold text-foreground">Já unificadas nesta suíte</p>
-                <ul className="space-y-1.5 text-muted-foreground">
+            <CardContent className="pt-4 grid grid-cols-1 md:grid-cols-2 gap-6 text-[13px] leading-relaxed">
+              <div className="space-y-2.5">
+                <p className="font-headline font-bold text-foreground">Integrados nesta suíte</p>
+                <ul className="space-y-2 text-foreground/75">
                   <li>
-                    <strong className="text-foreground">Backtesting Estatístico</strong> — Super Relatório Holm, OOS, Monte Carlo e MQL5, agora com botão <em>Promover ao Desk</em>.
+                    <strong className="text-foreground">Backtesting Estatístico</strong> — Super Relatório Holm, OOS, Monte Carlo e MQL5 com promoção ao Desk.
                   </li>
                   <li>
-                    <strong className="text-foreground">Forex Lab</strong> — Cesta USD, 190 regras, varredura de payout e coletor de assimetria conectados ao mesmo WebSocket Deriv.
+                    <strong className="text-foreground">Forex Lab</strong> — Cesta USD, 190 regras, varredura de payout e coletor de assimetria.
                   </li>
                   <li>
-                    <strong className="text-foreground">HF Strike Zone</strong> — Motor corrigido (antes não disparava ordens!), agora com execução real Demo/Real e Auto-Scalp.
+                    <strong className="text-foreground">12 Especialistas &amp; Sombra</strong> — Avaliação contínua contra Controle Aleatório e calibração autônoma.
                   </li>
                 </ul>
               </div>
 
-              <div className="rounded-xl border border-border/80 p-4 space-y-2.5">
-                <p className="font-semibold text-foreground">Candidatas para futuras fusões (mantidas ativas)</p>
-                <ul className="space-y-1.5 text-muted-foreground">
+              <div className="space-y-2.5">
+                <p className="font-headline font-bold text-foreground">Outros laboratórios disponíveis</p>
+                <ul className="space-y-2 text-foreground/75">
                   <li>
-                    <Link href="/ai-quant-terminal-v4" className="font-medium text-primary hover:underline">
+                    <Link href="/ai-quant-terminal-v4" className="font-headline font-semibold text-primary hover:underline">
                       Crypto Lab V4
                     </Link>{' '}
-                    — compartilha o mesmo motor estatístico de pesquisa (pode virar aba Cripto Lab aqui).
+                    — pesquisa estatística dedicada para criptoativos.
                   </li>
                   <li>
-                    <Link href="/ai-quant-terminal-v3" className="font-medium text-primary hover:underline">
+                    <Link href="/ai-quant-terminal-v3" className="font-headline font-semibold text-primary hover:underline">
                       Quant Radar V3
                     </Link>{' '}
-                    — monitoramento multi-ativo complementar ao Radar desta suíte.
+                    — monitoramento multi-ativo complementar.
                   </li>
                   <li>
-                    <Link href="/apex-omni-desk-v10" className="font-medium text-primary hover:underline">
+                    <Link href="/apex-omni-desk-v10" className="font-headline font-semibold text-primary hover:underline">
                       Apex Omni-Desk v10
                     </Link>{' '}
                     e{' '}
-                    <Link href="/deriv-trader-digits" className="font-medium text-primary hover:underline">
+                    <Link href="/deriv-trader-digits" className="font-headline font-semibold text-primary hover:underline">
                       Deriv Digits
                     </Link>{' '}
-                    — motores especializados independentes (recomendado manter separados pela mecânica própria).
+                    — mesas independentes com mecânicas específicas.
                   </li>
                 </ul>
               </div>
@@ -3854,7 +5739,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
             <AlertDialogTitle className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
               <ShieldAlert className="h-5 w-5" />
               {pendingRealArmMode === 'arena'
-                ? 'Armar Auto-Arena Unificada em Conta REAL'
+                ? 'Armar Auto-Arena em Conta REAL'
                 : pendingRealArmMode === 'pilot'
                   ? 'Armar Piloto Automático em Conta REAL'
                   : 'Armar Sessão em Conta REAL'}
@@ -3892,6 +5777,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 if (pendingRealArmMode === 'arena') {
                   setAutoPilotEnabled(false);
                   setAutoArenaEnabled(true);
+                  setCommandMode('arena');
                   pushDecision(
                     'research',
                     'Auto-Arena Unificada armada em CONTA REAL',
@@ -3900,6 +5786,7 @@ function QuantStrikeSuiteInner({ initialTab = 'desk' }: { initialTab?: QuantStri
                 } else if (pendingRealArmMode === 'pilot') {
                   setAutoArenaEnabled(false);
                   setAutoPilotEnabled(true);
+                  setCommandMode('pilot');
                   pushDecision(
                     'research',
                     'Piloto Automático armado em CONTA REAL',

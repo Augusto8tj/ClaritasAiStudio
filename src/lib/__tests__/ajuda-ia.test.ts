@@ -162,6 +162,107 @@ describe('claritasHelpCatalog, scripted tours & explanatory balloons', () => {
     expect(settingsTours.screenTours.length).toBe(1);
     expect(settingsTours.screenTours[0].steps[0].alvoId).toBe('settings-tabs');
   });
+
+  it('includes complete Quant Strike Suite knowledge, presets, tips and guided tours', () => {
+    const digest = buildCatalogPromptDigest('/quant-strike-suite');
+    expect(digest).toContain('Quant Strike Suite');
+    expect(digest).toContain('12 Especialistas');
+    expect(digest).toContain('Soros-Gale');
+    expect(digest).toContain('Stop por Perdas Seguidas');
+    expect(digest).toContain('custo esperado');
+    expect(digest).toContain('quant-suite-command-center');
+    expect(digest).toContain('quant-suite-quick-settings');
+    expect(digest).toContain('quant-suite-workspace-tabs');
+
+    const tip = findTipAnchorById('quant-suite-quick-settings', '/quant-strike-suite');
+    expect(tip?.label).toContain('Ajustes Rápidos');
+    expect(tip?.howToCalibrate).toContain('Stop Perdas Seguidas');
+    expect(tip?.howToCalibrate).toContain('Martingale');
+
+    const quantTours = getScriptedToursForRoute('/quant-strike-suite');
+    const tourIds = quantTours.screenTours.map((t) => t.id);
+    expect(tourIds).toContain('tour-quant-strike-cockpit');
+    expect(tourIds).toContain('tour-quant-martingale-safe');
+  });
+
+  it('sanitizes Quant Strike Suite quant_command actions with consecutive-loss stop and adaptive Martingale params', () => {
+    const raw = JSON.stringify({
+      resposta: 'Preset Soros-Gale defensivo aplicado em DEMO com Stop por 3 perdas seguidas.',
+      acoes: [
+        {
+          type: 'quant_command',
+          op: 'set_params',
+          params: {
+            accountType: 'demo',
+            commandMode: 'arena',
+            workspacePanel: 'arena',
+            stakeUsd: 1,
+            minConfidence: 70,
+            maxDailyLossUsd: 12,
+            maxConsecutiveLosses: 3,
+            maxDailyOrders: 35,
+            minPayoutPct: 85,
+            minQuorum: 2,
+            martingaleEnabled: true,
+            martingaleMode: 'soros_gale',
+            martingaleMaxSteps: 3,
+            martingaleMaxStakeUsd: 8,
+            martingaleTargetMode: 'recover_only',
+            martingaleScoreBoost: 5,
+            martingaleCooldownMultiplier: 1.5,
+            martingaleOnMaxSteps: 'pause_session',
+            martingaleRespectDailyStop: true,
+            resetStreak: true,
+            resetMartingaleCycle: true,
+          },
+        },
+        {
+          type: 'quant_command',
+          op: 'set_params',
+          params: {
+            maxConsecutiveLosses: 99,
+            martingaleMode: 'invalid_mode',
+            martingaleMaxSteps: 50,
+            minQuorum: 9,
+          },
+        },
+      ],
+    });
+
+    const parsed = parseAjudaIaLlmOutput(raw);
+    expect(parsed.acoes).toHaveLength(2);
+
+    const first = parsed.acoes?.[0];
+    expect(first?.type).toBe('quant_command');
+    if (first?.type === 'quant_command') {
+      expect(first.params?.commandMode).toBe('arena');
+      expect(first.params?.workspacePanel).toBe('arena');
+      expect(first.params?.maxConsecutiveLosses).toBe(3);
+      expect(first.params?.maxDailyOrders).toBe(35);
+      expect(first.params?.minPayoutPct).toBe(85);
+      expect(first.params?.minQuorum).toBe(2);
+      expect(first.params?.martingaleEnabled).toBe(true);
+      expect(first.params?.martingaleMode).toBe('soros_gale');
+      expect(first.params?.martingaleMaxSteps).toBe(3);
+      expect(first.params?.martingaleMaxStakeUsd).toBe(8);
+      expect(first.params?.martingaleTargetMode).toBe('recover_only');
+      expect(first.params?.martingaleScoreBoost).toBe(5);
+      expect(first.params?.martingaleCooldownMultiplier).toBe(1.5);
+      expect(first.params?.martingaleOnMaxSteps).toBe('pause_session');
+      expect(first.params?.martingaleRespectDailyStop).toBe(true);
+      expect(first.params?.resetStreak).toBe(true);
+      expect(first.params?.resetMartingaleCycle).toBe(true);
+    }
+
+    const second = parsed.acoes?.[1];
+    expect(second?.type).toBe('quant_command');
+    if (second?.type === 'quant_command') {
+      expect(second.params?.maxConsecutiveLosses).toBeUndefined();
+      expect(second.params?.martingaleMode).toBeUndefined();
+      expect(second.params?.martingaleMaxSteps).toBeUndefined();
+      expect(second.params?.minQuorum).toBeUndefined();
+    }
+  });
 });
 
 describe('Claritas voice sanitizer & live broker market pulse', () => {

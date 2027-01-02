@@ -290,6 +290,41 @@ export function mergeOperationsWithAuditRecords(
   );
 }
 
+export function computeArenaPerformanceFromRecords(
+  records: QuantTradeAuditRecord[]
+): { performance: ArenaPerformanceMap; countedTrades: number } {
+  const perf: ArenaPerformanceMap = {
+    specialists_council: { wins: 0, losses: 0 },
+    hf_ensemble: { wins: 0, losses: 0 },
+    microstructure: { wins: 0, losses: 0 },
+    backtest_arena: { wins: 0, losses: 0 },
+    radar_forex: { wins: 0, losses: 0 },
+    research_ev: { wins: 0, losses: 0 },
+  };
+  let countedTrades = 0;
+
+  for (const r of records) {
+    if (r.origin !== 'auto_arena') continue;
+    if (r.status !== 'won' && r.status !== 'lost') continue;
+    if (!Array.isArray(r.engineVotes) || r.engineVotes.length === 0) continue;
+
+    countedTrades += 1;
+    const tradeWon = r.status === 'won';
+    for (const v of r.engineVotes) {
+      if (v.vote === 'neutral' || v.id === 'research_ev') continue;
+      const agreedWithTrade = v.vote === r.direction;
+      const engineWasRight = agreedWithTrade ? tradeWon : !tradeWon;
+      const cur = perf[v.id] || { wins: 0, losses: 0 };
+      perf[v.id] = {
+        wins: cur.wins + (engineWasRight ? 1 : 0),
+        losses: cur.losses + (engineWasRight ? 0 : 1),
+      };
+    }
+  }
+
+  return { performance: perf, countedTrades };
+}
+
 function buildBreakdown(
   settled: QuantTradeAuditRecord[],
   keyFn: (r: QuantTradeAuditRecord) => string,
@@ -538,22 +573,33 @@ export function buildStudyReportMarkdown(params: {
 
   lines.push('## 3. Desempenho por Motor da Auto-Arena');
   lines.push('');
-  lines.push('| Motor | Acertos | Erros | Assertividade |');
-  lines.push('|---|---:|---:|---:|');
-  const engineLabels: Record<ArenaEngineId, string> = {
-    specialists_council: 'Conselho dos 12 Especialistas',
-    hf_ensemble: 'HF Strike Ensemble',
-    microstructure: 'Microestrutura & Regime',
-    backtest_arena: 'Torneio de Backtesting',
-    radar_forex: 'Radar Multi-Ativos & Forex',
-    research_ev: 'Pesquisa & Porteiro de Preço',
-  };
-  for (const [id, perf] of Object.entries(arenaPerformance) as [ArenaEngineId, { wins: number; losses: number }][]) {
-    const total = perf.wins + perf.losses;
-    const rate = total > 0 ? `${((perf.wins / total) * 100).toFixed(1)}%` : '—';
-    lines.push(`| ${engineLabels[id]} | ${perf.wins} | ${perf.losses} | ${rate} |`);
+  const arenaRecordsCount = records.filter(
+    (r) => r.origin === 'auto_arena' && (r.status === 'won' || r.status === 'lost')
+  ).length;
+  const reconstructedArena = computeArenaPerformanceFromRecords(records);
+  if (arenaRecordsCount === 0) {
+    lines.push('_Sessão operada fora da Auto-Arena (nenhuma ordem liquidada com origem Auto-Arena)._');
+    lines.push('');
+  } else {
+    const effectiveArenaPerf =
+      reconstructedArena.countedTrades > 0 ? reconstructedArena.performance : arenaPerformance;
+    lines.push('| Motor | Acertos | Erros | Assertividade |');
+    lines.push('|---|---:|---:|---:|');
+    const engineLabels: Record<ArenaEngineId, string> = {
+      specialists_council: 'Conselho dos 12 Especialistas',
+      hf_ensemble: 'HF Strike Ensemble',
+      microstructure: 'Microestrutura & Regime',
+      backtest_arena: 'Torneio de Backtesting',
+      radar_forex: 'Radar Multi-Ativos & Forex',
+      research_ev: 'Pesquisa & Porteiro de Preço',
+    };
+    for (const [id, perf] of Object.entries(effectiveArenaPerf) as [ArenaEngineId, { wins: number; losses: number }][]) {
+      const total = perf.wins + perf.losses;
+      const rate = total > 0 ? `${((perf.wins / total) * 100).toFixed(1)}%` : '—';
+      lines.push(`| ${engineLabels[id]} | ${perf.wins} | ${perf.losses} | ${rate} |`);
+    }
+    lines.push('');
   }
-  lines.push('');
 
   if (summary.byRegime.length > 0) {
     lines.push('## 4. Desempenho por Regime de Mercado');
@@ -593,7 +639,11 @@ export function buildStudyReportMarkdown(params: {
     for (const r of records.slice(0, 120)) {
       const tIn = new Date(r.entryTimestamp).toLocaleTimeString('pt-BR');
       const pricePair = `${r.entryPrice > 0 ? r.entryPrice.toFixed(4) : '—'} → ${r.exitPrice && r.exitPrice > 0 ? r.exitPrice.toFixed(4) : '—'}`;
-      const cons = r.consensusPct !== undefined ? `${r.consensusPct}% (${r.quorumCount ?? '-'}/5)` : '—';
+      const votingTotal =
+        Array.isArray(r.engineVotes) && r.engineVotes.length > 0
+          ? r.engineVotes.filter((v) => v.id !== 'research_ev').length
+          : 5;
+      const cons = r.consensusPct !== undefined ? `${r.consensusPct}% (${r.quorumCount ?? '-'}/${votingTotal})` : '—';
       const ev = r.quotedEvPct !== undefined ? `${r.quotedEvPct >= 0 ? '+' : ''}${r.quotedEvPct.toFixed(1)}%` : '—';
       const pnlStr =
         r.status === 'pending'
